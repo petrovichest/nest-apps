@@ -67,7 +67,7 @@ const isolationAvailable =
   ]).status === 0;
 
 it.skipIf(!isolationAvailable)(
-  "imports and refreshes a private CLI session through the account proxy and blocks a direct route",
+  "imports a private CLI session with PTY access and proxy-only networking",
   async () => {
     const root = await mkdtemp(join(tmpdir(), "gemininest-token-login-"));
     cleanups.push(() => rm(root, { recursive: true, force: true }));
@@ -81,13 +81,14 @@ it.skipIf(!isolationAvailable)(
     const address = proxy.address();
     if (!address || typeof address === "string") throw new Error("Proxy address unavailable");
 
-    // Try direct HTTP to the host's port, then forward an HTTP request using the CLI proxy.
+    // Open a PTY, then check direct and proxied HTTP to the fixture.
     // The fixture rotates its cache just as the native OAuth reader does.
     const bin = join(root, "agy.mjs");
     await writeFile(
       bin,
       `#!${process.execPath}
-import { readFile, writeFile } from "node:fs/promises";
+import { constants } from "node:fs";
+import { open, readFile, writeFile } from "node:fs/promises";
 import { get } from "node:http";
 import { join } from "node:path";
 if (process.argv.includes("--version")) {
@@ -105,6 +106,8 @@ const read = (url, options) => new Promise((resolve, reject) => {
 });
 const flags = (await readFile("/proc/self/fdinfo/1","utf8")).match(/flags:\\s+([0-7]+)/)?.[1];
 if (!flags || (parseInt(flags, 8) & 0o4000) !== 0) process.exit(4);
+const ptmx = await open("/dev/ptmx", constants.O_RDWR | constants.O_NOCTTY);
+await ptmx.close();
 const direct = await read("http://127.0.0.1:${address.port}/direct").then(() => true, () => false);
 if (direct) process.exit(2);
 const path = join(process.argv[process.argv.indexOf("--gemini_dir") + 1], "gemininest", "antigravity-oauth-token");

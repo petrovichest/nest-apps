@@ -34,6 +34,9 @@ export function spawnNative(config: NativeConfig, args: string[], env: NodeJS.Pr
       "/",
       "--proc",
       "/proc",
+      // The inherited /dev is nodev. Shell commands need a private devpts mount.
+      "--dev",
+      "/dev",
       "--setenv",
       "DBUS_SESSION_BUS_ADDRESS",
       "unix:path=/dev/null",
