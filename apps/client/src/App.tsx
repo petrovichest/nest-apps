@@ -1745,6 +1745,18 @@ function Sidebar({
       </SidebarList>
     </details>
   );
+  const connectionStatus = (
+    <div
+      aria-label={t("Состояние сервера: {{state}}", {
+        state: networkLabel(state.network, t),
+      })}
+      className="sidebar-compact-control server-connection"
+      role="status"
+    >
+      <ConnectionDot state={state.network} />
+      <span className="sr-only">{networkLabel(state.network, t)}</span>
+    </div>
+  );
 
   return (
     <aside className={`sidebar ${drawer ? "open" : ""}`} id="sidebar-navigation" ref={containerRef}>
@@ -1788,16 +1800,9 @@ function Sidebar({
             <span>{rateLimitsText}</span>
           </button>
         )}
-        <div
-          aria-label={t("Состояние сервера: {{state}}", {
-            state: networkLabel(state.network, t),
-          })}
-          className="sidebar-compact-control server-connection"
-          role="status"
-        >
-          <ConnectionDot state={state.network} />
-          <span className="sr-only">{networkLabel(state.network, t)}</span>
-        </div>
+        {/* Without a plan-limits row, pair the status with the worker link instead of
+            leaving an empty grid row. */}
+        {supportsRateLimits && connectionStatus}
         <NavLink
           to="/workers"
           className="sidebar-control-action"
@@ -1808,6 +1813,7 @@ function Sidebar({
         >
           <TeamIcon /> {t("Работники")}
         </NavLink>
+        {!supportsRateLimits && connectionStatus}
         {application.supportsKanban && boardProjectId && (
           <NavLink
             to={`/projects/${encodeURIComponent(boardProjectId)}/kanban`}
