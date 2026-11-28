@@ -526,3 +526,13 @@ it("supports full-text search, skills, brain artifacts, voice transcriptions, ka
   expect(resume.statusCode).toBe(200);
   expect(engine.accepting).toBe(true);
 });
+
+it("accepts namespaced OpenRouter refinement model ids", async () => {
+  const voice = new GeminiVoiceService();
+  await expect(
+    voice.updateSettings({ refinementModel: "deepseek/deepseek-v4.1-flash-1017" }),
+  ).resolves.toMatchObject({ refinementModel: "deepseek/deepseek-v4.1-flash-1017" });
+  await expect(voice.updateSettings({ refinementModel: "bad model" })).rejects.toThrow(
+    "Invalid Gemini refinement model",
+  );
+});

@@ -928,7 +928,7 @@ function validateSettings(patch: Partial<VoiceSettings>, previous: VoiceSettings
     throw new VoiceServiceError("validation", "refineLocal must be a boolean");
   if (
     typeof next.refinementModel !== "string" ||
-    !/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/.test(next.refinementModel)
+    !/^[a-zA-Z0-9][a-zA-Z0-9._/-]{0,127}$/.test(next.refinementModel)
   )
     throw new VoiceServiceError("validation", "Invalid Gemini refinement model");
   return next;
