@@ -14,6 +14,9 @@ const relay = createServer((client) => {
 });
 relay.on("error", () => process.exit(1));
 relay.listen(Number(port), "127.0.0.1", () => {
+  // libuv exposes the inherited socket as a Pipe. agy can truncate a large
+  // ACP message when a nonblocking write runs out of buffer space.
+  process.stdout._handle?.setBlocking(true);
   const child = spawn(command, args, { stdio: "inherit" });
   child.once("error", () => process.exit(1));
   child.once("exit", (code) => process.exit(code ?? 1));

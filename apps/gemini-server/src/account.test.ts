@@ -103,6 +103,8 @@ const read = (url, options) => new Promise((resolve, reject) => {
   req.on("error", reject);
   req.setTimeout(1000, () => req.destroy(new Error("timeout")));
 });
+const flags = (await readFile("/proc/self/fdinfo/1","utf8")).match(/flags:\\s+([0-7]+)/)?.[1];
+if (!flags || (parseInt(flags, 8) & 0o4000) !== 0) process.exit(4);
 const direct = await read("http://127.0.0.1:${address.port}/direct").then(() => true, () => false);
 if (direct) process.exit(2);
 const path = join(process.argv[process.argv.indexOf("--gemini_dir") + 1], "gemininest", "antigravity-oauth-token");
