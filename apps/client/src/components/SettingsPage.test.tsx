@@ -899,9 +899,7 @@ describe("SettingsPage", () => {
     const provider = screen.getByRole("combobox", { name: "Поставщик по умолчанию" });
     await waitFor(() => expect(provider).toBeEnabled());
     expect(provider).toHaveValue("retired");
-    expect(
-      screen.getByText(/Этот поставщик не обслуживает выбранную модель/),
-    ).toBeInTheDocument();
+    expect(screen.getByText(/Этот поставщик не обслуживает выбранную модель/)).toBeInTheDocument();
 
     fireEvent.change(provider, { target: { value: "" } });
     fireEvent.click(screen.getByRole("button", { name: "Сохранить настройки новых задач" }));

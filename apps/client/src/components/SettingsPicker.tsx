@@ -576,7 +576,9 @@ function OpenRouterSupplierPicker({
         <option value="">{t("Авто · OpenRouter")}</option>
         {endpoint && !selected && <option value={endpoint}>{endpoint}</option>}
         {inherited && !selected && (
-          <option value={inherited}>{t("По умолчанию · {{provider}}", { provider: inherited })}</option>
+          <option value={inherited}>
+            {t("По умолчанию · {{provider}}", { provider: inherited })}
+          </option>
         )}
         {routes.map((route) => (
           <option key={route.slug} value={route.slug}>

@@ -59,7 +59,11 @@ type ClaudeHelperOptions = {
 };
 
 /** A finished turn's last reply: what the agent waits for, and whether it pushed its work. */
-export type ReplyCheck = (reply: string, model?: string, endpoint?: string) => Promise<ReplyVerdict>;
+export type ReplyCheck = (
+  reply: string,
+  model?: string,
+  endpoint?: string,
+) => Promise<ReplyVerdict>;
 
 export function claudeReplyCheck(options: ClaudeHelperOptions): ReplyCheck {
   return async (reply, model, endpoint) => {
