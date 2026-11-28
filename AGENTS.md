@@ -8,6 +8,12 @@
 - Agents publish changes only by committing and pushing to GitHub. This project-specific rule
   overrides general deployment authorization; pushing changes must not trigger a local update.
 
+## Commit attribution
+
+- Do not add `Co-Authored-By: Claude Code` or any other AI/tool attribution lines to commit
+  messages. Commits are authored by the user only. A commit subject may still refer to the
+  Claude runtime when it describes a product feature.
+
 ## Release and lifecycle diagnostics
 
 - Follow [docs/release-safety.md](docs/release-safety.md) before publication.
