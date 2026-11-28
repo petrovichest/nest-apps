@@ -50,8 +50,11 @@ export async function registerClaudeKanban(
     adapter: {
       models: () => ui.modelOptions(),
       chooseModel: (prompt) =>
-        ui.chooseWorkerModel?.(prompt, ui.store.data.taskDefaults.model) ??
-        Promise.resolve(undefined),
+        ui.chooseWorkerModel?.(
+          prompt,
+          ui.store.data.taskDefaults.model,
+          ui.store.data.taskDefaults.openRouterEndpoint,
+        ) ?? Promise.resolve(undefined),
       projects: () => ui.store.data.projects,
       architectSkill: async (cwd) =>
         readArchitectSkill((await listClaudeSkills(configDir, cwd)).skills),
@@ -85,6 +88,9 @@ export async function registerClaudeKanban(
           await ui.settings(thread.id, {
             collaborationMode: job.settings.collaborationMode,
             model: job.settings.model ?? "default",
+            ...(job.settings.openRouterEndpoint !== undefined
+              ? { openRouterEndpoint: job.settings.openRouterEndpoint }
+              : {}),
             reasoningEffort: job.settings.reasoningEffort,
           });
         await ui.enqueue(thread.id, {
@@ -118,7 +124,13 @@ export async function registerClaudeKanban(
       async readReply(id) {
         if (!ui.checkReply || !ui.store.data.threads[id]) return null;
         const reply = lastReply((await ui.detail(id)).turns);
-        return reply ? ui.checkReply(reply, ui.store.data.taskDefaults.replyCheckModel) : null;
+        return reply
+          ? ui.checkReply(
+              reply,
+              ui.store.data.taskDefaults.replyCheckModel,
+              ui.effectiveEndpoint(ui.store.data.threads[id]!) ?? undefined,
+            )
+          : null;
       },
       async readAnswer(id) {
         return ui.store.data.threads[id] ? lastReply((await ui.detail(id)).turns) : null;

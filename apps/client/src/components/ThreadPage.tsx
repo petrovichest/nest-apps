@@ -361,7 +361,13 @@ export function applySessionSettingsPatch(
   if (patch.collaborationMode !== undefined) {
     next.collaborationMode = patch.collaborationMode;
   }
-  for (const key of ["model", "reasoningEffort", "serviceTier", "personality"] as const) {
+  for (const key of [
+    "model",
+    "openRouterEndpoint",
+    "reasoningEffort",
+    "serviceTier",
+    "personality",
+  ] as const) {
     const value = patch[key];
     if (value === undefined) continue;
     if (value === null) delete next[key];
@@ -380,11 +386,35 @@ function settingsPatchBetween(
   if (touched.has("collaborationMode") && current.collaborationMode !== target.collaborationMode) {
     patch.collaborationMode = target.collaborationMode;
   }
-  for (const key of ["model", "reasoningEffort", "serviceTier", "personality"] as const) {
+  for (const key of [
+    "model",
+    "openRouterEndpoint",
+    "reasoningEffort",
+    "serviceTier",
+    "personality",
+  ] as const) {
     if (!touched.has(key) || current[key] === target[key]) continue;
     patch[key] = target[key] ?? null;
   }
   return patch;
+}
+
+/**
+ * Changing the model drops an explicit provider pin in favour of the default, while an explicit
+ * Auto choice survives. Mirrors the Claude server so the pending settings show the same value.
+ */
+export function resolveEndpointOnModelChange(
+  patch: UpdateThreadSettingsRequest,
+  currentModel: string | undefined,
+  currentEndpoint: string | null | undefined,
+  defaultEndpoint: string | undefined,
+): UpdateThreadSettingsRequest {
+  if (patch.model === undefined || patch.openRouterEndpoint !== undefined) return patch;
+  if ((patch.model ?? undefined) === currentModel) return patch;
+  if (currentEndpoint === null) return patch;
+  // Without a pin or a default there is nothing to resolve; other runtimes reject the field.
+  if (currentEndpoint === undefined && defaultEndpoint === undefined) return patch;
+  return { ...patch, openRouterEndpoint: defaultEndpoint ?? null };
 }
 
 function mergeComposerImages(
@@ -2258,6 +2288,7 @@ export function ThreadPage({
         for (const key of [
           "collaborationMode",
           "model",
+          "openRouterEndpoint",
           "reasoningEffort",
           "serviceTier",
           "personality",
@@ -3853,11 +3884,20 @@ export function ThreadPage({
   async function updateSettings(patch: UpdateThreadSettingsRequest) {
     patch = clientSessionSettingsPatch(patch);
     if (Object.keys(patch).length === 0) return;
-    if (preparationRef.current.active) {
+    const preparing = preparationRef.current.active;
+    const currentSettings = preparing ? pendingSettingsRef.current : workspaceSummary.settings;
+    patch = resolveEndpointOnModelChange(
+      patch,
+      currentSettings.model,
+      currentSettings.openRouterEndpoint,
+      state.snapshot?.taskDefaults?.openRouterEndpoint,
+    );
+    if (preparing) {
       const next = applySessionSettingsPatch(pendingSettingsRef.current, patch);
       for (const key of [
         "collaborationMode",
         "model",
+        "openRouterEndpoint",
         "reasoningEffort",
         "serviceTier",
         "personality",
@@ -5045,6 +5085,7 @@ export function ThreadPage({
             busy={busy || (preparationRef.current.active && pendingOptimisticMessage !== null)}
             running={sessionIsRunning(workspaceSummary)}
             settings={preparationRef.current.active ? pendingSettings : workspaceSummary.settings}
+            defaultOpenRouterEndpoint={state.snapshot?.taskDefaults?.openRouterEndpoint}
             onSettingsChange={(patch) => void updateSettings(patch)}
             settingsBusy={settingsBusy}
             goalMode={goalMode}

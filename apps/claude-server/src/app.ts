@@ -238,6 +238,7 @@ export async function buildApp(
       cwd: text(body.cwd, "cwd", 4096),
       prompt: text(body.prompt, "prompt"),
       model: body.model === undefined ? undefined : text(body.model, "model", 200),
+      endpoint: ui?.store.data.taskDefaults.openRouterEndpoint,
     });
     return reply.code(202).send({ sessionId: body.sessionId.toLowerCase(), receipt: result });
   });
@@ -252,7 +253,7 @@ export async function buildApp(
       ui && thread?.forkedFromId
         ? {
             model: thread.settings.model,
-            endpoint: thread.settings.openRouterEndpoint,
+            endpoint: ui.effectiveEndpoint(thread),
             effort: thread.settings.reasoningEffort,
             permissionMode: ui.permissionMode(thread),
           }

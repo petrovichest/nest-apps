@@ -186,7 +186,11 @@ export class UiService extends EventEmitter {
     private readonly generateTitle?: TitleGenerator,
     /** Tells a finished board task's question from a done result. */
     readonly checkReply?: ReplyCheck,
-    readonly chooseWorkerModel?: (prompt: string, model?: string) => Promise<string>,
+    readonly chooseWorkerModel?: (
+      prompt: string,
+      model?: string,
+      endpoint?: string,
+    ) => Promise<string>,
   ) {
     super();
     this.store = new UiStore(
@@ -1922,7 +1926,12 @@ export class UiService extends EventEmitter {
   ): Promise<void> {
     if (!this.generateTitle) return;
     try {
-      const title = await this.generateTitle(text, this.store.data.taskDefaults.titleModel, images);
+      const title = await this.generateTitle(
+        text,
+        this.store.data.taskDefaults.titleModel,
+        images,
+        this.effectiveEndpoint(this.thread(id)) ?? undefined,
+      );
       let changed = false;
       await this.store.update((data) => {
         const thread = data.threads[id];
@@ -2048,7 +2057,7 @@ export class UiService extends EventEmitter {
       ? (this.thread(id).settings.model ??
         this.manager.config.openRouter.models.find((item) => item.isDefault)?.id)
       : undefined;
-    const requestedEndpoint = this.thread(id).settings.openRouterEndpoint;
+    const requestedEndpoint = this.effectiveEndpoint(this.thread(id));
     const openRouterConnectionChanged =
       requestedModel !== undefined &&
       ((owner?.model ?? descriptor?.model) !== requestedModel ||
@@ -2186,7 +2195,7 @@ export class UiService extends EventEmitter {
           : descriptor || thread.nativeHistory || this.views.get(id)?.turns().length
             ? await this.manager.send(id, message.id, prompt, content, {
                 model: thread.settings.model,
-                endpoint: thread.settings.openRouterEndpoint,
+                endpoint: this.effectiveEndpoint(thread),
                 effort: thread.settings.reasoningEffort,
                 permissionMode: this.permissionMode(thread),
               })
@@ -2196,7 +2205,7 @@ export class UiService extends EventEmitter {
                 cwd: thread.cwd,
                 prompt,
                 model: thread.settings.model,
-                endpoint: thread.settings.openRouterEndpoint,
+                endpoint: this.effectiveEndpoint(thread),
                 effort: thread.settings.reasoningEffort,
                 permissionMode: this.permissionMode(thread),
                 ...content,
@@ -2302,6 +2311,13 @@ export class UiService extends EventEmitter {
     });
     this.publishQueue(id);
   }
+  /** The provider this thread uses now: its explicit choice, else the global default. */
+  effectiveEndpoint(thread: Pick<UiThread, "settings">): string | null {
+    const explicit = thread.settings.openRouterEndpoint;
+    return explicit !== undefined
+      ? explicit
+      : (this.store.data.taskDefaults.openRouterEndpoint ?? null);
+  }
   async settings(id: string, patch: Partial<SessionSettings>): Promise<ThreadSummary> {
     patch = { ...patch };
     if (patch.model === null)
@@ -2336,15 +2352,18 @@ export class UiService extends EventEmitter {
         (patch.openRouterEndpoint !== null && !validOpenRouterSlug(patch.openRouterEndpoint)))
     )
       throw new AppError("invalid_request", "Invalid OpenRouter endpoint");
-    if (openRouter && nextModel !== priorModel && patch.openRouterEndpoint === undefined)
-      patch.openRouterEndpoint = null;
+    const priorEndpoint = this.effectiveEndpoint(thread);
+    if (
+      openRouter &&
+      nextModel !== priorModel &&
+      patch.openRouterEndpoint === undefined &&
+      thread.settings.openRouterEndpoint !== null
+    )
+      // A model change drops an explicit pin in favour of the global default; explicit Auto stays.
+      patch.openRouterEndpoint = this.store.data.taskDefaults.openRouterEndpoint ?? null;
     const nextEndpoint =
-      patch.openRouterEndpoint === undefined
-        ? (thread.settings.openRouterEndpoint ?? null)
-        : patch.openRouterEndpoint;
-    const endpointChanged =
-      patch.openRouterEndpoint !== undefined &&
-      patch.openRouterEndpoint !== (thread.settings.openRouterEndpoint ?? null);
+      patch.openRouterEndpoint === undefined ? priorEndpoint : patch.openRouterEndpoint;
+    const endpointChanged = nextEndpoint !== priorEndpoint;
     const restartForModel =
       openRouter && nextModel !== (owner?.model ?? descriptor?.model ?? priorModel);
     if (

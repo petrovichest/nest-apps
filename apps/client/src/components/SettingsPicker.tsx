@@ -19,6 +19,7 @@ import { CheckIcon, ModelIcon, PlanIcon, SearchIcon, TargetIcon, TeamIcon, XIcon
 export function SettingsPicker({
   models,
   value,
+  defaultOpenRouterEndpoint,
   disabled,
   teamToggleDisabled = disabled,
   effortDisabled = false,
@@ -32,6 +33,8 @@ export function SettingsPicker({
 }: {
   models: ModelOption[];
   value: SessionSettings;
+  /** Provider from the new-task defaults, shown when the thread inherits it. */
+  defaultOpenRouterEndpoint?: string;
   disabled: boolean;
   teamToggleDisabled?: boolean;
   effortDisabled?: boolean;
@@ -92,7 +95,8 @@ export function SettingsPicker({
           model={model}
           defaultModelName={defaultModel?.displayName}
           modelId={value.model ?? null}
-          endpoint={value.openRouterEndpoint ?? null}
+          endpoint={value.openRouterEndpoint}
+          defaultEndpoint={defaultOpenRouterEndpoint}
           onEndpointChange={(openRouterEndpoint) => onChange({ openRouterEndpoint })}
           reasoningEffort={value.reasoningEffort ?? null}
           defaultEffort={defaultEffort}
@@ -264,6 +268,7 @@ function ModelSettingsPopup({
   defaultModelName,
   modelId,
   endpoint,
+  defaultEndpoint,
   onEndpointChange,
   reasoningEffort,
   defaultEffort,
@@ -280,7 +285,8 @@ function ModelSettingsPopup({
   model: ModelOption | undefined;
   defaultModelName: string | undefined;
   modelId: string | null;
-  endpoint: string | null;
+  endpoint: string | null | undefined;
+  defaultEndpoint: string | undefined;
   onEndpointChange(endpoint: string | null): void;
   reasoningEffort: string | null;
   defaultEffort: string | undefined;
@@ -407,6 +413,7 @@ function ModelSettingsPopup({
             key={model.id}
             model={model}
             endpoint={endpoint}
+            defaultEndpoint={defaultEndpoint}
             disabled={disabled}
             onChange={onEndpointChange}
           />
@@ -501,25 +508,20 @@ function ModelSettingsPopup({
   );
 }
 
-function OpenRouterSupplierPicker({
-  model,
-  endpoint,
-  disabled,
-  onChange,
-}: {
-  model: ModelOption;
-  endpoint: string | null;
-  disabled: boolean;
-  onChange(endpoint: string | null): void;
-}) {
+/** Upstream providers of a model; null while loading, `{ error: true }` when unavailable. */
+export function useOpenRouterRoutes(modelId: string | undefined) {
   const { api } = useConnection();
-  const { language, t } = useI18n();
   const [state, setState] = useState<{ routes: OpenRouterEndpoint[] } | { error: true } | null>(
     null,
   );
   useEffect(() => {
+    if (!modelId) {
+      setState({ routes: [] });
+      return;
+    }
     let current = true;
-    void api.readOpenRouterEndpoints(model.id).then(
+    setState(null);
+    void api.readOpenRouterEndpoints(modelId).then(
       (routes) => {
         if (current) setState({ routes });
       },
@@ -530,9 +532,30 @@ function OpenRouterSupplierPicker({
     return () => {
       current = false;
     };
-  }, [api, model.id]);
+  }, [api, modelId]);
+  return state;
+}
+
+function OpenRouterSupplierPicker({
+  model,
+  endpoint,
+  defaultEndpoint,
+  disabled,
+  onChange,
+}: {
+  model: ModelOption;
+  endpoint: string | null | undefined;
+  defaultEndpoint: string | undefined;
+  disabled: boolean;
+  onChange(endpoint: string | null): void;
+}) {
+  const { language, t } = useI18n();
+  const state = useOpenRouterRoutes(model.id);
   const routes = state && "routes" in state ? state.routes : [];
-  const selected = routes.find((route) => route.slug === endpoint);
+  // An absent thread value inherits the new-task default; an explicit null means Auto.
+  const inherited = endpoint === undefined ? defaultEndpoint : undefined;
+  const value = endpoint === undefined ? (defaultEndpoint ?? "") : (endpoint ?? "");
+  const selected = routes.find((route) => route.slug === value);
   const rate = new Intl.NumberFormat(language, {
     minimumFractionDigits: 2,
     maximumFractionDigits: 4,
@@ -546,15 +569,19 @@ function OpenRouterSupplierPicker({
       </h3>
       <select
         id="catalog-upstream"
-        value={endpoint ?? ""}
+        value={value}
         disabled={disabled || !state}
         onChange={(event) => onChange(event.target.value || null)}
       >
         <option value="">{t("Авто · OpenRouter")}</option>
         {endpoint && !selected && <option value={endpoint}>{endpoint}</option>}
+        {inherited && !selected && (
+          <option value={inherited}>{t("По умолчанию · {{provider}}", { provider: inherited })}</option>
+        )}
         {routes.map((route) => (
           <option key={route.slug} value={route.slug}>
             {route.provider} · {route.slug}
+            {inherited === route.slug ? ` · ${t("По умолчанию")}` : ""}
           </option>
         ))}
       </select>
@@ -575,8 +602,8 @@ function OpenRouterSupplierPicker({
                         : "Политика хранения не подтверждена",
                   ),
                 })
-              : endpoint
-                ? t("Сведения о выбранном поставщике недоступны.")
+              : value
+                ? t("Этот поставщик не обслуживает выбранную модель — запросы завершатся ошибкой.")
                 : t("OpenRouter выбирает маршрут по настройкам конфиденциальности.")}
       </small>
     </section>

@@ -35,6 +35,7 @@ type Delivery = {
   permissionMode?: ClaudePermissionMode;
   model?: string;
   effort?: string;
+  endpoint?: string | null;
 };
 class FakeAccounts extends EventEmitter {
   readonly invalidateAuth = vi.fn(async () => {});
@@ -136,7 +137,7 @@ class FakeManager {
     requestId: string,
     prompt: string,
     content?: Pick<Delivery, "files" | "images">,
-    launch?: Pick<Delivery, "permissionMode" | "model" | "effort">,
+    launch?: Pick<Delivery, "permissionMode" | "model" | "effort" | "endpoint">,
   ): Promise<CommandReceipt> {
     const delivery = {
       sessionId: id,
@@ -655,7 +656,7 @@ describe("Claude UI durable session facade", () => {
     const id = await reserve(service);
     await service.enqueue(id, { clientMessageId: randomUUID(), input: "Fix titles", images: [] });
     await expect.poll(() => service.summary(id).title).toBe("Fix session titles");
-    expect(generate).toHaveBeenCalledWith("Fix titles", "sonnet", []);
+    expect(generate).toHaveBeenCalledWith("Fix titles", "sonnet", [], undefined);
     await service.close();
   });
   it("titles a session by its pasted text when the first message has no typed text", async () => {
@@ -672,7 +673,7 @@ describe("Claude UI durable session facade", () => {
       pasteBlocks: [{ id: "paste", text: pasted }],
     });
     expect(service.summary(id).title).toBe("I want to check one idea. Analyze the deals.");
-    expect(generate).toHaveBeenCalledWith(`Pasted text 1:\n${pasted}`, undefined, []);
+    expect(generate).toHaveBeenCalledWith(`Pasted text 1:\n${pasted}`, undefined, [], undefined);
     finish("Idea analysis");
     await expect.poll(() => service.summary(id).title).toBe("Idea analysis");
     await service.close();
@@ -702,6 +703,7 @@ describe("Claude UI durable session facade", () => {
       `Why does this fail?\n\nAttached files: ${file.name}\n\nPasted text 1:\nTS2304: Cannot find name`,
       undefined,
       [image],
+      undefined,
     );
     await expect.poll(() => service.summary(id).title).toBe("Build failure");
     await service.close();
@@ -718,7 +720,7 @@ describe("Claude UI durable session facade", () => {
     const first = await reserve(service);
     await service.enqueue(first, { clientMessageId: randomUUID(), input: "", images: [image] });
     expect(service.summary(first).title).toBe("Вложения");
-    expect(generate).toHaveBeenCalledWith("", undefined, [image]);
+    expect(generate).toHaveBeenCalledWith("", undefined, [image], undefined);
     await expect.poll(() => service.summary(first).title).toBe("Screenshot review");
     const second = await reserve(service);
     await service.enqueue(second, { clientMessageId: randomUUID(), input: "", images: [image] });
@@ -1469,6 +1471,66 @@ describe("Claude UI durable session facade", () => {
     expect(manager.creates[0]?.prompt).toContain("Pasted context 1:");
     expect(manager.creates[0]?.prompt).toContain(pasteBlocks[0]!.text);
     expect(manager.creates[0]?.requestId).toBe(clientMessageId);
+  });
+
+  it("pins the default OpenRouter provider, honours overrides, and resets on model changes", async () => {
+    const { manager, config, start, reserve } = await fixture();
+    config.openRouter = {
+      keyFile: join(config.stateDir, "openrouter-key.json"),
+      runtimeVersion: "2.1.289",
+      endpoints: async () => [],
+      models: [
+        {
+          id: "deepseek/flash",
+          displayName: "Flash",
+          description: "",
+          isDefault: true,
+          reasoningEfforts: [],
+          serviceTiers: [],
+          supportsPersonality: false,
+        },
+        {
+          id: "openai/gpt",
+          displayName: "GPT",
+          description: "",
+          isDefault: false,
+          reasoningEfforts: [],
+          serviceTiers: [],
+          supportsPersonality: false,
+        },
+      ],
+    };
+    const service = await start();
+    await service.store.update((data) => {
+      data.taskDefaults.openRouterEndpoint = "novita";
+    });
+    manager.accepting = true;
+
+    const inherited = await reserve(service);
+    await service.enqueue(inherited, { input: "Inherited", clientMessageId: randomUUID() });
+    await waitForQueue(service, inherited, 0);
+    expect(manager.creates[0]?.endpoint).toBe("novita");
+
+    const automatic = await reserve(service);
+    await service.settings(automatic, { openRouterEndpoint: null });
+    await service.enqueue(automatic, { input: "Auto", clientMessageId: randomUUID() });
+    await waitForQueue(service, automatic, 0);
+    expect(manager.creates[1]?.endpoint).toBeNull();
+
+    const pinned = await reserve(service);
+    await service.settings(pinned, { openRouterEndpoint: "deepseek" });
+    await service.enqueue(pinned, { input: "Pinned", clientMessageId: randomUUID() });
+    await waitForQueue(service, pinned, 0);
+    expect(manager.creates[2]?.endpoint).toBe("deepseek");
+
+    // A model change falls back to the global default, except for an explicit Auto choice.
+    const changed = await reserve(service);
+    await service.settings(changed, { model: "openai/gpt" });
+    expect(service.thread(changed).settings.openRouterEndpoint).toBe("novita");
+    const automaticChange = await reserve(service);
+    await service.settings(automaticChange, { openRouterEndpoint: null });
+    await service.settings(automaticChange, { model: "openai/gpt" });
+    expect(service.thread(automaticChange).settings.openRouterEndpoint).toBeNull();
   });
 
   it("dispatches the next FIFO entry only when the current native turn finishes", async () => {

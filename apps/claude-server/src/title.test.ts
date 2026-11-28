@@ -6,6 +6,10 @@ import type { ClaudeLaunchAccount } from "./accounts";
 import { createClaudeProxyEnvironment } from "./proxy";
 import { claudeReplyCheck, claudeTitleGenerator } from "./title";
 
+const startOpenRouterGateway = vi.hoisted(() => vi.fn());
+
+vi.mock("./openrouter-gateway", () => ({ startOpenRouterGateway }));
+
 const cleanup: Array<() => Promise<void>> = [];
 afterEach(async () => {
   for (const task of cleanup.splice(0)) await task();
@@ -114,6 +118,24 @@ describe("claudeTitleGenerator", () => {
       })("Fix titles"),
     ).rejects.toThrow("Claude title generation failed");
     expect(close).toHaveBeenCalledOnce();
+  });
+
+  it("pins the chosen upstream provider in the helper gateway", async () => {
+    startOpenRouterGateway.mockResolvedValue({
+      url: "http://gateway",
+      token: "token",
+      close: vi.fn(async () => {}),
+    });
+    const claude = await fakeClaude('{"structured_output":{"title":"Pinned"}}');
+    const environment = () => ({ OPENROUTER_API_KEY: "key" });
+    await claudeTitleGenerator({
+      claudeBin: claude.bin,
+      openRouter: { keyFile: "/key", environment },
+    })("Pin the provider", "sonnet", [], "novita");
+    expect(startOpenRouterGateway).toHaveBeenCalledWith(
+      { keyFile: "/key", endpoint: { model: "sonnet", slug: "novita" } },
+      { OPENROUTER_API_KEY: "key" },
+    );
   });
 
   it("sends a text-only request through the plain JSON format", async () => {

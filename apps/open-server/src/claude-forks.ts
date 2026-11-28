@@ -191,7 +191,7 @@ export function registerClaudeForkRoutes(app: FastifyInstance, ui: UiService) {
           await ui.manager
             .send(target.id, requestId, "/compact", undefined, {
               model: target.settings.model,
-              endpoint: target.settings.openRouterEndpoint,
+              endpoint: ui.effectiveEndpoint(target),
               effort: target.settings.reasoningEffort,
               permissionMode: ui.permissionMode(target),
             })

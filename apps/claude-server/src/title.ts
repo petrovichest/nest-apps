@@ -59,10 +59,10 @@ type ClaudeHelperOptions = {
 };
 
 /** A finished turn's last reply: what the agent waits for, and whether it pushed its work. */
-export type ReplyCheck = (reply: string, model?: string) => Promise<ReplyVerdict>;
+export type ReplyCheck = (reply: string, model?: string, endpoint?: string) => Promise<ReplyVerdict>;
 
 export function claudeReplyCheck(options: ClaudeHelperOptions): ReplyCheck {
-  return async (reply, model) => {
+  return async (reply, model, endpoint) => {
     const output = (await structured(
       options,
       ANSWER_INSTRUCTIONS,
@@ -70,6 +70,7 @@ export function claudeReplyCheck(options: ClaudeHelperOptions): ReplyCheck {
       `<reply>\n${reply.trim().slice(-ANSWER_INPUT_LIMIT)}\n</reply>`,
       model || options.model || "haiku",
       [],
+      endpoint,
     )) as { waiting?: unknown; reason?: unknown; published?: unknown } | undefined;
     if (typeof output?.waiting !== "boolean") throw new Error("Invalid Claude reply check");
     const published = output.published === true;
@@ -85,10 +86,11 @@ export type TitleGenerator = (
   text: string,
   model?: string,
   images?: readonly string[],
+  endpoint?: string,
 ) => Promise<string>;
 
 export function claudeTitleGenerator(options: ClaudeHelperOptions): TitleGenerator {
-  return async (text, model, images = []) => {
+  return async (text, model, images = [], endpoint) => {
     const output = (await structured(
       options,
       TITLE_INSTRUCTIONS,
@@ -96,6 +98,7 @@ export function claudeTitleGenerator(options: ClaudeHelperOptions): TitleGenerat
       `<request>\n${text.slice(0, TITLE_INPUT_LIMIT)}\n</request>`,
       model || options.model || "haiku",
       images,
+      endpoint,
     )) as { title?: unknown } | undefined;
     const title = output?.title;
     if (typeof title !== "string") throw new Error("Invalid Claude title response");
@@ -106,7 +109,7 @@ export function claudeTitleGenerator(options: ClaudeHelperOptions): TitleGenerat
 }
 
 export function claudeWorkerModelChooser(options: ClaudeHelperOptions) {
-  return async (prompt: string, model?: string): Promise<string> =>
+  return async (prompt: string, model?: string, endpoint?: string): Promise<string> =>
     JSON.stringify(
       await structured(
         options,
@@ -120,6 +123,7 @@ export function claudeWorkerModelChooser(options: ClaudeHelperOptions) {
         prompt,
         model ?? options.openRouter?.defaultModel ?? "default",
         [],
+        endpoint,
       ),
     );
 }
@@ -132,6 +136,7 @@ async function structured(
   request: string,
   model: string,
   images: readonly string[],
+  endpoint?: string,
 ): Promise<unknown> {
   const cwd = await mkdtemp(join(tmpdir(), "claudenest-title-"));
   let env = { ...process.env };
@@ -153,7 +158,12 @@ async function structured(
         account.defaultConfig ? "" : account.configDir,
       );
     if (options.openRouter) {
-      gateway = await startOpenRouterGateway(options.openRouter, options.openRouter.environment());
+      gateway = await startOpenRouterGateway(
+        endpoint
+          ? { keyFile: options.openRouter.keyFile, endpoint: { model, slug: endpoint } }
+          : options.openRouter,
+        options.openRouter.environment(),
+      );
       env = {
         ...env,
         ANTHROPIC_BASE_URL: gateway.url,

@@ -55,6 +55,7 @@ import { GeminiConnectionSettings } from "./GeminiConnectionSettings";
 import { WorkspaceHeader } from "./WorkspaceHeader";
 import { RecoverySettingsCard } from "./RecoverySettingsCard";
 import { SettingsGroup, SettingsRow } from "./SettingsPresentation";
+import { useOpenRouterRoutes } from "./SettingsPicker";
 import { SkillsSettingsCard } from "./SkillsSettingsCard";
 import { TaskModelPicker } from "./TaskModelPicker";
 import { TypographySettings } from "./TypographySettings";
@@ -668,6 +669,16 @@ export function SettingsPage({
                   setTaskDefaults((current) => taskDefaultsForModel({ ...current, model }, models))
                 }
               />
+              {selectedTaskModel?.openRouter && (
+                <TaskEndpointSetting
+                  model={selectedTaskModel}
+                  disabled={taskDefaultsSaving}
+                  value={taskDefaults.openRouterEndpoint}
+                  onChange={(openRouterEndpoint) =>
+                    setTaskDefaults((current) => ({ ...current, openRouterEndpoint }))
+                  }
+                />
+              )}
               <TaskModelSetting
                 description={t("Модель для автоматических названий сессий.")}
                 label="Title model"
@@ -1053,6 +1064,76 @@ function TaskModelSetting({
   );
 }
 
+/** The upstream provider used by every new request and service call. */
+function TaskEndpointSetting({
+  model,
+  disabled,
+  value,
+  onChange,
+}: {
+  model: ModelOption;
+  disabled: boolean;
+  value: string | undefined;
+  onChange(value: string | undefined): void;
+}) {
+  const { language, t } = useI18n();
+  const state = useOpenRouterRoutes(model.id);
+  const routes = state && "routes" in state ? state.routes : [];
+  const selected = routes.find((route) => route.slug === value);
+  const rate = new Intl.NumberFormat(language, {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 4,
+  });
+  const detail = !state
+    ? t("Загружаем поставщиков…")
+    : "error" in state
+      ? t("Не удалось загрузить поставщиков.")
+      : selected
+        ? t("Вход / выход: ${{input}} / ${{output}} за 1 млн · {{policy}}", {
+            input: rate.format(selected.inputPrice),
+            output: rate.format(selected.outputPrice),
+            policy: t(
+              selected.retention === "zero"
+                ? "Без обычного хранения (ZDR)"
+                : selected.retention === "safety"
+                  ? "Хранение для безопасности"
+                  : "Политика хранения не подтверждена",
+            ),
+          })
+        : value
+          ? t("Этот поставщик не обслуживает выбранную модель — запросы завершатся ошибкой.")
+          : t("OpenRouter выбирает маршрут по настройкам конфиденциальности.");
+  return (
+    <SettingsRow
+      description={
+        <>
+          {t(
+            "Все новые запросы и служебные вызовы идут через выбранного поставщика. Если он не обслуживает модель, запрос завершится ошибкой.",
+          )}{" "}
+          <span role="status">{detail}</span>
+        </>
+      }
+      label={t("Поставщик по умолчанию")}
+      labelFor="settings-openrouter-endpoint"
+    >
+      <select
+        disabled={disabled || !state}
+        id="settings-openrouter-endpoint"
+        value={value ?? ""}
+        onChange={(event) => onChange(event.currentTarget.value || undefined)}
+      >
+        <option value="">{t("Авто · OpenRouter")}</option>
+        {value && !selected && <option value={value}>{value}</option>}
+        {routes.map((route) => (
+          <option key={route.slug} value={route.slug}>
+            {route.provider} · {route.slug}
+          </option>
+        ))}
+      </select>
+    </SettingsRow>
+  );
+}
+
 function editableTaskDefaults(value: TaskDefaults): EditableTaskDefaults {
   const next = { ...value };
   if (!application.isClaude && canonicalServiceTier(next.serviceTier))
@@ -1097,6 +1178,9 @@ function taskDefaultsPatch(
       : {}),
     ...(saved.replyCheckModel !== current.replyCheckModel
       ? { replyCheckModel: current.replyCheckModel ?? null }
+      : {}),
+    ...(saved.openRouterEndpoint !== current.openRouterEndpoint
+      ? { openRouterEndpoint: current.openRouterEndpoint ?? null }
       : {}),
     ...(saved.serviceTier !== current.serviceTier
       ? { serviceTier: current.serviceTier ?? null }

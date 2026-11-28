@@ -9971,6 +9971,7 @@ function validateTaskDefaults(value: unknown): UpdateTaskDefaultsRequest {
           "classifyTasks",
           "classificationModel",
           "replyCheckModel",
+          "openRouterEndpoint",
         ].includes(key),
     )
   ) {

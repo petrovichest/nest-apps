@@ -139,6 +139,7 @@ export function Composer({
   running = false,
   queueOnly = false,
   settings,
+  defaultOpenRouterEndpoint,
   onSettingsChange,
   hideSettings = false,
   settingsBusy = false,
@@ -207,6 +208,8 @@ export function Composer({
   running?: boolean;
   queueOnly?: boolean;
   settings: SessionSettings;
+  /** Provider inherited by threads without an explicit choice. */
+  defaultOpenRouterEndpoint?: string;
   onSettingsChange(value: UpdateThreadSettingsRequest): void;
   hideSettings?: boolean;
   settingsBusy?: boolean;
@@ -1979,6 +1982,7 @@ export function Composer({
                   }
                   models={models}
                   value={settings}
+                  defaultOpenRouterEndpoint={defaultOpenRouterEndpoint}
                   onChange={onSettingsChange}
                   goalMode={goalMode}
                   goal={goal}

@@ -360,6 +360,13 @@ function decodeSettings(input: unknown): SessionSettings | undefined {
       throw new KanbanError("invalid_request", "Invalid session settings", 400);
     settings[key] = field;
   }
+  const endpoint = value.openRouterEndpoint;
+  if (endpoint !== undefined) {
+    // null means automatic routing and must survive decoding, unlike an absent field.
+    if (endpoint !== null && (typeof endpoint !== "string" || !endpoint || endpoint.length > 300))
+      throw new KanbanError("invalid_request", "Invalid session settings", 400);
+    settings.openRouterEndpoint = endpoint;
+  }
   return settings;
 }
 /** New cards keep several images; older cards have one legacy image named after the card. */

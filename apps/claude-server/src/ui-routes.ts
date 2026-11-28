@@ -28,6 +28,7 @@ import { readGitChanges } from "./git-changes";
 import { transcriptPaths } from "./history";
 import { transcriptMatch, turnOccurrences } from "./search";
 import { listClaudeSkills, setClaudeSkillEnabled } from "./skills";
+import { validOpenRouterSlug } from "./openrouter-gateway";
 import { ClaudeVoiceService } from "./voice";
 import { UiVoiceJobs } from "./ui-voice";
 import { artifactSessionKey, authorizeArtifactCall, PUBLISH_ARTIFACT_TOOL } from "./artifact-tool";
@@ -378,9 +379,15 @@ export async function registerUiRoutes(
     for (const key of models)
       if (body[key] && !ui.modelOptions().some((model) => model.id === body[key]))
         throw new AppError("invalid_request", "Unknown Claude model");
+    if (
+      body.openRouterEndpoint !== undefined &&
+      body.openRouterEndpoint !== null &&
+      !validOpenRouterSlug(body.openRouterEndpoint)
+    )
+      throw new AppError("invalid_request", "Invalid OpenRouter endpoint");
     await ui.store.update((data) => {
       const next = { ...data.taskDefaults };
-      for (const key of [...models, "reasoningEffort"] as const) {
+      for (const key of [...models, "reasoningEffort", "openRouterEndpoint"] as const) {
         if (body[key] === undefined) continue;
         if (typeof body[key] === "string" && body[key]) next[key] = body[key];
         else delete next[key];

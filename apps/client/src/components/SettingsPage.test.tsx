@@ -842,7 +842,125 @@ describe("SettingsPage", () => {
 
     await waitFor(() => expect(updateTaskDefaults).toHaveBeenCalledWith({ titleModel: "gpt" }));
   });
+
+  it("chooses a default OpenRouter provider for new tasks", async () => {
+    const model = openRouterModel();
+    const readOpenRouterEndpoints = vi
+      .fn()
+      .mockResolvedValue([{ ...route(), slug: "novita", provider: "Novita" }]);
+    const updateTaskDefaults = vi.fn().mockResolvedValue({
+      model: model.id,
+      openRouterEndpoint: "novita",
+    });
+    connection.mockReturnValue({
+      api: {
+        readPermissionSettings: vi.fn().mockResolvedValue({ preset: "auto" }),
+        readOpenRouterEndpoints,
+        updateTaskDefaults,
+      },
+      state: { snapshot: { taskDefaults: { model: model.id }, models: [model] } },
+    });
+
+    renderPage();
+    openSection("Codex");
+    const provider = screen.getByRole("combobox", { name: "Поставщик по умолчанию" });
+    await waitFor(() => expect(provider).toBeEnabled());
+    expect(provider).toHaveValue("");
+    expect(readOpenRouterEndpoints).toHaveBeenCalledWith(model.id);
+
+    fireEvent.change(provider, { target: { value: "novita" } });
+    fireEvent.click(screen.getByRole("button", { name: "Сохранить настройки новых задач" }));
+    await waitFor(() =>
+      expect(updateTaskDefaults).toHaveBeenCalledWith({ openRouterEndpoint: "novita" }),
+    );
+  });
+
+  it("clears the default provider and warns when the provider does not serve the model", async () => {
+    const model = openRouterModel();
+    const updateTaskDefaults = vi
+      .fn()
+      .mockResolvedValue({ model: model.id, openRouterEndpoint: null });
+    connection.mockReturnValue({
+      api: {
+        readPermissionSettings: vi.fn().mockResolvedValue({ preset: "auto" }),
+        readOpenRouterEndpoints: vi.fn().mockResolvedValue([route()]),
+        updateTaskDefaults,
+      },
+      state: {
+        snapshot: {
+          taskDefaults: { model: model.id, openRouterEndpoint: "retired" },
+          models: [model],
+        },
+      },
+    });
+
+    renderPage();
+    openSection("Codex");
+    const provider = screen.getByRole("combobox", { name: "Поставщик по умолчанию" });
+    await waitFor(() => expect(provider).toBeEnabled());
+    expect(provider).toHaveValue("retired");
+    expect(
+      screen.getByText(/Этот поставщик не обслуживает выбранную модель/),
+    ).toBeInTheDocument();
+
+    fireEvent.change(provider, { target: { value: "" } });
+    fireEvent.click(screen.getByRole("button", { name: "Сохранить настройки новых задач" }));
+    await waitFor(() =>
+      expect(updateTaskDefaults).toHaveBeenCalledWith({ openRouterEndpoint: null }),
+    );
+  });
+
+  it("hides the provider row for models without OpenRouter metadata", () => {
+    connection.mockReturnValue({
+      api: { readPermissionSettings: vi.fn().mockResolvedValue({ preset: "auto" }) },
+      state: {
+        snapshot: {
+          taskDefaults: {},
+          models: [
+            {
+              id: "gpt",
+              displayName: "GPT",
+              description: "",
+              isDefault: true,
+              reasoningEfforts: [],
+              serviceTiers: [],
+              supportsPersonality: true,
+            },
+          ],
+        },
+      },
+    });
+
+    renderPage();
+    openSection("Codex");
+    expect(
+      screen.queryByRole("combobox", { name: "Поставщик по умолчанию" }),
+    ).not.toBeInTheDocument();
+  });
 });
+
+function openRouterModel() {
+  return {
+    id: "deepseek/flash",
+    displayName: "Flash",
+    description: "",
+    isDefault: true,
+    reasoningEfforts: [],
+    serviceTiers: [],
+    supportsPersonality: false,
+    openRouter: { developer: "deepseek", inputPrice: 0.1, outputPrice: 0.2 },
+  };
+}
+
+function route() {
+  return {
+    slug: "deepseek",
+    provider: "DeepSeek",
+    inputPrice: 0.1,
+    outputPrice: 0.2,
+    retention: "zero" as const,
+  };
+}
 
 function renderPage(
   theme = "system",

@@ -1160,6 +1160,12 @@ const ENGLISH: Record<string, string> = {
   "По разработчику": "Developer",
   "${{input}} вход · ${{output}} выход за 1 млн": "${{input}} input · ${{output}} output per 1M",
   "Поставщик {{model}}": "Provider for {{model}}",
+  "Поставщик по умолчанию": "Default provider",
+  "По умолчанию · {{provider}}": "Default · {{provider}}",
+  "Все новые запросы и служебные вызовы идут через выбранного поставщика. Если он не обслуживает модель, запрос завершится ошибкой.":
+    "All new requests and service calls go through the selected provider. If it does not serve a model, the request fails with an error.",
+  "Этот поставщик не обслуживает выбранную модель — запросы завершатся ошибкой.":
+    "This provider does not serve the selected model — requests will fail.",
   "Авто · OpenRouter": "Auto · OpenRouter",
   "Загружаем поставщиков…": "Loading providers…",
   "Не удалось загрузить поставщиков.": "Could not load providers.",

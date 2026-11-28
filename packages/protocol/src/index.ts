@@ -901,6 +901,8 @@ export type TaskDefaults = {
   classificationModel?: string;
   /** Model that reads a board task's last reply; absent uses the quick model. */
   replyCheckModel?: string;
+  /** OpenRouter upstream provider for every request; absent lets OpenRouter route automatically. */
+  openRouterEndpoint?: string;
 };
 
 export type UpdateTaskDefaultsRequest = {
@@ -914,6 +916,8 @@ export type UpdateTaskDefaultsRequest = {
   classifyTasks?: boolean | null;
   classificationModel?: string | null;
   replyCheckModel?: string | null;
+  /** null restores automatic OpenRouter routing. */
+  openRouterEndpoint?: string | null;
 };
 
 export type ThreadGoalStatus =

@@ -812,6 +812,37 @@ process.stdin.on("end", () => {
     });
   });
 
+  it("stores a default OpenRouter provider until it is cleared", async () => {
+    const state = await fixture();
+    await state.ui.store.update((data) => {
+      data.models = [
+        { value: "haiku", displayName: "Haiku", description: "" },
+        { value: "sonnet", displayName: "Sonnet", description: "" },
+      ] as typeof data.models;
+    });
+    const put = (payload: object) =>
+      state.app.inject({
+        method: "PUT",
+        url: "/api/v1/settings/task-defaults",
+        headers: state.headers,
+        payload,
+      });
+    expect((await put({ openRouterEndpoint: "deepseek" })).json()).toEqual({
+      openRouterEndpoint: "deepseek",
+    });
+    // The provider is model-independent: changing the model keeps it.
+    expect((await put({ model: "sonnet" })).json()).toEqual({
+      model: "sonnet",
+      openRouterEndpoint: "deepseek",
+    });
+    expect((await put({ model: "haiku" })).json()).toEqual({
+      model: "haiku",
+      openRouterEndpoint: "deepseek",
+    });
+    expect((await put({ openRouterEndpoint: null })).json()).toEqual({ model: "haiku" });
+    expect((await put({ openRouterEndpoint: "bad slug" })).statusCode).toBe(400);
+  });
+
   it("defaults to full access and applies permission settings live with optimistic version checks", async () => {
     const state = await fixture(),
       { id } = await state.reserve();

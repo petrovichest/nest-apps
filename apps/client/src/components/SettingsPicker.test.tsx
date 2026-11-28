@@ -1,6 +1,6 @@
-import { fireEvent, render, screen } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { useState } from "react";
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import type {
   ModelOption,
   SessionSettings,
@@ -8,6 +8,15 @@ import type {
 } from "@codexnest/protocol";
 
 import { SettingsPicker } from "./SettingsPicker";
+
+const connection = vi.hoisted(() => vi.fn());
+
+vi.mock("../connection", () => ({ useConnection: connection }));
+
+beforeEach(() => {
+  connection.mockReset();
+  connection.mockReturnValue({ api: {} });
+});
 
 const defaultModel: ModelOption = {
   id: "gpt",
@@ -117,15 +126,53 @@ describe("Session speed settings", () => {
   });
 });
 
+describe("Default OpenRouter provider", () => {
+  it("shows the inherited default and clears it with Auto", async () => {
+    const onChange = vi.fn();
+    const readOpenRouterEndpoints = vi.fn().mockResolvedValue([
+      {
+        slug: "novita",
+        provider: "Novita",
+        inputPrice: 0.1,
+        outputPrice: 0.2,
+        retention: "zero",
+      },
+    ]);
+    connection.mockReturnValue({ api: { readOpenRouterEndpoints } });
+    render(
+      <Harness
+        models={[
+          {
+            ...defaultModel,
+            displayName: "Flash",
+            openRouter: { developer: "DeepSeek", inputPrice: 0.1, outputPrice: 0.2 },
+          },
+        ]}
+        defaultOpenRouterEndpoint="novita"
+        onChange={onChange}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Модель и уровень рассуждений" }));
+    const provider = screen.getByRole("combobox", { name: "Поставщик Flash" });
+    await waitFor(() => expect(provider).toBeEnabled());
+    expect(provider).toHaveValue("novita");
+    expect(readOpenRouterEndpoints).toHaveBeenCalledWith("gpt");
+    fireEvent.change(provider, { target: { value: "" } });
+    expect(onChange).toHaveBeenLastCalledWith({ openRouterEndpoint: null });
+  });
+});
+
 function Harness({
   models,
   disabled = false,
   initialSettings = { collaborationMode: "default" },
+  defaultOpenRouterEndpoint,
   onChange,
 }: {
   models: ModelOption[];
   disabled?: boolean;
   initialSettings?: SessionSettings;
+  defaultOpenRouterEndpoint?: string;
   onChange(value: UpdateThreadSettingsRequest): void;
 }) {
   const [value, setValue] = useState(initialSettings);
@@ -133,6 +180,7 @@ function Harness({
     <SettingsPicker
       models={models}
       value={value}
+      defaultOpenRouterEndpoint={defaultOpenRouterEndpoint}
       disabled={disabled}
       goalMode={false}
       onChange={(patch) => {

@@ -255,6 +255,7 @@ export async function buildApp(engine: Engine) {
       "titleModel",
       "classificationModel",
       "replyCheckModel",
+      "openRouterEndpoint",
     ] as const) {
       if (body[key] === null) delete engine.data.taskDefaults[key];
       else if (body[key] !== undefined) engine.data.taskDefaults[key] = text(body[key], key, 500);

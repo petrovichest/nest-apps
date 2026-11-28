@@ -24,7 +24,14 @@ import { ApiClientError } from "../api";
 import { application } from "../application";
 import type { ForkOperationSummary } from "../forks";
 import type { OptimisticMessage } from "../state";
-import { Activity, ThreadPage, formatMessageTime, initialSessionSettings } from "./ThreadPage";
+import {
+  Activity,
+  ThreadPage,
+  applySessionSettingsPatch,
+  formatMessageTime,
+  initialSessionSettings,
+  resolveEndpointOnModelChange,
+} from "./ThreadPage";
 
 const connection = vi.hoisted(() => vi.fn());
 const loadLocalDraft = vi.hoisted(() => vi.fn().mockResolvedValue(null));
@@ -333,6 +340,90 @@ describe("initialSessionSettings", () => {
       model: "gpt",
       reasoningEffort: "high",
     });
+  });
+});
+
+describe("default OpenRouter provider", () => {
+  it("applies and clears the endpoint in session settings patches", () => {
+    const current = { collaborationMode: "default" as const, openRouterEndpoint: "novita" };
+    expect(applySessionSettingsPatch(current, { openRouterEndpoint: "deepseek" })).toMatchObject({
+      openRouterEndpoint: "deepseek",
+    });
+    expect(applySessionSettingsPatch(current, { openRouterEndpoint: null })).not.toHaveProperty(
+      "openRouterEndpoint",
+    );
+    expect(applySessionSettingsPatch(current, { model: "other" })).toEqual({
+      ...current,
+      model: "other",
+    });
+  });
+
+  it.each([
+    {
+      name: "inherits the default when the model changes",
+      patch: { model: "other" },
+      currentModel: "gpt",
+      currentEndpoint: undefined,
+      defaultEndpoint: "novita",
+      expected: { model: "other", openRouterEndpoint: "novita" },
+    },
+    {
+      name: "drops an explicit pin in favour of the default",
+      patch: { model: "other" },
+      currentModel: "gpt",
+      currentEndpoint: "deepseek",
+      defaultEndpoint: "novita",
+      expected: { model: "other", openRouterEndpoint: "novita" },
+    },
+    {
+      name: "falls back to Auto without a default",
+      patch: { model: "other" },
+      currentModel: "gpt",
+      currentEndpoint: "deepseek",
+      defaultEndpoint: undefined,
+      expected: { model: "other", openRouterEndpoint: null },
+    },
+    {
+      name: "leaves a thread without any provider choice alone",
+      patch: { model: "other" },
+      currentModel: "gpt",
+      currentEndpoint: undefined,
+      defaultEndpoint: undefined,
+      expected: { model: "other" },
+    },
+    {
+      name: "keeps an explicit Auto choice",
+      patch: { model: "other" },
+      currentModel: "gpt",
+      currentEndpoint: null,
+      defaultEndpoint: "novita",
+      expected: { model: "other" },
+    },
+    {
+      name: "keeps an endpoint chosen in the same patch",
+      patch: { model: "other", openRouterEndpoint: "deepseek" },
+      currentModel: "gpt",
+      currentEndpoint: undefined,
+      defaultEndpoint: "novita",
+      expected: { model: "other", openRouterEndpoint: "deepseek" },
+    },
+    {
+      name: "ignores a patch without a model change",
+      patch: { reasoningEffort: "high" },
+      currentModel: "gpt",
+      currentEndpoint: undefined,
+      defaultEndpoint: "novita",
+      expected: { reasoningEffort: "high" },
+    },
+  ])("$name", ({ patch, currentModel, currentEndpoint, defaultEndpoint, expected }) => {
+    expect(
+      resolveEndpointOnModelChange(
+        patch as Parameters<typeof resolveEndpointOnModelChange>[0],
+        currentModel,
+        currentEndpoint,
+        defaultEndpoint,
+      ),
+    ).toEqual(expected);
   });
 });
 

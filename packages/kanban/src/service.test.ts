@@ -1563,6 +1563,41 @@ describe("shared provider board service", () => {
     const restarted = await f.running("execute", id, f.services.codex);
     expect(f.inputs.codex.find((input) => input.id === restarted.id)?.settings).toBeUndefined();
   });
+  it("accepts an OpenRouter provider in card settings and keeps it in the creation fingerprint", async () => {
+    const f = await fixture();
+    const settings = {
+      collaborationMode: "default",
+      openRouterEndpoint: "novita",
+    } as const;
+    const request = { description: "Pin the provider", clientCreationId: randomUUID(), settings };
+    expect((await f.services.claude.createCard(f.project, request)).cards).toHaveLength(1);
+    // A retry with the same provider is the same task; another provider is another request.
+    expect((await f.services.claude.createCard(f.project, request)).cards).toHaveLength(1);
+    await expect(
+      f.services.claude.createCard(f.project, {
+        ...request,
+        settings: { ...settings, openRouterEndpoint: "deepseek" },
+      }),
+    ).rejects.toMatchObject({ code: "conflict" });
+    expect(
+      (
+        await f.services.claude.createCard(f.project, {
+          description: "Let OpenRouter choose",
+          clientCreationId: randomUUID(),
+          settings: { collaborationMode: "default", openRouterEndpoint: null },
+        })
+      ).cards,
+    ).toHaveLength(2);
+    for (const openRouterEndpoint of ["", "x".repeat(301), 5, {}]) {
+      await expect(
+        f.services.claude.createCard(f.project, {
+          description: "Broken provider",
+          clientCreationId: randomUUID(),
+          settings: { collaborationMode: "default", openRouterEndpoint } as never,
+        }),
+      ).rejects.toMatchObject({ code: "invalid_request" });
+    }
+  });
   it("creates exactly one card for retried creation and agent classification is shared", async () => {
     const f = await fixture();
     const request = { description: "Fix layout", clientCreationId: randomUUID() };
