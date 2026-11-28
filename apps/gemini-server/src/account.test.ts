@@ -1,6 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { createServer } from "node:http";
-import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readlink, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
@@ -56,7 +56,6 @@ it("completes native Google sign-in from a UI code and never exposes proxy crede
 const isolationAvailable =
   spawnSync("/usr/bin/bwrap", [
     "--unshare-net",
-    "--unshare-pid",
     "--bind",
     "/",
     "/",
@@ -80,15 +79,16 @@ it.skipIf(!isolationAvailable)(
     cleanups.push(() => new Promise<void>((resolve) => proxy.close(() => resolve())));
     const address = proxy.address();
     if (!address || typeof address === "string") throw new Error("Proxy address unavailable");
+    const hostPidNamespace = await readlink("/proc/self/ns/pid");
 
-    // Open a PTY, then check direct and proxied HTTP to the fixture.
+    // Keep host process IDs for user systemd while isolating direct network access.
     // The fixture rotates its cache just as the native OAuth reader does.
     const bin = join(root, "agy.mjs");
     await writeFile(
       bin,
       `#!${process.execPath}
 import { constants } from "node:fs";
-import { open, readFile, writeFile } from "node:fs/promises";
+import { open, readFile, readlink, writeFile } from "node:fs/promises";
 import { get } from "node:http";
 import { join } from "node:path";
 if (process.argv.includes("--version")) {
@@ -108,6 +108,7 @@ const flags = (await readFile("/proc/self/fdinfo/1","utf8")).match(/flags:\\s+([
 if (!flags || (parseInt(flags, 8) & 0o4000) !== 0) process.exit(4);
 const ptmx = await open("/dev/ptmx", constants.O_RDWR | constants.O_NOCTTY);
 await ptmx.close();
+if ((await readlink("/proc/self/ns/pid")) !== ${JSON.stringify(hostPidNamespace)}) process.exit(5);
 const direct = await read("http://127.0.0.1:${address.port}/direct").then(() => true, () => false);
 if (direct) process.exit(2);
 const path = join(process.argv[process.argv.indexOf("--gemini_dir") + 1], "gemininest", "antigravity-oauth-token");

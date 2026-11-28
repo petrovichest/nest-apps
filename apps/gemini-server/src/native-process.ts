@@ -23,11 +23,10 @@ export function spawnNative(config: NativeConfig, args: string[], env: NodeJS.Pr
   const relay = fileURLToPath(new URL("../scripts/native-proxy.mjs", import.meta.url));
   // Mount the imported credential over the native cache inside the network namespace.
   // The CLI updates the mounted file when it refreshes OAuth.
-  return spawn(
+  const child = spawn(
     "/usr/bin/bwrap",
     [
       "--unshare-net",
-      "--unshare-pid",
       "--die-with-parent",
       "--bind",
       "/",
@@ -51,8 +50,20 @@ export function spawnNative(config: NativeConfig, args: string[], env: NodeJS.Pr
       config.agyBin,
       ...args,
     ],
-    options,
+    { ...options, detached: true },
   );
+  // systemctl --user needs the host PID of the manager. Clean up the
+  // dedicated process group when bubblewrap exits.
+  child.once("exit", () => {
+    if (child.pid === undefined) return;
+    try {
+      process.kill(-child.pid, "SIGKILL");
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== "ESRCH" && code !== "EPERM") throw error;
+    }
+  });
+  return child;
 }
 
 export async function nativeConnection(
