@@ -166,6 +166,16 @@ describe("Claude local voice", () => {
     expect((await voice.readSettings()).language).toBe("ru");
   });
 
+  it("accepts namespaced OpenRouter refinement model ids", async () => {
+    const voice = service();
+    await expect(
+      voice.updateSettings({ refinementModel: "deepseek/deepseek-v4.1-flash-1017" }),
+    ).resolves.toMatchObject({ refinementModel: "deepseek/deepseek-v4.1-flash-1017" });
+    await expect(voice.updateSettings({ refinementModel: "bad model" })).rejects.toThrow(
+      "Invalid Claude refinement model",
+    );
+  });
+
   it("refines with the requested model and keeps overrides scoped to that recording", async () => {
     const refine = vi.fn(async () => "Исходный текст.");
     const voice = service({ refine });

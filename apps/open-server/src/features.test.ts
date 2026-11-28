@@ -48,6 +48,27 @@ describe("common OpenNest features", () => {
     expect((await send(child.id, recipient.id, "rejected-sender")).statusCode).toBe(409);
     expect((await send(thread.id, child.id, "rejected-recipient")).statusCode).toBe(409);
   });
+  it("accepts namespaced OpenRouter refinement model ids", async () => {
+    const { app, headers } = await api();
+    const response = await app.inject({
+      method: "PUT",
+      url: "/api/v1/settings/transcription",
+      headers,
+      payload: {
+        provider: "local",
+        localUrl: "http://127.0.0.1:8178/inference",
+        language: "ru",
+        refineLocal: true,
+        refinementModel: "deepseek/deepseek-v4.1-flash-1017",
+        openAiModel: "gpt-4o-transcribe",
+      },
+    });
+    expect(response.statusCode, response.body).toBe(200);
+    expect(response.json()).toMatchObject({
+      refinementModel: "deepseek/deepseek-v4.1-flash-1017",
+    });
+  });
+
   it("keeps uploads private and owned by one session, delivers file context and real image blocks", async () => {
     const { app, engine, native, thread, project, headers } = await api();
     const upload = await app.inject({
