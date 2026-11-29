@@ -89,7 +89,12 @@ export class NativeRelay {
           const key = `${client}:${message.method}`;
           this.metrics[key] ??= { requests: 0, maxNativeResponseMs: 0, delayedResponses: 0 };
           this.metrics[key].requests++;
-          pending.set(message.id, { key, method: message.method, started: Date.now() });
+          pending.set(message.id, {
+            key,
+            method: message.method,
+            indexedCatalog: message.params?.useStateDbOnly === true,
+            started: Date.now(),
+          });
         }
       } catch {
         /* Plain forwarding does not depend on decoding a notification. */
@@ -114,13 +119,16 @@ export class NativeRelay {
           metric.maxNativeResponseMs,
           Date.now() - observed.started,
         );
-        if (observed.method === this.heldMethod && this.armedDuration) {
+        const shouldHold =
+          observed.method === this.heldMethod &&
+          (!this.holdRolloutListingsOnly || !observed.indexedCatalog);
+        if (shouldHold && this.armedDuration) {
           const duration = this.armedDuration;
           this.armedDuration = 0;
           this.holdUntil = Date.now() + duration;
           this.holdTimer = setTimeout(() => this.release(), duration);
         }
-        if (observed.method === this.heldMethod && Date.now() < this.holdUntil) {
+        if (shouldHold && Date.now() < this.holdUntil) {
           metric.delayedResponses++;
           this.delayed.add(() => send(downstream, data, binary));
           return;
@@ -140,11 +148,12 @@ export class NativeRelay {
     downstream.on("close", close);
   }
 
-  hold(method, durationMs, onNextReply = false) {
+  hold(method, durationMs, onNextReply = false, { rolloutListingsOnly = false } = {}) {
     assert.ok(["model/list", "thread/list", "thread/loaded/list"].includes(method));
     assert.ok(durationMs > 0 && durationMs <= 150_000);
     this.release();
     this.heldMethod = method;
+    this.holdRolloutListingsOnly = rolloutListingsOnly;
     if (onNextReply) this.armedDuration = durationMs;
     else {
       this.holdUntil = Date.now() + durationMs;

@@ -666,6 +666,23 @@ async function update(expectedResult, afterRestart) {
   };
 }
 
+async function updateWhileRolloutListingIsDelayed(relay) {
+  const delayedBefore = relay.delayedResponseCount("thread/list");
+  relay.hold("thread/list", 145_000, true, { rolloutListingsOnly: true });
+  try {
+    const updated = await update("updated");
+    await until(
+      "Admitted candidate resumed its rollout catalog refresh",
+      async () => relay.delayedResponseCount("thread/list") > delayedBefore,
+      report.budgetsMs.ready,
+    );
+    assert.ok(relay.holding(), "The updater must succeed while the rollout listing is delayed");
+    return { ...updated, rolloutRefreshDeferred: true };
+  } finally {
+    relay.release();
+  }
+}
+
 async function fault(mode) {
   const directory = join(home, ".config/systemd/user/codexnest.service.d");
   await mkdir(directory, { recursive: true });
@@ -1430,7 +1447,7 @@ async function qualify() {
     await stage("completed-upgrade-after-interruptions", async () => {
       const identity = await pidIdentity(true);
       return {
-        ...(await update("updated")),
+        ...(await updateWhileRolloutListingIsDelayed(relay)),
         ...(await ready(candidateVersion)),
         ...(await assertSurviving(identity, true)),
         ...(await request(savedThread, "interrupted-upgrade-retried")),
@@ -1564,7 +1581,7 @@ async function qualify() {
   await stage("installed-old-updater-A-to-B", async () => {
     const identity = await pidIdentity(true);
     return {
-      ...(await update("updated")),
+      ...(await updateWhileRolloutListingIsDelayed(relay)),
       ...(await ready(candidateVersion)),
       ...(await assertSurviving(identity, true)),
       ...(await request(savedThread, "upgraded")),

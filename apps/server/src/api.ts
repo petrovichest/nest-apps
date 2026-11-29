@@ -3285,6 +3285,7 @@ export function registerApi(app: FastifyInstance, services: ApiServices): void {
       deferredServerRequests.clear();
       for (const [request, transport] of deferred) teamRequestHandler(request, transport);
       resumeTeamContinuations();
+      projection.refreshRolloutCatalogAfterUpdate();
     },
   });
 

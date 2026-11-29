@@ -9,6 +9,7 @@ import {
 } from "@codexnest/protocol";
 import { createHash, randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
+import { access } from "node:fs/promises";
 import { isDeepStrictEqual } from "node:util";
 
 import { DEFAULT_SESSION_SETTINGS } from "@codexnest/protocol";
@@ -158,6 +159,7 @@ export class AppProjection extends EventEmitter {
   private readonly instanceId = randomUUID();
   private syncedAt: string | null = null;
   private syncPromise?: Promise<void>;
+  private rolloutCatalogNeedsRefresh = false;
   private recoverLoadedThreads = true;
   private loadedRecoveryAttempt = 0;
   private loadedRecoveryTimer?: NodeJS.Timeout;
@@ -605,17 +607,28 @@ export class AppProjection extends EventEmitter {
     return !!this.threads.get(id)?.thread.name?.trim();
   }
 
-  async sync(): Promise<void> {
+  async sync(duringUpdate = false): Promise<void> {
     if (this.syncPromise) return this.syncPromise;
-    this.syncPromise = this.performSync()
+    this.syncPromise = this.performSync(duringUpdate)
       .catch((error: unknown) => {
-        if (this.recoverLoadedThreads) this.scheduleLoadedRecovery();
+        if (this.recoverLoadedThreads) this.scheduleLoadedRecovery(duringUpdate);
         throw error;
       })
       .finally(() => {
         this.syncPromise = undefined;
       });
     return this.syncPromise;
+  }
+
+  refreshRolloutCatalogAfterUpdate(): void {
+    if (!this.rolloutCatalogNeedsRefresh) return;
+    this.rolloutCatalogNeedsRefresh = false;
+    void (this.syncPromise ?? Promise.resolve())
+      .then(() => this.sync())
+      .catch((error: unknown) => {
+        this.rolloutCatalogNeedsRefresh = true;
+        this.emit("projectionError", error instanceof Error ? error : new Error(String(error)));
+      });
   }
 
   get recoveryComplete(): boolean {
@@ -2279,7 +2292,7 @@ export class AppProjection extends EventEmitter {
     return false;
   }
 
-  private async performSync(): Promise<void> {
+  private async performSync(duringUpdate: boolean): Promise<void> {
     const startedAt = Date.now();
     const revisionBaseline = new Map(this.historyRevisions);
     const changedDuringSync = (threadId: string) =>
@@ -2293,9 +2306,8 @@ export class AppProjection extends EventEmitter {
         : [],
     );
     let loadedRecoveryFailed = false;
-    const [listedActive, archived, models, loadedThreadIds] = await Promise.all([
-      this.listAllThreads(false),
-      this.listAllThreads(true),
+    const [[listedActive, archived], models, loadedThreadIds] = await Promise.all([
+      this.listCatalog(duringUpdate),
       this.listAllModels(),
       shouldRecoverLoaded
         ? this.listAllLoadedThreadIds().catch((error: unknown) => {
@@ -2305,6 +2317,12 @@ export class AppProjection extends EventEmitter {
           })
         : Promise.resolve([]),
     ]);
+    const catalogReadyAt = Date.now();
+    if (duringUpdate) {
+      process.stderr.write(
+        `CodexNest update startup catalog loaded in ${catalogReadyAt - startedAt}ms\n`,
+      );
+    }
     this.models = models;
     const listedIds = new Set([...listedActive, ...archived].map((thread) => thread.id));
     const loadedIds = new Set(loadedThreadIds);
@@ -2318,7 +2336,7 @@ export class AppProjection extends EventEmitter {
       const recoverLoadedThread =
         shouldRecoverLoaded && loadedIds.has(thread.id) && thread.status.type === "notLoaded";
       const [resumed, restoredGoalStatus] = await Promise.all([
-        this.rejoinActiveThread(thread, recoverLoadedThread),
+        this.rejoinActiveThread(thread, recoverLoadedThread, duringUpdate),
         (thread.status.type === "active" || recoverLoadedThread) &&
         !isSpawnedSubagent(thread) &&
         cachedGoalStatus === undefined
@@ -2333,6 +2351,12 @@ export class AppProjection extends EventEmitter {
     for (let index = 0; index < activeCandidates.length; index += LOADED_RECOVERY_BATCH_SIZE) {
       const batch = activeCandidates.slice(index, index + LOADED_RECOVERY_BATCH_SIZE);
       active.push(...(await Promise.all(batch.map(recoverThread))));
+    }
+    const rejoinedAt = Date.now();
+    if (duringUpdate) {
+      process.stderr.write(
+        `CodexNest update startup subscriptions checked in ${rejoinedAt - catalogReadyAt}ms\n`,
+      );
     }
     const incoming = new Set<string>();
     for (const { thread, restoredGoalStatus } of active) {
@@ -2419,24 +2443,30 @@ export class AppProjection extends EventEmitter {
         state.threadMeta[cached.thread.id] = meta;
       }
     });
-    await this.reconcileOutcomes(recoveryTurns);
+    await this.reconcileOutcomes(recoveryTurns, duringUpdate);
     this.syncedAt = new Date().toISOString();
     if (shouldRecoverLoaded) {
       const recoveryFailed =
         loadedRecoveryFailed || recovered.failed || active.some((item) => item.recoveryFailed);
-      if (recoveryFailed) this.scheduleLoadedRecovery();
+      if (recoveryFailed) this.scheduleLoadedRecovery(duringUpdate);
       else this.finishLoadedRecovery();
+    }
+    if (duringUpdate) {
+      // Reconcile raw rollouts and run normal maintenance after admission.
+      this.rolloutCatalogNeedsRefresh = true;
     }
     this.publish({ type: "models.changed", models });
     this.publish({ type: "resync.required" });
-    this.backfillSubagentTitles();
-    this.scheduleMissingManagedThreadRecovery();
-    this.scheduleSessionRetention();
-    this.scheduleAutoFinish();
+    if (!duringUpdate) {
+      this.backfillSubagentTitles();
+      this.scheduleMissingManagedThreadRecovery();
+      this.scheduleSessionRetention();
+      this.scheduleAutoFinish();
+    }
     const durationMs = Date.now() - startedAt;
     if (durationMs >= 1_000) {
       process.stderr.write(
-        `CodexNest projection sync slow (${durationMs}ms, ${listedActive.length} active, ${archived.length} archived)\n`,
+        `CodexNest projection sync slow (${durationMs}ms, ${listedActive.length} active, ${archived.length} archived, catalog ${catalogReadyAt - startedAt}ms, subscriptions ${rejoinedAt - catalogReadyAt}ms)\n`,
       );
     }
   }
@@ -2448,7 +2478,7 @@ export class AppProjection extends EventEmitter {
     this.loadedRecoveryTimer = undefined;
   }
 
-  private scheduleLoadedRecovery(): void {
+  private scheduleLoadedRecovery(duringUpdate: boolean): void {
     if (this.loadedRecoveryTimer || this.bridge.state !== "ready") return;
     const delay =
       LOADED_RECOVERY_DELAYS_MS[
@@ -2457,7 +2487,7 @@ export class AppProjection extends EventEmitter {
     this.loadedRecoveryAttempt += 1;
     this.loadedRecoveryTimer = setTimeout(() => {
       this.loadedRecoveryTimer = undefined;
-      void this.sync().catch((error: unknown) => {
+      void this.sync(duringUpdate).catch((error: unknown) => {
         this.emit("projectionError", error instanceof Error ? error : new Error(String(error)));
       });
     }, delay);
@@ -2697,6 +2727,7 @@ export class AppProjection extends EventEmitter {
   private async rejoinActiveThread(
     thread: Thread,
     recoverLoaded = false,
+    duringUpdate = false,
   ): Promise<{ thread: Thread; failed: boolean }> {
     if (
       isSpawnedSubagent(thread) ||
@@ -2722,8 +2753,11 @@ export class AppProjection extends EventEmitter {
         : defaultModel(this.models);
       // Rejoining a live turn restores its subscription, not its settings.
       // Keep the acknowledged turn's runtime untouched after turn/start.
-      const subscriptionOnly =
+      const hasKnownTurn =
         thread.status.type === "active" || this.threads.get(thread.id)?.currentTurnId != null;
+      const subscriptionOnly = hasKnownTurn || (duringUpdate && recoverLoaded);
+      const recentPage = { limit: THREAD_TURN_PAGE_SIZE, sortDirection: "desc", itemsView: "full" };
+      const useInitialPage = duringUpdate && hasKnownTurn && thread.historyMode === "paginated";
       const resumed = parseThreadResume(
         await this.bridge.request<unknown>(
           "thread/resume",
@@ -2735,14 +2769,36 @@ export class AppProjection extends EventEmitter {
                   ...this.threadResumeConfigProvider(thread.id),
                   serviceTier: modelServiceTier(model, serviceTier),
                 }),
+            ...(duringUpdate ? { excludeTurns: true } : {}),
+            ...(useInitialPage ? { initialTurnsPage: recentPage } : {}),
           },
           30_000,
         ),
       );
+      let turns = resumed.thread.turns;
+      if (duringUpdate && resumed.initialTurnsPage) {
+        turns = [...parseTurnsList(resumed.initialTurnsPage).data].reverse();
+      } else if (
+        duringUpdate &&
+        !turns.length &&
+        (hasKnownTurn || resumed.thread.status.type === "active")
+      ) {
+        // The shared catalog may list private-runtime threads as notLoaded.
+        // Read a recent page only when their owner reports live work.
+        const page = parseTurnsList(
+          await this.bridge.request(
+            "thread/turns/list",
+            { threadId: thread.id, ...recentPage },
+            30_000,
+          ),
+        );
+        turns = [...page.data].reverse();
+      }
       this.subscribedThreads.add(thread.id);
       return {
         thread: {
           ...resumed.thread,
+          turns,
           updatedAt: Math.max(thread.updatedAt, resumed.thread.updatedAt),
         },
         failed: false,
@@ -2817,7 +2873,23 @@ export class AppProjection extends EventEmitter {
     }
   }
 
-  private async listAllThreads(archived: boolean): Promise<Thread[]> {
+  private async listCatalog(duringUpdate: boolean): Promise<[Thread[], Thread[]]> {
+    const list = (useStateDbOnly: boolean) =>
+      Promise.all([
+        this.listAllThreads(false, useStateDbOnly),
+        this.listAllThreads(true, useStateDbOnly),
+      ]);
+    if (duringUpdate) {
+      const indexed = await list(true).catch((error: unknown) => {
+        this.emit("projectionError", error instanceof Error ? error : new Error(String(error)));
+        return null;
+      });
+      if (indexed && (indexed[0].length || indexed[1].length || !this.threads.size)) return indexed;
+    }
+    return list(false);
+  }
+
+  private async listAllThreads(archived: boolean, useStateDbOnly: boolean): Promise<Thread[]> {
     const threads: Thread[] = [];
     let cursor: string | null = null;
     do {
@@ -2835,18 +2907,36 @@ export class AppProjection extends EventEmitter {
             sortKey: "created_at",
             sortDirection: "desc",
             archived,
+            ...(useStateDbOnly ? { useStateDbOnly: true } : {}),
             sourceKinds: ["cli", "vscode", "exec", "appServer", "unknown", "subAgentThreadSpawn"],
           },
           120_000,
         ),
       );
-      threads.push(
-        ...page.data.filter(
-          (thread) =>
-            !this.isInternalPendingForkThread(thread) &&
-            (!thread.ephemeral || isSpawnedSubagent(thread)),
-        ),
+      let entries = page.data.filter(
+        (thread) =>
+          !this.isInternalPendingForkThread(thread) &&
+          (!thread.ephemeral || isSpawnedSubagent(thread)),
       );
+      if (useStateDbOnly) {
+        // A removed rollout can remain indexed. Avoid saving a durable session
+        // snapshot for that row. Loaded threads are also recovered from their owner.
+        const existing = await Promise.all(
+          entries.map(async (thread) => {
+            if (!thread.path || thread.status.type !== "notLoaded") return thread;
+            try {
+              await access(thread.path);
+              return thread;
+            } catch (error) {
+              if (["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? ""))
+                return null;
+              throw error;
+            }
+          }),
+        );
+        entries = existing.filter((thread) => thread !== null);
+      }
+      threads.push(...entries);
       cursor = page.nextCursor;
     } while (cursor);
     return threads;
@@ -2947,7 +3037,10 @@ export class AppProjection extends EventEmitter {
     return models.map(normalizeModel);
   }
 
-  private async reconcileOutcomes(recoveryTurns: ReadonlyMap<string, string>): Promise<void> {
+  private async reconcileOutcomes(
+    recoveryTurns: ReadonlyMap<string, string>,
+    duringUpdate: boolean,
+  ): Promise<void> {
     const state = this.store.view();
     const updates: Array<(draft: CodexNestState) => void> = [];
     const reconcile = async (cached: CachedThread): Promise<void> => {
@@ -2964,6 +3057,12 @@ export class AppProjection extends EventEmitter {
       if (isSpawnedSubagent(cached.thread)) return;
       if (this.isUnmaterialized(cached.thread.id)) return;
       const updatedAt = cached.thread.updatedAt * 1_000;
+      // The indexed catalog can have an older timestamp than the rollout scan
+      // used to persist this outcome. Keep the already recovered result until
+      // the rollout refresh. A tracked current turn still needs reconciliation.
+      const outcomeCurrent =
+        meta?.outcomeUpdatedAt === updatedAt ||
+        (duringUpdate && (meta?.outcomeUpdatedAt ?? 0) > updatedAt);
       const revision = this.historyRevision(cached.thread.id);
       const isCurrent = () =>
         this.threads.get(cached.thread.id) === cached &&
@@ -2972,19 +3071,14 @@ export class AppProjection extends EventEmitter {
         this.historyRevision(cached.thread.id) === revision;
       if (
         !currentTurnId &&
-        meta?.outcomeUpdatedAt === updatedAt &&
-        meta.lastResult !== undefined &&
+        outcomeCurrent &&
+        meta?.lastResult !== undefined &&
         meta.awaitingPlanResponse !== undefined
       ) {
         return;
       }
       const planMode = meta?.settings?.collaborationMode === "plan";
-      if (
-        !currentTurnId &&
-        meta?.outcomeUpdatedAt === updatedAt &&
-        meta.lastResult !== undefined &&
-        !planMode
-      ) {
+      if (!currentTurnId && outcomeCurrent && meta?.lastResult !== undefined && !planMode) {
         updates.push((draft) => {
           if (!isCurrent()) return;
           const item = draft.threadMeta[cached.thread.id];
@@ -5512,7 +5606,11 @@ function activeTurnId(thread: Thread): string | null {
 }
 
 function wouldRollbackLiveTurn(current: CachedThread | undefined, incoming: Thread): boolean {
-  if (!current?.currentTurnId || incoming.updatedAt > current.thread.updatedAt) return false;
+  if (!current?.currentTurnId) return false;
+  // A file-backed page can have a newer timestamp and still have no live
+  // status from the private runtime that owns the turn.
+  if (incoming.status.type !== "notLoaded" && incoming.updatedAt > current.thread.updatedAt)
+    return false;
   return !incoming.turns.some((turn) => turn.id === current.currentTurnId);
 }
 

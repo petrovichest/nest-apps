@@ -9,7 +9,7 @@ import { buildApp } from "./app";
 import { AttentionManager } from "./attention";
 import { AppManager } from "./app-management";
 import { CodexBridge } from "./codex/bridge";
-import { connectUnixWebSocket, type JsonlProcess } from "./codex/transport";
+import { connectUnixWebSocket, RpcError, type JsonlProcess } from "./codex/transport";
 import { CodexManager } from "./codex-management";
 import { assertSharedDaemonAccountSafety, CodexAccounts } from "./codex-accounts";
 import { childProcessEnvironment, loadConfig, SERVER_VERSION } from "./config";
@@ -147,7 +147,11 @@ const appManager = new AppManager({
   },
 });
 projection.on("projectionError", (error: Error) => {
-  process.stderr.write(`CodexNest projection update failed (${error.name})\n`);
+  const detail =
+    error instanceof RpcError && error.method
+      ? `${error.name} ${error.method} code=${error.code}`
+      : error.name;
+  process.stderr.write(`CodexNest projection update failed (${detail})\n`);
 });
 bridge.on("protocolError", (error: Error) => {
   process.stderr.write(`CodexNest app-server protocol error (${error.message})\n`);
@@ -160,7 +164,7 @@ bridge.on("state", (state, detail: unknown) => {
       .catch((error: Error) => {
         process.stderr.write(`CodexNest account needs attention (${error.name})\n`);
       })
-      .then(() => projection.sync())
+      .then(() => projection.sync(lifecycle.updatePending))
       .catch((error: Error) => {
         lifecycle.failed();
         process.stderr.write(`CodexNest initial sync failed (${error.name})\n`);

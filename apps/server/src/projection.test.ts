@@ -4090,6 +4090,109 @@ describe("AppProjection", () => {
       expect(projection.summary(session.id)?.currentTurnId).toBe(`${session.id}-turn`);
   });
 
+  it("recovers a candidate from native metadata and refreshes unindexed rollouts after admission", async () => {
+    const { bridge, projection, store } = await fastSettingsHarness([]);
+    const live = {
+      ...thread("visible-live", "/work", 5, { type: "active", activeFlags: [] }),
+      historyMode: "paginated" as const,
+    };
+    const privateLive = thread("private-live", "/work", 6, { type: "notLoaded" });
+    const idle = thread("private-idle", "/work", 7, { type: "notLoaded" });
+    const omitted = thread("file-only", "/work", 8, { type: "notLoaded" });
+    const stale = {
+      ...thread("removed-rollout", "/work", 9, { type: "notLoaded" }),
+      path: join(store.path, "deleted.jsonl"),
+    };
+    const page = (id: string) => ({
+      data: [testTurn(`${id}-turn`, "inProgress")],
+      nextCursor: null,
+      backwardsCursor: null,
+    });
+    await store.update((state) => {
+      state.threadMeta[idle.id] = {
+        pinned: false,
+        lastReadUpdatedAt: 0,
+        outcomeUpdatedAt: 8_000,
+        lastResult: null,
+        awaitingPlanResponse: false,
+      };
+    });
+    bridge.request.mockImplementation(async (method, params) => {
+      if (method === "thread/list")
+        return {
+          data: params.archived
+            ? []
+            : [
+                live,
+                params.useStateDbOnly ? privateLive : { ...privateLive, updatedAt: 20 },
+                idle,
+                params.useStateDbOnly ? stale : omitted,
+              ],
+          nextCursor: null,
+        };
+      if (method === "thread/loaded/list")
+        return { data: [privateLive.id, idle.id], nextCursor: null };
+      if (method === "model/list") return { data: [], nextCursor: null };
+      if (method === "thread/goal/get") return { goal: null };
+      if (method === "thread/resume") {
+        expect(params.excludeTurns).toBe(true);
+        expect(params).not.toHaveProperty("config");
+        if (params.threadId === live.id) {
+          expect(params.initialTurnsPage).toMatchObject({ limit: 20, itemsView: "full" });
+          return { thread: live, initialTurnsPage: page(live.id) };
+        }
+        if (params.threadId === privateLive.id)
+          return { thread: { ...privateLive, status: { type: "active", activeFlags: [] } } };
+        return { thread: { ...idle, status: { type: "idle" } } };
+      }
+      if (method === "thread/turns/list" && params.threadId === privateLive.id)
+        return page(privateLive.id);
+      throw new Error(`Unexpected ${method}`);
+    });
+    projection.setThreadResumeConfigProvider(() => ({ config: { unexpected: true } }));
+
+    await projection.sync(true);
+
+    expect(projection.recoveryComplete).toBe(true);
+    expect(projection.summary(live.id)?.currentTurnId).toBe("visible-live-turn");
+    expect(projection.summary(privateLive.id)?.currentTurnId).toBe("private-live-turn");
+    expect(projection.summary(omitted.id)).toBeUndefined();
+    expect(projection.summary(stale.id)).toBeUndefined();
+    expect(store.view().threadMeta[stale.id]).toBeUndefined();
+    const listCalls = () =>
+      bridge.request.mock.calls.filter(([method]) => method === "thread/list");
+    expect(listCalls()).toHaveLength(2);
+    expect(listCalls().every(([, params]) => params.useStateDbOnly)).toBe(true);
+    expect(bridge.request.mock.calls.filter(([method]) => method === "thread/turns/list")).toEqual([
+      [
+        "thread/turns/list",
+        { threadId: privateLive.id, limit: 20, sortDirection: "desc", itemsView: "full" },
+        30_000,
+      ],
+    ]);
+
+    projection.refreshRolloutCatalogAfterUpdate();
+    await vi.waitFor(() => expect(projection.summary(omitted.id)).toBeDefined());
+    await store.flushed();
+    expect(listCalls()).toHaveLength(4);
+    expect(projection.summary(privateLive.id)?.currentTurnId).toBe("private-live-turn");
+  });
+
+  it("uses rollout scanning when the native index query fails during update", async () => {
+    const { projection, bridge } = await fastSettingsHarness([]);
+    const request = bridge.request.getMockImplementation()!;
+    bridge.request.mockImplementation(async (method, params) => {
+      if (method === "thread/list" && params.useStateDbOnly)
+        throw new RpcError(-32_603, "Native metadata index unavailable");
+      return request(method, params);
+    });
+
+    await projection.sync(true);
+
+    expect(projection.recoveryComplete).toBe(true);
+    expect(projection.summary("one")).toBeDefined();
+  });
+
   it.each(["thread not loaded", "no rollout found for thread id one"])(
     "preserves pending messages during sync when history returns %s",
     async (historyError) => {
