@@ -4143,6 +4143,14 @@ describe("AppProjection", () => {
         }
         if (params.threadId === privateLive.id)
           return { thread: { ...privateLive, status: { type: "active", activeFlags: [] } } };
+        bridge.emit("notification", {
+          method: "thread/tokenUsage/updated",
+          params: {
+            threadId: idle.id,
+            turnId: "previous",
+            tokenUsage: { modelContextWindow: null },
+          },
+        });
         return { thread: { ...idle, status: { type: "idle" } } };
       }
       if (method === "thread/turns/list" && params.threadId === privateLive.id)
@@ -4156,6 +4164,7 @@ describe("AppProjection", () => {
     expect(projection.recoveryComplete).toBe(true);
     expect(projection.summary(live.id)?.currentTurnId).toBe("visible-live-turn");
     expect(projection.summary(privateLive.id)?.currentTurnId).toBe("private-live-turn");
+    expect(projection.summary(idle.id)).toBeDefined();
     expect(projection.summary(omitted.id)).toBeUndefined();
     expect(projection.summary(stale.id)).toBeUndefined();
     expect(store.view().threadMeta[stale.id]).toBeUndefined();

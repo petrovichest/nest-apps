@@ -2370,8 +2370,11 @@ export class AppProjection extends EventEmitter {
         recovering.goalStatus = restoredGoalStatus;
       }
       await this.reconcileCompletedTurn(thread.id, thread.turns);
-      if (changedDuringSync(thread.id)) continue;
       const liveCached = this.threads.get(thread.id);
+      // Native may send token usage while rejoining a thread before it exists
+      // in the projection. Keep the resume result if there is no newer entry.
+      if (this.removedThreads.has(thread.id) || (liveCached && changedDuringSync(thread.id)))
+        continue;
       if (wouldRollbackLiveTurn(liveCached, thread)) continue;
       const liveGoalStatus = liveCached?.goalStatus;
       const latestThread =
