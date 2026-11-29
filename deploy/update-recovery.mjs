@@ -271,7 +271,16 @@ async function begin(target = null) {
   assert.notEqual(prior?.phase, "clean", "Initial installation is not confirmed yet");
   if (prior && ["pending", "restoring"].includes(prior.phase)) {
     assert.equal(prior.baseline.commit, baseline.commit, "Unfinished recovery must complete first");
-    assert.equal(prior.phase, "pending");
+    if (prior.phase === "restoring") {
+      // Rollback can miss its deadline even though the restored server later
+      // becomes healthy. Reconcile its files before starting a new attempt.
+      assert.equal(
+        await ctl("show", "codexnest.service", "-p", "ActiveState", "--value"),
+        "active",
+        "The restored service is still starting",
+      );
+      await restoreFiles(prior);
+    }
   }
   let baselineQuiescent = false;
   if (

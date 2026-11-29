@@ -4041,6 +4041,55 @@ describe("AppProjection", () => {
     }
   });
 
+  it("rejoins loaded sessions without flooding app-server during startup", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "codexnest-projection-test-"));
+    directories.push(directory);
+    const store = new StateStore(join(directory, "state.json"));
+    await store.load();
+    const bridge = new FakeBridge();
+    const sessions = Array.from({ length: 12 }, (_, index) =>
+      thread(`loaded-${index}`, "/work", index + 1, { type: "notLoaded" }),
+    );
+    let resumes = 0;
+    bridge.request.mockImplementation(async (method, params) => {
+      if (method === "thread/list")
+        return { data: params.archived ? [] : sessions, nextCursor: null };
+      if (method === "model/list") return { data: [], nextCursor: null };
+      if (method === "thread/loaded/list")
+        return { data: sessions.map((session) => session.id), nextCursor: null };
+      if (method === "thread/goal/get") return { goal: null };
+      if (method === "thread/resume") {
+        const concurrent = ++resumes;
+        try {
+          await new Promise<void>((resolve) => setImmediate(resolve));
+          if (concurrent > 4) throw new RpcError(-32_001, "Server overloaded; retry later.");
+          const session = sessions.find(({ id }) => params.threadId === id)!;
+          return {
+            thread: {
+              ...session,
+              status: { type: "active", activeFlags: [] },
+              turns: [testTurn(`${session.id}-turn`, "inProgress")],
+            },
+          };
+        } finally {
+          resumes--;
+        }
+      }
+      throw new Error(`Unexpected ${method}`);
+    });
+    const projection = new AppProjection(
+      bridge as unknown as CodexBridge,
+      store,
+      new AttentionManager(),
+    );
+
+    await projection.sync();
+
+    expect(projection.recoveryComplete).toBe(true);
+    for (const session of sessions)
+      expect(projection.summary(session.id)?.currentTurnId).toBe(`${session.id}-turn`);
+  });
+
   it.each(["thread not loaded", "no rollout found for thread id one"])(
     "preserves pending messages during sync when history returns %s",
     async (historyError) => {
@@ -5104,6 +5153,7 @@ describe("AppProjection", () => {
     expect(
       bridge.request.mock.calls.find(([method]) => method === "thread/list")?.[1],
     ).toMatchObject({
+      sortKey: "created_at",
       sourceKinds: ["cli", "vscode", "exec", "appServer", "unknown", "subAgentThreadSpawn"],
     });
     expect(projection.summary("two")?.projectId).toBe("nested");

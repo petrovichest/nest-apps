@@ -124,6 +124,7 @@ const AUTO_FINISH_INACTIVITY_MS = 72 * 60 * 60 * 1_000;
 const AUTO_FINISH_INTERVAL_MS = 60_000;
 const MANAGED_RECOVERY_DELAYS_MS = [1_000, 5_000, 30_000] as const;
 const LOADED_RECOVERY_DELAYS_MS = [1_000, 5_000, 30_000] as const;
+const LOADED_RECOVERY_BATCH_SIZE = 4;
 
 export class AppProjection extends EventEmitter {
   private readonly threads = new Map<string, CachedThread>();
@@ -2309,29 +2310,30 @@ export class AppProjection extends EventEmitter {
     const loadedIds = new Set(loadedThreadIds);
     const recovered = await this.readThreadsOmittedFromList(loadedThreadIds, listedIds);
     const activeCandidates = [...listedActive, ...recovered.threads];
-    const active = await Promise.all(
-      activeCandidates.map(async (thread) => {
-        if (this.removedThreads.has(thread.id)) {
-          return {
-            thread,
-            restoredGoalStatus: undefined,
-            recoveryFailed: false,
-          };
-        }
-        const cachedGoalStatus = this.threads.get(thread.id)?.goalStatus;
-        const recoverLoadedThread =
-          shouldRecoverLoaded && loadedIds.has(thread.id) && thread.status.type === "notLoaded";
-        const [resumed, restoredGoalStatus] = await Promise.all([
-          this.rejoinActiveThread(thread, recoverLoadedThread),
-          (thread.status.type === "active" || recoverLoadedThread) &&
-          !isSpawnedSubagent(thread) &&
-          cachedGoalStatus === undefined
-            ? this.readThreadGoalStatus(thread.id)
-            : Promise.resolve(cachedGoalStatus),
-        ]);
-        return { thread: resumed.thread, restoredGoalStatus, recoveryFailed: resumed.failed };
-      }),
-    );
+    const recoverThread = async (thread: Thread) => {
+      if (this.removedThreads.has(thread.id)) {
+        return { thread, restoredGoalStatus: undefined, recoveryFailed: false };
+      }
+      const cachedGoalStatus = this.threads.get(thread.id)?.goalStatus;
+      const recoverLoadedThread =
+        shouldRecoverLoaded && loadedIds.has(thread.id) && thread.status.type === "notLoaded";
+      const [resumed, restoredGoalStatus] = await Promise.all([
+        this.rejoinActiveThread(thread, recoverLoadedThread),
+        (thread.status.type === "active" || recoverLoadedThread) &&
+        !isSpawnedSubagent(thread) &&
+        cachedGoalStatus === undefined
+          ? this.readThreadGoalStatus(thread.id)
+          : Promise.resolve(cachedGoalStatus),
+      ]);
+      return { thread: resumed.thread, restoredGoalStatus, recoveryFailed: resumed.failed };
+    };
+    // Rejoining threads reads their native history. Limit concurrent reads
+    // when a daemon has kept many sessions loaded across a server restart.
+    const active: Array<Awaited<ReturnType<typeof recoverThread>>> = [];
+    for (let index = 0; index < activeCandidates.length; index += LOADED_RECOVERY_BATCH_SIZE) {
+      const batch = activeCandidates.slice(index, index + LOADED_RECOVERY_BATCH_SIZE);
+      active.push(...(await Promise.all(batch.map(recoverThread))));
+    }
     const incoming = new Set<string>();
     for (const { thread, restoredGoalStatus } of active) {
       if (this.removedThreads.has(thread.id)) continue;
@@ -2827,7 +2829,10 @@ export class AppProjection extends EventEmitter {
           {
             cursor,
             limit: 100,
-            sortKey: "updated_at",
+            // The full catalog is sorted by update time when projected. Native
+            // can page by creation time without sorting all rollout mtimes
+            // again on each page, and still repairs entries missing from SQLite.
+            sortKey: "created_at",
             sortDirection: "desc",
             archived,
             sourceKinds: ["cli", "vscode", "exec", "appServer", "unknown", "subAgentThreadSpawn"],
