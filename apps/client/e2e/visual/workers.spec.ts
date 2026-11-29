@@ -40,13 +40,19 @@ for (const width of [1440, 390]) {
       theme: width === 1440 ? "light" : "dark",
       snapshot: { ...snapshot, projects },
     });
-    const architect: WorkerProfile = {
+    let architect: WorkerProfile = {
       id: "architect",
       name: "Архитектор работников",
       role: "Помогает создать работника",
       instructions: "",
       projectKey: null,
-      settings: {},
+      settings: {
+        codex: {
+          collaborationMode: "default",
+          model: "gpt-5.6-codex",
+          reasoningEffort: "high",
+        },
+      },
       revision: 0,
     };
     const common = {
@@ -54,6 +60,7 @@ for (const width of [1440, 390]) {
       id: "reviewer",
       name: "Ревьюер",
       role: "Проверяет изменения в коде",
+      settings: {},
       revision: 1,
     };
     let lead = {
@@ -81,6 +88,16 @@ for (const width of [1440, 390]) {
       if (path.endsWith("/lead") && request.method() === "PATCH") {
         lead = { ...lead, name: request.postDataJSON().name, revision: lead.revision + 1 };
         return route.fulfill({ headers, json: lead });
+      }
+      if (path.endsWith("/architect") && request.method() === "PATCH") {
+        const body = request.postDataJSON();
+        architect = {
+          ...architect,
+          instructions: body.instructions,
+          settings: { ...architect.settings, codex: body.settings },
+          revision: architect.revision + 1,
+        };
+        return route.fulfill({ headers, json: architect });
       }
       if (path.endsWith("/architect"))
         return route.fulfill({ headers, json: { profile: architect, memory: [] } });
@@ -175,10 +192,30 @@ for (const width of [1440, 390]) {
     await page.goto("/workers");
     await page.getByRole("button", { name: "Настройки работника «Архитектор»" }).click();
     const architectSettings = page.getByRole("dialog", { name: "Архитектор", exact: true });
+    const architectModel = architectSettings.getByRole("combobox", { name: "Модель" });
+    const architectEffort = architectSettings.getByRole("combobox", {
+      name: "Уровень рассуждений",
+    });
+    await expect(architectModel).toHaveValue("gpt-5.6-codex");
+    await expect(architectEffort).toHaveValue("high");
+    await page.screenshot({ path: info.outputPath("architect-settings.png") });
+    await architectEffort.selectOption("medium");
+    await architectSettings.getByRole("button", { name: "Сохранить", exact: true }).click();
+    await expect(architectSettings).toBeHidden();
+    expect(architect.settings.codex).toMatchObject({
+      model: "gpt-5.6-codex",
+      reasoningEffort: "medium",
+    });
+    await page.getByRole("button", { name: "Настройки работника «Архитектор»" }).click();
     await expect(
-      architectSettings.getByText("Архитектор использует настройки приложения по умолчанию."),
-    ).toBeVisible();
-    await architectSettings.getByRole("button", { name: "Закрыть" }).click();
+      page
+        .getByRole("dialog", { name: "Архитектор", exact: true })
+        .getByRole("combobox", { name: "Уровень рассуждений" }),
+    ).toHaveValue("medium");
+    await page
+      .getByRole("dialog", { name: "Архитектор", exact: true })
+      .getByRole("button", { name: "Закрыть" })
+      .click();
     await page.getByRole("button", { name: "Настройки работника «Тимлид»" }).click();
     const settings = page.getByRole("dialog", { name: "Тимлид" });
     await expect(settings.getByRole("textbox", { name: "Постоянные инструкции" })).toHaveCSS(

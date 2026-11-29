@@ -756,60 +756,56 @@ function WorkerSettings({
                 onChange={(event) => patch({ instructions: event.target.value })}
               />
             </label>
-            {architect ? (
-              <p>{t("Архитектор использует настройки приложения по умолчанию.")}</p>
-            ) : (
-              <div className="worker-model-fields">
-                <label>
-                  {t("Модель")}
-                  <select
-                    value={settings?.model ?? ""}
-                    onChange={(event) =>
-                      choose({
-                        ...settings,
-                        collaborationMode: settings?.collaborationMode ?? "default",
-                        model: event.target.value || undefined,
-                        reasoningEffort: undefined,
-                        serviceTier: undefined,
-                      })
-                    }
-                  >
-                    <option value="">{t("По умолчанию")}</option>
-                    {settings?.model && !model && (
-                      <option value={settings.model}>
-                        {settings.model} · {t("Недоступна")}
-                      </option>
-                    )}
-                    {models.map((option) => (
-                      <option key={option.id} value={option.id}>
-                        {option.displayName}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-                <label>
-                  {t("Уровень рассуждений")}
-                  <select
-                    value={settings?.reasoningEffort ?? ""}
-                    disabled={!model?.reasoningEfforts.length}
-                    onChange={(event) =>
-                      choose({
-                        ...settings,
-                        collaborationMode: settings?.collaborationMode ?? "default",
-                        reasoningEffort: event.target.value || undefined,
-                      })
-                    }
-                  >
-                    <option value="">{t("По умолчанию")}</option>
-                    {model?.reasoningEfforts.map(({ value }) => (
-                      <option key={value} value={value}>
-                        {value}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-              </div>
-            )}
+            <div className="worker-model-fields">
+              <label>
+                {t("Модель")}
+                <select
+                  value={settings?.model ?? ""}
+                  onChange={(event) =>
+                    choose({
+                      ...settings,
+                      collaborationMode: settings?.collaborationMode ?? "default",
+                      model: event.target.value || undefined,
+                      reasoningEffort: undefined,
+                      serviceTier: undefined,
+                    })
+                  }
+                >
+                  <option value="">{t("По умолчанию")}</option>
+                  {settings?.model && !model && (
+                    <option value={settings.model}>
+                      {settings.model} · {t("Недоступна")}
+                    </option>
+                  )}
+                  {models.map((option) => (
+                    <option key={option.id} value={option.id}>
+                      {option.displayName}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label>
+                {t("Уровень рассуждений")}
+                <select
+                  value={settings?.reasoningEffort ?? ""}
+                  disabled={!model?.reasoningEfforts.length}
+                  onChange={(event) =>
+                    choose({
+                      ...settings,
+                      collaborationMode: settings?.collaborationMode ?? "default",
+                      reasoningEffort: event.target.value || undefined,
+                    })
+                  }
+                >
+                  <option value="">{t("По умолчанию")}</option>
+                  {model?.reasoningEfforts.map(({ value }) => (
+                    <option key={value} value={value}>
+                      {value}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            </div>
             <section>
               <h3>{t("Память")}</h3>
               {details?.memory.length ? (

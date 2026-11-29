@@ -336,7 +336,11 @@ export class WorkerStore {
         throw new KanbanError("worker_changed", "Worker profile changed; reload before saving");
       const fieldsToSave =
         id === WORKER_ARCHITECT_ID
-          ? { ...architect, instructions: text(fields.instructions, "instructions", 16_000, true) }
+          ? {
+              ...architect,
+              instructions: text(fields.instructions, "instructions", 16_000, true),
+              settings: fields.settings,
+            }
           : profileFields(fields);
       worker.profile = { ...worker.profile, ...fieldsToSave, revision: revision + 1 };
       data[id] = worker;

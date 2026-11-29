@@ -464,12 +464,13 @@ export class KanbanService {
       : await this.workers.availableSnapshot(id, projectKey);
     const architect = id === WORKER_ARCHITECT_ID;
     const models = this.options.adapter.models?.();
-    const settings = architect
-      ? undefined
-      : (profile.settings[this.options.provider] ??
-        (await this.workers.configure(id, projectKey, this.options.provider, (current) =>
-          this.chooseWorkerModel(current, models ?? [], projectPath),
-        )));
+    const settings =
+      profile.settings[this.options.provider] ??
+      (architect
+        ? undefined
+        : await this.workers.configure(id, projectKey, this.options.provider, (current) =>
+            this.chooseWorkerModel(current, models ?? [], projectPath),
+          ));
     if (settings?.model && models && !models.some(({ id }) => id === settings.model))
       throw new KanbanError(
         "worker_model_unavailable",

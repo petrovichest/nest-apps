@@ -71,7 +71,9 @@ it("shares profiles across app owners and confines memory to the canonical proje
       ...fields,
       settings: { codex: { collaborationMode: "default", model: "pinned" } },
     });
-    expect((await second.snapshot(WORKER_ARCHITECT_ID, null)).profile.settings).toEqual({});
+    expect((await second.snapshot(WORKER_ARCHITECT_ID, null)).profile.settings).toEqual({
+      codex: { collaborationMode: "default", model: "pinned" },
+    });
   } finally {
     await rm(directory, { recursive: true, force: true });
   }

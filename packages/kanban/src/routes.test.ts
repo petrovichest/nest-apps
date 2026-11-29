@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import Fastify from "fastify";
+import Fastify, { type FastifyInstance } from "fastify";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   WORKER_ARCHITECT_ID,
@@ -285,6 +285,76 @@ describe("shared board HTTP routes", () => {
       ]);
     },
   );
+
+  it("keeps separate Architect settings for each application", async ({ onTestFinished }) => {
+    const directory = await mkdtemp(join(tmpdir(), "kanban-architect-settings-"));
+    onTestFinished(() => rm(directory, { recursive: true, force: true }));
+    const workers = new WorkerStore(join(directory, "workers"));
+    const providers = [
+      ["codex", "gpt-5.6-codex", "high"],
+      ["claude", "claude-opus-4-6", "max"],
+      ["gemini", "gemini-3.1-pro", "high"],
+      ["open", "openrouter/anthropic/claude-sonnet-4.6", "high"],
+    ] as const;
+    const instances = providers.map(([provider]) => {
+      const app = Fastify();
+      apps.push(app);
+      registerWorkerRoutes(app, workers, () => directory, provider, vi.fn());
+      return app;
+    });
+
+    const update = (
+      app: FastifyInstance,
+      revision: number,
+      settings: { collaborationMode: "default"; model: string; reasoningEffort: string },
+    ) =>
+      app.inject({
+        method: "PATCH",
+        url: "/api/v1/workers/architect",
+        payload: {
+          revision,
+          name: "Архитектор работников",
+          role: "Создаёт работников вместе с пользователем",
+          instructions: "Сначала изучи проект",
+          settings,
+        },
+      });
+
+    let revision = 0;
+    let profile: WorkerProfile | undefined;
+    for (const [index, [, model, reasoningEffort]] of providers.entries()) {
+      const response = await update(instances[index]!, revision, {
+        collaborationMode: "default",
+        model,
+        reasoningEffort,
+      });
+      expect(response.statusCode).toBe(200);
+      profile = response.json<WorkerProfile>();
+      revision = profile.revision;
+    }
+    expect(profile?.settings).toStrictEqual({
+      codex: {
+        collaborationMode: "default",
+        model: "gpt-5.6-codex",
+        reasoningEffort: "high",
+      },
+      claude: {
+        collaborationMode: "default",
+        model: "claude-opus-4-6",
+        reasoningEffort: "max",
+      },
+      gemini: {
+        collaborationMode: "default",
+        model: "gemini-3.1-pro",
+        reasoningEffort: "high",
+      },
+      open: {
+        collaborationMode: "default",
+        model: "openrouter/anthropic/claude-sonnet-4.6",
+        reasoningEffort: "high",
+      },
+    });
+  });
 
   it("lists the global catalogue without reading the board", async () => {
     const { app, service } = fixture();

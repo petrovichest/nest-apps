@@ -1303,6 +1303,34 @@ it("creates a worker with explicit approval, groups its tasks and shares its pro
   expect(input.prompt).toContain("Run npm test before review");
 });
 
+it("starts the Architect with each application's saved session settings", async () => {
+  const f = await fixture();
+  const { profile } = await f.services.codex.workers.snapshot("architect", null);
+  const codex = {
+    collaborationMode: "default",
+    model: "codex-model",
+    reasoningEffort: "high",
+  } as const;
+  const claude = {
+    collaborationMode: "default",
+    model: "claude-model",
+    reasoningEffort: "high",
+  } as const;
+  await f.services.codex.workers.edit("architect", null, profile.revision, {
+    name: profile.name,
+    role: profile.role,
+    instructions: profile.instructions,
+    settings: { codex, claude },
+  });
+
+  const codexId = randomUUID();
+  const claudeId = randomUUID();
+  await f.services.codex.startWorker("architect", f.project, codexId);
+  await f.services.claude.startWorker("architect", f.project, claudeId);
+  expect(f.inputs.codex.find(({ id }) => id === codexId)?.settings).toStrictEqual(codex);
+  expect(f.inputs.claude.find(({ id }) => id === claudeId)?.settings).toStrictEqual(claude);
+});
+
 it("retires shared workers from assignments while preserving a waiting session", async () => {
   const f = await fixture(undefined, undefined, () => false);
   const { codex, claude } = f.services;
