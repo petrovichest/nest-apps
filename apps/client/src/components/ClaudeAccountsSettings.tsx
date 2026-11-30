@@ -234,6 +234,20 @@ export function ClaudeAccountsSettings({ provider = "Claude" }: { provider?: Acc
   }
 
   const accounts = status?.accounts ?? [];
+
+  function closeWizard(saved: boolean) {
+    const opener = wizardReturnFocusRef.current;
+    if (
+      provider === "Gemini" &&
+      dialog?.mode === "add" &&
+      (saved || (opener?.isConnected === false && accounts.length > 0))
+    ) {
+      restoreFirstAccountFocusRef.current = opener !== addAccountRef.current;
+      wizardReturnFocusRef.current = addAccountRef.current;
+    }
+    setDialog(null);
+  }
+
   const updatedAt = accounts.reduce<number | null>((latest, account) => {
     const value = account.rateLimits.updatedAt;
     return value !== null && (latest === null || value > latest) ? value : latest;
@@ -462,15 +476,10 @@ export function ClaudeAccountsSettings({ provider = "Claude" }: { provider?: Acc
           provider={provider}
           beginStatusRequest={beginStatusRequest}
           returnFocusRef={provider === "Gemini" ? wizardReturnFocusRef : undefined}
-          onClose={() => setDialog(null)}
+          onClose={() => closeWizard(false)}
           onSaved={(next, request) => {
             request.apply(next);
-            if (provider === "Gemini" && dialog.mode === "add") {
-              restoreFirstAccountFocusRef.current =
-                wizardReturnFocusRef.current !== addAccountRef.current;
-              wizardReturnFocusRef.current = addAccountRef.current;
-            }
-            setDialog(null);
+            closeWizard(true);
           }}
         />
       )}
