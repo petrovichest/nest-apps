@@ -2,6 +2,7 @@ import { appendUserInputRecordings, type PastedText } from "@codexnest/protocol"
 import type {
   ActivityItem,
   AppSnapshot,
+  GeminiAccountsStatus,
   Project,
   ProjectionVersion,
   QueuedMessage,
@@ -71,6 +72,11 @@ export type ClientAction =
   | { type: "snapshot"; snapshot: AppSnapshot }
   | { type: "event"; version: ProjectionVersion; event: ServerEvent }
   | {
+      type: "geminiAccounts.http";
+      status: GeminiAccountsStatus;
+      legacyBase: Pick<AppSnapshot, "instanceId" | "geminiAccounts">;
+    }
+  | {
       type: "detail";
       detail: ThreadDetail;
       page?: "latest" | "older" | "reset";
@@ -128,6 +134,19 @@ export const initialState: ClientState = {
   skillsEpoch: 0,
 };
 
+function newestGeminiAccounts(
+  instanceId: AppSnapshot["instanceId"],
+  current: GeminiAccountsStatus | undefined,
+  incoming: GeminiAccountsStatus | undefined,
+): GeminiAccountsStatus | undefined {
+  const version = incoming?.version;
+  if (version && version.instanceId !== instanceId) return current;
+  if (current?.version && (!version || version.revision <= current.version.revision)) {
+    return current;
+  }
+  return incoming;
+}
+
 export function clientReducer(state: ClientState, action: ClientAction): ClientState {
   switch (action.type) {
     case "clear":
@@ -145,6 +164,25 @@ export function clientReducer(state: ClientState, action: ClientAction): ClientS
       };
     case "hydrate.detail":
       return applyDetail(state, action.detail);
+    case "geminiAccounts.http": {
+      const { snapshot } = state;
+      if (!snapshot) return state;
+      if (
+        !action.status.version &&
+        (action.legacyBase.instanceId !== snapshot.instanceId ||
+          action.legacyBase.geminiAccounts !== snapshot.geminiAccounts)
+      ) {
+        return state;
+      }
+      const geminiAccounts = newestGeminiAccounts(
+        snapshot.instanceId,
+        snapshot.geminiAccounts,
+        action.status,
+      );
+      return geminiAccounts === snapshot.geminiAccounts
+        ? state
+        : { ...state, snapshot: { ...snapshot, geminiAccounts } };
+    }
     case "snapshot": {
       const snapshot = {
         ...action.snapshot,
@@ -153,6 +191,14 @@ export function clientReducer(state: ClientState, action: ClientAction): ClientS
       const sameInstance = state.snapshot?.instanceId === snapshot.instanceId;
       if (sameInstance && state.snapshot && action.snapshot.sequence < state.snapshot.sequence) {
         return state;
+      }
+      const previousGemini = sameInstance ? state.snapshot?.geminiAccounts : undefined;
+      if (snapshot.geminiAccounts || previousGemini?.version) {
+        snapshot.geminiAccounts = newestGeminiAccounts(
+          snapshot.instanceId,
+          previousGemini,
+          snapshot.geminiAccounts,
+        );
       }
       const snapshotThreads = new Map(snapshot.threads.map((thread) => [thread.id, thread]));
       const details = sameInstance
@@ -517,7 +563,11 @@ function applyVersionedEvent(
       snapshot.codexAccounts = event.codexAccounts;
       break;
     case "geminiAccounts.changed":
-      snapshot.geminiAccounts = event.geminiAccounts;
+      snapshot.geminiAccounts = newestGeminiAccounts(
+        snapshot.instanceId,
+        snapshot.geminiAccounts,
+        event.geminiAccounts,
+      );
       break;
     case "projectDraft.changed":
       return {

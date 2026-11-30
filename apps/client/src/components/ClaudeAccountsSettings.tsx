@@ -22,6 +22,7 @@ import {
   type ClaudeProxyProtocol,
   type ClaudeProxyStatus,
   type CodexRateLimitWindow,
+  type AppSnapshot,
   type GeminiAccountLoginStatus,
   type GeminiAccountsStatus,
 } from "@codexnest/protocol";
@@ -48,9 +49,13 @@ type AccountsProvider = "Claude" | "Codex" | "Gemini";
 type AccountDialog = { mode: "add" } | { mode: "proxy" | "login"; account: ClaudeAccount };
 type AnyLoginStatus = ClaudeLoginStatus | CodexLoginStatus | GeminiAccountLoginStatus;
 type AccountsStatus = ClaudeAccountsStatus & Pick<GeminiAccountsStatus, "version">;
+type AccountStatusRequest = {
+  isCurrent(): boolean;
+  apply(status: AccountsStatus): void;
+};
 
 export function ClaudeAccountsSettings({ provider = "Claude" }: { provider?: AccountsProvider }) {
-  const { api, state } = useConnection();
+  const { api, dispatch, state } = useConnection();
   const { language, t } = useI18n();
   const geminiInstanceId = provider === "Gemini" ? state?.snapshot?.instanceId : undefined;
   const snapshotStatus: AccountsStatus | undefined =
@@ -59,7 +64,10 @@ export function ClaudeAccountsSettings({ provider = "Claude" }: { provider?: Acc
       : provider === "Codex"
         ? state?.snapshot?.codexAccounts
         : state?.snapshot?.claudeAccounts;
-  const [status, setStatus] = useState<ClaudeAccountsStatus | null>(snapshotStatus ?? null);
+  const [localStatus, setLocalStatus] = useState<ClaudeAccountsStatus | null>(
+    provider === "Gemini" ? null : (snapshotStatus ?? null),
+  );
+  const status = provider === "Gemini" ? snapshotStatus : localStatus;
   const [loading, setLoading] = useState(!snapshotStatus);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -69,9 +77,9 @@ export function ClaudeAccountsSettings({ provider = "Claude" }: { provider?: Acc
   const addAccountRef = useRef<HTMLButtonElement>(null);
   const wizardReturnFocusRef = useRef<HTMLElement>(null);
   const restoreFirstAccountFocusRef = useRef(false);
+  const emptyAddScrollRef = useRef<{ scroller: HTMLElement; top: number } | null>(null);
   const legacyRequestRevisionRef = useRef(0);
-  const geminiInstanceRef = useRef(geminiInstanceId);
-  const geminiVersionRef = useRef(snapshotStatus?.version);
+  const geminiBaseRef = useRef<Pick<AppSnapshot, "instanceId" | "geminiAccounts">>({});
   const localizationRef = useRef({ language, t });
   localizationRef.current = { language, t };
 
@@ -81,54 +89,50 @@ export function ClaudeAccountsSettings({ provider = "Claude" }: { provider?: Acc
 
     const addButton = addAccountRef.current;
     const menu = accountsRef.current?.querySelector<HTMLElement>(".claude-account-card summary");
-    if (!addButton || !menu || isFocusTargetVisible(addButton)) return;
+    const scroll = emptyAddScrollRef.current;
+    emptyAddScrollRef.current = null;
+    if (!addButton || !menu) return;
 
+    // Replacing the empty state can move Chromium's scroll anchor before focus is restored.
+    if (scroll?.scroller.isConnected && scroll.scroller.scrollTop !== scroll.top) {
+      scroll.scroller.scrollTop = scroll.top;
+    }
+    if (isFocusTargetVisible(addButton)) return;
     if (!isFocusTargetVisible(menu)) menu.scrollIntoView({ block: "center" });
     menu.focus({ preventScroll: true });
   }, [dialog]);
 
-  const beginStatusRequest = useCallback(() => {
+  const beginStatusRequest = useCallback((): AccountStatusRequest => {
     const revision = ++legacyRequestRevisionRef.current;
-    return () => provider !== "Gemini" || revision === legacyRequestRevisionRef.current;
-  }, [provider]);
-
-  const applyStatus = useCallback(
-    (next: AccountsStatus, isCurrentRequest?: () => boolean) => {
-      if (provider === "Gemini") {
-        const version = next.version;
-        const accepted = geminiVersionRef.current;
-        if (version) {
-          const instanceId = geminiInstanceRef.current ?? accepted?.instanceId;
-          if (instanceId !== undefined && version.instanceId !== instanceId) return;
-          if (accepted && version.revision <= accepted.revision) return;
-          geminiVersionRef.current = version;
-        } else if (accepted || isCurrentRequest?.() === false) {
-          return;
+    const legacyBase = geminiBaseRef.current;
+    const isCurrent = () => provider !== "Gemini" || revision === legacyRequestRevisionRef.current;
+    return {
+      isCurrent,
+      apply(next) {
+        if (provider !== "Gemini") {
+          setLocalStatus(next);
+        } else if (next.version || isCurrent()) {
+          dispatch({ type: "geminiAccounts.http", status: next, legacyBase });
         }
-      }
-      setStatus(next);
-    },
-    [provider],
-  );
+      },
+    };
+  }, [dispatch, provider]);
 
   useLayoutEffect(() => {
-    // Only the connection snapshot can confirm a different Gemini instance.
-    if (geminiInstanceId !== undefined && geminiInstanceRef.current !== geminiInstanceId) {
-      geminiInstanceRef.current = geminiInstanceId;
-      if (geminiVersionRef.current?.instanceId !== geminiInstanceId) {
-        geminiVersionRef.current = undefined;
+    if (provider === "Gemini") {
+      geminiBaseRef.current = { instanceId: geminiInstanceId, geminiAccounts: snapshotStatus };
+      if (snapshotStatus) setLoading(false);
+      return () => {
         legacyRequestRevisionRef.current += 1;
-      }
+      };
+    } else if (snapshotStatus) {
+      setLocalStatus(snapshotStatus);
     }
-    if (!snapshotStatus) return;
-    legacyRequestRevisionRef.current += 1;
-    applyStatus(snapshotStatus);
-    if (provider === "Gemini") setLoading(false);
-  }, [applyStatus, geminiInstanceId, provider, snapshotStatus]);
+  }, [geminiInstanceId, provider, snapshotStatus]);
 
   useEffect(() => {
     let cancelled = false;
-    const isCurrent = beginStatusRequest();
+    const request = beginStatusRequest();
     const read =
       provider === "Gemini"
         ? api.readGeminiAccounts()
@@ -138,12 +142,12 @@ export function ClaudeAccountsSettings({ provider = "Claude" }: { provider?: Acc
     void read.then(
       (next) => {
         if (!cancelled) {
-          applyStatus(next, isCurrent);
+          request.apply(next);
           setLoading(false);
         }
       },
       () => {
-        if (!cancelled && isCurrent()) {
+        if (!cancelled && request.isCurrent()) {
           setError(
             localizationRef.current.t(
               provider === "Gemini"
@@ -160,7 +164,7 @@ export function ClaudeAccountsSettings({ provider = "Claude" }: { provider?: Acc
     return () => {
       cancelled = true;
     };
-  }, [api, applyStatus, beginStatusRequest, provider]);
+  }, [api, beginStatusRequest, provider]);
 
   useEffect(() => {
     const section = accountsRef.current;
@@ -193,17 +197,23 @@ export function ClaudeAccountsSettings({ provider = "Claude" }: { provider?: Acc
   }, [provider]);
 
   function openAdd(event: MouseEvent<HTMLButtonElement>) {
-    wizardReturnFocusRef.current = event.currentTarget;
+    const opener = event.currentTarget;
+    const scroller =
+      provider === "Gemini" && opener !== addAccountRef.current
+        ? opener.closest<HTMLElement>(".settings-scroll")
+        : null;
+    emptyAddScrollRef.current = scroller ? { scroller, top: scroller.scrollTop } : null;
+    wizardReturnFocusRef.current = opener;
     setDialog({ mode: "add" });
   }
 
   async function perform(task: () => Promise<AccountsStatus>) {
     setBusy(true);
     setError(null);
-    const isCurrent = beginStatusRequest();
+    const request = beginStatusRequest();
     try {
       const next = await task();
-      applyStatus(next, isCurrent);
+      request.apply(next);
     } catch (caught) {
       setError(
         knownError(
@@ -453,8 +463,8 @@ export function ClaudeAccountsSettings({ provider = "Claude" }: { provider?: Acc
           beginStatusRequest={beginStatusRequest}
           returnFocusRef={provider === "Gemini" ? wizardReturnFocusRef : undefined}
           onClose={() => setDialog(null)}
-          onSaved={(next, isCurrent) => {
-            applyStatus(next, isCurrent);
+          onSaved={(next, request) => {
+            request.apply(next);
             if (provider === "Gemini" && dialog.mode === "add") {
               restoreFirstAccountFocusRef.current =
                 wizardReturnFocusRef.current !== addAccountRef.current;
@@ -807,10 +817,10 @@ function AccountWizard({
   api: ApiClient;
   dialog: AccountDialog;
   provider: AccountsProvider;
-  beginStatusRequest(): () => boolean;
+  beginStatusRequest(): AccountStatusRequest;
   returnFocusRef?: RefObject<HTMLElement | null>;
   onClose(): void;
-  onSaved(status: AccountsStatus, isCurrent: () => boolean): void;
+  onSaved(status: AccountsStatus, request: AccountStatusRequest): void;
 }) {
   const { language, t } = useI18n();
   const account = dialog.mode === "add" ? null : dialog.account;
@@ -975,7 +985,7 @@ function AccountWizard({
   useEffect(() => {
     if (login?.state !== "completed" || completionRef.current === login.id) return;
     completionRef.current = login.id;
-    const isCurrent = beginStatusRequest();
+    const request = beginStatusRequest();
     void (
       provider === "Gemini"
         ? api.readGeminiAccounts()
@@ -984,7 +994,7 @@ function AccountWizard({
           : api.readClaudeAccounts()
     ).then(
       (next) => {
-        if (aliveRef.current) onSaved(next, isCurrent);
+        if (aliveRef.current) onSaved(next, request);
       },
       () => {
         if (aliveRef.current)
@@ -1037,14 +1047,14 @@ function AccountWizard({
     if (!canConnect || !account) return;
     setBusy(true);
     setError(null);
-    const isCurrent = beginStatusRequest();
+    const request = beginStatusRequest();
     try {
       const next = await (provider === "Gemini"
         ? api.updateGeminiAccountProxy(account.id, proxy)
         : provider === "Codex"
           ? api.updateCodexAccountProxy(account.id, proxy)
           : api.updateClaudeAccountProxy(account.id, proxy));
-      if (aliveRef.current) onSaved(next, isCurrent);
+      if (aliveRef.current) onSaved(next, request);
     } catch (caught) {
       if (aliveRef.current)
         setError(knownError(caught, t("Не удалось сохранить подключение аккаунта."), language));
@@ -1087,7 +1097,7 @@ function AccountWizard({
     setBusy(true);
     setError(null);
     const tokenValue = refreshToken.trim();
-    const isCurrent = beginStatusRequest();
+    const request = beginStatusRequest();
     try {
       const body =
         account && !changed
@@ -1096,7 +1106,7 @@ function AccountWizard({
       const next = await api.importGeminiAccountRefreshToken(body);
       if (aliveRef.current) {
         setRefreshToken("");
-        onSaved(next, isCurrent);
+        onSaved(next, request);
       }
     } catch (caught) {
       if (aliveRef.current) {

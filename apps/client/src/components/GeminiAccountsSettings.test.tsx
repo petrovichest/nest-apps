@@ -1,10 +1,13 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { useCallback, useReducer } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type {
+  AppSnapshot,
   GeminiAccount,
   GeminiAccountLoginStatus,
   GeminiAccountsStatus,
 } from "@codexnest/protocol";
+import { clientReducer, initialState, type ClientAction } from "../state";
 import { GeminiAccountsSettings } from "./GeminiAccountsSettings";
 
 const connection = vi.hoisted(() => vi.fn());
@@ -80,7 +83,7 @@ describe("GeminiAccountsSettings", () => {
 
       // Same-instance snapshots and legacy payloads cannot reset the accepted revision.
       for (const snapshot of [pushed, { ...h.initial, version: undefined }]) {
-        h.state.snapshot.geminiAccounts = { ...snapshot };
+        h.acceptSnapshot({ ...h.state.snapshot, geminiAccounts: { ...snapshot } });
         rerender(<GeminiAccountsSettings />);
         expect(
           within(screen.getByRole("article", { name: selected })).getByText("Используется"),
@@ -103,14 +106,15 @@ describe("GeminiAccountsSettings", () => {
     );
     const { rerender } = render(<GeminiAccountsSettings />);
 
-    h.state.snapshot = {
+    h.acceptSnapshot({
+      ...h.state.snapshot,
       instanceId: "restarted",
       geminiAccounts: {
         ...h.initial,
         currentAccountId: "second",
         version: { instanceId: "restarted", revision: 1 },
       },
-    };
+    });
     rerender(<GeminiAccountsSettings />);
     await act(async () =>
       resolveStatus({ ...h.initial, version: { instanceId: "gemini", revision: 6 } }),
@@ -118,6 +122,38 @@ describe("GeminiAccountsSettings", () => {
     expect(
       within(screen.getByRole("article", { name: "reserve@gmail.com" })).getByText("Используется"),
     ).toBeInTheDocument();
+  });
+
+  it("keeps the confirmed selection across a section remount while the new GET is pending", async () => {
+    const h = mock();
+    const first = { ...h.initial, version: { instanceId: "gemini", revision: 1 } };
+    h.state.snapshot.geminiAccounts = first;
+    h.api.readGeminiAccounts
+      .mockResolvedValueOnce(first)
+      .mockImplementationOnce(() => new Promise<GeminiAccountsStatus>(() => {}));
+    h.api.selectGeminiAccount.mockResolvedValueOnce({
+      ...first,
+      currentAccountId: "second",
+      version: { instanceId: "gemini", revision: 3 },
+    });
+    const { rerender } = render(<GeminiAccountsSettings />);
+    const second = within(screen.getByRole("article", { name: "reserve@gmail.com" }));
+    fireEvent.click(second.getByLabelText("Действия аккаунта reserve@gmail.com"));
+    fireEvent.click(second.getByRole("button", { name: "Использовать аккаунт" }));
+    await second.findByText("Используется");
+    rerender(<div />);
+
+    h.acceptSnapshot({
+      ...h.state.snapshot,
+      geminiAccounts: { ...first, version: { instanceId: "gemini", revision: 2 } },
+    });
+    rerender(<GeminiAccountsSettings />);
+    const reopened = within(screen.getByRole("article", { name: "reserve@gmail.com" }));
+    expect(reopened.getByText("Используется")).toBeInTheDocument();
+    expect(
+      reopened.queryByRole("button", { name: "Использовать аккаунт" }),
+    ).not.toBeInTheDocument();
+    expect(h.api.readGeminiAccounts).toHaveBeenCalledTimes(2);
   });
 
   it("renders accounts, toggles auto-switch and warm-up, selects and updates per-account proxy", async () => {
@@ -293,12 +329,34 @@ function mock() {
     cancelGeminiAccountLogin: vi.fn().mockResolvedValue({ ...waitingLogin, state: "cancelled" }),
     importGeminiAccountRefreshToken: vi.fn().mockResolvedValue(initial),
   };
-  const state = {
-    snapshot: {
-      instanceId: "gemini",
-      geminiAccounts: initial,
-    },
+  const snapshot: AppSnapshot = {
+    instanceId: "gemini",
+    sequence: 1,
+    connection: { state: "ready", message: null, syncedAt: null },
+    uiLanguage: "ru",
+    projects: [],
+    threads: [],
+    forkOperations: [],
+    attention: [],
+    models: [],
+    geminiAccounts: initial,
   };
-  connection.mockReturnValue({ api, state });
-  return { api, state, initial };
+  const state = { ...initialState, snapshot };
+  const reduce = (action: ClientAction) => {
+    state.snapshot = clientReducer(state, action).snapshot!;
+  };
+  connection.mockImplementation(() => {
+    const [, redraw] = useReducer((current: number) => current + 1, 0);
+    const dispatch = useCallback((action: ClientAction) => {
+      reduce(action);
+      redraw();
+    }, []);
+    return { api, dispatch, state };
+  });
+  return {
+    api,
+    state,
+    initial,
+    acceptSnapshot: (snapshot: AppSnapshot) => reduce({ type: "snapshot", snapshot }),
+  };
 }
