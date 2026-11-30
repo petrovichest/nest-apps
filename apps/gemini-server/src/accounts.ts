@@ -115,6 +115,7 @@ export type AccountNativeConnection = Awaited<ReturnType<typeof nativeConnection
 };
 
 export type GeminiAccountsOptions = {
+  instanceId?: string;
   now?: () => number;
   poll?: boolean;
   warmArmed?: boolean;
@@ -305,6 +306,8 @@ export class GeminiAccounts extends EventEmitter {
     currentAccountId: null,
     accounts: [],
   };
+  private readonly instanceId: string;
+  private statusRevision = 0;
   private initialized?: Promise<void>;
   private updates: Promise<unknown> = Promise.resolve();
   private rotation: Promise<unknown> = Promise.resolve();
@@ -326,6 +329,7 @@ export class GeminiAccounts extends EventEmitter {
     private readonly options: GeminiAccountsOptions = {},
   ) {
     super();
+    this.instanceId = options.instanceId ?? randomUUID();
     this.registryPath = join(config.configDir, "accounts.json");
     this.warmArmed = options.warmArmed === true;
   }
@@ -471,6 +475,7 @@ export class GeminiAccounts extends EventEmitter {
 
   status(): GeminiAccountsStatus {
     return {
+      version: { instanceId: this.instanceId, revision: ++this.statusRevision },
       cliVersion: this.cliVersion,
       autoSwitch: this.registry.autoSwitch,
       warmLimits: this.registry.warmLimits,

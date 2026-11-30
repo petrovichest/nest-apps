@@ -233,7 +233,7 @@ export interface EngineOptions {
   pollRateLimits?: boolean;
   readModels?: (preferredDefaultModelId?: string | null) => Promise<ModelOption[]>;
   pollModels?: boolean;
-  accounts?: GeminiAccountsOptions;
+  accounts?: Omit<GeminiAccountsOptions, "instanceId">;
 }
 
 type AccountClientEntry = {
@@ -315,6 +315,7 @@ export class Engine extends EventEmitter {
       canWarm: (accountId) => !this.isAccountBusy(accountId),
       warmupModel: () => this.chooseWarmupModel(),
       ...options.accounts,
+      instanceId: this.instanceId,
     });
     this.accounts.on("changed", (status: GeminiAccountsStatus) => {
       this.onAccountsChanged(status);

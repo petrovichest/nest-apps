@@ -27,6 +27,8 @@ export type GeminiAccount = {
 };
 
 export type GeminiAccountsStatus = {
+  /** Ordered by status capture within the same server instance. */
+  version?: { instanceId: string; revision: number };
   cliVersion: string | null;
   autoSwitch: boolean;
   warmLimits: boolean;

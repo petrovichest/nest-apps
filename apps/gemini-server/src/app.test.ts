@@ -152,6 +152,10 @@ it("keeps a real ACP subprocess and its approval alive across gateway WebSocket 
   await first.gateway.close();
   const second = await open();
   expect(second.snapshot.attention).toEqual([approval]);
+  expect(second.snapshot.geminiAccounts.version.instanceId).toBe(first.snapshot.instanceId);
+  expect(second.snapshot.geminiAccounts.version.revision).toBeGreaterThan(
+    first.snapshot.geminiAccounts.version.revision,
+  );
   expect(engine.detail(thread.id).summary.state).toBe("needsAttention");
   engine.respond(approval.id, { kind: "approval", decision: "accept" });
   await vi.waitFor(() => expect(engine.detail(thread.id).summary.state).toBe("completed"));

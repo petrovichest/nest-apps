@@ -1,10 +1,11 @@
-import { EventEmitter } from "node:events";
+import { EventEmitter, once } from "node:events";
 import { mkdtemp, readFile, readlink, rm, stat, writeFile } from "node:fs/promises";
 import { createServer, request as httpRequest } from "node:http";
 import { connect as tcpConnect, createServer as createTcpServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import type { GeminiAccountsStatus, ServerFrame } from "@codexnest/protocol";
 import { writeJsonAtomic } from "../../claude-server/src/io";
 import {
   AUTH_CONTINUATION_MESSAGE,
@@ -29,7 +30,7 @@ import {
   nativeCredentialPath,
   spawnNative,
 } from "./native-process";
-import { parseGeminiUsageDetailed } from "./rate-limits";
+import { parseGeminiUsageDetailed, type GeminiUsageDetails } from "./rate-limits";
 
 const cleanups: Array<() => Promise<unknown>> = [];
 afterEach(async () => {
@@ -644,6 +645,119 @@ describe("GeminiAccounts multi-account lifecycle, warmup, and auto-switch", () =
     });
     expect(removed.statusCode).toBe(200);
     expect(removed.json().accounts).toHaveLength(0);
+
+    let previousRevision = 0;
+    for (const response of [initial, toggled, imported, updated, selected, removed]) {
+      const { version } = response.json<GeminiAccountsStatus>();
+      expect(version?.instanceId).toBe(engine.instanceId);
+      expect(version!.revision).toBeGreaterThan(previousRevision);
+      previousRevision = version!.revision;
+    }
+  });
+
+  it("orders HTTP, WebSocket events, and snapshots by account status capture", async () => {
+    const { config } = await makeConfig("gemininest-status-version-");
+    const accountId = "2bca4db2-8e83-4911-a3d9-6600076f1953";
+    const quota = (usedPercent: number): GeminiUsageDetails => ({
+      primary: { usedPercent, windowDurationMins: 300, resetsAt: null },
+      secondary: null,
+    });
+    // Registry from before status versioning.
+    await writeJsonAtomic(join(config.configDir, "accounts.json"), {
+      version: 1,
+      autoSwitch: false,
+      currentAccountId: accountId,
+      accounts: [
+        {
+          id: accountId,
+          email: "fixture@example.test",
+          plan: null,
+          authenticated: true,
+          proxy: null,
+          proxyConfigured: true,
+          credentialPath: null,
+          connectionError: null,
+          rateLimits: { limits: quota(21), refreshing: false, refreshError: false, updatedAt: 1 },
+        },
+      ],
+    });
+    const usage = Promise.withResolvers<GeminiUsageDetails>();
+    const engine = new Engine(config, undefined, {
+      accounts: { readUsage: () => usage.promise },
+    });
+    await engine.initialize();
+    cleanups.push(() => engine.close());
+    const app = await buildApp(engine);
+    cleanups.push(() => app.close());
+    const url = "/api/v1/settings/gemini/accounts";
+    const headers = { authorization: `Bearer ${config.token}` };
+    const captured = Promise.withResolvers<GeminiAccountsStatus>();
+    const releaseGet = Promise.withResolvers<void>();
+    cleanups.push(async () => {
+      releaseGet.resolve();
+      usage.resolve(quota(67));
+    });
+    app.addHook("preSerialization", async (req, _reply, status) => {
+      if (req.method === "GET" && req.url === url) {
+        captured.resolve(structuredClone(status) as GeminiAccountsStatus);
+        await releaseGet.promise;
+      }
+    });
+
+    await app.ready();
+    const socket = await app.injectWS("/api/v1/ui/events");
+    cleanups.push(async () => socket.terminate());
+    const changes: GeminiAccountsStatus[] = [];
+    socket.on("message", (data) => {
+      const frame: ServerFrame = JSON.parse(data.toString());
+      if (frame.type === "event" && frame.event.type === "geminiAccounts.changed") {
+        changes.push(frame.event.geminiAccounts);
+      }
+    });
+    const firstFrame = once(socket, "message");
+    socket.send(JSON.stringify({ type: "authenticate", token: config.token }));
+    const frame: ServerFrame = JSON.parse((await firstFrame)[0].toString());
+    expect(frame.type).toBe("snapshot");
+    if (frame.type !== "snapshot") throw new Error("Expected initial snapshot");
+    expect(frame.snapshot.geminiAccounts?.version?.instanceId).toBe(frame.snapshot.instanceId);
+    expect(frame.snapshot.instanceId).toBe(engine.instanceId);
+
+    const delayedGet = app
+      .inject({ url, headers })
+      .then((response) => response.json<GeminiAccountsStatus>());
+    const oldStatus = await captured.promise;
+    expect(oldStatus.accounts[0]?.rateLimits.limits?.primary?.usedPercent).toBe(21);
+    expect(oldStatus.version?.instanceId).toBe(engine.instanceId);
+    expect(oldStatus.version!.revision).toBeGreaterThan(
+      frame.snapshot.geminiAccounts!.version!.revision,
+    );
+
+    const refresh = app
+      .inject({ method: "POST", url: `${url}/refresh`, headers })
+      .then((response) => {
+        expect(response.statusCode).toBe(200);
+        return response.json<GeminiAccountsStatus>();
+      });
+    await vi.waitFor(() => expect(changes[0]?.accounts[0]?.rateLimits.refreshing).toBe(true));
+    const intermediate = changes[0]!;
+    expect(intermediate.version?.instanceId).toBe(engine.instanceId);
+    expect(intermediate.version!.revision).toBeGreaterThan(oldStatus.version!.revision);
+
+    usage.resolve(quota(67));
+    const finalStatus = await refresh;
+    expect(finalStatus.accounts[0]?.rateLimits).toMatchObject({
+      limits: { primary: { usedPercent: 67 } },
+      refreshing: false,
+    });
+    expect(finalStatus.version?.instanceId).toBe(engine.instanceId);
+    expect(finalStatus.version!.revision).toBeGreaterThan(intermediate.version!.revision);
+
+    releaseGet.resolve();
+    expect(await delayedGet).toEqual(oldStatus);
+
+    const replacement = new Engine(config);
+    expect(replacement.snapshot().geminiAccounts?.version?.instanceId).toBe(replacement.instanceId);
+    expect(replacement.instanceId).not.toBe(engine.instanceId);
   });
 });
 
