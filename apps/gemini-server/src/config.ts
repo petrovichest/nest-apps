@@ -41,6 +41,7 @@ export function paths(env = process.env) {
     socket: join(runtimeDir, "daemon.sock"),
     host: env.GEMININEST_HOST || "127.0.0.1",
     agyBin: env.GEMININEST_AGY_BIN || "agy",
+    rootWorkingAcp: env.GEMININEST_ROOT_WORKING_ACP === "1",
     nodeBin: env.GEMININEST_NODE_BIN || process.execPath,
     releasePath: release,
     version: env.GEMININEST_VERSION || derivedVersion,

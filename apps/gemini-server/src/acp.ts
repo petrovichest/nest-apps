@@ -45,13 +45,15 @@ export class AcpClient extends EventEmitter {
   constructor(
     private readonly config: NativeConfig,
     private readonly env: NodeJS.ProcessEnv,
+    private readonly spawnWorking?: () => ChildProcessWithoutNullStreams,
   ) {
     super();
   }
 
   async start() {
     if (this.child) return this.initializeResult;
-    const child = spawnNative(this.config, nativeArgs(this.config), this.env);
+    const child =
+      this.spawnWorking?.() ?? spawnNative(this.config, nativeArgs(this.config), this.env);
     this.child = child;
     child.stderr.resume();
     child.stdout.setEncoding("utf8");
@@ -182,6 +184,7 @@ export class AcpClient extends EventEmitter {
   }
 
   close() {
+    if (this.spawnWorking) this.child?.stdin.destroy();
     this.child?.kill("SIGTERM");
     this.fail();
   }

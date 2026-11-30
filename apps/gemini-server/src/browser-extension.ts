@@ -49,7 +49,7 @@ const SERVER_BROWSER_TOOL_NAMES = BROWSER_TOOL_NAMES;
 export interface BrowserExtensionOptions {
   app: FastifyInstance;
   engine: Engine;
-  config: Pick<Config, "token" | "port" | "allowedOrigins" | "stateDir">;
+  config: Pick<Config, "token" | "port" | "allowedOrigins" | "stateDir" | "rootWorkingAcp">;
   authTimeoutMs?: number;
   heartbeatMs?: number;
   disconnectWaitMs?: number;
@@ -223,7 +223,12 @@ export class BrowserExtensionServer {
         type: "http",
         name: BROWSER_MCP_SERVER_NAME,
         url: `http://127.0.0.1:${port}/api/v1/internal/browser-mcp/${encodeURIComponent(binding.bindingId)}`,
-        headers: [{ name: INTERNAL_SECRET_HEADER, value: this.secret }],
+        headers: [
+          {
+            name: INTERNAL_SECRET_HEADER,
+            value: this.browserCapability(threadId, binding.bindingId),
+          },
+        ],
       },
     ];
   }
@@ -1222,11 +1227,24 @@ export class BrowserExtensionServer {
     }
   }
 
-  private validInternalSecret(request: FastifyRequest): boolean {
+  private browserCapability(threadId: string, bindingId: string): string {
+    if (!this.config.rootWorkingAcp) return this.secret;
+    const scoped = createHmac("sha256", this.secret)
+      .update(JSON.stringify([threadId, bindingId]))
+      .digest("base64url");
+    return `${threadId}.${scoped}`;
+  }
+
+  private validInternalSecret(request: FastifyRequest<{ Params: { bindingId: string } }>): boolean {
     const candidate = request.headers[INTERNAL_SECRET_HEADER];
     if (typeof candidate !== "string") return false;
+    const bindingId = request.params.bindingId;
+    const binding = this.config.rootWorkingAcp ? this.threadForBinding(bindingId) : undefined;
+    if (this.config.rootWorkingAcp && !binding) return false;
     const actual = Buffer.from(candidate);
-    const expected = Buffer.from(this.secret);
+    const expected = Buffer.from(
+      binding ? this.browserCapability(binding.threadId, bindingId) : this.secret,
+    );
     return actual.length === expected.length && timingSafeEqual(actual, expected);
   }
 

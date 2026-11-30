@@ -24,6 +24,7 @@ import {
   nativeConnection,
   nativeCredentialPath,
   spawnNative,
+  withNativeCredentialLock,
   type NativeConfig,
 } from "./native-process";
 import {
@@ -34,6 +35,7 @@ import {
   testGeminiProxyConnection,
 } from "./proxy";
 import { readGeminiUsageDetailed, type GeminiUsageDetails } from "./rate-limits";
+import { rootAcpCredential } from "./root-working-acp";
 import { runOneShotAcpPrompt } from "./title";
 
 export const FIVE_HOURS_MS = 5 * 60 * 60_000;
@@ -112,6 +114,7 @@ type LoginSession = {
 export type AccountNativeConnection = Awaited<ReturnType<typeof nativeConnection>> & {
   accountId: string;
   fingerprint: string;
+  workingCredential?: ReturnType<typeof rootAcpCredential>;
 };
 
 export type GeminiAccountsOptions = {
@@ -120,6 +123,8 @@ export type GeminiAccountsOptions = {
   poll?: boolean;
   warmArmed?: boolean;
   canWarm?: (accountId: string) => boolean;
+  canRefresh?: (accountId: string) => boolean;
+  replaceCredential?: <T>(accountId: string, action: () => Promise<T>) => Promise<T>;
   warmupModel?: () => string | undefined;
   readVersion?: () => Promise<string | null>;
   readUsage?: (account: GeminiAccountProfile) => Promise<GeminiUsageDetails>;
@@ -666,13 +671,27 @@ export class GeminiAccounts extends EventEmitter {
       throw new GeminiAccountError("unavailable", "GeminiNest завершает работу.", 503);
     }
     const fingerprint = proxyFingerprint(account);
+    const workingCredential = this.config.rootWorkingAcp
+      ? rootAcpCredential(this.config, account.id, account.credentialPath)
+      : undefined;
     const raw = await nativeConnection(
       account.proxy,
-      this.config,
-      account.credentialPath ?? undefined,
+      workingCredential
+        ? {
+            ...this.config,
+            credentialLock: workingCredential.path,
+            credentialRegistry: {
+              path: this.registryPath,
+              accountId: account.id,
+              savedPath: account.credentialPath,
+            },
+          }
+        : this.config,
+      workingCredential?.path ?? account.credentialPath ?? undefined,
       {
+        requireBwrap: Boolean(workingCredential),
         isolateNetwork: false,
-        disableDbus: Boolean(account.credentialPath),
+        disableDbus: Boolean(workingCredential || account.credentialPath),
         routeMode: "google-only",
       },
     );
@@ -686,6 +705,7 @@ export class GeminiAccounts extends EventEmitter {
       ...raw,
       accountId: account.id,
       fingerprint,
+      workingCredential,
       close: () => {
         set.delete(tracked);
         if (set.size === 0) this.connections.delete(account.id);
@@ -910,7 +930,10 @@ export class GeminiAccounts extends EventEmitter {
     const scheduled = this.registry.accounts
       .filter(
         (account) =>
-          account.authenticated && account.proxyConfigured && !account.rateLimits.refreshing,
+          account.authenticated &&
+          account.proxyConfigured &&
+          !account.rateLimits.refreshing &&
+          this.options.canRefresh?.(account.id) !== false,
       )
       .map((account) => {
         const resetAt = this.quotaResetAt(account);
@@ -991,7 +1014,11 @@ export class GeminiAccounts extends EventEmitter {
     const pending = this.refreshes.get(account.id);
     if (pending) return pending;
     if (this.warming && account.rateLimits.refreshing) return this.warming;
-    if (!account.authenticated || account.connectionError === AUTH_EXPIRED) {
+    if (
+      !account.authenticated ||
+      account.connectionError === AUTH_EXPIRED ||
+      this.options.canRefresh?.(account.id) === false
+    ) {
       return Promise.resolve();
     }
     if (!account.proxyConfigured) {
@@ -1550,43 +1577,60 @@ export class GeminiAccounts extends EventEmitter {
         );
       }
 
-      const accountId = existing?.id ?? randomUUID();
-      const credentialId = randomUUID();
-      const credentialPath = this.credentialPathFor(accountId, credentialId);
-      await mkdir(dirname(credentialPath), { recursive: true, mode: 0o700 });
-      await writeJsonAtomic(credentialPath, params.credential);
+      const commit = async () => {
+        const accountId = existing?.id ?? randomUUID();
+        const credentialId = randomUUID();
+        const credentialPath = this.credentialPathFor(accountId, credentialId);
+        await mkdir(dirname(credentialPath), { recursive: true, mode: 0o700 });
+        await writeJsonAtomic(credentialPath, params.credential);
 
-      const nextAccount: SavedAccount = {
-        id: accountId,
-        email: normalizedEmail ?? existing?.email ?? null,
-        subject: normalizedSubject ?? existing?.subject ?? null,
-        plan: params.plan ?? existing?.plan ?? null,
-        authenticated: true,
-        proxy: params.proxy,
-        proxyConfigured: true,
-        credentialPath,
-        legacy: false,
-        rateLimits: unknownLimits(),
-        connectionError: null,
+        const nextAccount: SavedAccount = {
+          id: accountId,
+          email: normalizedEmail ?? existing?.email ?? null,
+          subject: normalizedSubject ?? existing?.subject ?? null,
+          plan: params.plan ?? existing?.plan ?? null,
+          authenticated: true,
+          proxy: params.proxy,
+          proxyConfigured: true,
+          credentialPath,
+          legacy: false,
+          rateLimits: unknownLimits(),
+          connectionError: null,
+        };
+
+        if (existing) {
+          const index = this.registry.accounts.indexOf(existing);
+          this.registry.accounts[index] = nextAccount;
+        } else {
+          this.registry.accounts.push(nextAccount);
+        }
+
+        if (
+          !this.registry.currentAccountId ||
+          !this.registry.accounts.find((a) => a.id === this.registry.currentAccountId)
+            ?.authenticated
+        ) {
+          this.registry.currentAccountId = nextAccount.id;
+        }
+
+        await this.save();
+        this.emitChanged();
+        return nextAccount;
       };
-
-      if (existing) {
-        const index = this.registry.accounts.indexOf(existing);
-        this.registry.accounts[index] = nextAccount;
-      } else {
-        this.registry.accounts.push(nextAccount);
-      }
-
-      if (
-        !this.registry.currentAccountId ||
-        !this.registry.accounts.find((a) => a.id === this.registry.currentAccountId)?.authenticated
-      ) {
-        this.registry.currentAccountId = nextAccount.id;
-      }
-
-      await this.save();
-      this.emitChanged();
-      return nextAccount;
+      if (!existing || !this.options.replaceCredential) return commit();
+      const previous = rootAcpCredential(this.config, existing.id, existing.credentialPath);
+      return this.options.replaceCredential(existing.id, async () => {
+        // An expired or removed old credential cannot have a live native consumer.
+        if (
+          !previous ||
+          !(await access(previous.path).then(
+            () => true,
+            () => false,
+          ))
+        )
+          return commit();
+        return withNativeCredentialLock(previous.path, commit);
+      });
     });
   }
 

@@ -10,6 +10,8 @@ import type { Config } from "./config";
 import { createGeminiProxyEnvironment, proxyAddress, type GeminiProxyRouteMode } from "./proxy";
 
 export type NativeConfig = Pick<Config, "agyBin" | "nativeDir"> & {
+  credentialLock?: string;
+  credentialRegistry?: { path: string; accountId: string; savedPath: string | null };
   isolation?: {
     credential?: string;
     socket?: string;
@@ -160,9 +162,39 @@ export function spawnNative(config: NativeConfig, args: string[], env: NodeJS.Pr
   const isolation = config.isolation;
   if (!isolation) return spawn(config.agyBin, args, options);
 
-  const bwrapArgs = buildBwrapArgs({ ...config, isolation }, args, env);
+  const bwrapArgs = buildBwrapArgs(
+    {
+      ...config,
+      isolation: config.credentialLock
+        ? { ...isolation, credential: "/proc/self/fd/3" }
+        : isolation,
+    },
+    args,
+    env,
+  );
 
-  const child = spawn("/usr/bin/bwrap", bwrapArgs, { ...options, detached: true });
+  // Give bubblewrap the lock descriptor so it holds the lease through native shutdown.
+  const child = config.credentialLock
+    ? spawn(
+        "/bin/sh",
+        [
+          "-c",
+          'exec 3<"$1"; /usr/bin/flock --timeout 10 3 || exit; test "$1" -ef /proc/self/fd/3 || exit; ' +
+            'if [ -n "$2" ]; then /usr/bin/python3 -I -c "$5" "$2" "$3" "$4" || exit; fi; ' +
+            'shift 5; exec /usr/bin/bwrap --sync-fd 3 "$@"',
+          "gemininest-native",
+          config.credentialLock,
+          config.credentialRegistry?.path ?? "",
+          config.credentialRegistry?.accountId ?? "",
+          JSON.stringify(config.credentialRegistry?.savedPath ?? null),
+          "import json,sys; registry=json.load(open(sys.argv[1])); path=json.loads(sys.argv[3]); " +
+            "sys.exit(not any(a.get('id')==sys.argv[2] and a.get('authenticated') is True " +
+            "and a.get('credentialPath')==path for a in registry['accounts']))",
+          ...bwrapArgs,
+        ],
+        { ...options, detached: true },
+      )
+    : spawn("/usr/bin/bwrap", bwrapArgs, { ...options, detached: true });
   // systemctl --user needs the host PID of the manager. Clean up the
   // dedicated process group when bubblewrap exits.
   child.once("exit", () => {
@@ -285,5 +317,31 @@ export async function nativeConnection(
   } catch (error) {
     await close();
     throw error;
+  }
+}
+
+export async function withNativeCredentialLock<T>(path: string, operation: () => Promise<T>) {
+  const child = spawn(
+    "/usr/bin/flock",
+    ["--timeout", "10", "--close", path, "/bin/sh", "-c", "printf x; exec /bin/cat >/dev/null"],
+    { stdio: "pipe" },
+  );
+  child.stdin.on("error", () => undefined);
+  child.stderr.resume();
+  const exited = new Promise<void>((resolve) => child.once("close", () => resolve()));
+  try {
+    await Promise.race([
+      new Promise<void>((resolve, reject) => {
+        child.stdout.once("data", () => resolve());
+        child.once("error", reject);
+      }),
+      exited.then(() => {
+        throw new Error("Gemini OAuth credential is busy");
+      }),
+    ]);
+    return await operation();
+  } finally {
+    child.stdin.end();
+    await exited;
   }
 }

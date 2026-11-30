@@ -46,6 +46,7 @@ import type { StoredArtifactRecord } from "./artifacts";
 import type { Config } from "./config";
 import { readGeminiModels } from "./models";
 import { readGeminiUsage } from "./rate-limits";
+import { ROOT_ACP_WORKSPACE, spawnRootWorkingAcp } from "./root-working-acp";
 import {
   geminiReplyCheck,
   geminiTitleGenerator,
@@ -282,6 +283,7 @@ export class Engine extends EventEmitter {
   >();
   private settingThreads = new Set<string>();
   private changingAccounts = new Set<string>();
+  private rootQuotaWaiters = new Set<string>();
   private changingConnection = false;
   private closing = false;
   private outcomes = new Map<string, { status: "failed" | "interrupted"; error?: string }>();
@@ -300,7 +302,11 @@ export class Engine extends EventEmitter {
   constructor(
     readonly config: Config,
     private readonly clientFactory = (connection: AccountNativeConnection) =>
-      new AcpClient(connection.native, connection.env),
+      new AcpClient(
+        connection.native,
+        connection.env,
+        config.rootWorkingAcp ? () => spawnRootWorkingAcp(connection) : undefined,
+      ),
     options: EngineOptions = {},
   ) {
     super();
@@ -313,6 +319,12 @@ export class Engine extends EventEmitter {
     this.accounts = new GeminiAccounts(config, {
       poll: this.pollRateLimitsEnabled && !this.customReadRateLimits,
       canWarm: (accountId) => !this.isAccountBusy(accountId),
+      replaceCredential: config.rootWorkingAcp
+        ? (accountId, commit) => this.replaceWorkingCredential(accountId, commit)
+        : undefined,
+      canRefresh: config.rootWorkingAcp
+        ? (accountId) => !this.clients.has(accountId) || !this.isAccountBusy(accountId)
+        : undefined,
       warmupModel: () => this.chooseWarmupModel(),
       ...options.accounts,
       instanceId: this.instanceId,
@@ -930,6 +942,19 @@ export class Engine extends EventEmitter {
     await entry.connection.close().catch(() => undefined);
   }
 
+  private releaseIdleRootClients() {
+    if (!this.config.rootWorkingAcp || this.loading.size || this.clientStarts.size) return;
+    for (const accountId of this.clients.keys()) {
+      if (!this.isAccountBusy(accountId))
+        void this.resetAccountClient(accountId).catch(() => undefined);
+    }
+    for (const threadId of [...this.rootQuotaWaiters]) {
+      this.rootQuotaWaiters.delete(threadId);
+      this.recoverQuota(threadId);
+    }
+    this.accounts.accountActivityChanged();
+  }
+
   async resetConnection() {
     this.assertIdle();
     const ids = [...this.clients.keys()];
@@ -981,6 +1006,23 @@ export class Engine extends EventEmitter {
     }
   }
 
+  private async replaceWorkingCredential<T>(accountId: string, commit: () => Promise<T>) {
+    if (this.isAccountBusy(accountId) || this.clientStarts.has(accountId)) {
+      throw new GeminiAccountError(
+        "conflict",
+        "Дождитесь завершения задач аккаунта перед повторным входом.",
+        409,
+      );
+    }
+    this.changingAccounts.add(accountId);
+    try {
+      await this.resetAccountClient(accountId);
+      return await commit();
+    } finally {
+      this.changingAccounts.delete(accountId);
+    }
+  }
+
   async removeAccount(accountId: string): Promise<GeminiAccountsStatus> {
     const status = await this.accounts.remove(accountId);
     if (!this.isAccountBusy(accountId)) {
@@ -990,6 +1032,9 @@ export class Engine extends EventEmitter {
   }
 
   private async getClient(accountId: string): Promise<AccountClientEntry> {
+    if (this.changingAccounts.has(accountId)) {
+      throw new AppError("Настройки подключения меняются. Повторите попытку.", 409, "conflict");
+    }
     const existing = this.clients.get(accountId);
     if (existing) return existing;
     const pending = this.clientStarts.get(accountId);
@@ -1101,27 +1146,29 @@ export class Engine extends EventEmitter {
     let resolvedEntry!: AccountClientEntry;
     const task = (async () => {
       const entry = await this.getClient(targetAccountId);
+      const cwd = this.config.rootWorkingAcp ? ROOT_ACP_WORKSPACE : thread.detail.summary.cwd;
       const mcpServers = this.browserMcpProvider?.(id) ?? [];
       const messaging = this.sessionMessagingMcpProvider?.(id);
       if (messaging) mcpServers.push(messaging);
+      const workspace = {
+        cwd,
+        mcpServers,
+        ...(this.config.rootWorkingAcp ? { _meta: { threadId: id } } : {}),
+      };
       let result: any;
       if (thread.nativeId) {
         this.replaying.add(thread.nativeId);
         try {
           result = await entry.client.request(
             "session/load",
-            { sessionId: thread.nativeId, cwd: thread.detail.summary.cwd, mcpServers },
+            { ...workspace, sessionId: thread.nativeId },
             90_000,
           );
         } finally {
           this.replaying.delete(thread.nativeId);
         }
       } else {
-        result = await entry.client.request(
-          "session/new",
-          { cwd: thread.detail.summary.cwd, mcpServers },
-          90_000,
-        );
+        result = await entry.client.request("session/new", workspace, 90_000);
         if (typeof result.sessionId !== "string")
           throw new Error("Antigravity did not return a session ID");
         thread.nativeId = result.sessionId;
@@ -1251,6 +1298,7 @@ export class Engine extends EventEmitter {
       return thread.detail.summary;
     } finally {
       this.settingThreads.delete(id);
+      this.releaseIdleRootClients();
     }
   }
 
@@ -1308,6 +1356,7 @@ export class Engine extends EventEmitter {
     void task
       .finally(() => {
         if (this.admissions.get(id) === task) this.admissions.delete(id);
+        this.releaseIdleRootClients();
       })
       .catch(() => undefined);
     return task;
@@ -1488,7 +1537,14 @@ export class Engine extends EventEmitter {
       throw error;
     }
     this.changed(id);
-    const prompt: any[] = [{ type: "text", text: promptText }];
+    const prompt: any[] = [
+      {
+        type: "text",
+        text: this.config.rootWorkingAcp
+          ? `Requested project directory: ${JSON.stringify(detail.summary.cwd)}\n\n${promptText}`
+          : promptText,
+      },
+    ];
     for (const image of message.images ?? []) {
       const [, mimeType, data] = /^data:([^;]+);base64,(.*)$/.exec(image)!;
       prompt.push({ type: "image", mimeType, data });
@@ -1574,6 +1630,16 @@ export class Engine extends EventEmitter {
     const thread = this.data.threads[id];
     const recovery = thread?.quotaRecovery;
     if (!thread || !recovery || !["pending", "waiting", "resuming"].includes(recovery.state)) {
+      return;
+    }
+    // A quota probe uses the ordinary CLI and the same credential lock as the working ACP.
+    if (
+      this.config.rootWorkingAcp &&
+      recovery.state === "pending" &&
+      recovery.reason === "quota" &&
+      this.isAccountBusy(recovery.failedAccountId)
+    ) {
+      this.rootQuotaWaiters.add(id);
       return;
     }
     const allowed = () =>
@@ -1693,7 +1759,8 @@ export class Engine extends EventEmitter {
     detail.summary.unseen = true;
     this.clearRequests(id);
     this.changed(id);
-    this.accounts.accountActivityChanged();
+    if (this.config.rootWorkingAcp) this.releaseIdleRootClients();
+    else this.accounts.accountActivityChanged();
     if (
       ownerAccountId &&
       !this.accounts.status().accounts.some((a) => a.id === ownerAccountId) &&

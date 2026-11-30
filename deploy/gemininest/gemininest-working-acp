@@ -1,0 +1,356 @@
+#!/usr/bin/python3 -I
+"""Host-installed ACP launcher. All paths and authority come from local provisioning."""
+from contextlib import contextmanager
+import ctypes
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import signal
+import stat
+import subprocess
+import sys
+import threading
+import time
+
+SETTINGS = Path("/etc/gemininest-root.json")
+UUID = r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
+STATE = Path("/var/lib/gemininest-root")
+AGY = Path("/usr/local/libexec/gemininest-root/agy")
+WORKSPACE = STATE / "workspace"
+MAX_FRAME = 32 * 1024 * 1024
+
+# Only the operations GeminiNest uses for an interactive working session.
+METHODS = {
+    "initialize",
+    "session/new",
+    "session/load",
+    "session/set_config_option",
+    "session/set_model",
+    "session/prompt",
+    "session/cancel",
+}
+
+
+def check_path(path, *, data=False, directory=False):
+    for parent in reversed(path.parents):
+        info = parent.lstat()
+        if info.st_uid != 0 or info.st_mode & 0o022 or not stat.S_ISDIR(info.st_mode):
+            raise ValueError("untrusted launcher directory")
+    info = path.lstat()
+    expected = stat.S_ISDIR if directory else stat.S_ISREG
+    forbidden = 0o007 if data else 0o022
+    if info.st_uid != 0 or info.st_mode & forbidden or not expected(info.st_mode):
+        raise ValueError("untrusted launcher file")
+
+
+def approved_mcp(params, port):
+    servers = params.get("mcpServers", [])
+    if not isinstance(servers, list) or len(servers) > 2:
+        raise ValueError("invalid MCP configuration")
+    if not servers:
+        return []
+    thread = params.get("_meta", {}).get("threadId")
+    if not isinstance(thread, str) or not re.fullmatch(UUID, thread, re.I):
+        raise ValueError("invalid MCP thread")
+    base = f"http://127.0.0.1:{port}/api/v1/internal/"
+    approved = {}
+    for server in servers:
+        name = server["name"]
+        if set(server) != {"type", "name", "url", "headers"} or server["type"] != "http" or name in approved:
+            raise ValueError("invalid MCP server")
+        if name == "nest_sessions":
+            url = base + "session-mcp/" + thread
+            key, token_pattern = "Authorization", r"Bearer [0-9a-f]{64}"
+        elif name == "gemininest_browser":
+            prefix = base + "browser-mcp/"
+            if not server["url"].startswith(prefix):
+                raise ValueError("invalid browser endpoint")
+            binding = server["url"][len(prefix):]
+            if not re.fullmatch(r"[A-Za-z0-9_-]{1,200}", binding):
+                raise ValueError("invalid browser binding")
+            url = prefix + binding
+            key, token_pattern = "x-gemininest-browser-secret", re.escape(thread) + r"\.[A-Za-z0-9_-]{43}"
+        else:
+            raise ValueError("unknown MCP server")
+        header, = server["headers"]
+        if (server["url"] != url or set(header) != {"name", "value"} or header["name"] != key
+                or not re.fullmatch(token_pattern, header["value"])):
+            raise ValueError("invalid MCP capability")
+        approved[name] = {
+            "type": "http", "name": name, "url": url,
+            "headers": [{"name": key, "value": header["value"]}],
+        }
+    return list(approved.values())
+
+
+def acp_frame(raw, gateway_port):
+    frame = json.loads(raw)
+    if not isinstance(frame, dict) or frame.get("jsonrpc") != "2.0":
+        raise ValueError("invalid ACP frame")
+    method = frame.get("method")
+    if method is None:
+        if "id" not in frame or ("result" not in frame and "error" not in frame):
+            raise ValueError("invalid ACP response")
+    elif method not in METHODS:
+        raise ValueError("unsupported ACP method")
+    elif method in ("session/new", "session/load"):
+        params = frame["params"]
+        workspace = {"cwd": str(WORKSPACE), "mcpServers": approved_mcp(params, gateway_port)}
+        if method == "session/load":
+            session = params["sessionId"]
+            if not isinstance(session, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", session):
+                raise ValueError("invalid native session ID")
+            workspace["sessionId"] = session
+        frame["params"] = workspace
+    result = json.dumps(frame, separators=(",", ":"), ensure_ascii=True).encode() + b"\n"
+    if len(result) > MAX_FRAME:
+        raise ValueError("ACP frame too large")
+    return result
+
+
+def relay(child, gateway_port):
+    try:
+        pending = bytearray()
+        while chunk := os.read(0, 65536):
+            pending.extend(chunk)
+            while (end := pending.find(b"\n")) != -1:
+                if end >= MAX_FRAME:
+                    return
+                child.stdin.write(acp_frame(pending[:end], gateway_port))
+                child.stdin.flush()
+                del pending[:end + 1]
+            if len(pending) >= MAX_FRAME:
+                return
+    except (AttributeError, KeyError, OSError, TypeError, ValueError):
+        pass
+    finally:
+        # EOF, invalid frames, and disconnect all end this single ACP process.
+        stop_group(child, signal.SIGTERM)
+        try:
+            child.wait(timeout=1)
+        except subprocess.TimeoutExpired:
+            stop_group(child, signal.SIGKILL)
+
+
+def stop_group(child, signum):
+    try:
+        os.killpg(child.pid, signum)
+    except ProcessLookupError:
+        pass
+
+
+def acquire_lock(lock):
+    end = time.monotonic() + 10
+    while True:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            if time.monotonic() >= end:
+                raise
+            time.sleep(0.05)
+
+
+@contextmanager
+def as_owner(uid):
+    os.seteuid(uid)
+    try:
+        yield
+    finally:
+        os.seteuid(0)
+
+
+def open_owned_file(path, uid, flags):
+    if not path.is_absolute() or ".." in path.parts:
+        raise ValueError("invalid credential path")
+    parent = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for part in path.parts[1:-1]:
+            child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+            os.close(parent)
+            parent = child
+            info = os.fstat(parent)
+            if info.st_uid not in (0, uid) or info.st_mode & 0o022:
+                raise ValueError("untrusted credential ancestor")
+        fd = os.open(path.name, flags | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=parent)
+    finally:
+        os.close(parent)
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != uid or info.st_nlink != 1 or info.st_mode & 0o077:
+        os.close(fd)
+        raise ValueError("invalid credential file ownership or type")
+    return fd
+
+
+def current_credential(config, native, account_id, generation, uid):
+    fd = open_owned_file(config / "accounts.json", uid, os.O_RDONLY)
+    with os.fdopen(fd, "rb") as registry:
+        data = json.load(registry)
+    if data.get("version") != 1:
+        raise ValueError("unsupported account registry")
+    accounts = [account for account in data["accounts"] if account.get("id") == account_id]
+    if len(accounts) != 1 or accounts[0].get("authenticated") is not True:
+        raise ValueError("inactive Gemini account")
+    saved = accounts[0].get("credentialPath")
+    if generation == "legacy-native":
+        if saved is not None:
+            raise ValueError("stale native credential")
+        return native / "gemininest" / "antigravity-oauth-token"
+    if generation == "legacy-import":
+        expected = config / "imported-antigravity-oauth-token"
+    else:
+        expected = config / "accounts" / account_id / generation
+    if saved != str(expected):
+        raise ValueError("stale or unsupported credential")
+    return expected
+
+
+def open_current(config, native, account_id, generation, uid):
+    with as_owner(uid):
+        credential = current_credential(config, native, account_id, generation, uid)
+        return os.fdopen(open_owned_file(credential, uid, os.O_RDWR), "rb+")
+
+
+def same_inode(file, device, inode):
+    entry = os.fstat(file.fileno())
+    return (entry.st_dev, entry.st_ino) == (device, inode)
+
+
+def private_credential_mount(source_fd, target, supervisor):
+    # The root child needs its inherited host capabilities. Unlike the ordinary
+    # bwrap path, this only creates a private mount namespace, with no new UID
+    # map or capability manipulation.
+    libc = ctypes.CDLL(None, use_errno=True)
+    prctl = libc.prctl
+    prctl.argtypes = [ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong]
+    if prctl(1, signal.SIGKILL, 0, 0, 0):  # PR_SET_PDEATHSIG
+        raise OSError(ctypes.get_errno(), "bind the worker to the supervisor")
+    if os.getppid() != supervisor:
+        raise RuntimeError("working ACP supervisor exited")
+    mount = libc.mount
+    mount.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p,
+                      ctypes.c_ulong, ctypes.c_char_p]
+    # Clone the mount before unshare. The source FD refers to the mount
+    # in the original namespace, which cannot be cloned after unshare.
+    open_tree = libc.open_tree
+    open_tree.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    move_mount = libc.move_mount
+    move_mount.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    at_empty_path, open_tree_clone = 0x1000, 1
+    at_fdcwd, move_mount_f_empty_path = -100, 4
+    tree = open_tree(source_fd, b"", at_empty_path | open_tree_clone | os.O_CLOEXEC)
+    if tree < 0:
+        raise OSError(ctypes.get_errno(), "clone the pinned OAuth inode mount")
+    try:
+        os.unshare(os.CLONE_NEWNS)
+        ms_rec, ms_private = 1 << 14, 1 << 18
+        if mount(None, b"/", None, ms_rec | ms_private, None):
+            raise OSError(ctypes.get_errno(), "private mount propagation")
+        if move_mount(tree, b"", at_fdcwd, os.fsencode(target), move_mount_f_empty_path):
+            raise OSError(ctypes.get_errno(), "attach the pinned OAuth inode mount")
+    finally:
+        os.close(tree)
+    os.set_inheritable(source_fd, False)
+    if prctl(38, 1, 0, 0, 0):  # PR_SET_NO_NEW_PRIVS, also used by bubblewrap.
+        raise OSError(ctypes.get_errno(), "disable privilege gain on exec")
+
+
+def mount_credential(source_fd, target, supervisor):
+    try:
+        private_credential_mount(source_fd, target, supervisor)
+    except (OSError, RuntimeError) as error:
+        os.write(2, f"GeminiNest mount setup failed: {error}\n".encode())
+        raise
+
+
+def main(account_id, generation, device, inode, port):
+    if os.geteuid() != 0 or not re.fullmatch(UUID, account_id, re.I):
+        raise ValueError("invalid launcher identity or account")
+    if not (re.fullmatch(UUID, generation, re.I) or generation in ("legacy-native", "legacy-import")):
+        raise ValueError("invalid credential generation")
+    if not re.fullmatch(r"0|[1-9][0-9]{0,4}", port) or int(port) > 65535:
+        raise ValueError("invalid local proxy port")
+    if not all(re.fullmatch(r"[0-9]{1,20}", value) for value in (device, inode)):
+        raise ValueError("invalid credential inode")
+    device, inode = int(device), int(inode)
+    check_path(SETTINGS)
+    settings = json.loads(SETTINGS.read_text())
+    uid, gateway = settings["uid"], settings["gatewayPort"]
+    if type(uid) is not int or uid <= 0 or os.environ.get("SUDO_UID") != str(uid):
+        raise ValueError("unauthorized GeminiNest owner")
+    if type(gateway) is not int or not 1 <= gateway <= 65535:
+        raise ValueError("invalid GeminiNest gateway")
+    config = Path(settings["configDir"])
+    user_native = Path(settings["nativeDir"])
+    home = STATE / "home"
+    native = STATE / "native"
+    token = native / "gemininest" / "antigravity-oauth-token"
+    check_path(AGY)
+    for directory in (home / "tmp", native / "gemininest", WORKSPACE):
+        check_path(directory, directory=True)
+    target = os.open(token, os.O_RDONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    try:
+        metadata = os.fstat(target)
+        if not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != 0 or metadata.st_mode & 0o077:
+            raise ValueError("untrusted OAuth mount target")
+    finally:
+        os.close(target)
+
+    environment = {
+        "HOME": str(home),
+        "PATH": "/usr/bin:/bin",
+        "LANG": "C.UTF-8",
+        "TMPDIR": str(home / "tmp"),
+        "AGY_CLI_DISABLE_AUTO_UPDATE": "true",
+        "DBUS_SESSION_BUS_ADDRESS": "unix:path=/dev/null",
+    }
+    if port != "0":
+        proxy = f"http://127.0.0.1:{port}"
+        environment.update(
+            HTTP_PROXY=proxy, HTTPS_PROXY=proxy, http_proxy=proxy, https_proxy=proxy,
+            NO_PROXY="localhost,127.0.0.1,::1", no_proxy="localhost,127.0.0.1,::1",
+        )
+
+    os.umask(0o077)
+    with open_current(config, user_native, account_id, generation, uid) as file:
+        if not same_inode(file, device, inode):
+            raise ValueError("credential was replaced before opening")
+        acquire_lock(file)
+        with open_current(config, user_native, account_id, generation, uid) as current:
+            if not same_inode(current, device, inode):
+                raise ValueError("credential changed while waiting for the lock")
+        command = [str(AGY), "acp", "--disable-telemetry", "--gemini-dir",
+                   str(native), "--app-data-dir", "gemininest"]
+        # There are no threads until after Popen. Only the verified source FD
+        # crosses fork and it closes on exec after the mount has been created.
+        supervisor = os.getpid()
+        with subprocess.Popen(command, env=environment, stdin=subprocess.PIPE,
+                              start_new_session=True, cwd=WORKSPACE, pass_fds=(file.fileno(),),
+                              preexec_fn=lambda: mount_credential(file.fileno(), token, supervisor)) as child:
+            threading.Thread(target=relay, args=(child, gateway), daemon=True).start()
+            try:
+                return child.wait()
+            finally:
+                stop_group(child, signal.SIGTERM)
+                try:
+                    child.wait(timeout=1)
+                except subprocess.TimeoutExpired:
+                    pass
+                stop_group(child, signal.SIGKILL)
+
+
+def terminate(signum, _frame):
+    raise SystemExit(128 + signum)
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, terminate)
+    signal.signal(signal.SIGINT, terminate)
+    try:
+        if len(sys.argv) != 6:
+            raise ValueError("expected account ID, generation, file identity and proxy port")
+        sys.exit(main(*sys.argv[1:]))
+    except (KeyError, OSError, subprocess.SubprocessError, TypeError, ValueError) as error:
+        sys.exit(f"GeminiNest host ACP launcher rejected the request or could not start: {error}")
