@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type {
   GeminiAccount,
@@ -18,6 +18,36 @@ beforeEach(() => {
 });
 
 describe("GeminiAccountsSettings", () => {
+  it.each(["read", "refresh"] as const)(
+    "keeps a newer pushed account selection when a pending %s completes",
+    async (request) => {
+      const h = mock();
+      let resolveStatus!: (status: GeminiAccountsStatus) => void;
+      const pending = new Promise<GeminiAccountsStatus>((resolve) => {
+        resolveStatus = resolve;
+      });
+      if (request === "read") h.api.readGeminiAccounts.mockReturnValueOnce(pending);
+      else h.api.refreshGeminiAccounts.mockReturnValueOnce(pending);
+      const { rerender } = render(<GeminiAccountsSettings />);
+      const first = within(screen.getByRole("article", { name: "main@gmail.com" }));
+      const second = within(screen.getByRole("article", { name: "reserve@gmail.com" }));
+      expect(first.getByText("Используется")).toBeInTheDocument();
+      if (request === "refresh") {
+        fireEvent.click(screen.getByRole("button", { name: "Обновить лимиты аккаунтов" }));
+      }
+      h.state.snapshot.geminiAccounts = { ...h.initial, currentAccountId: "second" };
+      rerender(<GeminiAccountsSettings />);
+      expect(second.getByText("Используется")).toBeInTheDocument();
+
+      await act(async () => resolveStatus(h.initial));
+
+      expect(second.getByText("Используется")).toBeInTheDocument();
+      expect(first.queryByText("Используется")).not.toBeInTheDocument();
+      expect(h.api.readGeminiAccounts).toHaveBeenCalledOnce();
+      expect(h.api.refreshGeminiAccounts).toHaveBeenCalledTimes(request === "refresh" ? 1 : 0);
+    },
+  );
+
   it("renders accounts, toggles auto-switch and warm-up, selects and updates per-account proxy", async () => {
     const h = mock();
     render(<GeminiAccountsSettings />);

@@ -85,7 +85,7 @@ describe("Dialog", () => {
     expect(deniedClose).not.toHaveBeenCalled();
   });
 
-  it("returns focus to a connected opener", () => {
+  it.each(["Escape", "backdrop"] as const)("returns focus after closing via %s", (closeVia) => {
     function Harness() {
       const [open, setOpen] = useState(false);
       return (
@@ -112,7 +112,8 @@ describe("Dialog", () => {
     opener.focus();
     fireEvent.click(opener);
     expect(screen.getByRole("button", { name: "Inside" })).toHaveFocus();
-    fireEvent.keyDown(document, { key: "Escape" });
+    if (closeVia === "Escape") fireEvent.keyDown(document, { key: "Escape" });
+    else expect(fireEvent.mouseDown(screen.getByRole("dialog").parentElement!)).toBe(false);
     expect(opener).toHaveFocus();
   });
 

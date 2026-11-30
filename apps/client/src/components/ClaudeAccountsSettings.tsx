@@ -1,6 +1,17 @@
 import { Browser } from "@capacitor/browser";
 import { Capacitor } from "@capacitor/core";
-import { type FormEvent, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import {
+  type FormEvent,
+  type MouseEvent,
+  type RefObject,
+  useCallback,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import {
   parseClaudeProxyCandidates,
   type ClaudeAccount,
@@ -51,11 +62,29 @@ export function ClaudeAccountsSettings({ provider = "Claude" }: { provider?: Acc
   const [error, setError] = useState<string | null>(null);
   const [dialog, setDialog] = useState<AccountDialog | null>(null);
   const headingId = useId();
+  const accountsRef = useRef<HTMLElement>(null);
+  const addAccountRef = useRef<HTMLButtonElement>(null);
+  const wizardReturnFocusRef = useRef<HTMLElement>(null);
+  const statusRevisionRef = useRef(0);
   const localizationRef = useRef({ language, t });
   localizationRef.current = { language, t };
 
+  const beginStatusRequest = useCallback(() => {
+    const revision = ++statusRevisionRef.current;
+    return () => provider !== "Gemini" || revision === statusRevisionRef.current;
+  }, [provider]);
+
+  useLayoutEffect(() => {
+    if (!snapshotStatus) return;
+    // Gemini pushes a full account status. A reply already in flight must not replace it.
+    statusRevisionRef.current += 1;
+    setStatus(snapshotStatus);
+    if (provider === "Gemini") setLoading(false);
+  }, [provider, snapshotStatus]);
+
   useEffect(() => {
     let cancelled = false;
+    const isCurrent = beginStatusRequest();
     const read =
       provider === "Gemini"
         ? api.readGeminiAccounts()
@@ -65,12 +94,12 @@ export function ClaudeAccountsSettings({ provider = "Claude" }: { provider?: Acc
     void read.then(
       (next) => {
         if (!cancelled) {
-          setStatus(next);
+          if (isCurrent()) setStatus(next);
           setLoading(false);
         }
       },
       () => {
-        if (!cancelled) {
+        if (!cancelled && isCurrent()) {
           setError(
             localizationRef.current.t(
               provider === "Gemini"
@@ -87,17 +116,50 @@ export function ClaudeAccountsSettings({ provider = "Claude" }: { provider?: Acc
     return () => {
       cancelled = true;
     };
-  }, [api, provider]);
+  }, [api, beginStatusRequest, provider]);
 
   useEffect(() => {
-    if (snapshotStatus) setStatus(snapshotStatus);
-  }, [snapshotStatus]);
+    const section = accountsRef.current;
+    if (provider !== "Gemini" || !section) return;
+
+    const openMenus = () =>
+      section.querySelectorAll<HTMLDetailsElement>(".claude-account-menu[open]");
+    const closeOutside = (event: PointerEvent) => {
+      for (const menu of openMenus()) {
+        if (!menu.contains(event.target as Node)) menu.open = false;
+      }
+    };
+    const closeOnEscape = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      for (const menu of openMenus()) {
+        if (menu.contains(document.activeElement)) {
+          event.preventDefault();
+          menu.querySelector("summary")?.focus();
+        }
+        menu.open = false;
+      }
+    };
+
+    document.addEventListener("pointerdown", closeOutside, true);
+    document.addEventListener("keydown", closeOnEscape);
+    return () => {
+      document.removeEventListener("pointerdown", closeOutside, true);
+      document.removeEventListener("keydown", closeOnEscape);
+    };
+  }, [provider]);
+
+  function openAdd(event: MouseEvent<HTMLButtonElement>) {
+    wizardReturnFocusRef.current = event.currentTarget;
+    setDialog({ mode: "add" });
+  }
 
   async function perform(task: () => Promise<ClaudeAccountsStatus>) {
     setBusy(true);
     setError(null);
+    const isCurrent = beginStatusRequest();
     try {
-      setStatus(await task());
+      const next = await task();
+      if (isCurrent()) setStatus(next);
     } catch (caught) {
       setError(
         knownError(
@@ -124,7 +186,12 @@ export function ClaudeAccountsSettings({ provider = "Claude" }: { provider?: Acc
   }, null);
 
   return (
-    <section className="claude-accounts" aria-labelledby={headingId} aria-busy={loading || busy}>
+    <section
+      ref={accountsRef}
+      className="claude-accounts"
+      aria-labelledby={headingId}
+      aria-busy={loading || busy}
+    >
       <header className="claude-accounts-heading">
         <div>
           <h2 id={headingId}>
@@ -167,10 +234,11 @@ export function ClaudeAccountsSettings({ provider = "Claude" }: { provider?: Acc
           </button>
           <button
             type="button"
+            ref={addAccountRef}
             className="claude-account-primary claude-add-account"
             aria-label={t("Добавить аккаунт")}
             disabled={loading || busy}
-            onClick={() => setDialog({ mode: "add" })}
+            onClick={openAdd}
           >
             <PlusIcon />
             <span className="claude-add-account-label">{t("Добавить аккаунт")}</span>
@@ -267,7 +335,7 @@ export function ClaudeAccountsSettings({ provider = "Claude" }: { provider?: Acc
             type="button"
             className="claude-account-primary"
             disabled={busy}
-            onClick={() => setDialog({ mode: "add" })}
+            onClick={openAdd}
           >
             <PlusIcon />
             {t("Добавить аккаунт")}
@@ -282,8 +350,14 @@ export function ClaudeAccountsSettings({ provider = "Claude" }: { provider?: Acc
           current={account.id === status?.currentAccountId}
           autoSwitch={status?.autoSwitch ?? true}
           busy={busy}
-          onConfigure={() => setDialog({ mode: "proxy", account })}
-          onLogin={() => setDialog({ mode: "login", account })}
+          onConfigure={(event) => {
+            wizardReturnFocusRef.current = event.currentTarget;
+            setDialog({ mode: "proxy", account });
+          }}
+          onLogin={() => {
+            wizardReturnFocusRef.current = null;
+            setDialog({ mode: "login", account });
+          }}
           onRefresh={() =>
             void perform(() =>
               provider === "Gemini"
@@ -332,9 +406,14 @@ export function ClaudeAccountsSettings({ provider = "Claude" }: { provider?: Acc
           api={api}
           dialog={dialog}
           provider={provider}
+          beginStatusRequest={beginStatusRequest}
+          returnFocusRef={provider === "Gemini" ? wizardReturnFocusRef : undefined}
           onClose={() => setDialog(null)}
-          onSaved={(next) => {
-            setStatus(next);
+          onSaved={(next, isCurrent) => {
+            if (isCurrent()) setStatus(next);
+            if (provider === "Gemini" && dialog.mode === "add") {
+              wizardReturnFocusRef.current = addAccountRef.current;
+            }
             setDialog(null);
           }}
         />
@@ -360,7 +439,7 @@ export function AccountCard({
   current: boolean;
   autoSwitch: boolean;
   busy: boolean;
-  onConfigure?(): void;
+  onConfigure?(event: MouseEvent<HTMLButtonElement>): void;
   onLogin(): void;
   onRefresh(): void;
   onSelect(): void;
@@ -394,6 +473,14 @@ export function AccountCard({
     remaining(account.rateLimits.limits?.secondary) !== null;
   const usageFailed =
     account.authenticated && Boolean(account.connectionError || account.rateLimits.refreshError);
+
+  function closeMenuFromAction(event: MouseEvent<HTMLButtonElement>) {
+    if (provider !== "Gemini") return;
+    const menu = event.currentTarget.closest("details");
+    if (!menu) return;
+    menu.querySelector("summary")?.focus();
+    menu.open = false;
+  }
 
   return (
     <article
@@ -433,12 +520,22 @@ export function AccountCard({
               <button
                 type="button"
                 disabled={busy || blocked || selectionDisabled}
-                onClick={onSelect}
+                onClick={(event) => {
+                  closeMenuFromAction(event);
+                  onSelect();
+                }}
               >
                 {t("Использовать аккаунт")}
               </button>
             )}
-            <button type="button" disabled={busy} onClick={onLogin}>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={(event) => {
+                closeMenuFromAction(event);
+                onLogin();
+              }}
+            >
               {t(
                 account.authenticated
                   ? "Войти заново"
@@ -651,14 +748,18 @@ function AccountWizard({
   provider,
   api,
   dialog,
+  beginStatusRequest,
+  returnFocusRef,
   onClose,
   onSaved,
 }: {
   api: ApiClient;
   dialog: AccountDialog;
   provider: AccountsProvider;
+  beginStatusRequest(): () => boolean;
+  returnFocusRef?: RefObject<HTMLElement | null>;
   onClose(): void;
-  onSaved(status: ClaudeAccountsStatus): void;
+  onSaved(status: ClaudeAccountsStatus, isCurrent: () => boolean): void;
 }) {
   const { language, t } = useI18n();
   const account = dialog.mode === "add" ? null : dialog.account;
@@ -685,6 +786,15 @@ function AccountWizard({
   const completionRef = useRef<string | null>(null);
   const startRef = useRef<() => Promise<void>>(async () => undefined);
   loginRef.current = login;
+  const stepFocusRef = useRef<HTMLInputElement>(null);
+  const previousStepRef = useRef(step);
+
+  useLayoutEffect(() => {
+    if (provider === "Gemini" && step !== previousStepRef.current) {
+      stepFocusRef.current?.focus();
+    }
+    previousStepRef.current = step;
+  }, [provider, step]);
 
   const parsed = useMemo(() => {
     if (!enabled || !rawProxy.trim()) return { candidates: [], error: false };
@@ -814,6 +924,7 @@ function AccountWizard({
   useEffect(() => {
     if (login?.state !== "completed" || completionRef.current === login.id) return;
     completionRef.current = login.id;
+    const isCurrent = beginStatusRequest();
     void (
       provider === "Gemini"
         ? api.readGeminiAccounts()
@@ -822,7 +933,7 @@ function AccountWizard({
           : api.readClaudeAccounts()
     ).then(
       (next) => {
-        if (aliveRef.current) onSaved(next);
+        if (aliveRef.current) onSaved(next, isCurrent);
       },
       () => {
         if (aliveRef.current)
@@ -833,7 +944,7 @@ function AccountWizard({
           );
       },
     );
-  }, [api, login, onSaved, provider, t]);
+  }, [api, beginStatusRequest, login, onSaved, provider, t]);
 
   function close() {
     cancelActive();
@@ -875,13 +986,14 @@ function AccountWizard({
     if (!canConnect || !account) return;
     setBusy(true);
     setError(null);
+    const isCurrent = beginStatusRequest();
     try {
       const next = await (provider === "Gemini"
         ? api.updateGeminiAccountProxy(account.id, proxy)
         : provider === "Codex"
           ? api.updateCodexAccountProxy(account.id, proxy)
           : api.updateClaudeAccountProxy(account.id, proxy));
-      if (aliveRef.current) onSaved(next);
+      if (aliveRef.current) onSaved(next, isCurrent);
     } catch (caught) {
       if (aliveRef.current)
         setError(knownError(caught, t("Не удалось сохранить подключение аккаунта."), language));
@@ -924,6 +1036,7 @@ function AccountWizard({
     setBusy(true);
     setError(null);
     const tokenValue = refreshToken.trim();
+    const isCurrent = beginStatusRequest();
     try {
       const body =
         account && !changed
@@ -932,7 +1045,7 @@ function AccountWizard({
       const next = await api.importGeminiAccountRefreshToken(body);
       if (aliveRef.current) {
         setRefreshToken("");
-        onSaved(next);
+        onSaved(next, isCurrent);
       }
     } catch (caught) {
       if (aliveRef.current) {
@@ -974,6 +1087,7 @@ function AccountWizard({
       className="claude-account-dialog"
       closeOnBackdrop
       closeOnEscape
+      returnFocusRef={returnFocusRef}
       onClose={close}
     >
       <div className="dialog-header">
@@ -1023,6 +1137,7 @@ function AccountWizard({
                 <input
                   type="radio"
                   name={`${headingId}-connection`}
+                  ref={enabled ? stepFocusRef : undefined}
                   checked={enabled}
                   onChange={() => {
                     setEnabled(true);
@@ -1035,6 +1150,7 @@ function AccountWizard({
                 <input
                   type="radio"
                   name={`${headingId}-connection`}
+                  ref={!enabled ? stepFocusRef : undefined}
                   checked={!enabled}
                   onChange={() => {
                     setEnabled(false);
@@ -1237,6 +1353,7 @@ function AccountWizard({
                   <input
                     type="radio"
                     name={`${headingId}-login-method`}
+                    ref={stepFocusRef}
                     checked={loginMethod === "google"}
                     onChange={() => {
                       if (loginMethod === "google") return;

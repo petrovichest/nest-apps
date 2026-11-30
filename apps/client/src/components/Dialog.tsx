@@ -106,7 +106,11 @@ export function Dialog({
       role="presentation"
       style={{ zIndex: 100 + depth }}
       onMouseDown={(event) => {
-        if (event.target === event.currentTarget && closeOnBackdrop) onClose();
+        if (event.target === event.currentTarget && closeOnBackdrop) {
+          // Keep the mouse-down default action from clearing the restored focus.
+          event.preventDefault();
+          onClose();
+        }
       }}
     >
       <div
