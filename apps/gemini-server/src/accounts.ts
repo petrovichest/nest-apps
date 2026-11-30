@@ -1,0 +1,1994 @@
+import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { EventEmitter } from "node:events";
+import { access, mkdir, mkdtemp, rm } from "node:fs/promises";
+import { dirname, join } from "node:path";
+import type {
+  ClaudeProxyInput,
+  CodexRateLimitWindow,
+  CodexRateLimitsResponse,
+  CodexRateLimitsState,
+  CreateGeminiLoginRequest,
+  GeminiAccount,
+  GeminiAccountLoginStatus,
+  GeminiAccountsStatus,
+  GeminiConnectionStatus,
+  ImportGeminiTokenRequest,
+  ParsedClaudeProxy,
+} from "@codexnest/protocol";
+import { readJson, writeJsonAtomic } from "../../claude-server/src/io";
+import { nativeArgs } from "./acp";
+import type { Config } from "./config";
+import { readGeminiModels } from "./models";
+import {
+  nativeConnection,
+  nativeCredentialPath,
+  spawnNative,
+  type NativeConfig,
+} from "./native-process";
+import {
+  proxyAddress,
+  proxyFromInput,
+  proxyStatus,
+  readGoogleUserInfo,
+  testGeminiProxyConnection,
+} from "./proxy";
+import { readGeminiUsageDetailed, type GeminiUsageDetails } from "./rate-limits";
+import { runOneShotAcpPrompt } from "./title";
+
+export const FIVE_HOURS_MS = 5 * 60 * 60_000;
+export const POLL_MS = 5 * 60_000;
+export const WARM_SLOT_TOLERANCE_MS = 60_000;
+export const WARM_RETRY_MS = 15 * 60_000;
+const LOGIN_TIMEOUT_MS = 10 * 60_000;
+const MAX_OUTPUT_BYTES = 256 * 1024;
+const AUTH_EXPIRED = "Требуется повторный вход в аккаунт Google.";
+const IMPORTED_PROXY_ERROR =
+  "Исходный прокси Gemini требует настройки. Выберите корректный прокси или прямое подключение.";
+
+const unknownLimits = (): CodexRateLimitsState => ({
+  limits: null,
+  updatedAt: null,
+  refreshing: false,
+  refreshError: false,
+});
+
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+type LegacyConnection = { proxy?: string; authenticated?: boolean; method?: "refresh_token" };
+
+type SavedAccount = {
+  id: string;
+  email: string | null;
+  subject?: string | null;
+  plan: string | null;
+  authenticated: boolean;
+  proxy: ParsedClaudeProxy | null;
+  proxyConfigured: boolean;
+  credentialPath: string | null;
+  legacy?: boolean;
+  rateLimits: CodexRateLimitsState;
+  modelLimits?: Record<string, CodexRateLimitsResponse>;
+  connectionError: string | null;
+};
+
+type Registry = {
+  version: 1;
+  autoSwitch: boolean;
+  warmLimits: boolean;
+  currentAccountId: string | null;
+  accounts: SavedAccount[];
+};
+
+type StoredOAuthFile = {
+  auth_method?: string;
+  email?: string;
+  subject?: string;
+  plan?: string;
+  id_token?: string;
+  token?: {
+    access_token?: string;
+    refresh_token?: string;
+    id_token?: string;
+    expiry?: string;
+  };
+};
+
+type LoginSession = {
+  status: GeminiAccountLoginStatus;
+  existingId?: string;
+  proxy: ParsedClaudeProxy | null;
+  tempDir: string;
+  nativeDir: string;
+  child?: ChildProcessWithoutNullStreams;
+  connection?: Awaited<ReturnType<typeof nativeConnection>>;
+  timer?: NodeJS.Timeout;
+  output: string;
+  bytes: number;
+  finishing: boolean;
+  childClosed?: boolean;
+};
+
+export type AccountNativeConnection = Awaited<ReturnType<typeof nativeConnection>> & {
+  accountId: string;
+  fingerprint: string;
+};
+
+export type GeminiAccountsOptions = {
+  now?: () => number;
+  poll?: boolean;
+  warmArmed?: boolean;
+  canWarm?: (accountId: string) => boolean;
+  warmupModel?: () => string | undefined;
+  readVersion?: () => Promise<string | null>;
+  readUsage?: (account: GeminiAccountProfile) => Promise<GeminiUsageDetails>;
+  readProfile?: (
+    account: GeminiAccountProfile,
+    credential: StoredOAuthFile | undefined,
+    proxyUrl: string | null,
+  ) => Promise<{ email: string | null; subject?: string | null; plan?: string | null }>;
+  warmAccount?: (account: GeminiAccountProfile) => Promise<void>;
+  verifyToken?: (refreshToken: string, proxy: ParsedClaudeProxy | null) => Promise<StoredOAuthFile>;
+};
+
+export type GeminiAccountProfile = {
+  id: string;
+  email: string | null;
+  plan: string | null;
+  proxy: ParsedClaudeProxy | null;
+  credentialPath: string | null;
+  legacy?: boolean;
+};
+
+export class GeminiAccountError extends Error {
+  constructor(
+    public readonly code: "invalid_request" | "conflict" | "not_found" | "unavailable",
+    message: string,
+    public readonly statusCode: number = code === "not_found"
+      ? 404
+      : code === "conflict"
+        ? 409
+        : code === "unavailable"
+          ? 503
+          : 400,
+  ) {
+    super(message);
+  }
+}
+
+export function isGeminiAuthError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error ?? "");
+  return /unauthenticated|\b401\b|invalid_grant|oauth\s+(?:session|token)\s+(?:has\s+)?expired|token\s+(?:has\s+)?expired|authentication\s+required|not\s+logged\s+in|login\s+required|re-?authenticate|invalid\s+credentials/i.test(
+    message,
+  );
+}
+
+export function isGeminiQuotaError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error ?? "");
+  if (
+    /overload(?:ed)?|capacity|temporarily\s+unavailable|context\s+(?:window|length|limit)|model\s+(?:is\s+)?not\s+(?:available|supported)|not\s+(?:available|included)\s+(?:on|in)\s+(?:your|this)\s+plan|permission[_\s]denied/i.test(
+      message,
+    )
+  ) {
+    return false;
+  }
+  return /resource[_\s]exhausted|\b429\b|quota|rate[_\s]limit|limit\s+(?:exceeded|reached)|usage\s+limit|five[- ]?hour|weekly\s+limit|too\s+many\s+requests|exhausted/i.test(
+    message,
+  );
+}
+
+export function classifyGeminiTurnFailure(error: unknown): "authentication" | "quota" | null {
+  if (isGeminiAuthError(error)) return "authentication";
+  if (isGeminiQuotaError(error)) return "quota";
+  return null;
+}
+
+/**
+ * Antigravity CLI reports an un-warmed 5-hour bucket with `remaining_fraction: 1` (usedPercent: 0)
+ * and a sliding `reset_time` equal to `now + 5h`. Distinguish that idle placeholder from a ticking window.
+ */
+export function isFiveHourWindowIdle(
+  primary: CodexRateLimitWindow | null | undefined,
+  now: number,
+  lastWarmAttempt?: { at: number; succeeded: boolean },
+): boolean {
+  if (lastWarmAttempt?.succeeded && lastWarmAttempt.at + FIVE_HOURS_MS > now) return false;
+  if (!primary) return true;
+  if (primary.resetsAt === null || !Number.isFinite(primary.resetsAt) || primary.resetsAt <= now) {
+    return true;
+  }
+  if (
+    primary.usedPercent === 0 &&
+    primary.resetsAt >= now + FIVE_HOURS_MS - WARM_SLOT_TOLERANCE_MS
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export function effectiveFiveHourReset(
+  primary: CodexRateLimitWindow | null | undefined,
+  now: number,
+  lastWarmAttempt?: { at: number; succeeded: boolean },
+): number {
+  if (isFiveHourWindowIdle(primary, now, lastWarmAttempt)) return Number.POSITIVE_INFINITY;
+  if (
+    primary &&
+    typeof primary.resetsAt === "number" &&
+    Number.isFinite(primary.resetsAt) &&
+    primary.resetsAt > now &&
+    (primary.usedPercent > 0 || primary.resetsAt < now + FIVE_HOURS_MS - WARM_SLOT_TOLERANCE_MS)
+  ) {
+    return primary.resetsAt;
+  }
+  if (lastWarmAttempt?.succeeded && lastWarmAttempt.at + FIVE_HOURS_MS > now) {
+    return lastWarmAttempt.at + FIVE_HOURS_MS;
+  }
+  return Number.POSITIVE_INFINITY;
+}
+
+function isWindowExhausted(window: CodexRateLimitWindow | null | undefined, now: number): boolean {
+  return Boolean(
+    window &&
+    Number.isFinite(window.usedPercent) &&
+    window.usedPercent >= 100 &&
+    (window.resetsAt === null || (Number.isFinite(window.resetsAt) && window.resetsAt > now)),
+  );
+}
+
+function isThirdPartyModel(model?: string | null): boolean {
+  return Boolean(model && /^(?:claude|gpt|o[1-9])/i.test(model.trim()));
+}
+
+function decodeJwtPayload(token: string): Record<string, unknown> | null {
+  try {
+    const parts = token.split(".");
+    if (parts.length < 2 || !parts[1]) return null;
+    const raw = Buffer.from(parts[1], "base64url").toString("utf8");
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+function extractInlineProfile(credential: StoredOAuthFile | undefined): {
+  email: string | null;
+  subject: string | null;
+  plan: string | null;
+} {
+  if (!credential) return { email: null, subject: null, plan: null };
+  let email =
+    typeof credential.email === "string" && credential.email.trim()
+      ? credential.email.trim()
+      : null;
+  let subject =
+    typeof credential.subject === "string" && credential.subject.trim()
+      ? credential.subject.trim()
+      : null;
+  const plan =
+    typeof credential.plan === "string" && credential.plan.trim() ? credential.plan.trim() : null;
+  const idToken = credential.id_token ?? credential.token?.id_token;
+  if ((!email || !subject) && typeof idToken === "string") {
+    const claims = decodeJwtPayload(idToken);
+    if (!email && typeof claims?.email === "string" && claims.email.trim()) {
+      email = claims.email.trim();
+    }
+    if (!subject && typeof claims?.sub === "string" && claims.sub.trim()) {
+      subject = claims.sub.trim();
+    }
+  }
+  return { email, subject, plan };
+}
+
+function proxyFingerprint(
+  account: Pick<SavedAccount, "credentialPath" | "proxy" | "legacy">,
+): string {
+  return JSON.stringify([
+    account.credentialPath,
+    account.proxy?.url ?? null,
+    Boolean(account.legacy),
+  ]);
+}
+
+/**
+ * Multi-account registry, per-account proxy isolation, staggered 5-hour warm-up,
+ * and automatic failover on quota exhaustion or expired Google authorization.
+ */
+export class GeminiAccounts extends EventEmitter {
+  private registry: Registry = {
+    version: 1,
+    autoSwitch: true,
+    warmLimits: false,
+    currentAccountId: null,
+    accounts: [],
+  };
+  private initialized?: Promise<void>;
+  private updates: Promise<unknown> = Promise.resolve();
+  private rotation: Promise<unknown> = Promise.resolve();
+  private refreshes = new Map<string, Promise<void>>();
+  private logins = new Map<string, LoginSession>();
+  private retired = new Map<string, SavedAccount>();
+  private connections = new Map<string, Set<AccountNativeConnection>>();
+  private warmAttempts = new Map<string, { at: number; succeeded: boolean }>();
+  private warmSchedule = new Map<string, { at: number; resetAt: number | null }>();
+  private warming?: Promise<void>;
+  private warmArmed: boolean;
+  private timer?: NodeJS.Timeout;
+  private closed = false;
+  cliVersion: string | null = null;
+  private readonly registryPath: string;
+
+  constructor(
+    readonly config: Config,
+    private readonly options: GeminiAccountsOptions = {},
+  ) {
+    super();
+    this.registryPath = join(config.configDir, "accounts.json");
+    this.warmArmed = options.warmArmed === true;
+  }
+
+  private now(): number {
+    return (this.options.now ?? Date.now)();
+  }
+
+  initialize(): Promise<void> {
+    this.initialized ??= this.initializeOnce();
+    return this.initialized;
+  }
+
+  private async initializeOnce(): Promise<void> {
+    await mkdir(this.config.configDir, { recursive: true, mode: 0o700 });
+    const saved = await readJson<Registry>(this.registryPath);
+    if (saved) {
+      if (
+        saved.version !== 1 ||
+        !Array.isArray(saved.accounts) ||
+        typeof saved.autoSwitch !== "boolean"
+      ) {
+        throw new Error("Gemini account registry is invalid");
+      }
+      for (const account of saved.accounts) {
+        if (typeof account.id !== "string" || !UUID_PATTERN.test(account.id)) {
+          throw new Error("Gemini account id is invalid");
+        }
+        account.rateLimits = { ...(account.rateLimits ?? unknownLimits()), refreshing: false };
+        if (account.proxyConfigured === undefined) {
+          account.proxyConfigured = true;
+        }
+        if (account.proxy !== null) {
+          try {
+            account.proxy = proxyFromInput({
+              enabled: true,
+              protocol: account.proxy.protocol,
+              value: account.proxy.url,
+            });
+          } catch {
+            account.proxy = null;
+            account.proxyConfigured = false;
+            account.connectionError = IMPORTED_PROXY_ERROR;
+          }
+        }
+      }
+      if (
+        saved.currentAccountId !== null &&
+        !saved.accounts.some((account) => account.id === saved.currentAccountId)
+      ) {
+        saved.currentAccountId =
+          saved.accounts.find((account) => account.authenticated)?.id ??
+          saved.accounts[0]?.id ??
+          null;
+      }
+      this.registry = {
+        version: 1,
+        autoSwitch: saved.autoSwitch,
+        warmLimits: Boolean(saved.warmLimits),
+        currentAccountId: saved.currentAccountId,
+        accounts: saved.accounts,
+      };
+    } else {
+      await this.migrateLegacyConnection();
+    }
+
+    await this.refreshCliVersion().catch(() => undefined);
+    await this.save();
+
+    if (this.options.poll !== false && !this.closed) {
+      void this.pollAccounts().catch(() => undefined);
+    }
+  }
+
+  private async migrateLegacyConnection(): Promise<void> {
+    const legacy = await readJson<LegacyConnection>(join(this.config.configDir, "connection.json"));
+    if (!legacy) return;
+    let proxy: ParsedClaudeProxy | null = null;
+    let proxyConfigured = false;
+    let connectionError: string | null = null;
+    if (typeof legacy.proxy === "string" && legacy.proxy.trim()) {
+      try {
+        proxy = proxyAddress(legacy.proxy.trim());
+        proxyConfigured = true;
+      } catch {
+        proxy = null;
+        proxyConfigured = false;
+        connectionError = IMPORTED_PROXY_ERROR;
+      }
+    }
+    const authenticated = legacy.authenticated === true;
+    const isRefreshToken = legacy.method === "refresh_token";
+    if (!authenticated && !proxyConfigured && !connectionError) return;
+
+    const account: SavedAccount = {
+      id: randomUUID(),
+      email: null,
+      plan: null,
+      authenticated,
+      proxy,
+      proxyConfigured,
+      credentialPath: isRefreshToken
+        ? join(this.config.configDir, "imported-antigravity-oauth-token")
+        : null,
+      legacy: !isRefreshToken,
+      rateLimits: unknownLimits(),
+      connectionError,
+    };
+    this.registry.accounts.push(account);
+    this.registry.currentAccountId = account.id;
+  }
+
+  async refreshCliVersion(): Promise<string | null> {
+    if (this.options.readVersion) {
+      this.cliVersion = await this.options.readVersion();
+      return this.cliVersion;
+    }
+    const child = spawn(this.config.agyBin, ["--version"], {
+      env: { ...process.env, AGY_CLI_DISABLE_AUTO_UPDATE: "true" },
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    let version = "";
+    child.stdout.on("data", (chunk) => {
+      if (version.length < 100) version += chunk.toString();
+    });
+    await new Promise<void>((resolve) => {
+      const timer = setTimeout(() => {
+        child.kill();
+        resolve();
+      }, 5_000);
+      child.once("error", () => {
+        clearTimeout(timer);
+        resolve();
+      });
+      child.once("close", (code) => {
+        clearTimeout(timer);
+        if (code === 0) this.cliVersion = version.trim();
+        resolve();
+      });
+    });
+    return this.cliVersion;
+  }
+
+  status(): GeminiAccountsStatus {
+    return {
+      cliVersion: this.cliVersion,
+      autoSwitch: this.registry.autoSwitch,
+      warmLimits: this.registry.warmLimits,
+      currentAccountId: this.registry.currentAccountId,
+      accounts: this.registry.accounts.map((account): GeminiAccount => ({
+        id: account.id,
+        email: account.email,
+        plan: account.plan,
+        authenticated: account.authenticated,
+        proxy: proxyStatus(account.proxy),
+        rateLimits: structuredClone(account.rateLimits),
+        connectionError: account.connectionError,
+      })),
+    };
+  }
+
+  /** Backward-compatible summary for legacy `/api/v1/settings/gemini` readers. */
+  legacyStatus(): GeminiConnectionStatus {
+    const current = this.currentAccount();
+    const proxy = current?.proxy ?? null;
+    const address = proxy ? new URL(proxy.url) : null;
+    if (address) {
+      address.username = "";
+      address.password = "";
+    }
+    const activeLogin = [...this.logins.values()].find(
+      (login) => !["completed", "failed", "cancelled"].includes(login.status.state),
+    );
+    return {
+      cliVersion: this.cliVersion,
+      authenticated: Boolean(current?.authenticated),
+      proxy: {
+        configured: Boolean(current?.proxyConfigured),
+        address: address?.toString() ?? null,
+        hasPassword: Boolean(proxy?.password),
+      },
+      login: activeLogin
+        ? {
+            id: activeLogin.status.id,
+            state:
+              activeLogin.status.state === "waitingCode"
+                ? "awaiting_code"
+                : activeLogin.status.state === "checking"
+                  ? "exchanging"
+                  : activeLogin.status.state,
+            url: activeLogin.status.url,
+            error: activeLogin.status.error,
+          }
+        : null,
+    };
+  }
+
+  get loggingIn(): boolean {
+    return [...this.logins.values()].some(
+      (login) => !["completed", "failed", "cancelled"].includes(login.status.state),
+    );
+  }
+
+  isAccountLoggingIn(accountId: string): boolean {
+    return [...this.logins.values()].some(
+      (login) =>
+        login.existingId === accountId &&
+        !["completed", "failed", "cancelled"].includes(login.status.state),
+    );
+  }
+
+  currentAccount(): SavedAccount | null {
+    if (this.registry.currentAccountId) {
+      const found = this.registry.accounts.find((a) => a.id === this.registry.currentAccountId);
+      if (found) return found;
+    }
+    return this.registry.accounts.find((a) => a.authenticated) ?? this.registry.accounts[0] ?? null;
+  }
+
+  currentRateLimits(): CodexRateLimitsState {
+    const current = this.currentAccount();
+    return current ? structuredClone(current.rateLimits) : unknownLimits();
+  }
+
+  hasCliConnection(): boolean {
+    const target = this.cliTargetAccount();
+    return Boolean(target && target.proxyConfigured);
+  }
+
+  private cliTargetAccount(): SavedAccount | null {
+    const current = this.currentAccount();
+    if (current?.proxyConfigured) return current;
+    return this.registry.accounts.find((a) => a.proxyConfigured) ?? null;
+  }
+
+  async cliConnection(): Promise<AccountNativeConnection> {
+    await this.initialize();
+    const target = this.cliTargetAccount();
+    if (!target || !target.proxyConfigured) {
+      throw new GeminiAccountError(
+        "conflict",
+        "Сначала настройте подключение в разделе Gemini.",
+        409,
+      );
+    }
+    return this.openAccountConnection(target);
+  }
+
+  profileFor(accountId?: string): GeminiAccountProfile | null {
+    const account = accountId
+      ? (this.registry.accounts.find((a) => a.id === accountId) ?? this.retired.get(accountId))
+      : this.currentAccount();
+    if (!account) return null;
+    return {
+      id: account.id,
+      email: account.email,
+      plan: account.plan,
+      proxy: account.proxy,
+      credentialPath: account.credentialPath,
+      ...(account.legacy ? { legacy: true } : {}),
+    };
+  }
+
+  resolveLaunchAccount(preferredId?: string): GeminiAccountProfile {
+    const account = preferredId
+      ? (this.registry.accounts.find((a) => a.id === preferredId) ?? this.retired.get(preferredId))
+      : this.currentAccount();
+    if (!account) {
+      throw new GeminiAccountError(
+        "unavailable",
+        "Добавьте и подключите аккаунт Google в настройках Gemini.",
+        503,
+      );
+    }
+    if (!account.proxyConfigured) {
+      throw new GeminiAccountError(
+        "conflict",
+        "Настройте подключение для выбранного аккаунта Gemini.",
+        409,
+      );
+    }
+    if (!account.authenticated) {
+      throw new GeminiAccountError(
+        "unavailable",
+        "Войдите в аккаунт Google в настройках Gemini.",
+        503,
+      );
+    }
+    return {
+      id: account.id,
+      email: account.email,
+      plan: account.plan,
+      proxy: account.proxy,
+      credentialPath: account.credentialPath,
+      ...(account.legacy ? { legacy: true } : {}),
+    };
+  }
+
+  async connection(accountId?: string): Promise<AccountNativeConnection> {
+    await this.initialize();
+    if (this.closed) {
+      throw new GeminiAccountError("unavailable", "GeminiNest завершает работу.", 503);
+    }
+    const account = accountId
+      ? (this.registry.accounts.find((a) => a.id === accountId) ?? this.retired.get(accountId))
+      : this.currentAccount();
+    if (!account) {
+      throw new GeminiAccountError(
+        "unavailable",
+        "Добавьте и подключите аккаунт Google в настройках Gemini.",
+        503,
+      );
+    }
+    if (!account.proxyConfigured) {
+      throw new GeminiAccountError(
+        "conflict",
+        "Настройте подключение для выбранного аккаунта Gemini.",
+        409,
+      );
+    }
+    if (!account.authenticated) {
+      throw new GeminiAccountError(
+        "unavailable",
+        "Войдите в аккаунт Google в настройках Gemini.",
+        503,
+      );
+    }
+    return this.openAccountConnection(account);
+  }
+
+  private async openAccountConnection(account: SavedAccount): Promise<AccountNativeConnection> {
+    if (this.closed) {
+      throw new GeminiAccountError("unavailable", "GeminiNest завершает работу.", 503);
+    }
+    const fingerprint = proxyFingerprint(account);
+    const raw = await nativeConnection(
+      account.proxy,
+      this.config,
+      account.credentialPath ?? undefined,
+      {
+        isolateNetwork: false,
+        disableDbus: Boolean(account.credentialPath),
+        routeMode: "google-only",
+      },
+    );
+    if (this.closed || proxyFingerprint(account) !== fingerprint) {
+      await raw.close().catch(() => undefined);
+      throw new GeminiAccountError("conflict", "Настройки подключения аккаунта изменились.", 409);
+    }
+    const set = this.connections.get(account.id) ?? new Set<AccountNativeConnection>();
+    this.connections.set(account.id, set);
+    const tracked: AccountNativeConnection = {
+      ...raw,
+      accountId: account.id,
+      fingerprint,
+      close: () => {
+        set.delete(tracked);
+        if (set.size === 0) this.connections.delete(account.id);
+        return raw.close();
+      },
+    };
+    set.add(tracked);
+    return tracked;
+  }
+
+  async disconnectAccount(accountId: string): Promise<void> {
+    const set = this.connections.get(accountId);
+    if (!set) return;
+    await Promise.all([...set].map((conn) => conn.close().catch(() => undefined)));
+  }
+
+  async disconnectAll(): Promise<void> {
+    const all = [...this.connections.values()].flatMap((set) => [...set]);
+    await Promise.all(all.map((conn) => conn.close().catch(() => undefined)));
+  }
+
+  /** Arms warm-up once real user work happens after a restart if warmLimits is saved enabled. */
+  markUserWork(): void {
+    if (this.registry.warmLimits && !this.warmArmed) {
+      this.warmArmed = true;
+      this.schedulePoll();
+    }
+  }
+
+  /** Reconsider overdue warm-ups as soon as an account finishes active work. */
+  accountActivityChanged(): void {
+    this.schedulePoll();
+  }
+
+  private emitChanged(): void {
+    if (!this.closed) {
+      this.emit("changed", this.status());
+      this.schedulePoll();
+    }
+  }
+
+  private save(): Promise<void> {
+    return writeJsonAtomic(this.registryPath, this.registry);
+  }
+
+  private edit<T>(operation: () => Promise<T>): Promise<T> {
+    const next = this.updates.catch(() => undefined).then(operation);
+    this.updates = next;
+    return next;
+  }
+
+  private findAccount(id: string): SavedAccount {
+    const found = this.registry.accounts.find((item) => item.id === id);
+    if (!found) throw new GeminiAccountError("not_found", "Аккаунт Gemini не найден.", 404);
+    return found;
+  }
+
+  private spendFirst(a: SavedAccount, b: SavedAccount): number {
+    const now = this.now();
+    const aReset = effectiveFiveHourReset(
+      a.rateLimits.limits?.primary,
+      now,
+      this.warmAttempts.get(a.id),
+    );
+    const bReset = effectiveFiveHourReset(
+      b.rateLimits.limits?.primary,
+      now,
+      this.warmAttempts.get(b.id),
+    );
+    return (
+      aReset - bReset ||
+      (a.rateLimits.limits?.primary?.usedPercent ?? 0) -
+        (b.rateLimits.limits?.primary?.usedPercent ?? 0) ||
+      (a.rateLimits.limits?.secondary?.usedPercent ?? 0) -
+        (b.rateLimits.limits?.secondary?.usedPercent ?? 0)
+    );
+  }
+
+  private eligible(account: SavedAccount, model?: string | null): boolean {
+    const now = this.now();
+    const state = account.rateLimits;
+    if (
+      !account.authenticated ||
+      !account.proxyConfigured ||
+      account.connectionError !== null ||
+      state.refreshError ||
+      state.refreshing
+    ) {
+      return false;
+    }
+    const limits = state.limits;
+    if (limits) {
+      if (isWindowExhausted(limits.primary, now) || isWindowExhausted(limits.secondary, now)) {
+        return false;
+      }
+    }
+    if (isThirdPartyModel(model)) {
+      const thirdParty = account.modelLimits?.["3p"];
+      if (
+        thirdParty &&
+        (isWindowExhausted(thirdParty.primary, now) || isWindowExhausted(thirdParty.secondary, now))
+      ) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private quotaResetAt(account: SavedAccount): number | undefined {
+    const now = this.now();
+    const windows = [
+      account.rateLimits.limits?.primary,
+      account.rateLimits.limits?.secondary,
+      account.modelLimits?.["3p"]?.primary,
+      account.modelLimits?.["3p"]?.secondary,
+    ];
+    const resets = windows
+      .filter(
+        (window) =>
+          isWindowExhausted(window, now) &&
+          typeof window?.resetsAt === "number" &&
+          Number.isFinite(window.resetsAt),
+      )
+      .map((window) => window!.resetsAt!);
+    return resets.length ? Math.max(...resets) : undefined;
+  }
+
+  private planWarmups(): void {
+    const now = this.now();
+    const accounts = this.registry.accounts.filter((account) => {
+      const weekly = account.rateLimits.limits?.secondary;
+      return (
+        account.authenticated &&
+        account.proxyConfigured &&
+        !account.connectionError &&
+        !account.rateLimits.refreshError &&
+        weekly &&
+        Number.isFinite(weekly.usedPercent) &&
+        weekly.usedPercent >= 0 &&
+        weekly.usedPercent < 100
+      );
+    });
+    if (!accounts.length) {
+      this.warmSchedule.clear();
+      return;
+    }
+    const previous = this.warmSchedule;
+    const changedMembers =
+      accounts.length !== previous.size || accounts.some((account) => !previous.has(account.id));
+    const spacing = FIVE_HOURS_MS / accounts.length;
+    const tolerance = Math.min(WARM_SLOT_TOLERANCE_MS, spacing / 4);
+    const readyAt = (account: SavedAccount) => {
+      const resetAt = effectiveFiveHourReset(
+        account.rateLimits.limits?.primary,
+        now,
+        this.warmAttempts.get(account.id),
+      );
+      return Number.isFinite(resetAt) ? resetAt : Number.NEGATIVE_INFINITY;
+    };
+    let at = Math.min(...accounts.map((account) => previous.get(account.id)?.at ?? Infinity));
+    if (changedMembers) {
+      const lastStart = Math.max(
+        ...Array.from(this.warmAttempts.values(), (attempt) => attempt.at),
+        ...accounts
+          .map(readyAt)
+          .filter(Number.isFinite)
+          .map((resetAt) => resetAt - FIVE_HOURS_MS)
+          .filter((start) => start <= now),
+      );
+      at = Math.max(now, Math.min(...accounts.map(readyAt)), lastStart + spacing);
+    }
+    for (const account of accounts) {
+      const slot = previous.get(account.id);
+      const resetAt = readyAt(account);
+      if (
+        slot &&
+        slot.at <= now &&
+        resetAt > now &&
+        (slot.resetAt == null || Math.abs(resetAt - slot.resetAt) > tolerance)
+      ) {
+        at = Math.max(at, Math.min(now, Math.max(slot.at, resetAt - FIVE_HOURS_MS)) + spacing);
+      }
+    }
+    const urgency = (account: SavedAccount) => {
+      const weekly = account.rateLimits.limits!.secondary!;
+      const remainingTime = Number.isFinite(weekly.resetsAt)
+        ? Math.max(60_000, weekly.resetsAt! - now)
+        : 7 * 24 * 60 * 60_000;
+      return (100 - weekly.usedPercent) / remainingTime;
+    };
+    const remaining = [...accounts].sort((a, b) => urgency(b) - urgency(a));
+    const schedule = new Map<string, { at: number; resetAt: number | null }>();
+    while (remaining.length) {
+      let index = remaining.findIndex((account) => readyAt(account) <= at + tolerance);
+      if (index === -1) {
+        const firstReady = Math.min(...remaining.map(readyAt));
+        at += Math.ceil((firstReady - tolerance - at) / spacing) * spacing;
+        index = remaining.findIndex((account) => readyAt(account) <= at + tolerance);
+      }
+      const account = remaining.splice(index, 1)[0]!;
+      const r = readyAt(account);
+      const resetAt = Number.isFinite(r) ? r : null;
+      const observed = previous.get(account.id)?.resetAt;
+      schedule.set(account.id, {
+        at: Math.max(at, resetAt ?? Number.NEGATIVE_INFINITY),
+        resetAt:
+          resetAt != null && observed != null && Math.abs(resetAt - observed) <= tolerance
+            ? observed
+            : resetAt,
+      });
+      at += spacing;
+    }
+    this.warmSchedule = schedule;
+  }
+
+  private schedulePoll(): void {
+    if (this.timer) clearTimeout(this.timer);
+    this.timer = undefined;
+    if (this.options.poll === false || this.closed) return;
+    this.planWarmups();
+    const now = this.now();
+    const scheduled = this.registry.accounts
+      .filter(
+        (account) =>
+          account.authenticated && account.proxyConfigured && !account.rateLimits.refreshing,
+      )
+      .map((account) => {
+        const resetAt = this.quotaResetAt(account);
+        const checkedAt = account.rateLimits.updatedAt ?? now;
+        let at =
+          resetAt !== undefined && resetAt > now
+            ? resetAt
+            : account.rateLimits.refreshError
+              ? now + POLL_MS
+              : resetAt !== undefined && resetAt > checkedAt
+                ? resetAt
+                : checkedAt + POLL_MS;
+        const slot = this.warmSchedule.get(account.id);
+        if (
+          !this.warming &&
+          this.warmArmed &&
+          this.registry.warmLimits &&
+          slot &&
+          this.options.canWarm?.(account.id) !== false
+        ) {
+          const retryAt = (this.warmAttempts.get(account.id)?.at ?? -Infinity) + WARM_RETRY_MS;
+          at = Math.min(at, Math.max(slot.at, retryAt, now));
+        }
+        return { id: account.id, at };
+      });
+    if (!scheduled.length) return;
+    const at = Math.min(...scheduled.map((entry) => entry.at));
+    const due = scheduled.filter((entry) => entry.at <= at).map((entry) => entry.id);
+    this.timer = setTimeout(
+      () => {
+        this.timer = undefined;
+        if (this.now() < at) this.schedulePoll();
+        else void this.pollAccounts(due).catch(() => undefined);
+      },
+      Math.max(0, Math.min(at - now, 2_147_000_000)),
+    );
+    this.timer.unref?.();
+  }
+
+  private async pollAccounts(accountIds?: string[]): Promise<void> {
+    await this.initialize();
+    if (this.closed) return;
+    const now = this.now();
+    const accounts = this.registry.accounts.filter(
+      (account) =>
+        (!accountIds || accountIds.includes(account.id)) &&
+        account.authenticated &&
+        account.proxyConfigured &&
+        !account.rateLimits.refreshing &&
+        (this.quotaResetAt(account) ?? 0) <= now,
+    );
+    try {
+      await Promise.all(accounts.map((account) => this.refreshAccount(account)));
+      if (this.warmArmed && this.registry.warmLimits) {
+        await this.warmAccounts(accounts);
+      }
+      await this.preferEarlierReset();
+    } finally {
+      this.schedulePoll();
+    }
+  }
+
+  async refresh(accountId?: string): Promise<GeminiAccountsStatus> {
+    await this.initialize();
+    if (this.closed) {
+      throw new GeminiAccountError("unavailable", "Сервис аккаунтов Gemini завершает работу.", 503);
+    }
+    const accounts = accountId ? [this.findAccount(accountId)] : [...this.registry.accounts];
+    await Promise.all(accounts.map((account) => this.refreshAccount(account)));
+    if (this.warmArmed && this.registry.warmLimits) {
+      await this.warmAccounts(accounts);
+    }
+    await this.preferEarlierReset();
+    return this.status();
+  }
+
+  private refreshAccount(account: SavedAccount): Promise<void> {
+    const pending = this.refreshes.get(account.id);
+    if (pending) return pending;
+    if (this.warming && account.rateLimits.refreshing) return this.warming;
+    if (!account.authenticated || account.connectionError === AUTH_EXPIRED) {
+      return Promise.resolve();
+    }
+    if (!account.proxyConfigured) {
+      account.rateLimits = { ...account.rateLimits, refreshing: false, refreshError: true };
+      this.emitChanged();
+      return Promise.resolve();
+    }
+
+    account.rateLimits = { ...account.rateLimits, refreshing: true, refreshError: false };
+    this.emitChanged();
+
+    const fingerprint = proxyFingerprint(account);
+    const unchanged = () =>
+      !this.closed &&
+      this.registry.accounts.includes(account) &&
+      account.authenticated &&
+      account.connectionError !== AUTH_EXPIRED &&
+      proxyFingerprint(account) === fingerprint;
+
+    const request = (async () => {
+      try {
+        const usage = await this.readUsageForAccount(account);
+        if (!unchanged()) return;
+        this.applyUsage(account, usage);
+        if (!account.email) {
+          await this.populateAccountProfile(account).catch(() => undefined);
+        }
+      } catch (error) {
+        if (!unchanged()) return;
+        if (isGeminiAuthError(error)) {
+          account.authenticated = false;
+          account.connectionError = AUTH_EXPIRED;
+          account.rateLimits = unknownLimits();
+          account.modelLimits = undefined;
+        } else {
+          account.rateLimits = { ...account.rateLimits, refreshing: false, refreshError: true };
+          account.connectionError = "Не удалось обновить лимиты или подключение аккаунта.";
+        }
+      } finally {
+        await this.edit(async () => {
+          await this.save();
+          this.emitChanged();
+        });
+      }
+    })().finally(() => {
+      this.refreshes.delete(account.id);
+    });
+    this.refreshes.set(account.id, request);
+    return request;
+  }
+
+  private async readUsageForAccount(account: SavedAccount): Promise<GeminiUsageDetails> {
+    const profile: GeminiAccountProfile = {
+      id: account.id,
+      email: account.email,
+      plan: account.plan,
+      proxy: account.proxy,
+      credentialPath: account.credentialPath,
+      ...(account.legacy ? { legacy: true } : {}),
+    };
+    if (this.options.readUsage) {
+      return this.options.readUsage(profile);
+    }
+    const connection = await this.openAccountConnection(account);
+    try {
+      return await readGeminiUsageDetailed(connection.native, connection.env);
+    } finally {
+      await connection.close().catch(() => undefined);
+    }
+  }
+
+  private async populateAccountProfile(
+    account: SavedAccount,
+    existingProxyUrl?: string | null,
+  ): Promise<void> {
+    const credPath = account.credentialPath ?? nativeCredentialPath(this.config.nativeDir);
+    const stored = await readJson<StoredOAuthFile>(credPath).catch(() => undefined);
+    const inline = extractInlineProfile(stored);
+    if (inline.email) account.email = inline.email;
+    if (inline.subject) account.subject = inline.subject;
+    if (inline.plan && !account.plan) account.plan = inline.plan;
+    if (account.email) return;
+
+    const profile: GeminiAccountProfile = {
+      id: account.id,
+      email: account.email,
+      plan: account.plan,
+      proxy: account.proxy,
+      credentialPath: account.credentialPath,
+      ...(account.legacy ? { legacy: true } : {}),
+    };
+
+    if (this.options.readProfile) {
+      const fetched = await this.options.readProfile(profile, stored, existingProxyUrl ?? null);
+      if (fetched.email) account.email = fetched.email;
+      if (fetched.subject) account.subject = fetched.subject;
+      if (fetched.plan && !account.plan) account.plan = fetched.plan;
+      return;
+    }
+
+    const accessToken = stored?.token?.access_token;
+    if (!accessToken) return;
+    if (existingProxyUrl !== undefined) {
+      const info = await readGoogleUserInfo(accessToken, existingProxyUrl);
+      if (info.email) account.email = info.email;
+      if (info.subject) account.subject = info.subject;
+      return;
+    }
+    const conn = await this.openAccountConnection(account);
+    try {
+      const info = await readGoogleUserInfo(accessToken, conn.proxyUrl);
+      if (info.email) account.email = info.email;
+      if (info.subject) account.subject = info.subject;
+    } finally {
+      await conn.close().catch(() => undefined);
+    }
+  }
+
+  private applyUsage(account: SavedAccount, usage: GeminiUsageDetails): void {
+    const { modelLimits, plan, ...limits } = usage;
+    account.rateLimits = {
+      limits,
+      updatedAt: this.now(),
+      refreshing: false,
+      refreshError: false,
+    };
+    account.modelLimits = modelLimits;
+    if (plan) account.plan = plan;
+    account.connectionError = null;
+  }
+
+  private async warmAccounts(refreshed: SavedAccount[]): Promise<void> {
+    if (this.warming) {
+      await this.warming;
+      return;
+    }
+    const operation = (async () => {
+      this.planWarmups();
+      const ordered = [...refreshed].sort(
+        (a, b) =>
+          (this.warmSchedule.get(a.id)?.at ?? Infinity) -
+          (this.warmSchedule.get(b.id)?.at ?? Infinity),
+      );
+      for (const account of ordered) {
+        if (this.closed || !this.registry.warmLimits || !this.warmArmed) return;
+        const slot = this.warmSchedule.get(account.id);
+        const now = this.now();
+        if (
+          !slot ||
+          slot.at > now ||
+          account.rateLimits.refreshing ||
+          account.rateLimits.refreshError ||
+          !account.authenticated ||
+          !account.proxyConfigured ||
+          this.options.canWarm?.(account.id) === false ||
+          now - (this.warmAttempts.get(account.id)?.at ?? -Infinity) < WARM_RETRY_MS
+        ) {
+          continue;
+        }
+        const limits = account.rateLimits.limits;
+        if (!limits?.secondary || limits.secondary.usedPercent >= 100) continue;
+        if (!isFiveHourWindowIdle(limits.primary, now, this.warmAttempts.get(account.id))) continue;
+
+        const fingerprint = proxyFingerprint(account);
+        const attempt = { at: now, succeeded: false };
+        this.warmAttempts.set(account.id, attempt);
+        account.rateLimits.refreshing = true;
+        this.emitChanged();
+
+        try {
+          const canProceed = () =>
+            !this.closed &&
+            this.registry.warmLimits &&
+            this.warmArmed &&
+            this.registry.accounts.includes(account) &&
+            account.authenticated &&
+            account.connectionError !== AUTH_EXPIRED &&
+            proxyFingerprint(account) === fingerprint &&
+            this.options.canWarm?.(account.id) !== false;
+
+          if (!canProceed()) continue;
+          const profile: GeminiAccountProfile = {
+            id: account.id,
+            email: account.email,
+            plan: account.plan,
+            proxy: account.proxy,
+            credentialPath: account.credentialPath,
+            ...(account.legacy ? { legacy: true } : {}),
+          };
+          if (this.options.warmAccount) {
+            await this.options.warmAccount(profile);
+          } else {
+            const conn = await this.openAccountConnection(account);
+            try {
+              if (!canProceed()) continue;
+              await runOneShotAcpPrompt(conn.native, conn.env, {
+                prompt: "Reply with OK only. Do not use tools or change any files.",
+                model: this.options.warmupModel?.() ?? "gemini-3.8-flash",
+                timeoutMs: 30_000,
+              });
+            } finally {
+              await conn.close().catch(() => undefined);
+            }
+          }
+          attempt.succeeded = true;
+          this.planWarmups();
+          const warmedUsage = await this.readUsageForAccount(account).catch(() => undefined);
+          if (warmedUsage && canProceed()) {
+            this.applyUsage(account, warmedUsage);
+            this.planWarmups();
+          }
+        } catch (error) {
+          if (isGeminiAuthError(error) && proxyFingerprint(account) === fingerprint) {
+            account.authenticated = false;
+            account.connectionError = AUTH_EXPIRED;
+            account.rateLimits = unknownLimits();
+            account.modelLimits = undefined;
+          }
+        } finally {
+          account.rateLimits.refreshing = false;
+          await this.edit(async () => {
+            await this.save();
+            this.emitChanged();
+          });
+        }
+      }
+    })();
+    this.warming = operation;
+    try {
+      await operation;
+    } finally {
+      if (this.warming === operation) {
+        this.warming = undefined;
+        this.schedulePoll();
+      }
+    }
+  }
+
+  private async preferEarlierReset(): Promise<void> {
+    if (!this.registry.autoSwitch || this.closed) return;
+    const now = this.now();
+    const usable = this.registry.accounts
+      .filter((account) => this.eligible(account))
+      .sort((a, b) => this.spendFirst(a, b));
+    const next = usable[0];
+    if (!next) return;
+    const current = usable.find((account) => account.id === this.registry.currentAccountId);
+    if (current) {
+      const currentReset = effectiveFiveHourReset(
+        current.rateLimits.limits?.primary,
+        now,
+        this.warmAttempts.get(current.id),
+      );
+      const nextReset = effectiveFiveHourReset(
+        next.rateLimits.limits?.primary,
+        now,
+        this.warmAttempts.get(next.id),
+      );
+      if (nextReset >= currentReset) return;
+    }
+    await this.edit(async () => {
+      if (
+        !this.registry.autoSwitch ||
+        !this.registry.accounts.includes(next) ||
+        (current && this.registry.currentAccountId !== current.id)
+      ) {
+        return;
+      }
+      this.registry.currentAccountId = next.id;
+      await this.save();
+      this.emitChanged();
+    });
+  }
+
+  async confirmQuotaExhausted(
+    id: string,
+    model?: string | null,
+  ): Promise<{ exhausted: boolean; authFailed: boolean; resetAt?: number }> {
+    await this.initialize();
+    if (!this.registry.accounts.some((account) => account.id === id)) {
+      return { exhausted: false, authFailed: false };
+    }
+    try {
+      await this.refresh(id);
+    } catch (error) {
+      if (error instanceof GeminiAccountError && error.code === "not_found") {
+        return { exhausted: false, authFailed: false };
+      }
+      throw error;
+    }
+    const account = this.registry.accounts.find((account) => account.id === id);
+    if (!account) return { exhausted: false, authFailed: false };
+    if (!account.authenticated || account.connectionError === AUTH_EXPIRED) {
+      return { exhausted: false, authFailed: true };
+    }
+    const now = this.now();
+    const state = account.rateLimits;
+    if (state.refreshError) return { exhausted: false, authFailed: false };
+    const relevant: Array<CodexRateLimitWindow | null | undefined> = [
+      state.limits?.primary,
+      state.limits?.secondary,
+      ...(isThirdPartyModel(model)
+        ? [account.modelLimits?.["3p"]?.primary, account.modelLimits?.["3p"]?.secondary]
+        : []),
+    ];
+    const exhaustedWindows = relevant.filter((window) => isWindowExhausted(window, now));
+    if (!exhaustedWindows.length) return { exhausted: false, authFailed: false };
+    const resets = exhaustedWindows
+      .map((w) => w?.resetsAt)
+      .filter((t): t is number => typeof t === "number" && Number.isFinite(t));
+    return {
+      exhausted: true,
+      authFailed: false,
+      ...(resets.length ? { resetAt: Math.max(...resets) } : {}),
+    };
+  }
+
+  async invalidateAuth(id: string): Promise<void> {
+    await this.initialize();
+    await this.edit(async () => {
+      const account = this.registry.accounts.find((item) => item.id === id);
+      if (!account || account.connectionError === AUTH_EXPIRED) return;
+      account.authenticated = false;
+      account.connectionError = AUTH_EXPIRED;
+      account.rateLimits = unknownLimits();
+      account.modelLimits = undefined;
+      if (this.registry.autoSwitch && this.registry.currentAccountId === id) {
+        const next = this.registry.accounts
+          .filter((item) => this.eligible(item))
+          .sort((a, b) => this.spendFirst(a, b))[0];
+        if (next) this.registry.currentAccountId = next.id;
+      }
+      await this.save();
+      this.emitChanged();
+    });
+  }
+
+  async rotate(
+    failedAccountId?: string,
+    model?: string | null,
+    options: { refresh?: boolean } = {},
+  ): Promise<GeminiAccountProfile | null> {
+    await this.initialize();
+    const operation = this.rotation
+      .catch(() => undefined)
+      .then(async (): Promise<GeminiAccountProfile | null> => {
+        if (!this.registry.autoSwitch || this.closed) return null;
+        if (options.refresh !== false) await this.refresh();
+        if (!this.registry.autoSwitch || this.closed) return null;
+        const eligible = this.registry.accounts.filter((account) => this.eligible(account, model));
+        const current = eligible.find((account) => account.id === this.registry.currentAccountId);
+        if (failedAccountId && this.registry.currentAccountId !== failedAccountId && current) {
+          return this.profileFor(current.id);
+        }
+        const candidates = eligible
+          .filter((account) => account.id !== failedAccountId)
+          .sort((a, b) => this.spendFirst(a, b));
+        const next = candidates[0];
+        if (!next) return null;
+        await this.edit(async () => {
+          this.registry.currentAccountId = next.id;
+          await this.save();
+          this.emitChanged();
+        });
+        return this.profileFor(next.id);
+      });
+    this.rotation = operation;
+    return operation;
+  }
+
+  async setAutoSwitch(enabled: boolean): Promise<GeminiAccountsStatus> {
+    await this.initialize();
+    if (typeof enabled !== "boolean") {
+      throw new GeminiAccountError(
+        "invalid_request",
+        "autoSwitch должен быть логическим значением.",
+      );
+    }
+    await this.edit(async () => {
+      this.registry.autoSwitch = enabled;
+      await this.save();
+      this.emitChanged();
+    });
+    if (enabled) await this.preferEarlierReset();
+    return this.status();
+  }
+
+  async setWarmLimits(enabled: boolean): Promise<GeminiAccountsStatus> {
+    await this.initialize();
+    if (typeof enabled !== "boolean") {
+      throw new GeminiAccountError(
+        "invalid_request",
+        "warmLimits должен быть логическим значением.",
+      );
+    }
+    const status = await this.edit(async () => {
+      this.registry.warmLimits = enabled;
+      this.warmArmed = enabled;
+      await this.save();
+      this.emitChanged();
+      return this.status();
+    });
+    if (enabled && this.options.poll !== false) {
+      void this.warmAccounts([...this.registry.accounts]).catch(() => undefined);
+    }
+    return status;
+  }
+
+  async select(id: string): Promise<GeminiAccountsStatus> {
+    await this.initialize();
+    return this.edit(async () => {
+      const account = this.findAccount(id);
+      if (!account.authenticated) {
+        throw new GeminiAccountError(
+          "conflict",
+          "Сначала выполните вход в этот аккаунт Google.",
+          409,
+        );
+      }
+      if (!account.proxyConfigured) {
+        throw new GeminiAccountError(
+          "conflict",
+          "Сначала настройте подключение для этого аккаунта.",
+          409,
+        );
+      }
+      this.registry.currentAccountId = id;
+      await this.save();
+      this.emitChanged();
+      return this.status();
+    });
+  }
+
+  async updateProxy(id: string, input: ClaudeProxyInput): Promise<GeminiAccountsStatus> {
+    let proxy: ParsedClaudeProxy | null;
+    try {
+      proxy = proxyFromInput(input);
+    } catch (error) {
+      throw new GeminiAccountError(
+        "invalid_request",
+        error instanceof Error ? error.message : "Некорректные настройки прокси.",
+      );
+    }
+    await this.initialize();
+    if (this.isAccountLoggingIn(id)) {
+      throw new GeminiAccountError(
+        "conflict",
+        "Завершите или отмените вход в аккаунт перед изменением подключения.",
+        409,
+      );
+    }
+    await this.disconnectAccount(id);
+    const status = await this.edit(async () => {
+      const account = this.findAccount(id);
+      account.proxy = proxy;
+      account.proxyConfigured = true;
+      if (account.connectionError !== AUTH_EXPIRED) account.connectionError = null;
+      account.rateLimits = unknownLimits();
+      account.modelLimits = undefined;
+      const nextFingerprint = proxyFingerprint(account);
+      const stale = [...(this.connections.get(id) ?? [])].filter(
+        (conn) => conn.fingerprint !== nextFingerprint,
+      );
+      await Promise.all(stale.map((conn) => conn.close().catch(() => undefined)));
+      await this.save();
+      this.emitChanged();
+      return this.status();
+    });
+    if (this.options.poll !== false) {
+      void this.refresh(id).catch(() => undefined);
+    }
+    return status;
+  }
+
+  async remove(id: string): Promise<GeminiAccountsStatus> {
+    await this.initialize();
+    const cancelled: LoginSession[] = [];
+    const status = await this.edit(async () => {
+      const account = this.findAccount(id);
+      for (const login of this.logins.values()) {
+        if (
+          login.existingId !== id ||
+          ["completed", "failed", "cancelled"].includes(login.status.state)
+        ) {
+          continue;
+        }
+        login.status.state = "cancelled";
+        login.status.url = null;
+        login.finishing = true;
+        cancelled.push(login);
+      }
+      this.registry.accounts = this.registry.accounts.filter((item) => item !== account);
+      this.retired.set(account.id, account);
+      if (this.registry.currentAccountId === id) {
+        this.registry.currentAccountId =
+          this.registry.accounts.find((item) => item.authenticated)?.id ??
+          this.registry.accounts[0]?.id ??
+          null;
+      }
+      await this.save();
+      this.emitChanged();
+      return this.status();
+    });
+    await Promise.all(cancelled.map((login) => this.cleanupLogin(login)));
+    return status;
+  }
+
+  async testProxy(input: ClaudeProxyInput) {
+    try {
+      return await testGeminiProxyConnection(input);
+    } catch (error) {
+      throw new GeminiAccountError(
+        "invalid_request",
+        error instanceof Error ? error.message : "Некорректные настройки прокси.",
+      );
+    }
+  }
+
+  private credentialPathFor(accountId: string, credentialId: string): string {
+    return join(this.config.configDir, "accounts", accountId, credentialId);
+  }
+
+  private async commitSignedInAccount(params: {
+    existingId?: string;
+    proxy: ParsedClaudeProxy | null;
+    credential: StoredOAuthFile;
+    email: string | null;
+    subject?: string | null;
+    plan?: string | null;
+  }): Promise<SavedAccount> {
+    const normalizedEmail = params.email?.trim() || null;
+    const normalizedSubject = params.subject?.trim() || null;
+    return this.edit(async () => {
+      const duplicate = normalizedEmail
+        ? this.registry.accounts.find(
+            (account) =>
+              account.email?.toLowerCase() === normalizedEmail.toLowerCase() ||
+              (normalizedSubject && account.subject === normalizedSubject),
+          )
+        : normalizedSubject
+          ? this.registry.accounts.find((account) => account.subject === normalizedSubject)
+          : undefined;
+
+      const existing = params.existingId
+        ? this.registry.accounts.find((account) => account.id === params.existingId)
+        : duplicate;
+
+      if (params.existingId && !existing) {
+        throw new GeminiAccountError("not_found", "Аккаунт Gemini был удалён во время входа.", 404);
+      }
+      if (duplicate && existing && duplicate !== existing) {
+        throw new GeminiAccountError(
+          "conflict",
+          "Этот аккаунт Google уже добавлен. Войдите в его карточку.",
+          409,
+        );
+      }
+
+      const accountId = existing?.id ?? randomUUID();
+      const credentialId = randomUUID();
+      const credentialPath = this.credentialPathFor(accountId, credentialId);
+      await mkdir(dirname(credentialPath), { recursive: true, mode: 0o700 });
+      await writeJsonAtomic(credentialPath, params.credential);
+
+      const nextAccount: SavedAccount = {
+        id: accountId,
+        email: normalizedEmail ?? existing?.email ?? null,
+        subject: normalizedSubject ?? existing?.subject ?? null,
+        plan: params.plan ?? existing?.plan ?? null,
+        authenticated: true,
+        proxy: params.proxy,
+        proxyConfigured: true,
+        credentialPath,
+        legacy: false,
+        rateLimits: unknownLimits(),
+        connectionError: null,
+      };
+
+      if (existing) {
+        const index = this.registry.accounts.indexOf(existing);
+        this.registry.accounts[index] = nextAccount;
+      } else {
+        this.registry.accounts.push(nextAccount);
+      }
+
+      if (
+        !this.registry.currentAccountId ||
+        !this.registry.accounts.find((a) => a.id === this.registry.currentAccountId)?.authenticated
+      ) {
+        this.registry.currentAccountId = nextAccount.id;
+      }
+
+      await this.save();
+      this.emitChanged();
+      return nextAccount;
+    });
+  }
+
+  async importRefreshToken(input: ImportGeminiTokenRequest): Promise<GeminiAccountsStatus> {
+    await this.initialize();
+    if (this.closed) {
+      throw new GeminiAccountError("unavailable", "Сервис аккаунтов Gemini завершает работу.", 503);
+    }
+    if (this.loggingIn) {
+      throw new GeminiAccountError("conflict", "Дождитесь завершения текущего входа.", 409);
+    }
+    const existing = input.accountId ? this.findAccount(input.accountId) : undefined;
+    if (!input.proxy && !existing) {
+      throw new GeminiAccountError("invalid_request", "Сначала выберите подключение аккаунта.");
+    }
+    let proxy: ParsedClaudeProxy | null;
+    try {
+      proxy = input.proxy ? proxyFromInput(input.proxy) : existing!.proxy;
+    } catch (error) {
+      throw new GeminiAccountError(
+        "invalid_request",
+        error instanceof Error ? error.message : "Некорректные настройки прокси.",
+      );
+    }
+    const refreshToken = typeof input.refreshToken === "string" ? input.refreshToken.trim() : "";
+    if (!refreshToken || refreshToken.length > 4096 || /\s/.test(refreshToken)) {
+      throw new GeminiAccountError("invalid_request", "Введите действующий refresh-токен Google.");
+    }
+    if (!this.options.verifyToken && !this.cliVersion) {
+      throw new GeminiAccountError("unavailable", "Antigravity CLI не найден.", 503);
+    }
+
+    let credential: StoredOAuthFile;
+    let email: string | null;
+    let subject: string | null;
+    let plan: string | null;
+
+    if (this.options.verifyToken) {
+      credential = await this.options.verifyToken(refreshToken, proxy);
+      const inline = extractInlineProfile(credential);
+      email = inline.email;
+      subject = inline.subject;
+      plan = inline.plan;
+      if (!email && this.options.readProfile) {
+        const fetched = await this.options.readProfile(
+          { id: existing?.id ?? "pending", email: null, plan: null, proxy, credentialPath: null },
+          credential,
+          null,
+        );
+        email = fetched.email;
+        subject = fetched.subject ?? subject;
+        plan = fetched.plan ?? plan;
+      }
+    } else {
+      await access("/usr/bin/bwrap").catch(() => {
+        throw new GeminiAccountError(
+          "unavailable",
+          "Для входа по токену установите bubblewrap на сервере GeminiNest.",
+          503,
+        );
+      });
+      await mkdir(this.config.stateDir, { recursive: true, mode: 0o700 });
+      const directory = await mkdtemp(join(this.config.stateDir, "token-login-"));
+      const credFile = join(directory, "credential");
+      const profile: NativeConfig = {
+        agyBin: this.config.agyBin,
+        nativeDir: join(directory, "native"),
+      };
+      let conn: Awaited<ReturnType<typeof nativeConnection>> | undefined;
+      try {
+        await writeJsonAtomic(credFile, {
+          auth_method: "consumer",
+          token: { refresh_token: refreshToken, expiry: "1970-01-01T00:00:00Z" },
+        });
+        conn = await nativeConnection(proxy, profile, credFile, {
+          isolateNetwork: Boolean(proxy),
+          disableDbus: true,
+          routeMode: "all",
+        });
+        try {
+          await readGeminiModels(conn.native, conn.env);
+        } catch {
+          throw new GeminiAccountError(
+            "invalid_request",
+            "Не удалось войти через выбранное подключение. Проверьте токен и прокси.",
+          );
+        }
+        const session = await readJson<StoredOAuthFile>(credFile);
+        if (!session?.token?.access_token || !session.token.refresh_token) {
+          throw new GeminiAccountError(
+            "invalid_request",
+            "Antigravity CLI не сохранил сессию Google.",
+          );
+        }
+        credential = session;
+        const inline = extractInlineProfile(session);
+        email = inline.email;
+        subject = inline.subject;
+        plan = inline.plan;
+        if (!email && session.token.access_token) {
+          const userInfo = await readGoogleUserInfo(session.token.access_token, conn.proxyUrl);
+          email = userInfo.email;
+          subject = userInfo.subject ?? subject;
+        }
+      } finally {
+        await conn?.close().catch(() => undefined);
+        await rm(directory, { recursive: true, force: true }).catch(() => undefined);
+      }
+    }
+
+    const saved = await this.commitSignedInAccount({
+      existingId: existing?.id,
+      proxy,
+      credential,
+      email,
+      subject,
+      plan,
+    });
+    if (this.options.poll !== false) {
+      void this.refresh(saved.id).catch(() => undefined);
+    }
+    return this.status();
+  }
+
+  async startLogin(input: CreateGeminiLoginRequest = {}): Promise<GeminiAccountLoginStatus> {
+    await this.initialize();
+    if (this.closed) {
+      throw new GeminiAccountError("unavailable", "Сервис аккаунтов Gemini завершает работу.", 503);
+    }
+    const existing = input.accountId ? this.findAccount(input.accountId) : undefined;
+    if (!input.proxy && !existing) {
+      throw new GeminiAccountError("invalid_request", "Сначала выберите подключение аккаунта.");
+    }
+    if (this.loggingIn) {
+      throw new GeminiAccountError(
+        "conflict",
+        "Завершите или отмените текущий вход в Google.",
+        409,
+      );
+    }
+    let proxy: ParsedClaudeProxy | null;
+    try {
+      proxy = input.proxy ? proxyFromInput(input.proxy) : existing!.proxy;
+    } catch (error) {
+      throw new GeminiAccountError(
+        "invalid_request",
+        error instanceof Error ? error.message : "Некорректные настройки прокси.",
+      );
+    }
+
+    await mkdir(this.config.stateDir, { recursive: true, mode: 0o700 });
+    const tempDir = await mkdtemp(join(this.config.stateDir, "gemini-login-"));
+    const nativeDir = join(tempDir, "native");
+    await mkdir(join(nativeDir, "gemininest"), { recursive: true, mode: 0o700 });
+
+    const id = randomUUID();
+    const session: LoginSession = {
+      status: { id, state: "starting", url: null, accountId: null, error: null },
+      existingId: existing?.id,
+      proxy,
+      tempDir,
+      nativeDir,
+      output: "",
+      bytes: 0,
+      finishing: false,
+    };
+    this.logins.set(id, session);
+
+    try {
+      const nativeCfg: NativeConfig = { agyBin: this.config.agyBin, nativeDir };
+      session.connection = await nativeConnection(proxy, nativeCfg, undefined, {
+        isolateNetwork: Boolean(proxy),
+        disableDbus: true,
+        routeMode: "all",
+      });
+      const env: NodeJS.ProcessEnv = {
+        ...session.connection.env,
+        DBUS_SESSION_BUS_ADDRESS: "unix:path=/dev/null",
+      };
+      const child = spawnNative(
+        session.connection.native,
+        [...nativeArgs({ nativeDir }), "--login"],
+        env,
+      );
+      session.child = child;
+
+      const consume = (chunk: Buffer) => {
+        if (
+          session.finishing ||
+          ["completed", "failed", "cancelled"].includes(session.status.state)
+        ) {
+          return;
+        }
+        session.bytes += chunk.byteLength;
+        if (session.bytes > MAX_OUTPUT_BYTES) {
+          void this.failLogin(session);
+          return;
+        }
+        session.output = (session.output + chunk.toString("utf8")).slice(-64_000);
+        // eslint-disable-next-line no-control-regex
+        const match = /https:\/\/accounts\.google\.com\/[^\s\x1b]+/.exec(session.output);
+        if (!match || !session.output.includes("press Enter")) return;
+        session.status.url = match[0];
+        session.status.state = "waitingCode";
+        session.output = "";
+      };
+
+      child.stdout.on("data", consume);
+      child.stderr.on("data", consume);
+      child.stdin.on("error", () => undefined);
+      child.once("error", () => void this.failLogin(session));
+      child.once("close", (code) => {
+        session.childClosed = true;
+        void this.finishLogin(session, code);
+      });
+      session.timer = setTimeout(
+        () => void this.failLogin(session, "Время входа истекло. Начните вход заново."),
+        LOGIN_TIMEOUT_MS,
+      );
+      session.timer.unref?.();
+    } catch {
+      await this.failLogin(session);
+    }
+
+    return { ...session.status };
+  }
+
+  login(id: string): GeminiAccountLoginStatus {
+    const session = this.logins.get(id);
+    if (!session) throw new GeminiAccountError("not_found", "Запрос входа не найден.", 404);
+    return { ...session.status };
+  }
+
+  submitCode(id: string, value: string): GeminiAccountLoginStatus {
+    const session = this.logins.get(id);
+    if (!session) throw new GeminiAccountError("not_found", "Запрос входа не найден.", 404);
+    if (session.status.state !== "waitingCode" || !session.child || session.finishing) {
+      throw new GeminiAccountError(
+        "conflict",
+        "Этот запрос входа уже закрыт. Начните вход заново.",
+        409,
+      );
+    }
+    const code = value.trim();
+    if (!code || code.length > 16_000 || /[\r\n\0]/.test(code)) {
+      throw new GeminiAccountError("invalid_request", "Введите код или URL после входа в Google.");
+    }
+    session.status.state = "checking";
+    session.status.url = null;
+    session.child.stdin.end(`${code}\n`);
+    return { ...session.status };
+  }
+
+  async cancelLogin(id: string): Promise<GeminiAccountLoginStatus> {
+    const session = this.logins.get(id);
+    if (!session) throw new GeminiAccountError("not_found", "Запрос входа не найден.", 404);
+    if (!["completed", "failed", "cancelled"].includes(session.status.state)) {
+      session.status.state = "cancelled";
+      session.status.url = null;
+      session.finishing = true;
+      await this.cleanupLogin(session);
+    }
+    return { ...session.status };
+  }
+
+  private async finishLogin(session: LoginSession, code: number | null): Promise<void> {
+    if (session.finishing) return;
+    session.finishing = true;
+    if (code !== 0) {
+      await this.failLogin(session);
+      return;
+    }
+    session.status.state = "checking";
+    try {
+      const credPath = nativeCredentialPath(session.nativeDir);
+      const stored = await readJson<StoredOAuthFile>(credPath);
+      if (!stored?.token?.access_token && !stored?.token?.refresh_token) {
+        throw new GeminiAccountError(
+          "unavailable",
+          "Antigravity CLI не сохранил учётные данные Google.",
+          503,
+        );
+      }
+      const inline = extractInlineProfile(stored);
+      let email = inline.email;
+      let subject = inline.subject;
+      let plan = inline.plan;
+
+      if (!email) {
+        if (this.options.readProfile) {
+          const fetched = await this.options.readProfile(
+            {
+              id: session.existingId ?? "pending",
+              email: null,
+              plan: null,
+              proxy: session.proxy,
+              credentialPath: credPath,
+            },
+            stored,
+            session.connection?.proxyUrl ?? null,
+          );
+          email = fetched.email;
+          subject = fetched.subject ?? subject;
+          plan = fetched.plan ?? plan;
+        } else if (stored.token?.access_token) {
+          const info = await readGoogleUserInfo(
+            stored.token.access_token,
+            session.connection?.proxyUrl ?? null,
+          );
+          email = info.email;
+          subject = info.subject ?? subject;
+        }
+      }
+
+      if (this.isLoginCancelled(session) || this.closed) {
+        await this.cleanupLogin(session);
+        return;
+      }
+
+      const saved = await this.commitSignedInAccount({
+        existingId: session.existingId,
+        proxy: session.proxy,
+        credential: stored,
+        email,
+        subject,
+        plan,
+      });
+
+      session.status.accountId = saved.id;
+      session.status.state = "completed";
+      session.status.url = null;
+      session.status.error = null;
+      await this.cleanupLogin(session);
+      if (this.options.poll !== false) {
+        void this.refresh(saved.id).catch(() => undefined);
+      }
+    } catch (error) {
+      await this.failLogin(
+        session,
+        error instanceof GeminiAccountError ? error.message : undefined,
+      );
+    }
+  }
+
+  private isLoginCancelled(session: LoginSession): boolean {
+    return session.status.state === "cancelled";
+  }
+
+  private async failLogin(
+    session: LoginSession,
+    message = "Вход не завершён. Проверьте прокси и повторите вход с новой ссылкой Google.",
+  ): Promise<void> {
+    if (["completed", "cancelled", "failed"].includes(session.status.state)) return;
+    session.finishing = true;
+    session.status.state = "failed";
+    session.status.error = message;
+    session.status.url = null;
+    await this.cleanupLogin(session);
+  }
+
+  private async cleanupLogin(session: LoginSession): Promise<void> {
+    if (session.timer) clearTimeout(session.timer);
+    session.output = "";
+    if (
+      session.child &&
+      !session.childClosed &&
+      session.child.exitCode === null &&
+      session.child.signalCode === null
+    ) {
+      const child = session.child;
+      await new Promise<void>((done) => {
+        let settled = false;
+        const finish = () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(escalation);
+          clearTimeout(deadline);
+          child.off("close", finish);
+          done();
+        };
+        const escalation = setTimeout(() => child.kill("SIGKILL"), 3_000);
+        const deadline = setTimeout(finish, 5_000);
+        child.once("close", finish);
+        child.stdin.end();
+        child.kill("SIGTERM");
+      });
+    }
+    await session.connection?.close().catch(() => undefined);
+    session.connection = undefined;
+    await rm(session.tempDir, { recursive: true, force: true }).catch(() => undefined);
+  }
+
+  async close(): Promise<void> {
+    this.closed = true;
+    if (this.timer) clearTimeout(this.timer);
+    this.timer = undefined;
+    for (const session of this.logins.values()) {
+      if (!["completed", "failed", "cancelled"].includes(session.status.state)) {
+        await this.cancelLogin(session.status.id);
+      }
+    }
+    await this.disconnectAll();
+    await Promise.allSettled([
+      ...this.refreshes.values(),
+      this.warming,
+      this.updates,
+      this.rotation,
+    ]);
+  }
+}

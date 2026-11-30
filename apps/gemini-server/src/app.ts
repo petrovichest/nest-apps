@@ -12,6 +12,9 @@ import websocket from "@fastify/websocket";
 import fastifyStatic from "@fastify/static";
 import type {
   AttentionResponse,
+  ClaudeProxyInput,
+  CreateGeminiLoginRequest,
+  ImportGeminiTokenRequest,
   QueueMessageRequest,
   ThreadDraft,
   TranscriptionProvider,
@@ -40,7 +43,7 @@ import {
   type BrowserExtensionOptions,
 } from "./browser-extension";
 import { type Engine, AppError, blankDraft, object, text } from "./engine";
-import { RefreshTokenLoginError } from "./account";
+import { GeminiAccountError } from "./accounts";
 import { registerGeminiKanban } from "./kanban";
 import { nativeTranscriptPath, threadMessageMatch, turnOccurrences } from "./search";
 import { listGeminiSkills, resolveGeminiSkillPath, syncNativeSkillsConfig } from "./skills";
@@ -181,6 +184,11 @@ export async function buildApp(engine: Engine, options: BuildAppOptions = {}) {
         error: { code: "payload_too_large", message: error.message },
       });
     }
+    if (error instanceof GeminiAccountError) {
+      return reply.code(error.statusCode).send({
+        error: { code: error.code, message: error.message },
+      });
+    }
     if (error instanceof AttachmentValidationError) {
       return reply.code(400).send({
         error: { code: "invalid_request", message: error.message },
@@ -246,7 +254,7 @@ export async function buildApp(engine: Engine, options: BuildAppOptions = {}) {
     restartProtocolVersion: 1,
     transport: "daemon",
     activeTurnCount: engine.activeCount,
-    appServer: { state: "ready", installedVersion: engine.account.cliVersion, message: null },
+    appServer: { state: "ready", installedVersion: engine.accounts.cliVersion, message: null },
   }));
   app.get("/api/v1/settings/app", () => appManager.status());
   app.post("/api/v1/settings/app/check", () => appManager.check());
@@ -276,49 +284,73 @@ export async function buildApp(engine: Engine, options: BuildAppOptions = {}) {
   }));
   // Shared client contract; the path keeps the Codex name used by the sidebar.
   app.get("/api/v1/codex/rate-limits", () => engine.refreshRateLimits());
-  app.get("/api/v1/settings/gemini", () => engine.account.status());
+  app.get("/api/v1/settings/gemini", () => engine.accounts.legacyStatus());
   app.get("/api/v1/settings/gemini/cli", () => cliManager.status());
   app.post("/api/v1/settings/gemini/cli/check", () => cliManager.check());
   app.post("/api/v1/settings/gemini/cli/update", () => cliManager.update());
-  app.put("/api/v1/settings/gemini/proxy", async (req) => {
-    const value = text(object(req.body).proxy, "proxy", 4096);
-    try {
-      return await engine.reconfigure(() => engine.account.setProxy(value));
-    } catch (error) {
-      if (error instanceof AppError) throw error;
-      throw new AppError("Не удалось сохранить прокси. Проверьте адрес и завершите текущий вход.");
+
+  const accountsPrefix = "/api/v1/settings/gemini/accounts";
+  app.get(accountsPrefix, () => engine.accounts.status());
+  app.patch(accountsPrefix, async (req) => {
+    const body = object(req.body);
+    if (body.warmLimits !== undefined) {
+      if (typeof body.warmLimits !== "boolean")
+        throw new AppError("invalid_request", "warmLimits must be a boolean");
+      if (body.autoSwitch === undefined) return engine.accounts.setWarmLimits(body.warmLimits);
+      await engine.accounts.setWarmLimits(body.warmLimits);
     }
+    if (typeof body.autoSwitch !== "boolean")
+      throw new AppError("invalid_request", "autoSwitch must be a boolean");
+    return engine.accounts.setAutoSwitch(body.autoSwitch);
   });
-  app.post("/api/v1/settings/gemini/proxy/test", () => engine.account.testProxy());
-  app.post("/api/v1/settings/gemini/logins", async () => {
-    try {
-      return await engine.reconfigure(() => engine.account.startLogin());
-    } catch (error) {
-      if (error instanceof AppError) throw error;
-      throw new AppError(
-        "Не удалось запустить вход. Настройте прокси и проверьте установку Antigravity CLI.",
-      );
-    }
+  app.post(`${accountsPrefix}/refresh`, async (req) => {
+    const body = req.body === undefined ? {} : object(req.body);
+    if (body.accountId !== undefined && typeof body.accountId !== "string")
+      throw new AppError("invalid_request", "accountId must be text");
+    return engine.accounts.refresh(body.accountId as string | undefined);
   });
-  app.post("/api/v1/settings/gemini/logins/token", { bodyLimit: 8192 }, async (req) => {
-    const token = text(object(req.body).refreshToken, "refresh token", 4096).trim();
-    try {
-      return await engine.reconfigure(() => engine.account.importRefreshToken(token));
-    } catch (error) {
-      if (error instanceof AppError) throw error;
-      if (error instanceof RefreshTokenLoginError) throw new AppError(error.message);
-      throw new AppError("Не удалось сохранить сессию Antigravity.");
-    }
+  app.patch<{ Params: { id: string } }>(`${accountsPrefix}/:id`, (req) => {
+    const body = object(req.body);
+    return engine.updateAccountProxy(req.params.id, object(body.proxy) as ClaudeProxyInput);
   });
-  app.post<{ Params: { id: string } }>("/api/v1/settings/gemini/logins/:id/code", (req) => {
-    try {
-      return engine.account.submitCode(req.params.id, text(object(req.body).code, "code", 16_000));
-    } catch {
-      throw new AppError("Запрос входа закрыт или код некорректен. Начните вход заново.");
-    }
+  app.delete<{ Params: { id: string } }>(`${accountsPrefix}/:id`, (req) =>
+    engine.removeAccount(req.params.id),
+  );
+  app.post<{ Params: { id: string } }>(`${accountsPrefix}/:id/select`, (req) =>
+    engine.accounts.select(req.params.id),
+  );
+  app.post(`${accountsPrefix}/proxy/test`, (req) => {
+    const body = object(req.body);
+    return engine.accounts.testProxy(object(body.proxy) as ClaudeProxyInput);
   });
-  app.delete("/api/v1/settings/gemini/logins/current", () =>
-    engine.reconfigure(() => engine.account.cancelLogin()),
+  app.post(`${accountsPrefix}/logins`, (req) => {
+    const body = req.body === undefined ? {} : object(req.body);
+    if (body.accountId !== undefined && typeof body.accountId !== "string")
+      throw new AppError("invalid_request", "accountId must be text");
+    return engine.accounts.startLogin({
+      ...(body.proxy !== undefined ? { proxy: object(body.proxy) as ClaudeProxyInput } : {}),
+      ...(body.accountId !== undefined ? { accountId: body.accountId } : {}),
+    } as CreateGeminiLoginRequest);
+  });
+  app.post(`${accountsPrefix}/logins/token`, { bodyLimit: 8192 }, (req) => {
+    const body = object(req.body);
+    const refreshToken = text(body.refreshToken, "refresh token", 4096).trim();
+    if (body.accountId !== undefined && typeof body.accountId !== "string")
+      throw new AppError("invalid_request", "accountId must be text");
+    return engine.accounts.importRefreshToken({
+      refreshToken,
+      ...(body.proxy !== undefined ? { proxy: object(body.proxy) as ClaudeProxyInput } : {}),
+      ...(body.accountId !== undefined ? { accountId: body.accountId } : {}),
+    } as ImportGeminiTokenRequest);
+  });
+  app.get<{ Params: { id: string } }>(`${accountsPrefix}/logins/:id`, (req) =>
+    engine.accounts.login(req.params.id),
+  );
+  app.post<{ Params: { id: string } }>(`${accountsPrefix}/logins/:id/code`, (req) =>
+    engine.accounts.submitCode(req.params.id, text(object(req.body).code, "code", 16_000)),
+  );
+  app.delete<{ Params: { id: string } }>(`${accountsPrefix}/logins/:id`, (req) =>
+    engine.accounts.cancelLogin(req.params.id),
   );
   app.get("/api/v1/settings/permissions", () => engine.permissions());
   app.put("/api/v1/settings/permissions", async (req) => {

@@ -10,8 +10,10 @@ import type {
   AttentionRequest,
   AttentionResponse,
   BrowserThreadStatus,
+  ClaudeProxyInput,
   CodexRateLimitsResponse,
   CodexRateLimitsState,
+  GeminiAccountsStatus,
   ModelOption,
   Project,
   QueuedMessage,
@@ -28,7 +30,17 @@ import type {
 import { pastedText, serializePastedMessage, validPastedText } from "@codexnest/protocol";
 import { readJson, writeJsonAtomic } from "../../claude-server/src/io";
 import { AttachmentStore } from "../../claude-server/src/attachments";
-import { Account } from "./account";
+import {
+  AUTH_CONTINUATION_MESSAGE,
+  QUOTA_CONTINUATION_MESSAGE,
+} from "../../claude-server/src/quota-recovery";
+import {
+  classifyGeminiTurnFailure,
+  GeminiAccountError,
+  GeminiAccounts,
+  type AccountNativeConnection,
+  type GeminiAccountsOptions,
+} from "./accounts";
 import { AcpClient, RpcError } from "./acp";
 import type { StoredArtifactRecord } from "./artifacts";
 import type { Config } from "./config";
@@ -71,9 +83,23 @@ export interface BrowserBindingState {
   detachedAt?: number;
 }
 
+export interface StoredQuotaRecovery {
+  continuationId: string;
+  failedAccountId: string;
+  failedTurnId: string;
+  reason: "quota" | "authentication";
+  model?: string;
+  state: "pending" | "waiting" | "resuming" | "continued" | "cancelled" | "failed";
+  wasWaiting?: boolean;
+  failedResetAt?: number;
+  error?: string;
+}
+
 export type StoredThread = {
   detail: ThreadDetail;
   nativeId?: string;
+  accountId?: string;
+  quotaRecovery?: StoredQuotaRecovery;
   receipts: Record<string, { fingerprint: string; message: QueuedMessage }>;
   options?: any[];
   defaults?: Pick<SessionSettings, "model" | "reasoningEffort">;
@@ -82,6 +108,7 @@ export type StoredThread = {
   artifacts?: StoredArtifactRecord[];
   customTitle?: boolean;
 };
+
 type State = {
   version: 1;
   projects: Project[];
@@ -101,6 +128,7 @@ type State = {
   skillOverrides?: Record<string, boolean>;
   userInputDrafts?: Record<string, UserInputDraft>;
 };
+
 const initial = (): State => ({
   version: 1,
   projects: [],
@@ -119,6 +147,7 @@ const initial = (): State => ({
   skillOverrides: {},
   userInputDrafts: {},
 });
+
 const blankProgress = () => ({
   startedAt: null,
   explanation: null,
@@ -127,6 +156,7 @@ const blankProgress = () => ({
   additions: 0,
   deletions: 0,
 });
+
 export const blankDraft = (): ThreadDraft => ({
   input: "",
   images: [],
@@ -134,8 +164,10 @@ export const blankDraft = (): ThreadDraft => ({
   goalMode: false,
   updatedAt: Date.now(),
 });
+
 const fingerprint = (value: unknown) =>
   createHash("sha256").update(JSON.stringify(value)).digest("hex");
+
 const KNOWN_ERROR_CODES = new Set([
   "invalid_request",
   "validation_failed",
@@ -149,6 +181,7 @@ const KNOWN_ERROR_CODES = new Set([
   "failed",
   "internal_error",
 ]);
+
 export class AppError extends Error {
   readonly statusCode: number;
   readonly code: string;
@@ -181,11 +214,13 @@ export class AppError extends Error {
     }
   }
 }
+
 export const object = (value: any): Record<string, any> => {
   if (!value || typeof value !== "object" || Array.isArray(value))
     throw new AppError("Invalid object");
   return value;
 };
+
 export function text(value: any, name = "input", limit = 200_000): string {
   if (typeof value !== "string" || value.length > limit) throw new AppError(`Invalid ${name}`);
   return value;
@@ -198,7 +233,15 @@ export interface EngineOptions {
   pollRateLimits?: boolean;
   readModels?: (preferredDefaultModelId?: string | null) => Promise<ModelOption[]>;
   pollModels?: boolean;
+  accounts?: GeminiAccountsOptions;
 }
+
+type AccountClientEntry = {
+  accountId: string;
+  client: AcpClient;
+  connection: AccountNativeConnection;
+  loaded: Set<string>;
+};
 
 /** The daemon owns ACP and durable admissions. The HTTP gateway can restart independently. */
 export class Engine extends EventEmitter {
@@ -206,7 +249,7 @@ export class Engine extends EventEmitter {
   readonly instanceId = randomUUID();
   sequence = 0;
   accepting: boolean;
-  readonly account: Account;
+  readonly accounts: GeminiAccounts;
   readonly attachments: AttachmentStore;
   generateTitle?: TitleGenerator;
   checkReply?: ReplyCheck;
@@ -229,10 +272,8 @@ export class Engine extends EventEmitter {
   private browserStatusProvider?: (threadId: string) => BrowserThreadStatus;
   private sessionMessagingMcpProvider?: (threadId: string) => Record<string, unknown>;
   private browserMcpProvider?: (threadId: string) => Array<Record<string, unknown>>;
-  private client?: AcpClient;
-  private starting?: Promise<AcpClient>;
-  private connection?: Awaited<ReturnType<Account["connection"]>>;
-  private loaded = new Set<string>();
+  private clients = new Map<string, AccountClientEntry>();
+  private clientStarts = new Map<string, Promise<AccountClientEntry>>();
   private loading = new Map<string, Promise<void>>();
   private admissions = new Map<string, Promise<QueuedMessage>>();
   private creations = new Map<
@@ -240,13 +281,16 @@ export class Engine extends EventEmitter {
     Promise<{ thread: ThreadSummary; draft: ThreadDraft | null }>
   >();
   private settingThreads = new Set<string>();
+  private changingAccounts = new Set<string>();
   private changingConnection = false;
   private closing = false;
   private outcomes = new Map<string, { status: "failed" | "interrupted"; error?: string }>();
   private replaying = new Set<string>();
+  private recoveries = new Map<string, Promise<void>>();
   private writing: Promise<unknown> = Promise.resolve();
   private timers = new Map<string, NodeJS.Timeout>();
   private active = new Map<string, number>();
+  private activeAccount = new Map<string, string>();
   private requests = new Map<
     string,
     { attention: AttentionRequest; params: any; resolve: (response: any) => void }
@@ -255,7 +299,7 @@ export class Engine extends EventEmitter {
 
   constructor(
     readonly config: Config,
-    private readonly clientFactory = (connection: Awaited<ReturnType<Account["connection"]>>) =>
+    private readonly clientFactory = (connection: AccountNativeConnection) =>
       new AcpClient(connection.native, connection.env),
     options: EngineOptions = {},
   ) {
@@ -266,15 +310,76 @@ export class Engine extends EventEmitter {
     this.pollRateLimitsEnabled = options.pollRateLimits ?? !isTestFake;
     this.customReadModels = options.readModels;
     this.pollModelsEnabled = options.pollModels ?? !isTestFake;
-    this.account = new Account(config, () => {
-      this.emit("account");
-      this.pollAccount();
+    this.accounts = new GeminiAccounts(config, {
+      poll: this.pollRateLimitsEnabled && !this.customReadRateLimits,
+      canWarm: (accountId) => !this.isAccountBusy(accountId),
+      warmupModel: () => this.chooseWarmupModel(),
+      ...options.accounts,
+    });
+    this.accounts.on("changed", (status: GeminiAccountsStatus) => {
+      this.onAccountsChanged(status);
     });
     this.attachments = new AttachmentStore(join(config.stateDir, "attachments"));
     const runPrompt = (prompt: GeminiPrompt) => this.runPrompt(prompt);
     this.generateTitle =
       options.generateTitle ?? (isTestFake ? undefined : geminiTitleGenerator(runPrompt));
     this.checkReply = options.checkReply ?? (isTestFake ? undefined : geminiReplyCheck(runPrompt));
+  }
+
+  private chooseWarmupModel(): string {
+    const flash = this.data.models.find(
+      (model) => /gemini/i.test(model.id) && /flash/i.test(model.id),
+    );
+    if (flash) return flash.id;
+    const gemini = this.data.models.find((model) => /gemini/i.test(model.id));
+    return gemini?.id ?? "gemini-3.8-flash";
+  }
+
+  private onAccountsChanged(status: GeminiAccountsStatus): void {
+    this.emit("account");
+    if (!this.closing) {
+      this.publish({ type: "geminiAccounts.changed", geminiAccounts: status });
+      if (!this.customReadRateLimits) {
+        const nextLimits = this.accounts.currentRateLimits();
+        if (JSON.stringify(this.rateLimits) !== JSON.stringify(nextLimits)) {
+          this.setRateLimits(nextLimits);
+        }
+      }
+      if (!status.autoSwitch) {
+        for (const thread of Object.values(this.data.threads)) {
+          if (
+            thread.quotaRecovery &&
+            ["pending", "waiting", "resuming"].includes(thread.quotaRecovery.state)
+          ) {
+            thread.quotaRecovery.state = "cancelled";
+          }
+        }
+      } else {
+        for (const [id, thread] of Object.entries(this.data.threads)) {
+          if (thread.quotaRecovery?.state === "waiting") {
+            this.recoverQuota(id);
+          }
+        }
+      }
+      if (!this.changingConnection && this.pollModelsEnabled && !this.data.models.length) {
+        this.pollModels();
+      }
+    }
+  }
+
+  isAccountBusy(accountId: string): boolean {
+    for (const [threadId, owner] of this.activeAccount) {
+      if (owner === accountId && this.active.has(threadId)) return true;
+    }
+    for (const threadId of [
+      ...this.loading.keys(),
+      ...this.admissions.keys(),
+      ...this.settingThreads,
+    ]) {
+      const thread = this.data.threads[threadId];
+      if (thread?.accountId === accountId) return true;
+    }
+    return this.changingAccounts.has(accountId);
   }
 
   private pollAccount() {
@@ -284,18 +389,28 @@ export class Engine extends EventEmitter {
   }
 
   private async withNativeConnection<T>(
-    action: (connection: Awaited<ReturnType<Account["connection"]>>) => Promise<T>,
-  ) {
-    if (this.changingConnection || this.account.loggingIn || this.closing)
+    action: (connection: AccountNativeConnection) => Promise<T>,
+    accountId?: string,
+  ): Promise<T> {
+    if (this.changingConnection || this.closing)
       throw new AppError("Настройки подключения меняются. Повторите попытку.", 409, "conflict");
-    if (!this.account.status().authenticated)
-      throw new AppError("unavailable", "Войдите в Google в настройках Gemini.", 503);
-    if (this.connection) return action(this.connection);
-    const connection = await this.account.connection();
+    const targetId = accountId ?? this.accounts.currentAccount()?.id;
+    if (targetId && this.changingAccounts.has(targetId))
+      throw new AppError("Настройки подключения меняются. Повторите попытку.", 409, "conflict");
+    const existing = targetId ? this.clients.get(targetId) : undefined;
+    if (existing) return action(existing.connection);
+    let connection: AccountNativeConnection;
+    try {
+      connection = await this.accounts.connection(targetId);
+    } catch (error) {
+      if (error instanceof GeminiAccountError)
+        throw new AppError(error.code, error.message, error.statusCode);
+      throw error;
+    }
     try {
       return await action(connection);
     } finally {
-      await connection.close();
+      await connection.close().catch(() => undefined);
     }
   }
 
@@ -330,6 +445,12 @@ export class Engine extends EventEmitter {
         summary.state = "interrupted";
         summary.currentTurnId = null;
       }
+      if (
+        thread.quotaRecovery &&
+        ["pending", "waiting", "resuming"].includes(thread.quotaRecovery.state)
+      ) {
+        thread.quotaRecovery.state = "cancelled";
+      }
       for (const message of thread.detail.queuedMessages)
         if (message.status === "dispatching")
           message.deliveryError = {
@@ -337,8 +458,10 @@ export class Engine extends EventEmitter {
             retryable: false,
           };
     }
-    await this.account.initialize();
-    if (this.pollRateLimitsEnabled) {
+    await this.accounts.initialize();
+    if (!this.customReadRateLimits) {
+      this.rateLimits = this.accounts.currentRateLimits();
+    } else if (this.pollRateLimitsEnabled) {
       this.rateLimitsTimer = setInterval(() => this.pollRateLimits(), RATE_LIMITS_POLL_MS);
       this.rateLimitsTimer.unref?.();
       this.pollRateLimits();
@@ -353,9 +476,11 @@ export class Engine extends EventEmitter {
   get activeCount() {
     return this.active.size + this.loading.size + this.admissions.size + this.settingThreads.size;
   }
+
   canAcceptWork(): boolean {
     return this.accepting && !this.closing;
   }
+
   prepareRestart(supportedRunnerProtocols?: number[]) {
     if (
       Array.isArray(supportedRunnerProtocols) &&
@@ -377,9 +502,11 @@ export class Engine extends EventEmitter {
       unsupportedSessionIds: [],
     };
   }
+
   resumeAccepting() {
     this.accepting = true;
   }
+
   private workerSessionProvider?: (id: string) => ThreadSummary["workerSession"];
 
   setWorkerSessionProvider(provider: (id: string) => ThreadSummary["workerSession"]): void {
@@ -389,6 +516,7 @@ export class Engine extends EventEmitter {
   setBrowserStatusProvider(provider: (threadId: string) => BrowserThreadStatus) {
     this.browserStatusProvider = provider;
   }
+
   setSessionMessagingMcpProvider(provider: (threadId: string) => Record<string, unknown>) {
     this.sessionMessagingMcpProvider = provider;
   }
@@ -396,6 +524,7 @@ export class Engine extends EventEmitter {
   setBrowserMcpProvider(provider: (threadId: string) => Array<Record<string, unknown>>) {
     this.browserMcpProvider = provider;
   }
+
   async mutateBrowser(id: string, fn: (thread: StoredThread) => void): Promise<void> {
     const thread = this.thread(id);
     fn(thread);
@@ -403,11 +532,13 @@ export class Engine extends EventEmitter {
       this.browserStatusProvider?.(id) ?? (thread.browserEnabled ? "disconnected" : "disabled");
     await this.save();
   }
+
   resetOwner(id: string): void {
     if (!this.active.has(id)) {
-      this.loaded.delete(id);
+      for (const entry of this.clients.values()) entry.loaded.delete(id);
     }
   }
+
   async mutateVoice(
     fn: (voice: Record<string, StoredVoice>, uploads: Record<string, string>) => void,
   ): Promise<void> {
@@ -416,6 +547,7 @@ export class Engine extends EventEmitter {
     fn(this.data.voice, this.data.voiceUploads);
     await this.save();
   }
+
   async patchThread(
     id: string,
     patch: { title?: string; pinned?: boolean; archived?: boolean; projectId?: string | null },
@@ -437,15 +569,18 @@ export class Engine extends EventEmitter {
     this.changed(id);
     return this.summary(id);
   }
+
   assertIdle() {
     if (this.activeCount || this.requests.size)
       throw new AppError("Сначала дождитесь завершения задач.", 409, "conflict");
   }
+
   thread(id: string) {
     const result = this.data.threads[id];
     if (!result) throw new AppError("Сессия не найдена.", 404, "not_found");
     return result;
   }
+
   summary(id: string): ThreadSummary {
     const thread = this.thread(id);
     thread.detail.summary.browserStatus =
@@ -453,11 +588,13 @@ export class Engine extends EventEmitter {
     const workerSession = this.workerSessionProvider?.(id);
     return workerSession ? { ...thread.detail.summary, workerSession } : thread.detail.summary;
   }
+
   project(id: string) {
     const result = this.data.projects.find((project) => project.id === id);
     if (!result) throw new AppError("Проект не найден.", 404, "not_found");
     return result;
   }
+
   detail(id: string): ThreadDetail {
     return {
       ...this.thread(id).detail,
@@ -465,6 +602,7 @@ export class Engine extends EventEmitter {
       version: { instanceId: this.instanceId, sequence: this.sequence },
     };
   }
+
   snapshot(): AppSnapshot {
     const voiceTranscriptions = Object.values(this.data.voice ?? {})
       .filter((record) => !record.cancelled && !record.applied)
@@ -493,22 +631,41 @@ export class Engine extends EventEmitter {
       models: this.data.models,
       taskDefaults: this.data.taskDefaults,
       codexRateLimits: this.rateLimits,
+      geminiAccounts: this.accounts.status(),
       forkOperations: [],
       voiceTranscriptions,
     };
   }
+
   async readRateLimits(): Promise<CodexRateLimitsResponse> {
     if (this.customReadRateLimits) return this.customReadRateLimits();
+    const current = this.accounts.currentAccount();
+    if (current) {
+      await this.accounts.refresh(current.id);
+      const updated = this.accounts.currentRateLimits();
+      if (updated.refreshError) {
+        throw new AppError("unavailable", "Не удалось обновить лимиты Gemini.", 503);
+      }
+      return updated.limits ?? { primary: null, secondary: null };
+    }
     return this.withNativeConnection(({ native, env }) => readGeminiUsage(native, env));
   }
+
   private setRateLimits(state: CodexRateLimitsState): void {
     this.rateLimits = state;
     this.publish({ type: "codexRateLimits.changed", codexRateLimits: state });
   }
+
   refreshRateLimits(): Promise<CodexRateLimitsResponse> {
     if (this.rateLimitsRequest) return this.rateLimitsRequest;
     if (this.closing)
       return Promise.reject(new AppError("unavailable", "GeminiNest перезапускается.", 503));
+    if (!this.customReadRateLimits) {
+      this.rateLimitsRequest = this.readRateLimits().finally(() => {
+        this.rateLimitsRequest = undefined;
+      });
+      return this.rateLimitsRequest;
+    }
     this.setRateLimits({ ...this.rateLimits, refreshing: true, refreshError: false });
     this.rateLimitsRequest = this.readRateLimits()
       .then((limits) => {
@@ -529,16 +686,18 @@ export class Engine extends EventEmitter {
       });
     return this.rateLimitsRequest;
   }
+
   pollRateLimits(): void {
-    const status = this.account.status();
-    if (
-      this.closing ||
-      this.account.loggingIn ||
-      (!this.customReadRateLimits && (!status.authenticated || !status.proxy.configured))
-    )
+    if (this.closing || this.accounts.loggingIn) return;
+    if (this.customReadRateLimits) {
+      void this.refreshRateLimits().catch(() => undefined);
       return;
-    void this.refreshRateLimits().catch(() => undefined);
+    }
+    const current = this.accounts.currentAccount();
+    if (!current || !current.authenticated || !current.proxyConfigured) return;
+    void this.accounts.refresh(current.id).catch(() => undefined);
   }
+
   async readModels(): Promise<ModelOption[]> {
     const preferredDefault = this.data.models.find((item) => item.isDefault)?.id ?? null;
     if (this.customReadModels) return this.customReadModels(preferredDefault);
@@ -546,6 +705,7 @@ export class Engine extends EventEmitter {
       readGeminiModels(native, env, preferredDefault),
     );
   }
+
   refreshModels(): Promise<ModelOption[]> {
     if (this.modelsRequest) return this.modelsRequest;
     if (this.closing)
@@ -565,16 +725,15 @@ export class Engine extends EventEmitter {
       });
     return this.modelsRequest;
   }
+
   pollModels(): void {
-    const status = this.account.status();
-    if (
-      this.closing ||
-      this.account.loggingIn ||
-      (!this.customReadModels && (!status.authenticated || !status.proxy.configured))
-    )
+    if (this.closing) return;
+    const current = this.accounts.currentAccount();
+    if (!this.customReadModels && (!current || !current.authenticated || !current.proxyConfigured))
       return;
     void this.refreshModels().catch(() => undefined);
   }
+
   permissions() {
     return {
       preset: this.data.permission,
@@ -583,6 +742,7 @@ export class Engine extends EventEmitter {
       message: null,
     };
   }
+
   publish(event: ServerEvent) {
     this.emit("frame", {
       type: "event",
@@ -591,6 +751,7 @@ export class Engine extends EventEmitter {
       event,
     });
   }
+
   changed(id: string) {
     const thread = this.thread(id);
     const detail = thread.detail;
@@ -604,6 +765,7 @@ export class Engine extends EventEmitter {
     if (turn) this.publish({ type: "turn.replaced", threadId: id, turn });
     this.publish({ type: "queue.changed", threadId: id, messages: detail.queuedMessages });
   }
+
   private schedule(id: string) {
     if (this.timers.has(id)) return;
     this.timers.set(
@@ -615,6 +777,7 @@ export class Engine extends EventEmitter {
       }, 100),
     );
   }
+
   save(): Promise<void> {
     this.data.uiLanguage = this.data.language;
     const snapshot = structuredClone(this.data);
@@ -757,13 +920,19 @@ export class Engine extends EventEmitter {
     return { thread: summary, draft: draft ?? null };
   }
 
+  private async resetAccountClient(accountId: string) {
+    const entry = this.clients.get(accountId);
+    if (!entry) return;
+    this.clients.delete(accountId);
+    entry.loaded.clear();
+    entry.client.close();
+    await entry.connection.close().catch(() => undefined);
+  }
+
   async resetConnection() {
     this.assertIdle();
-    this.client?.close();
-    this.client = undefined;
-    this.loaded.clear();
-    await this.connection?.close();
-    this.connection = undefined;
+    const ids = [...this.clients.keys()];
+    await Promise.all(ids.map((id) => this.resetAccountClient(id)));
   }
 
   async reconfigure<T>(action: () => Promise<T>): Promise<T> {
@@ -774,7 +943,7 @@ export class Engine extends EventEmitter {
     let changed = false;
     try {
       await this.resetConnection();
-      await this.account.disconnect();
+      await this.accounts.disconnectAll();
       await Promise.all([
         this.modelsRequest?.catch(() => undefined),
         this.rateLimitsRequest?.catch(() => undefined),
@@ -788,62 +957,149 @@ export class Engine extends EventEmitter {
     }
   }
 
-  private async getClient() {
-    if (this.client) return this.client;
-    if (this.starting) return this.starting;
-    this.starting = (async () => {
-      if (!this.account.status().authenticated)
-        throw new AppError("Войдите в Google в настройках Gemini.", 409, "conflict");
-      const connection = await this.account.connection();
-      this.connection = connection;
+  async updateAccountProxy(
+    accountId: string,
+    proxy: ClaudeProxyInput,
+  ): Promise<GeminiAccountsStatus> {
+    if (this.changingAccounts.has(accountId)) {
+      throw new AppError("Настройки подключения аккаунта уже изменяются.", 409, "conflict");
+    }
+    if (this.isAccountBusy(accountId)) {
+      throw new AppError(
+        "Дождитесь завершения задач этого аккаунта перед изменением прокси.",
+        409,
+        "conflict",
+      );
+    }
+    this.changingAccounts.add(accountId);
+    try {
+      await this.resetAccountClient(accountId);
+      return await this.accounts.updateProxy(accountId, proxy);
+    } finally {
+      this.changingAccounts.delete(accountId);
+    }
+  }
+
+  async removeAccount(accountId: string): Promise<GeminiAccountsStatus> {
+    const status = await this.accounts.remove(accountId);
+    if (!this.isAccountBusy(accountId)) {
+      await this.resetAccountClient(accountId);
+    }
+    return status;
+  }
+
+  private async getClient(accountId: string): Promise<AccountClientEntry> {
+    const existing = this.clients.get(accountId);
+    if (existing) return existing;
+    const pending = this.clientStarts.get(accountId);
+    if (pending) return pending;
+
+    const task = (async () => {
+      let connection: AccountNativeConnection;
+      try {
+        connection = await this.accounts.connection(accountId);
+      } catch (error) {
+        if (error instanceof GeminiAccountError)
+          throw new AppError(error.code, error.message, error.statusCode);
+        throw error;
+      }
       const client = this.clientFactory(connection);
+      const entry: AccountClientEntry = {
+        accountId,
+        client,
+        connection,
+        loaded: new Set<string>(),
+      };
       client.onRequest = (method, params) => this.request(method, params);
       client.on("notification", (method: string, params: any) => {
         if (method === "session/update") this.update(params);
       });
       client.once("disconnected", () => {
-        if (this.client === client) this.client = undefined;
-        if (this.connection === connection) this.connection = undefined;
+        if (this.clients.get(accountId) === entry) {
+          this.clients.delete(accountId);
+        }
         void connection.close().catch(() => undefined);
-        this.loaded.clear();
-        for (const id of this.active.keys())
-          this.finish(
-            id,
-            "interrupted",
-            "Соединение с Antigravity прервано. Задача автоматически не перезапускалась.",
-          );
-        for (const [key, request] of this.requests) {
-          request.resolve(
-            request.attention.kind === "elicitation"
-              ? { action: "cancel" }
-              : { outcome: { outcome: "cancelled" } },
-          );
-          this.requests.delete(key);
-          this.publish({ type: "attention.removed", attentionId: key });
+        entry.loaded.clear();
+        for (const [threadId, owner] of [...this.activeAccount.entries()]) {
+          if (owner !== accountId) continue;
+          if (this.active.has(threadId)) {
+            this.finish(
+              threadId,
+              "interrupted",
+              "Соединение с Antigravity прервано. Задача автоматически не перезапускалась.",
+            );
+          }
+          for (const [key, request] of [...this.requests.entries()]) {
+            if (request.attention.threadId !== threadId) continue;
+            request.resolve(
+              request.attention.kind === "elicitation"
+                ? { action: "cancel" }
+                : { outcome: { outcome: "cancelled" } },
+            );
+            this.requests.delete(key);
+            this.publish({ type: "attention.removed", attentionId: key });
+          }
         }
       });
       try {
         await client.start();
-        this.client = client;
-        return client;
+        this.clients.set(accountId, entry);
+        return entry;
       } catch (error) {
         client.close();
-        await connection.close();
-        if (this.connection === connection) this.connection = undefined;
+        await connection.close().catch(() => undefined);
         throw error;
       }
     })().finally(() => {
-      this.starting = undefined;
+      this.clientStarts.delete(accountId);
     });
-    return this.starting;
+    this.clientStarts.set(accountId, task);
+    return task;
   }
 
-  private async load(id: string) {
-    if (this.loaded.has(id)) return;
-    if (this.loading.has(id)) return this.loading.get(id)!;
+  private resolveTargetAccountId(thread: StoredThread, forcedAccountId?: string): string {
+    if (forcedAccountId) return forcedAccountId;
+    const threadId = thread.detail.summary.id;
+    if (this.active.has(threadId) && thread.accountId) {
+      return thread.accountId;
+    }
+    const current = this.accounts.currentAccount();
+    if (current?.authenticated && current.proxyConfigured) {
+      return current.id;
+    }
+    if (thread.accountId) {
+      const existing = this.accounts.profileFor(thread.accountId);
+      if (existing) return existing.id;
+    }
+    try {
+      return this.accounts.resolveLaunchAccount().id;
+    } catch (error) {
+      if (error instanceof GeminiAccountError)
+        throw new AppError(error.code, error.message, error.statusCode);
+      throw error;
+    }
+  }
+
+  private async load(id: string, forcedAccountId?: string): Promise<AccountClientEntry> {
+    const thread = this.thread(id);
+    const targetAccountId = this.resolveTargetAccountId(thread, forcedAccountId);
+    const existingClient = this.clients.get(targetAccountId);
+    if (existingClient?.loaded.has(id) && thread.accountId === targetAccountId) {
+      return existingClient;
+    }
+    if (this.loading.has(id)) {
+      await this.loading.get(id)!;
+      const loadedClient = this.clients.get(thread.accountId ?? targetAccountId);
+      if (
+        loadedClient?.loaded.has(id) &&
+        (!forcedAccountId || thread.accountId === forcedAccountId)
+      ) {
+        return loadedClient;
+      }
+    }
+    let resolvedEntry!: AccountClientEntry;
     const task = (async () => {
-      const thread = this.thread(id);
-      const client = await this.getClient();
+      const entry = await this.getClient(targetAccountId);
       const mcpServers = this.browserMcpProvider?.(id) ?? [];
       const messaging = this.sessionMessagingMcpProvider?.(id);
       if (messaging) mcpServers.push(messaging);
@@ -851,7 +1107,7 @@ export class Engine extends EventEmitter {
       if (thread.nativeId) {
         this.replaying.add(thread.nativeId);
         try {
-          result = await client.request(
+          result = await entry.client.request(
             "session/load",
             { sessionId: thread.nativeId, cwd: thread.detail.summary.cwd, mcpServers },
             90_000,
@@ -860,7 +1116,7 @@ export class Engine extends EventEmitter {
           this.replaying.delete(thread.nativeId);
         }
       } else {
-        result = await client.request(
+        result = await entry.client.request(
           "session/new",
           { cwd: thread.detail.summary.cwd, mcpServers },
           90_000,
@@ -870,11 +1126,17 @@ export class Engine extends EventEmitter {
         thread.nativeId = result.sessionId;
       }
       this.configure(thread, result);
-      this.loaded.add(id);
+      for (const other of this.clients.values()) {
+        if (other !== entry) other.loaded.delete(id);
+      }
+      entry.loaded.add(id);
+      thread.accountId = targetAccountId;
+      resolvedEntry = entry;
       await this.save();
     })().finally(() => this.loading.delete(id));
     this.loading.set(id, task);
-    return task;
+    await task;
+    return resolvedEntry;
   }
 
   private configure(thread: StoredThread, result: any) {
@@ -978,7 +1240,10 @@ export class Engine extends EventEmitter {
       ) {
         delete next.reasoningEffort;
       }
-      if (this.loaded.has(id)) await this.applySettings(thread, next, strictEffort);
+      const loadedEntry = thread.accountId ? this.clients.get(thread.accountId) : undefined;
+      if (loadedEntry?.loaded.has(id)) {
+        await this.applySettings(thread, loadedEntry.client, next, strictEffort);
+      }
       thread.detail.summary.settings = next;
       await this.save();
       this.changed(id);
@@ -990,10 +1255,10 @@ export class Engine extends EventEmitter {
 
   private async applySettings(
     thread: StoredThread,
+    client: AcpClient,
     settings: SessionSettings,
     strictEffort = false,
   ) {
-    const client = await this.getClient();
     for (const [key, category] of [
       ["model", "model"],
       ["reasoningEffort", "thought_level"],
@@ -1047,7 +1312,12 @@ export class Engine extends EventEmitter {
     return task;
   }
 
-  private async admit(id: string, input: QueueMessageRequest, queue: boolean) {
+  private async admit(
+    id: string,
+    input: QueueMessageRequest,
+    queue: boolean,
+    options: { forcedAccountId?: string; isContinuation?: boolean } = {},
+  ) {
     const thread = this.thread(id);
     if (!validPastedText(input, input.input)) throw new AppError("Invalid pasted input");
     const rawText = text(input.input);
@@ -1088,9 +1358,19 @@ export class Engine extends EventEmitter {
         503,
         "unavailable",
       );
-    if (this.account.loggingIn) throw new AppError("Завершите вход в Google.", 409, "conflict");
-    await this.load(id);
-    if (!this.active.has(id)) await this.applySettings(thread, thread.detail.summary.settings);
+    if (!options.isContinuation) {
+      this.accounts.markUserWork();
+      if (
+        thread.quotaRecovery &&
+        ["pending", "waiting", "resuming"].includes(thread.quotaRecovery.state)
+      ) {
+        thread.quotaRecovery.state = "cancelled";
+      }
+    }
+    const entry = await this.load(id, options.forcedAccountId);
+    if (!this.active.has(id)) {
+      await this.applySettings(thread, entry.client, thread.detail.summary.settings);
+    }
     const message: QueuedMessage = {
       id: clientId,
       threadId: id,
@@ -1124,7 +1404,7 @@ export class Engine extends EventEmitter {
     if (wasDefaultTitle) thread.detail.summary.title = rawText.trim().slice(0, 100) || "Вложения";
     await this.save();
     this.changed(id);
-    if (wasDefaultTitle && rawText.trim() && this.generateTitle) {
+    if (wasDefaultTitle && rawText.trim() && this.generateTitle && !options.isContinuation) {
       const fallbackTitle = thread.detail.summary.title;
       const model =
         this.data.taskDefaults.titleModel ??
@@ -1147,20 +1427,20 @@ export class Engine extends EventEmitter {
         .catch(() => undefined);
     }
     if (!queue || !this.active.has(id))
-      await this.dispatch(id, message, serializePastedMessage(rawText, input));
+      await this.dispatch(id, message, entry, serializePastedMessage(rawText, input));
     return message;
   }
 
   private async dispatch(
     id: string,
     message: QueuedMessage,
+    entry: AccountClientEntry,
     promptText = serializePastedMessage(message.text, message),
   ) {
     const thread = this.thread(id);
     const detail = thread.detail;
     if (message.status !== "queued" || !detail.queuedMessages.includes(message)) return;
-    const client = this.client;
-    if (!client || !this.loaded.has(id))
+    if (!entry.loaded.has(id))
       throw new AppError("Соединение прервано. Повторите отправку из очереди.", 409, "conflict");
     message.status = "dispatching";
     delete message.deliveryError;
@@ -1193,6 +1473,7 @@ export class Engine extends EventEmitter {
     detail.summary.state = "running";
     detail.summary.updatedAt = Date.now();
     this.active.set(id, (this.active.get(id) ?? 0) + 1);
+    this.activeAccount.set(id, entry.accountId);
     try {
       await this.save();
     } catch (error) {
@@ -1218,23 +1499,40 @@ export class Engine extends EventEmitter {
           "Attached local files:\n" +
           JSON.stringify(message.files.map((f) => ({ name: f.name, path: f.path }))),
       });
-    const request = client.request("session/prompt", { sessionId: thread.nativeId, prompt }, 0);
+    const request = entry.client.request(
+      "session/prompt",
+      { sessionId: thread.nativeId, prompt },
+      0,
+    );
     detail.queuedMessages = detail.queuedMessages.filter((m) => m.id !== message.id);
     this.changed(id);
+    const failedAccountId = entry.accountId;
+    const turnId = turn.id;
     void request.then(
       (result) => {
         this.completePrompt(
           id,
-          turn.id,
+          turnId,
           result.stopReason === "cancelled" ? "interrupted" : "completed",
         );
       },
-      () => {
+      (error: unknown) => {
+        const failure = classifyGeminiTurnFailure(error);
+        const shouldRecover =
+          failure !== null &&
+          this.accounts.status().autoSwitch &&
+          !this.closing &&
+          this.outcomes.get(id)?.status !== "interrupted";
         this.completePrompt(
           id,
-          turn.id,
+          turnId,
           "failed",
-          "Gemini не завершил запрос. Проверьте вход, прокси и доступ к модели. Запрос автоматически не повторялся.",
+          shouldRecover
+            ? failure === "authentication"
+              ? "Авторизация аккаунта Google истекла. Пробуем переключиться на другой аккаунт…"
+              : "Достигнут лимит аккаунта Google. Пробуем переключиться на другой аккаунт…"
+            : "Gemini не завершил запрос. Проверьте вход, прокси и доступ к модели. Запрос автоматически не повторялся.",
+          shouldRecover ? { failedAccountId, reason: failure } : undefined,
         );
       },
     );
@@ -1245,6 +1543,7 @@ export class Engine extends EventEmitter {
     turnId: string,
     status: "completed" | "failed" | "interrupted",
     error?: string,
+    recovery?: { failedAccountId: string; reason: "quota" | "authentication" },
   ) {
     if (!this.active.has(id) || this.thread(id).detail.summary.currentTurnId !== turnId) return;
     if (status !== "completed") this.outcomes.set(id, { status, error });
@@ -1253,11 +1552,120 @@ export class Engine extends EventEmitter {
     else {
       const outcome = this.outcomes.get(id);
       this.finish(id, outcome?.status ?? status, outcome?.error ?? error);
+      if (recovery && (outcome?.status ?? status) === "failed") {
+        const thread = this.thread(id);
+        thread.quotaRecovery = {
+          continuationId: randomUUID(),
+          failedAccountId: recovery.failedAccountId,
+          failedTurnId: turnId,
+          reason: recovery.reason,
+          model: thread.detail.summary.settings.model,
+          state: "pending",
+        };
+        void this.save().catch(() => undefined);
+        this.recoverQuota(id);
+      }
     }
+  }
+
+  private recoverQuota(id: string): void {
+    if (this.closedOrStopping || this.recoveries.has(id)) return;
+    const thread = this.data.threads[id];
+    const recovery = thread?.quotaRecovery;
+    if (!thread || !recovery || !["pending", "waiting", "resuming"].includes(recovery.state)) {
+      return;
+    }
+    const allowed = () =>
+      !this.closedOrStopping &&
+      !this.active.has(id) &&
+      this.data.threads[id]?.quotaRecovery?.continuationId === recovery.continuationId &&
+      ["pending", "waiting", "resuming"].includes(this.data.threads[id]!.quotaRecovery!.state);
+
+    const task = (async () => {
+      try {
+        if (!this.accounts.status().autoSwitch) {
+          recovery.state = "cancelled";
+          await this.save();
+          return;
+        }
+        if (recovery.state === "pending") {
+          if (recovery.reason === "authentication") {
+            await this.accounts.invalidateAuth(recovery.failedAccountId);
+          } else {
+            const check = await this.accounts.confirmQuotaExhausted(
+              recovery.failedAccountId,
+              recovery.model,
+            );
+            if (!allowed()) return;
+            if (check.authFailed) {
+              recovery.reason = "authentication";
+              await this.accounts.invalidateAuth(recovery.failedAccountId);
+            } else if (!check.exhausted) {
+              recovery.state = "cancelled";
+              await this.save();
+              return;
+            } else if (check.resetAt) {
+              recovery.failedResetAt = check.resetAt;
+            }
+          }
+        }
+        if (!allowed() || !this.accounts.status().autoSwitch) return;
+        recovery.state = "resuming";
+        await this.save();
+
+        const canReuseFailed =
+          recovery.wasWaiting && (!recovery.failedResetAt || recovery.failedResetAt <= Date.now());
+        const next = await this.accounts.rotate(
+          canReuseFailed ? undefined : recovery.failedAccountId,
+          recovery.model,
+          { refresh: !recovery.wasWaiting },
+        );
+        if (!allowed() || !this.accounts.status().autoSwitch) return;
+        if (!next) {
+          recovery.state = "waiting";
+          recovery.wasWaiting = true;
+          await this.save();
+          return;
+        }
+        recovery.state = "continued";
+        delete recovery.error;
+        await this.save();
+
+        const continuationText =
+          recovery.reason === "authentication"
+            ? AUTH_CONTINUATION_MESSAGE
+            : QUOTA_CONTINUATION_MESSAGE;
+        await this.admission(id, () =>
+          this.admit(
+            id,
+            { input: continuationText, clientMessageId: recovery.continuationId },
+            false,
+            { forcedAccountId: next.id, isContinuation: true },
+          ),
+        );
+      } catch (error) {
+        if (!allowed()) return;
+        recovery.state = "failed";
+        recovery.error =
+          error instanceof Error
+            ? error.message
+            : "Не удалось продолжить задачу на другом аккаунте.";
+        await this.save().catch(() => undefined);
+      }
+    })().finally(() => {
+      this.recoveries.delete(id);
+    });
+    this.recoveries.set(id, task);
+  }
+
+  private get closedOrStopping(): boolean {
+    return this.closing || !this.accepting;
   }
 
   private finish(id: string, status: "completed" | "failed" | "interrupted", error?: string) {
     this.active.delete(id);
+    const ownerAccountId = this.activeAccount.get(id);
+    this.activeAccount.delete(id);
     this.outcomes.delete(id);
     for (const key of this.tools.keys()) if (key.startsWith(`${id}:`)) this.tools.delete(key);
     const detail = this.thread(id).detail;
@@ -1284,6 +1692,14 @@ export class Engine extends EventEmitter {
     detail.summary.unseen = true;
     this.clearRequests(id);
     this.changed(id);
+    this.accounts.accountActivityChanged();
+    if (
+      ownerAccountId &&
+      !this.accounts.status().accounts.some((a) => a.id === ownerAccountId) &&
+      !this.isAccountBusy(ownerAccountId)
+    ) {
+      void this.resetAccountClient(ownerAccountId).catch(() => undefined);
+    }
     void this.save()
       .then(async () => {
         if (status !== "completed" || this.closing) return;
@@ -1444,6 +1860,7 @@ export class Engine extends EventEmitter {
       : "running";
     this.changed(threadId);
   }
+
   private clearRequests(id: string) {
     for (const [key, request] of this.requests)
       if (request.attention.threadId === id) {
@@ -1456,14 +1873,25 @@ export class Engine extends EventEmitter {
         this.publish({ type: "attention.removed", attentionId: key });
       }
   }
+
   cancel(id: string) {
     const thread = this.thread(id);
+    if (
+      thread.quotaRecovery &&
+      ["pending", "waiting", "resuming"].includes(thread.quotaRecovery.state)
+    ) {
+      thread.quotaRecovery.state = "cancelled";
+      void this.save().catch(() => undefined);
+    }
     this.clearRequests(id);
     if (thread.nativeId && this.active.has(id)) {
       this.outcomes.set(id, { status: "interrupted" });
-      this.client?.notify("session/cancel", { sessionId: thread.nativeId });
+      const ownerId = this.activeAccount.get(id) ?? thread.accountId;
+      const entry = ownerId ? this.clients.get(ownerId) : undefined;
+      entry?.client.notify("session/cancel", { sessionId: thread.nativeId });
     }
   }
+
   sendQueued(id: string, messageId: string, onlyWhenIdle = false) {
     return this.admission(id, async () => {
       const message = this.thread(id).detail.queuedMessages.find((m) => m.id === messageId);
@@ -1474,13 +1902,18 @@ export class Engine extends EventEmitter {
           409,
           "conflict",
         );
-      await this.load(id);
+      const entry = await this.load(id);
       if (!this.active.has(id))
-        await this.applySettings(this.thread(id), this.thread(id).detail.summary.settings);
-      await this.dispatch(id, message);
+        await this.applySettings(
+          this.thread(id),
+          entry.client,
+          this.thread(id).detail.summary.settings,
+        );
+      await this.dispatch(id, message, entry);
       return message;
     });
   }
+
   async close() {
     this.closing = true;
     if (this.rateLimitsTimer) clearInterval(this.rateLimitsTimer);
@@ -1489,11 +1922,19 @@ export class Engine extends EventEmitter {
     this.modelsTimer = undefined;
     for (const timer of this.timers.values()) clearTimeout(timer);
     this.timers.clear();
-    this.client?.close();
-    await this.rateLimitsRequest?.catch(() => undefined);
-    await this.modelsRequest?.catch(() => undefined);
-    await this.account.close();
-    await this.connection?.close();
+    for (const entry of this.clients.values()) {
+      entry.client.close();
+    }
+    await Promise.allSettled([
+      ...this.recoveries.values(),
+      this.rateLimitsRequest,
+      this.modelsRequest,
+    ]);
+    await this.accounts.close();
+    for (const entry of this.clients.values()) {
+      await entry.connection.close().catch(() => undefined);
+    }
+    this.clients.clear();
     await this.save();
   }
 }

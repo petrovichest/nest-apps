@@ -1,3 +1,6 @@
+import type { CodexRateLimitsState } from "./index.js";
+import type { ClaudeProxyInput, ClaudeProxyStatus } from "./claude-accounts.js";
+
 /** The Google login remains owned by Antigravity CLI, including Ultra entitlements. */
 export type GeminiConnectionStatus = {
   cliVersion: string | null;
@@ -11,6 +14,43 @@ export type GeminiLoginStatus = {
   state: "starting" | "awaiting_code" | "exchanging" | "completed" | "failed" | "cancelled";
   url: string | null;
   error: string | null;
+};
+
+export type GeminiAccount = {
+  id: string;
+  email: string | null;
+  plan: string | null;
+  authenticated: boolean;
+  proxy: ClaudeProxyStatus;
+  rateLimits: CodexRateLimitsState;
+  connectionError: string | null;
+};
+
+export type GeminiAccountsStatus = {
+  cliVersion: string | null;
+  autoSwitch: boolean;
+  warmLimits: boolean;
+  currentAccountId: string | null;
+  accounts: GeminiAccount[];
+};
+
+export type GeminiAccountLoginStatus = {
+  id: string;
+  state: "starting" | "waitingCode" | "checking" | "completed" | "failed" | "cancelled";
+  url: string | null;
+  accountId: string | null;
+  error: string | null;
+};
+
+export type CreateGeminiLoginRequest = {
+  proxy?: ClaudeProxyInput;
+  accountId?: string;
+};
+
+export type ImportGeminiTokenRequest = {
+  refreshToken: string;
+  proxy?: ClaudeProxyInput;
+  accountId?: string;
 };
 
 export type GeminiCliUpdateOperation = "idle" | "checking" | "updating";

@@ -295,6 +295,44 @@ const ENGLISH: Record<string, string> = {
   "Аккаунты Codex": "Codex accounts",
   "Войти в Codex": "Sign in to Codex",
   "Добавьте аккаунт Codex": "Add a Codex account",
+  "Добавьте аккаунт Gemini": "Add a Gemini account",
+  "Войти в Google": "Sign in to Google",
+  "Не удалось загрузить аккаунты Gemini. Повторите обновление.":
+    "Could not load Gemini accounts. Try refreshing again.",
+  "Не удалось изменить аккаунты Gemini. Повторите попытку.":
+    "Could not update Gemini accounts. Try again.",
+  "Сначала настройте подключение. Почта аккаунта появится после входа в Google.":
+    "Configure the connection first. Your account email will appear after signing in to Google.",
+  "Запросы Gemini для этого аккаунта будут идти через выбранный прокси. При ошибке прокси прямого подключения не будет.":
+    "Gemini requests for this account will go through the selected proxy. It will not fall back to a direct connection if the proxy fails.",
+  "Запросы Gemini для этого аккаунта будут идти без прокси.":
+    "Gemini requests for this account will connect directly without a proxy.",
+  "Способ входа": "Sign-in method",
+  "Через Google": "With Google",
+  "По токену": "With token",
+  "Откройте страницу Google и войдите в аккаунт с подпиской Google AI Ultra. Вставьте код или URL перенаправления ниже.":
+    "Open the Google page and sign in to your Google AI Ultra account. Paste the code or redirect URL below.",
+  "Вставьте refresh-токен Google. Вход и обновление сессии пройдут через выбранное подключение.":
+    "Paste your Google refresh token. Sign-in and session refresh will use the selected connection.",
+  "Antigravity CLI обменяет токен и проверит доступ к моделям через выбранное подключение.":
+    "Antigravity CLI will exchange the token and verify model access through the selected connection.",
+  "Refresh-токен Google": "Google refresh token",
+  "Проверяем вход…": "Verifying sign-in…",
+  "Страница Google использует сеть вашего браузера. После входа скопируйте код или полный URL страницы и вставьте сюда.":
+    "The Google page uses your browser network. After signing in, copy the code or full page URL and paste it here.",
+  "Вставьте код или URL из браузера": "Paste the code or URL from your browser",
+  "Не удалось войти через выбранное подключение. Проверьте токен и прокси.":
+    "Could not sign in through the selected connection. Check the token and proxy.",
+  "Вход не завершён. Проверьте прокси и повторите вход с новой ссылкой Google.":
+    "Sign-in did not complete. Check the proxy and try again with a new Google link.",
+  "Этот аккаунт Google уже добавлен. Войдите в его карточку.":
+    "This Google account is already added. Sign in from its account card.",
+  "Дождитесь завершения задач этого аккаунта перед изменением прокси.":
+    "Wait for this account's active tasks to finish before changing its proxy.",
+  "Завершите или отмените вход в аккаунт перед изменением подключения.":
+    "Finish or cancel sign-in before changing the account connection.",
+  "Сначала выполните вход в этот аккаунт Google.": "Sign in to this Google account first.",
+  "Сначала настройте подключение для этого аккаунта.": "Configure this account's connection first.",
   "Не удалось загрузить аккаунты Codex. Повторите обновление.":
     "Could not load Codex accounts. Try refreshing again.",
   "Не удалось изменить аккаунты Codex. Повторите попытку.":

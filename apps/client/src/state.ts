@@ -516,6 +516,9 @@ function applyVersionedEvent(
     case "codexAccounts.changed":
       snapshot.codexAccounts = event.codexAccounts;
       break;
+    case "geminiAccounts.changed":
+      snapshot.geminiAccounts = event.geminiAccounts;
+      break;
     case "projectDraft.changed":
       return {
         ...clientReducer(state, {

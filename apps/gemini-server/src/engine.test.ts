@@ -233,13 +233,12 @@ describe("Gemini session ownership", () => {
     expect(restored.detail(thread.id).turns).toHaveLength(2);
   });
   it("does not launch a CLI before proxy and Google sign-in are configured", async () => {
-    const { engine, fake, config, thread } = await setup();
-    await writeJsonAtomic(join(config.configDir, "connection.json"), {
-      proxy: "",
-      authenticated: false,
-    });
-    await engine.account.initialize();
-    await expect(engine.send(thread.id, { input: "hello" })).rejects.toThrow("Войдите");
+    const { engine, fake, thread } = await setup();
+    const accountId = engine.accounts.status().accounts[0]!.id;
+    await engine.removeAccount(accountId);
+    await expect(engine.send(thread.id, { input: "hello" })).rejects.toThrow(
+      /аккаунт Google|Войдите/,
+    );
     expect(fake.calls).toHaveLength(0);
   });
 

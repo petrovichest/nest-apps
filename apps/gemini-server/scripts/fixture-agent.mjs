@@ -2,11 +2,20 @@
 // Deterministic ACP agent for integration checks. Never contacts a model provider.
 import { createInterface } from "node:readline";
 import { randomUUID } from "node:crypto";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 if (process.argv.includes("--version")) {
   process.stdout.write("1.5.3-fixture\n");
   process.exit(0);
 }
-if (!/^http:\/\/127\.0\.0\.1:\d+$/.test(process.env.HTTPS_PROXY || "")) process.exit(2);
+const allowDirect = process.argv.includes("--allow-direct");
+if (
+  !allowDirect &&
+  process.env.HTTPS_PROXY &&
+  !/^http:\/\/127\.0\.0\.1:\d+$/.test(process.env.HTTPS_PROXY)
+) {
+  process.exit(2);
+}
 if (process.argv.includes("models")) {
   process.stdout.write(
     [
@@ -57,9 +66,30 @@ if (process.argv.includes("--login")) {
   process.stdout.write(
     "Open this link in a browser to log in with Google:\nhttps://accounts.google.com/o/oauth2/auth?state=fixture\nThen paste the authorization code, or the full URL of the page you land on, and press Enter:\n",
   );
-  process.stdin.once("data", (data) =>
-    process.exit(data.toString().trim() === "fixture-code" ? 0 : 1),
-  );
+  process.stdin.once("data", (data) => {
+    if (data.toString().trim() !== "fixture-code") {
+      process.exit(1);
+    }
+    const dirFlag = process.argv.indexOf("--gemini-dir");
+    if (dirFlag >= 0 && process.argv[dirFlag + 1]) {
+      const targetDir = join(process.argv[dirFlag + 1], "gemininest");
+      mkdirSync(targetDir, { recursive: true });
+      writeFileSync(
+        join(targetDir, "antigravity-oauth-token"),
+        JSON.stringify({
+          auth_method: "consumer",
+          email: "fixture@example.com",
+          plan: "Google AI Ultra",
+          token: {
+            access_token: "fixture-access-token",
+            refresh_token: "fixture-refresh-token",
+          },
+        }),
+        { mode: 0o600 },
+      );
+    }
+    process.exit(0);
+  });
 } else {
   const send = (value) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...value }) + "\n");
   const sessions = new Set();

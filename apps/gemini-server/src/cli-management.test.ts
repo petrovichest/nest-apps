@@ -140,7 +140,16 @@ process.exit(0);
       token: "t".repeat(48),
     };
 
-    const engine = new Engine(config, undefined, { pollRateLimits: false });
+    const engine = new Engine(config, undefined, {
+      pollRateLimits: false,
+      accounts: {
+        verifyToken: async () => ({
+          auth_method: "consumer",
+          email: "cli-test@example.com",
+          token: { access_token: "fixture-access", refresh_token: "fixture-refresh" },
+        }),
+      },
+    });
     await engine.initialize();
     cleanups.push(() => engine.close());
 
@@ -160,12 +169,11 @@ process.exit(0);
     });
     await expect(manager.check()).rejects.toThrow("прокси");
 
-    // Configure proxy + authenticated state
-    await writeJsonAtomic(join(configDir, "connection.json"), {
-      proxy: "http://127.0.0.1:9",
-      authenticated: true,
+    // Configure proxy + authenticated state via multi-account token import
+    await engine.accounts.importRefreshToken({
+      refreshToken: "fixture-refresh",
+      proxy: { enabled: true, protocol: "http", value: "http://127.0.0.1:9" },
     });
-    await engine.account.initialize();
 
     const checked = await manager.check();
     expect(checked).toMatchObject({
@@ -185,7 +193,7 @@ process.exit(0);
     reportedSha512 = "0".repeat(128);
     await expect(manager.update()).rejects.toThrow("Контрольная сумма");
     expect(engine.config.agyBin).toBe(oldBin);
-    expect(engine.account.cliVersion).toBe("1.5.3");
+    expect(engine.accounts.cliVersion).toBe("1.5.3");
 
     reportedSha512 = validSha512;
     const currentLink = join(dataDir, "runtime", "antigravity-current");
@@ -195,7 +203,7 @@ process.exit(0);
     await expect(manager.update()).rejects.toThrow("Не удалось обновить");
     expect(await realpath(currentLink)).toBe(await realpath(oldDir));
     expect(engine.config.agyBin).toBe(oldBin);
-    expect(engine.account.cliVersion).toBe("1.5.3");
+    expect(engine.accounts.cliVersion).toBe("1.5.3");
     await rm(envFile, { recursive: true });
     await rename(`${envFile}.saved`, envFile);
 
@@ -249,7 +257,7 @@ process.exit(0);
     await engine.initialize();
     cleanups.push(() => engine.close());
     const manager = new GeminiCliManager(engine, { platform: "linux", arch: "x64" });
-    const connect = vi.spyOn(engine.account, "connection");
+    const connect = vi.spyOn(engine.accounts, "cliConnection");
     for (const operation of ["check", "update"] as const) {
       connect.mockRejectedValueOnce(new Error("Proxy bridge could not listen"));
       await expect(manager[operation]()).rejects.toThrow();

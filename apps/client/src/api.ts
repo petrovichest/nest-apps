@@ -17,15 +17,19 @@ import type {
   ClaudeProxyTestResult,
   CreateClaudeLoginRequest,
   CreateDirectoryRequest,
+  CreateGeminiLoginRequest,
   CreateProjectRequest,
   CreateProjectThreadResponse,
   DirectoryListing,
   DismissPlanRequest,
   ForceRestartAccepted,
+  GeminiAccountLoginStatus,
+  GeminiAccountsStatus,
+  GeminiConnectionStatus,
   GitChangesSummary,
   GlobalPermissionSettings,
   HealthResponse,
-  GeminiConnectionStatus,
+  ImportGeminiTokenRequest,
   OpenConnectionStatus,
   OpenRouterEndpoint,
   OpenProxyStatus,
@@ -405,6 +409,99 @@ export class ApiClient {
   }
   cancelGeminiLogin(): Promise<GeminiConnectionStatus> {
     return this.request("/api/v1/settings/gemini/logins/current", { method: "DELETE" });
+  }
+
+  readGeminiAccounts(): Promise<GeminiAccountsStatus> {
+    return this.request("/api/v1/settings/gemini/accounts");
+  }
+
+  refreshGeminiAccounts(accountId?: string): Promise<GeminiAccountsStatus> {
+    return this.request("/api/v1/settings/gemini/accounts/refresh", {
+      method: "POST",
+      body: accountId ? { accountId } : {},
+      timeoutMs: null,
+    });
+  }
+
+  updateGeminiAutoSwitch(autoSwitch: boolean): Promise<GeminiAccountsStatus> {
+    return this.request("/api/v1/settings/gemini/accounts", {
+      method: "PATCH",
+      body: { autoSwitch },
+    });
+  }
+
+  updateGeminiWarmLimits(warmLimits: boolean): Promise<GeminiAccountsStatus> {
+    return this.request("/api/v1/settings/gemini/accounts", {
+      method: "PATCH",
+      body: { warmLimits },
+    });
+  }
+
+  selectGeminiAccount(accountId: string): Promise<GeminiAccountsStatus> {
+    return this.request(
+      `/api/v1/settings/gemini/accounts/${encodeURIComponent(accountId)}/select`,
+      { method: "POST" },
+    );
+  }
+
+  removeGeminiAccount(accountId: string): Promise<GeminiAccountsStatus> {
+    return this.request(`/api/v1/settings/gemini/accounts/${encodeURIComponent(accountId)}`, {
+      method: "DELETE",
+    });
+  }
+
+  updateGeminiAccountProxy(
+    accountId: string,
+    proxy: ClaudeProxyInput,
+  ): Promise<GeminiAccountsStatus> {
+    return this.request(`/api/v1/settings/gemini/accounts/${encodeURIComponent(accountId)}`, {
+      method: "PATCH",
+      body: { proxy },
+    });
+  }
+
+  testGeminiAccountProxy(proxy: ClaudeProxyInput): Promise<ClaudeProxyTestResult> {
+    return this.request("/api/v1/settings/gemini/accounts/proxy/test", {
+      method: "POST",
+      body: { proxy },
+      timeoutMs: 25_000,
+    });
+  }
+
+  startGeminiAccountLogin(body: CreateGeminiLoginRequest = {}): Promise<GeminiAccountLoginStatus> {
+    return this.request("/api/v1/settings/gemini/accounts/logins", {
+      method: "POST",
+      body,
+      timeoutMs: null,
+    });
+  }
+
+  readGeminiAccountLogin(loginId: string): Promise<GeminiAccountLoginStatus> {
+    return this.request(`/api/v1/settings/gemini/accounts/logins/${encodeURIComponent(loginId)}`);
+  }
+
+  submitGeminiAccountLoginCode(loginId: string, code: string): Promise<GeminiAccountLoginStatus> {
+    return this.request(
+      `/api/v1/settings/gemini/accounts/logins/${encodeURIComponent(loginId)}/code`,
+      {
+        method: "POST",
+        body: { code },
+      },
+    );
+  }
+
+  cancelGeminiAccountLogin(loginId: string): Promise<GeminiAccountLoginStatus> {
+    return this.request(`/api/v1/settings/gemini/accounts/logins/${encodeURIComponent(loginId)}`, {
+      method: "DELETE",
+    });
+  }
+
+  importGeminiAccountRefreshToken(body: ImportGeminiTokenRequest): Promise<GeminiAccountsStatus> {
+    return this.request("/api/v1/settings/gemini/accounts/logins/token", {
+      method: "POST",
+      body,
+      timeoutMs: 50_000,
+    });
   }
 
   refreshClaudeAccounts(accountId?: string): Promise<ClaudeAccountsStatus> {

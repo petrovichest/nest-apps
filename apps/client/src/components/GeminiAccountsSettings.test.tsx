@@ -1,0 +1,201 @@
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import type {
+  GeminiAccount,
+  GeminiAccountLoginStatus,
+  GeminiAccountsStatus,
+} from "@codexnest/protocol";
+import { GeminiAccountsSettings } from "./GeminiAccountsSettings";
+
+const connection = vi.hoisted(() => vi.fn());
+const copy = vi.hoisted(() => vi.fn());
+vi.mock("../connection", () => ({ useConnection: connection }));
+vi.mock("../clipboard", () => ({ copyText: copy }));
+
+beforeEach(() => {
+  connection.mockReset();
+  copy.mockReset().mockResolvedValue(undefined);
+});
+
+describe("GeminiAccountsSettings", () => {
+  it("renders accounts, toggles auto-switch and warm-up, selects and updates per-account proxy", async () => {
+    const h = mock();
+    render(<GeminiAccountsSettings />);
+    expect(await screen.findByRole("heading", { name: "Antigravity CLI" })).toBeInTheDocument();
+    const firstCard = screen.getByRole("article", { name: "main@gmail.com" });
+    const secondCard = screen.getByRole("article", { name: "reserve@gmail.com" });
+
+    // Select second account manually when autoSwitch is off
+    fireEvent.click(within(secondCard).getByLabelText("Действия аккаунта reserve@gmail.com"));
+    fireEvent.click(within(secondCard).getByRole("button", { name: "Использовать аккаунт" }));
+    await waitFor(() =>
+      expect(h.api.selectGeminiAccount).toHaveBeenCalledExactlyOnceWith("second"),
+    );
+
+    // Toggle autoSwitch and warmLimits
+    fireEvent.click(screen.getByRole("switch", { name: "Автопереключение" }));
+    await waitFor(() => expect(h.api.updateGeminiAutoSwitch).toHaveBeenCalledWith(true));
+    fireEvent.click(screen.getByRole("switch", { name: "Прогрев лимитов" }));
+    await waitFor(() => expect(h.api.updateGeminiWarmLimits).toHaveBeenCalledWith(true));
+
+    // Edit proxy on first account
+    fireEvent.click(within(firstCard).getByRole("button", { name: "Настроить" }));
+    const dialog = screen.getByRole("dialog", { name: "Подключение аккаунта" });
+    fireEvent.change(within(dialog).getByLabelText("Прокси"), {
+      target: { value: "socks5://u:p@proxy2.example.test:1080" },
+    });
+    expect(within(dialog).getByText("Прокси распознан")).toBeInTheDocument();
+    fireEvent.click(within(dialog).getByRole("button", { name: "Сохранить подключение" }));
+    await waitFor(() =>
+      expect(h.api.updateGeminiAccountProxy).toHaveBeenCalledWith("first", {
+        enabled: true,
+        protocol: "socks5",
+        value: "socks5h://u:p@proxy2.example.test:1080",
+      }),
+    );
+  });
+
+  it("supports both Google OAuth and refresh-token sign-in inside the connection wizard", async () => {
+    const h = mock();
+    render(<GeminiAccountsSettings />);
+    await screen.findByRole("article", { name: "main@gmail.com" });
+
+    fireEvent.click(screen.getByRole("button", { name: "Добавить аккаунт" }));
+    const dialog = screen.getByRole("dialog", { name: "Добавить аккаунт" });
+    fireEvent.change(within(dialog).getByLabelText("Прокси"), {
+      target: { value: "http://user:pass@proxy.example.test:3128" },
+    });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Проверить прокси" }));
+    await waitFor(() =>
+      expect(h.api.testGeminiAccountProxy).toHaveBeenCalledWith({
+        enabled: true,
+        protocol: "http",
+        value: "http://user:pass@proxy.example.test:3128",
+      }),
+    );
+    fireEvent.click(within(dialog).getByRole("button", { name: "Перейти к входу" }));
+
+    await waitFor(() =>
+      expect(h.api.startGeminiAccountLogin).toHaveBeenCalledWith({
+        proxy: {
+          enabled: true,
+          protocol: "http",
+          value: "http://user:pass@proxy.example.test:3128",
+        },
+      }),
+    );
+
+    // Google OAuth step shows link and code input
+    expect(
+      await within(dialog).findByRole("link", { name: "Открыть страницу входа" }),
+    ).toHaveAttribute("href", "https://accounts.google.com/o/oauth2/auth?state=test");
+    fireEvent.change(within(dialog).getByLabelText("Код или URL после входа"), {
+      target: { value: "oauth-code-123" },
+    });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Подтвердить код" }));
+    await waitFor(() =>
+      expect(h.api.submitGeminiAccountLoginCode).toHaveBeenCalledWith("login-1", "oauth-code-123"),
+    );
+
+    // Switch to refresh token method: cancels pending OAuth and imports token via chosen proxy
+    fireEvent.click(within(dialog).getByRole("radio", { name: "По токену" }));
+    await waitFor(() => expect(h.api.cancelGeminiAccountLogin).toHaveBeenCalledWith("login-1"));
+    fireEvent.change(within(dialog).getByLabelText("Refresh-токен Google"), {
+      target: { value: "1//0g-refresh-token" },
+    });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Подключить аккаунт" }));
+    await waitFor(() =>
+      expect(h.api.importGeminiAccountRefreshToken).toHaveBeenCalledWith({
+        refreshToken: "1//0g-refresh-token",
+        proxy: {
+          enabled: true,
+          protocol: "http",
+          value: "http://user:pass@proxy.example.test:3128",
+        },
+      }),
+    );
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+  });
+});
+
+function account(id: string, email: string): GeminiAccount {
+  return {
+    id,
+    email,
+    plan: "Google AI Ultra",
+    authenticated: true,
+    proxy: {
+      enabled: true,
+      protocol: "http",
+      host: "proxy.example.test",
+      port: 3128,
+      username: "user",
+      hasPassword: true,
+      url: "http://user:pass@proxy.example.test:3128",
+    },
+    rateLimits: {
+      limits: {
+        primary: { usedPercent: 20, windowDurationMins: 300, resetsAt: Date.now() + 3_600_000 },
+        secondary: {
+          usedPercent: 15,
+          windowDurationMins: 10_080,
+          resetsAt: Date.now() + 86_400_000,
+        },
+      },
+      updatedAt: Date.now(),
+      refreshing: false,
+      refreshError: false,
+    },
+    connectionError: null,
+  };
+}
+
+function mock() {
+  const initial: GeminiAccountsStatus = {
+    cliVersion: "1.5.9",
+    autoSwitch: false,
+    warmLimits: false,
+    currentAccountId: "first",
+    accounts: [account("first", "main@gmail.com"), account("second", "reserve@gmail.com")],
+  };
+  const waitingLogin: GeminiAccountLoginStatus = {
+    id: "login-1",
+    state: "waitingCode",
+    url: "https://accounts.google.com/o/oauth2/auth?state=test",
+    accountId: null,
+    error: null,
+  };
+  const api = {
+    readGeminiAccounts: vi.fn().mockResolvedValue(initial),
+    refreshGeminiAccounts: vi.fn().mockResolvedValue(initial),
+    updateGeminiAutoSwitch: vi
+      .fn()
+      .mockImplementation(async (autoSwitch: boolean) => ({ ...initial, autoSwitch })),
+    updateGeminiWarmLimits: vi
+      .fn()
+      .mockImplementation(async (warmLimits: boolean) => ({ ...initial, warmLimits })),
+    selectGeminiAccount: vi
+      .fn()
+      .mockImplementation(async (id: string) => ({ ...initial, currentAccountId: id })),
+    removeGeminiAccount: vi.fn().mockResolvedValue(initial),
+    updateGeminiAccountProxy: vi.fn().mockResolvedValue(initial),
+    testGeminiAccountProxy: vi.fn().mockResolvedValue({
+      ok: true,
+      latencyMs: 95,
+      error: null,
+      proxy: initial.accounts[0]!.proxy,
+    }),
+    startGeminiAccountLogin: vi.fn().mockResolvedValue(waitingLogin),
+    readGeminiAccountLogin: vi.fn().mockResolvedValue(waitingLogin),
+    submitGeminiAccountLoginCode: vi.fn().mockResolvedValue({ ...waitingLogin, state: "checking" }),
+    cancelGeminiAccountLogin: vi.fn().mockResolvedValue({ ...waitingLogin, state: "cancelled" }),
+    importGeminiAccountRefreshToken: vi.fn().mockResolvedValue(initial),
+  };
+  const state = {
+    snapshot: {
+      geminiAccounts: initial,
+    },
+  };
+  connection.mockReturnValue({ api, state });
+  return { api, state, initial };
+}

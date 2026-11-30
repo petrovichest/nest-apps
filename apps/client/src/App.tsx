@@ -425,6 +425,10 @@ export function App({
           snapshot?.claudeAccounts?.accounts.some(
             (account) => account.email && !account.authenticated,
           )) ||
+        (application.isGemini &&
+          snapshot?.geminiAccounts?.accounts.some(
+            (account) => account.email && !account.authenticated,
+          )) ||
         undefined
       }
       ref={frameRef}
@@ -1003,8 +1007,14 @@ function Sidebar({
   const snapshot = state.snapshot;
   const snapshotReady = snapshot !== null;
   const claudeAuthRequired =
-    application.isClaude &&
-    snapshot?.claudeAccounts?.accounts.some((account) => account.email && !account.authenticated);
+    (application.isClaude &&
+      snapshot?.claudeAccounts?.accounts.some(
+        (account) => account.email && !account.authenticated,
+      )) ||
+    (application.isGemini &&
+      snapshot?.geminiAccounts?.accounts.some(
+        (account) => account.email && !account.authenticated,
+      ));
   const allThreads = snapshot?.threads ?? [];
   const pendingForkSourceIds = new Set(
     forkOperationsFromSnapshot(snapshot)

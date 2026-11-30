@@ -146,10 +146,9 @@ export class GeminiCliManager {
 
   async status(): Promise<GeminiCliUpdateStatus> {
     const supported = this.config.managedInstall === true && this.platformName !== null;
-    const accountStatus = this.engine.account.status();
-    const proxyConfigured = accountStatus.proxy.configured;
-    const activeTurnCount = this.engine.activeCount + (this.engine.account.loggingIn ? 1 : 0);
-    const cliVersion = accountStatus.cliVersion;
+    const proxyConfigured = this.engine.accounts.hasCliConnection();
+    const activeTurnCount = this.engine.activeCount + (this.engine.accounts.loggingIn ? 1 : 0);
+    const cliVersion = this.engine.accounts.cliVersion;
     const disk = await readJson<Partial<SavedCliUpdateState>>(this.statePath);
 
     const latestVersion = typeof disk?.latestVersion === "string" ? disk.latestVersion : null;
@@ -211,7 +210,7 @@ export class GeminiCliManager {
         409,
       );
     }
-    if (!this.engine.account.status().proxy.configured) {
+    if (!this.engine.accounts.hasCliConnection()) {
       throw new AppError("conflict", "Сначала настройте прокси в разделе Gemini.", 409);
     }
   }
@@ -329,11 +328,11 @@ export class GeminiCliManager {
   async check(): Promise<GeminiCliUpdateStatus> {
     this.assertAvailable();
     this.operation = "checking";
-    let connection: Awaited<ReturnType<Engine["account"]["connection"]>> | undefined;
+    let connection: Awaited<ReturnType<Engine["accounts"]["cliConnection"]>> | undefined;
     try {
-      connection = await this.engine.account.connection();
+      connection = await this.engine.accounts.cliConnection();
       const manifest = await this.fetchManifest(connection.env);
-      const cliVersion = await this.engine.account.refreshCliVersion();
+      const cliVersion = await this.engine.accounts.refreshCliVersion();
       const updateAvailable = cliVersion
         ? compareCliVersions(manifest.version, cliVersion) > 0
         : true;
@@ -370,7 +369,7 @@ export class GeminiCliManager {
 
   async update(): Promise<GeminiCliUpdateStatus> {
     this.assertAvailable();
-    if (this.engine.account.loggingIn || this.engine.activeCount > 0) {
+    if (this.engine.accounts.loggingIn || this.engine.activeCount > 0) {
       throw new AppError(
         "conflict",
         "Дождитесь завершения активных задач перед обновлением Antigravity CLI.",
@@ -378,13 +377,13 @@ export class GeminiCliManager {
       );
     }
     this.operation = "updating";
-    let connection: Awaited<ReturnType<Engine["account"]["connection"]>> | undefined;
+    let connection: Awaited<ReturnType<Engine["accounts"]["cliConnection"]>> | undefined;
     const runtimeRoot = join(this.config.dataDir, "runtime");
     const stagingDir = join(runtimeRoot, `.staging-${randomUUID()}`);
     try {
-      connection = await this.engine.account.connection();
+      connection = await this.engine.accounts.cliConnection();
       const manifest = await this.fetchManifest(connection.env);
-      const currentVersion = await this.engine.account.refreshCliVersion();
+      const currentVersion = await this.engine.accounts.refreshCliVersion();
       const now = new Date().toISOString();
       if (currentVersion && compareCliVersions(manifest.version, currentVersion) <= 0) {
         await this.saveState({
@@ -524,7 +523,7 @@ export class GeminiCliManager {
           await rm(tempLink, { force: true }).catch(() => undefined);
         }
         (this.config as { agyBin: string }).agyBin = nextBin;
-        await this.engine.account.refreshCliVersion();
+        await this.engine.accounts.refreshCliVersion();
         this.engine.emit("account");
       });
 

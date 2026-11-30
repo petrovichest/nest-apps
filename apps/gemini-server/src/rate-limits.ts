@@ -6,6 +6,11 @@ const FIVE_HOURS_MINS = 5 * 60;
 const SEVEN_DAYS_MINS = 7 * 24 * 60;
 const MAX_USAGE_STDOUT_BYTES = 256 * 1024;
 
+export type GeminiUsageDetails = CodexRateLimitsResponse & {
+  modelLimits?: Record<string, CodexRateLimitsResponse>;
+  plan?: string | null;
+};
+
 function object(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
@@ -24,8 +29,30 @@ function bucketWindow(value: unknown, windowDurationMins: number): CodexRateLimi
   };
 }
 
-/** Maps Antigravity CLI's `-p /usage --output-format json` answer onto the shared sidebar contract. */
-export function parseGeminiUsage(value: unknown): CodexRateLimitsResponse {
+function parseGroupLimits(group: Record<string, unknown>): CodexRateLimitsResponse {
+  const buckets = Array.isArray(group.buckets) ? group.buckets.filter(object) : [];
+  const fiveHour = buckets.find(
+    (bucket) =>
+      bucket.id === "gemini-5h" ||
+      bucket.id === "3p-5h" ||
+      bucket.window === "5h" ||
+      (typeof bucket.name === "string" && /five hour|5[- ]hour/i.test(bucket.name)),
+  );
+  const weekly = buckets.find(
+    (bucket) =>
+      bucket.id === "gemini-weekly" ||
+      bucket.id === "3p-weekly" ||
+      bucket.window === "weekly" ||
+      (typeof bucket.name === "string" && /weekly/i.test(bucket.name)),
+  );
+  return {
+    primary: bucketWindow(fiveHour, FIVE_HOURS_MINS),
+    secondary: bucketWindow(weekly, SEVEN_DAYS_MINS),
+  };
+}
+
+/** Maps Antigravity CLI's `-p /usage --output-format json` answer onto GeminiNest's detailed usage contract. */
+export function parseGeminiUsageDetailed(value: unknown): GeminiUsageDetails {
   if (
     !object(value) ||
     (value.status !== undefined && value.status !== "SUCCESS") ||
@@ -44,28 +71,47 @@ export function parseGeminiUsage(value: unknown): CodexRateLimitsResponse {
   if (!object(data) || !Array.isArray(data.groups)) {
     throw new Error("Gemini CLI usage is currently unavailable");
   }
+  const rawPlan =
+    typeof data.plan === "string"
+      ? data.plan
+      : typeof data.tier === "string"
+        ? data.tier
+        : typeof data.subscription_tier === "string"
+          ? data.subscription_tier
+          : typeof data.user_tier === "string"
+            ? data.user_tier
+            : null;
+  const plan = rawPlan?.trim() ? rawPlan.trim() : null;
   const groups = data.groups.filter(object);
-  if (!groups.length) return { primary: null, secondary: null };
+  if (!groups.length) return { primary: null, secondary: null, ...(plan ? { plan } : {}) };
   const geminiGroup =
     groups.find((group) => typeof group.name === "string" && /gemini/i.test(group.name)) ??
     groups[0]!;
-  const buckets = Array.isArray(geminiGroup.buckets) ? geminiGroup.buckets.filter(object) : [];
-  const fiveHour = buckets.find(
-    (bucket) =>
-      bucket.id === "gemini-5h" ||
-      bucket.window === "5h" ||
-      (typeof bucket.name === "string" && /five hour|5[- ]hour/i.test(bucket.name)),
+  const base = parseGroupLimits(geminiGroup);
+  const thirdPartyGroup = groups.find(
+    (group) =>
+      group !== geminiGroup &&
+      ((typeof group.name === "string" && /claude|gpt|third[- ]?party|3p/i.test(group.name)) ||
+        (Array.isArray(group.buckets) &&
+          group.buckets.some(
+            (bucket) => object(bucket) && typeof bucket.id === "string" && /^3p-/i.test(bucket.id),
+          ))),
   );
-  const weekly = buckets.find(
-    (bucket) =>
-      bucket.id === "gemini-weekly" ||
-      bucket.window === "weekly" ||
-      (typeof bucket.name === "string" && /weekly/i.test(bucket.name)),
-  );
+  const modelLimits: Record<string, CodexRateLimitsResponse> = {};
+  if (thirdPartyGroup) {
+    modelLimits["3p"] = parseGroupLimits(thirdPartyGroup);
+  }
   return {
-    primary: bucketWindow(fiveHour, FIVE_HOURS_MINS),
-    secondary: bucketWindow(weekly, SEVEN_DAYS_MINS),
+    ...base,
+    ...(Object.keys(modelLimits).length ? { modelLimits } : {}),
+    ...(plan ? { plan } : {}),
   };
+}
+
+/** Maps Antigravity CLI's `-p /usage --output-format json` answer onto the shared sidebar contract. */
+export function parseGeminiUsage(value: unknown): CodexRateLimitsResponse {
+  const { primary, secondary } = parseGeminiUsageDetailed(value);
+  return { primary, secondary };
 }
 
 export function usageArgs(config: Pick<Config, "nativeDir">): string[] {
@@ -81,19 +127,22 @@ export function usageArgs(config: Pick<Config, "nativeDir">): string[] {
   ];
 }
 
-export async function readGeminiUsage(
+export async function readGeminiUsageDetailed(
   config: NativeConfig,
   env: NodeJS.ProcessEnv,
   timeoutMs = 20_000,
-): Promise<CodexRateLimitsResponse> {
-  return new Promise<CodexRateLimitsResponse>((resolve, reject) => {
+): Promise<GeminiUsageDetails> {
+  return new Promise<GeminiUsageDetails>((resolve, reject) => {
     const child = spawnNative(config, usageArgs(config), {
       ...env,
       AGY_CLI_DISABLE_AUTO_UPDATE: "true",
     });
     child.stdin.on("error", () => undefined);
     child.stdin.end();
-    child.stderr.resume();
+    let stderr = "";
+    child.stderr.on("data", (chunk: Buffer) => {
+      if (stderr.length < 16_000) stderr += chunk.toString("utf8");
+    });
     let stdout = "";
     let settled = false;
     const finish = (fn: () => void) => {
@@ -117,7 +166,14 @@ export async function readGeminiUsage(
     child.once("close", (code) => {
       finish(() => {
         if (code !== 0) {
-          reject(new Error(`Antigravity usage exited with code ${code ?? "unknown"}`));
+          const detail = stderr.trim().slice(0, 300);
+          reject(
+            new Error(
+              detail
+                ? `Antigravity usage exited with code ${code ?? "unknown"}: ${detail}`
+                : `Antigravity usage exited with code ${code ?? "unknown"}`,
+            ),
+          );
           return;
         }
         const line = stdout
@@ -131,11 +187,20 @@ export async function readGeminiUsage(
           return;
         }
         try {
-          resolve(parseGeminiUsage(JSON.parse(line)));
+          resolve(parseGeminiUsageDetailed(JSON.parse(line)));
         } catch (error) {
           reject(error);
         }
       });
     });
   });
+}
+
+export async function readGeminiUsage(
+  config: NativeConfig,
+  env: NodeJS.ProcessEnv,
+  timeoutMs = 20_000,
+): Promise<CodexRateLimitsResponse> {
+  const { primary, secondary } = await readGeminiUsageDetailed(config, env, timeoutMs);
+  return { primary, secondary };
 }

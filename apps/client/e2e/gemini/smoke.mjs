@@ -69,32 +69,27 @@ try {
   await page.getByRole("button", { name: "Подключиться", exact: true }).click();
   await page.getByRole("link", { name: "Настройки", exact: true }).click();
   await page.getByRole("tab", { name: "Gemini", exact: true }).click();
-  await page.getByRole("button", { name: "Войти через Google", exact: true }).click();
-  const loginUrl = page.getByLabel("Ссылка для входа", { exact: true });
-  await loginUrl.waitFor();
-  const googleUrl = await loginUrl.inputValue();
-  assert.ok(googleUrl.startsWith("https://accounts.google.com/"));
-  assert.equal(await loginUrl.getAttribute("readonly"), "");
-  assert.equal(
-    await page.getByRole("link", { name: "Открыть вход Google", exact: true }).getAttribute("href"),
-    googleUrl,
-  );
-  await page.getByRole("button", { name: "Скопировать ссылку", exact: true }).click();
-  await page.getByRole("button", { name: "Ссылка скопирована", exact: true }).waitFor();
+  await page.getByRole("heading", { name: "Antigravity CLI", exact: true }).waitFor();
+  await page.getByRole("button", { name: "Войти в Google", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "Войти в Google" });
+  const openLoginLink = dialog.getByRole("link", { name: "Открыть страницу входа", exact: true });
+  await openLoginLink.waitFor();
+  const googleUrl = await openLoginLink.getAttribute("href");
+  assert.ok(googleUrl && googleUrl.startsWith("https://accounts.google.com/"));
+  await dialog.getByRole("button", { name: "Скопировать ссылку", exact: true }).click();
+  await dialog.getByRole("button", { name: "Ссылка скопирована", exact: true }).waitFor();
   assert.equal(await page.evaluate(() => navigator.clipboard.readText()), googleUrl);
   await page.screenshot({ path: join(screenshots, "desktop-login.png") });
   await page.setViewportSize({ width: 390, height: 844 });
   await page.waitForTimeout(600);
-  await loginUrl.scrollIntoViewIfNeeded();
-  await page.getByRole("button", { name: "Ссылка скопирована", exact: true }).click();
-  assert.equal(await page.evaluate(() => navigator.clipboard.readText()), googleUrl);
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
   await page.screenshot({ path: join(screenshots, "phone-login.png"), fullPage: true });
   await page.setViewportSize({ width: 1440, height: 1000 });
-  await page.getByLabel("Код или URL после входа", { exact: true }).fill("fixture-code");
-  await page.getByRole("button", { name: "Завершить вход", exact: true }).click();
-  await page.getByText("Вход выполнен", { exact: true }).waitFor();
-  assert.equal(await page.locator('input[value*="password"]').count(), 0);
+  await dialog.getByLabel("Код или URL после входа", { exact: true }).fill("fixture-code");
+  await dialog.getByRole("button", { name: "Подтвердить код", exact: true }).click();
+  await dialog.waitFor({ state: "hidden" });
+  await page.getByRole("article", { name: "fixture@example.com" }).waitFor();
+  await page.getByText("Используется", { exact: true }).waitFor();
   await page.screenshot({ path: join(screenshots, "desktop-settings.png") });
   await page.setViewportSize({ width: 390, height: 844 });
   await page.waitForTimeout(600);

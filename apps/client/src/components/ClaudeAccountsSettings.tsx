@@ -11,6 +11,7 @@ import {
   type ClaudeProxyProtocol,
   type ClaudeProxyStatus,
   type CodexRateLimitWindow,
+  type GeminiAccountLoginStatus,
 } from "@codexnest/protocol";
 
 import type { ApiClient } from "../api";
@@ -31,13 +32,19 @@ import {
   XIcon,
 } from "./Icons";
 
+type AccountsProvider = "Claude" | "Codex" | "Gemini";
 type AccountDialog = { mode: "add" } | { mode: "proxy" | "login"; account: ClaudeAccount };
+type AnyLoginStatus = ClaudeLoginStatus | CodexLoginStatus | GeminiAccountLoginStatus;
 
-export function ClaudeAccountsSettings({ provider = "Claude" }: { provider?: "Claude" | "Codex" }) {
+export function ClaudeAccountsSettings({ provider = "Claude" }: { provider?: AccountsProvider }) {
   const { api, state } = useConnection();
   const { language, t } = useI18n();
   const snapshotStatus =
-    provider === "Codex" ? state?.snapshot?.codexAccounts : state?.snapshot?.claudeAccounts;
+    provider === "Gemini"
+      ? state?.snapshot?.geminiAccounts
+      : provider === "Codex"
+        ? state?.snapshot?.codexAccounts
+        : state?.snapshot?.claudeAccounts;
   const [status, setStatus] = useState<ClaudeAccountsStatus | null>(snapshotStatus ?? null);
   const [loading, setLoading] = useState(!snapshotStatus);
   const [busy, setBusy] = useState(false);
@@ -49,7 +56,13 @@ export function ClaudeAccountsSettings({ provider = "Claude" }: { provider?: "Cl
 
   useEffect(() => {
     let cancelled = false;
-    void (provider === "Codex" ? api.readCodexAccounts() : api.readClaudeAccounts()).then(
+    const read =
+      provider === "Gemini"
+        ? api.readGeminiAccounts()
+        : provider === "Codex"
+          ? api.readCodexAccounts()
+          : api.readClaudeAccounts();
+    void read.then(
       (next) => {
         if (!cancelled) {
           setStatus(next);
@@ -60,9 +73,11 @@ export function ClaudeAccountsSettings({ provider = "Claude" }: { provider?: "Cl
         if (!cancelled) {
           setError(
             localizationRef.current.t(
-              provider === "Codex"
-                ? "Не удалось загрузить аккаунты Codex. Повторите обновление."
-                : "Не удалось загрузить аккаунты Claude. Повторите обновление.",
+              provider === "Gemini"
+                ? "Не удалось загрузить аккаунты Gemini. Повторите обновление."
+                : provider === "Codex"
+                  ? "Не удалось загрузить аккаунты Codex. Повторите обновление."
+                  : "Не удалось загрузить аккаунты Claude. Повторите обновление.",
             ),
           );
           setLoading(false);
@@ -88,9 +103,11 @@ export function ClaudeAccountsSettings({ provider = "Claude" }: { provider?: "Cl
         knownError(
           caught,
           t(
-            provider === "Codex"
-              ? "Не удалось изменить аккаунты Codex. Повторите попытку."
-              : "Не удалось изменить настройки аккаунтов Claude.",
+            provider === "Gemini"
+              ? "Не удалось изменить аккаунты Gemini. Повторите попытку."
+              : provider === "Codex"
+                ? "Не удалось изменить аккаунты Codex. Повторите попытку."
+                : "Не удалось изменить настройки аккаунтов Claude.",
           ),
           language,
         ),
@@ -110,7 +127,13 @@ export function ClaudeAccountsSettings({ provider = "Claude" }: { provider?: "Cl
     <section className="claude-accounts" aria-labelledby={headingId} aria-busy={loading || busy}>
       <header className="claude-accounts-heading">
         <div>
-          <h2 id={headingId}>{provider === "Codex" ? "Codex CLI" : "Claude Code CLI"}</h2>
+          <h2 id={headingId}>
+            {provider === "Gemini"
+              ? "Antigravity CLI"
+              : provider === "Codex"
+                ? "Codex CLI"
+                : "Claude Code CLI"}
+          </h2>
           <p className="claude-account-meta">
             {status?.cliVersion ?? t("Версия CLI недоступна")}
             {status && (
@@ -132,7 +155,11 @@ export function ClaudeAccountsSettings({ provider = "Claude" }: { provider?: "Cl
             disabled={loading || busy}
             onClick={() =>
               void perform(() =>
-                provider === "Codex" ? api.refreshCodexAccounts() : api.refreshClaudeAccounts(),
+                provider === "Gemini"
+                  ? api.refreshGeminiAccounts()
+                  : provider === "Codex"
+                    ? api.refreshCodexAccounts()
+                    : api.refreshClaudeAccounts(),
               )
             }
           >
@@ -151,7 +178,7 @@ export function ClaudeAccountsSettings({ provider = "Claude" }: { provider?: "Cl
         </div>
       </header>
 
-      {provider === "Codex" && (
+      {(provider === "Codex" || provider === "Gemini") && (
         <p className="claude-account-hint">
           {t(
             "Выбор аккаунта действует для новых сессий. Запущенные задачи сохраняют свой аккаунт и подключение.",
@@ -187,9 +214,11 @@ export function ClaudeAccountsSettings({ provider = "Claude" }: { provider?: "Cl
             disabled={busy}
             onChange={(event) =>
               void perform(() =>
-                provider === "Codex"
-                  ? api.updateCodexAutoSwitch(event.target.checked)
-                  : api.updateClaudeAutoSwitch(event.target.checked),
+                provider === "Gemini"
+                  ? api.updateGeminiAutoSwitch(event.target.checked)
+                  : provider === "Codex"
+                    ? api.updateCodexAutoSwitch(event.target.checked)
+                    : api.updateClaudeAutoSwitch(event.target.checked),
               )
             }
           />
@@ -212,9 +241,11 @@ export function ClaudeAccountsSettings({ provider = "Claude" }: { provider?: "Cl
             disabled={busy}
             onChange={(event) =>
               void perform(() =>
-                provider === "Codex"
-                  ? api.updateCodexWarmLimits(event.target.checked)
-                  : api.updateClaudeWarmLimits(event.target.checked),
+                provider === "Gemini"
+                  ? api.updateGeminiWarmLimits(event.target.checked)
+                  : provider === "Codex"
+                    ? api.updateCodexWarmLimits(event.target.checked)
+                    : api.updateClaudeWarmLimits(event.target.checked),
               )
             }
           />
@@ -222,7 +253,15 @@ export function ClaudeAccountsSettings({ provider = "Claude" }: { provider?: "Cl
       )}
       {!loading && status && accounts.length === 0 && (
         <div className="claude-account-surface claude-account-empty">
-          <h3>{t(provider === "Codex" ? "Добавьте аккаунт Codex" : "Добавьте аккаунт Claude")}</h3>
+          <h3>
+            {t(
+              provider === "Gemini"
+                ? "Добавьте аккаунт Gemini"
+                : provider === "Codex"
+                  ? "Добавьте аккаунт Codex"
+                  : "Добавьте аккаунт Claude",
+            )}
+          </h3>
           <p>{t("Войдите через приложение и настройте подключение для аккаунта.")}</p>
           <button
             type="button"
@@ -247,16 +286,20 @@ export function ClaudeAccountsSettings({ provider = "Claude" }: { provider?: "Cl
           onLogin={() => setDialog({ mode: "login", account })}
           onRefresh={() =>
             void perform(() =>
-              provider === "Codex"
-                ? api.refreshCodexAccounts(account.id)
-                : api.refreshClaudeAccounts(account.id),
+              provider === "Gemini"
+                ? api.refreshGeminiAccounts(account.id)
+                : provider === "Codex"
+                  ? api.refreshCodexAccounts(account.id)
+                  : api.refreshClaudeAccounts(account.id),
             )
           }
           onSelect={() =>
             void perform(() =>
-              provider === "Codex"
-                ? api.selectCodexAccount(account.id)
-                : api.selectClaudeAccount(account.id),
+              provider === "Gemini"
+                ? api.selectGeminiAccount(account.id)
+                : provider === "Codex"
+                  ? api.selectCodexAccount(account.id)
+                  : api.selectClaudeAccount(account.id),
             )
           }
           onRemove={() => {
@@ -268,9 +311,11 @@ export function ClaudeAccountsSettings({ provider = "Claude" }: { provider?: "Cl
               )
             ) {
               void perform(() =>
-                provider === "Codex"
-                  ? api.removeCodexAccount(account.id)
-                  : api.removeClaudeAccount(account.id),
+                provider === "Gemini"
+                  ? api.removeGeminiAccount(account.id)
+                  : provider === "Codex"
+                    ? api.removeCodexAccount(account.id)
+                    : api.removeClaudeAccount(account.id),
               );
             }
           }}
@@ -320,7 +365,7 @@ export function AccountCard({
   onRefresh(): void;
   onSelect(): void;
   onRemove(): void;
-  provider?: "Claude" | "Codex";
+  provider?: AccountsProvider;
   selectionDisabled?: boolean;
 }) {
   const { language, t } = useI18n();
@@ -357,7 +402,7 @@ export function AccountCard({
     >
       <header className="claude-account-card-heading">
         <span aria-hidden="true" className="claude-account-avatar">
-          {(account.email?.[0] ?? "C").toUpperCase()}
+          {(account.email?.[0] ?? (provider === "Gemini" ? "G" : "C")).toUpperCase()}
         </span>
         <div className="claude-account-identity">
           <h3>{account.email ?? t("Без авторизации")}</h3>
@@ -397,9 +442,11 @@ export function AccountCard({
               {t(
                 account.authenticated
                   ? "Войти заново"
-                  : provider === "Codex"
-                    ? "Войти в Codex"
-                    : "Войти в Claude",
+                  : provider === "Gemini"
+                    ? "Войти в Google"
+                    : provider === "Codex"
+                      ? "Войти в Codex"
+                      : "Войти в Claude",
               )}
             </button>
             <button type="button" disabled={busy || !account.authenticated} onClick={onRefresh}>
@@ -483,7 +530,13 @@ export function AccountCard({
               type="button"
               disabled={busy}
               onClick={onLogin}
-              aria-label={t(provider === "Codex" ? "Войти в Codex" : "Войти в Claude")}
+              aria-label={t(
+                provider === "Gemini"
+                  ? "Войти в Google"
+                  : provider === "Codex"
+                    ? "Войти в Codex"
+                    : "Войти в Claude",
+              )}
             >
               {t(account.email ? "Войти заново" : "Войти")}
             </button>
@@ -603,7 +656,7 @@ function AccountWizard({
 }: {
   api: ApiClient;
   dialog: AccountDialog;
-  provider: "Claude" | "Codex";
+  provider: AccountsProvider;
   onClose(): void;
   onSaved(status: ClaudeAccountsStatus): void;
 }) {
@@ -612,6 +665,7 @@ function AccountWizard({
   const [step, setStep] = useState<"connection" | "login">(
     dialog.mode === "login" ? "login" : "connection",
   );
+  const [loginMethod, setLoginMethod] = useState<"google" | "token">("google");
   const [enabled, setEnabled] = useState(account?.proxy.enabled ?? true);
   const [protocol, setProtocol] = useState<ClaudeProxyProtocol>(account?.proxy.protocol ?? "http");
   const [rawProxy, setRawProxy] = useState(account?.proxy.url ?? "");
@@ -620,13 +674,14 @@ function AccountWizard({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [test, setTest] = useState<{ ok: boolean; latencyMs: number | null } | null>(null);
-  const [login, setLogin] = useState<ClaudeLoginStatus | CodexLoginStatus | null>(null);
+  const [login, setLogin] = useState<AnyLoginStatus | null>(null);
   const [code, setCode] = useState("");
+  const [refreshToken, setRefreshToken] = useState("");
   const [copied, setCopied] = useState(false);
   const headingId = useId();
   const aliveRef = useRef(true);
   const generationRef = useRef(0);
-  const loginRef = useRef<ClaudeLoginStatus | CodexLoginStatus | null>(null);
+  const loginRef = useRef<AnyLoginStatus | null>(null);
   const completionRef = useRef<string | null>(null);
   const startRef = useRef<() => Promise<void>>(async () => undefined);
   loginRef.current = login;
@@ -657,7 +712,11 @@ function AccountWizard({
     loginRef.current = null;
     if (active && !terminalLogin(active))
       void (
-        provider === "Codex" ? api.cancelCodexLogin(active.id) : api.cancelClaudeLogin(active.id)
+        provider === "Gemini"
+          ? api.cancelGeminiAccountLogin(active.id)
+          : provider === "Codex"
+            ? api.cancelCodexLogin(active.id)
+            : api.cancelClaudeLogin(active.id)
       ).catch(() => undefined);
   }, [api, provider]);
 
@@ -677,17 +736,23 @@ function AccountWizard({
     setCode("");
     setCopied(false);
     try {
-      const next = await (
-        provider === "Codex" ? api.startCodexLogin.bind(api) : api.startClaudeLogin.bind(api)
-      )(
+      const requestBody =
         account && !changed
           ? { accountId: account.id }
-          : { proxy, ...(account ? { accountId: account.id } : {}) },
-      );
+          : { proxy, ...(account ? { accountId: account.id } : {}) };
+      const next = await (provider === "Gemini"
+        ? api.startGeminiAccountLogin(requestBody)
+        : provider === "Codex"
+          ? api.startCodexLogin(requestBody)
+          : api.startClaudeLogin(requestBody));
       if (!aliveRef.current || generation !== generationRef.current) {
         if (!terminalLogin(next))
           void (
-            provider === "Codex" ? api.cancelCodexLogin(next.id) : api.cancelClaudeLogin(next.id)
+            provider === "Gemini"
+              ? api.cancelGeminiAccountLogin(next.id)
+              : provider === "Codex"
+                ? api.cancelCodexLogin(next.id)
+                : api.cancelClaudeLogin(next.id)
           ).catch(() => undefined);
         return;
       }
@@ -720,7 +785,11 @@ function AccountWizard({
     const generation = generationRef.current;
     const timer = window.setTimeout(() => {
       void (
-        provider === "Codex" ? api.readCodexLogin(login.id) : api.readClaudeLogin(login.id)
+        provider === "Gemini"
+          ? api.readGeminiAccountLogin(login.id)
+          : provider === "Codex"
+            ? api.readCodexLogin(login.id)
+            : api.readClaudeLogin(login.id)
       ).then(
         (next) => {
           if (!cancelled && aliveRef.current && generation === generationRef.current) {
@@ -740,12 +809,18 @@ function AccountWizard({
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [api, login, t]);
+  }, [api, login, provider, t]);
 
   useEffect(() => {
     if (login?.state !== "completed" || completionRef.current === login.id) return;
     completionRef.current = login.id;
-    void (provider === "Codex" ? api.readCodexAccounts() : api.readClaudeAccounts()).then(
+    void (
+      provider === "Gemini"
+        ? api.readGeminiAccounts()
+        : provider === "Codex"
+          ? api.readCodexAccounts()
+          : api.readClaudeAccounts()
+    ).then(
       (next) => {
         if (aliveRef.current) onSaved(next);
       },
@@ -758,7 +833,7 @@ function AccountWizard({
           );
       },
     );
-  }, [api, login, onSaved, t]);
+  }, [api, login, onSaved, provider, t]);
 
   function close() {
     cancelActive();
@@ -777,9 +852,11 @@ function AccountWizard({
     setError(null);
     setTest(null);
     try {
-      const result = await (provider === "Codex"
-        ? api.testCodexProxy(proxy)
-        : api.testClaudeProxy(proxy));
+      const result = await (provider === "Gemini"
+        ? api.testGeminiAccountProxy(proxy)
+        : provider === "Codex"
+          ? api.testCodexProxy(proxy)
+          : api.testClaudeProxy(proxy));
       if (aliveRef.current) {
         setTest(result);
         if (!result.ok)
@@ -799,9 +876,11 @@ function AccountWizard({
     setBusy(true);
     setError(null);
     try {
-      const next = await (provider === "Codex"
-        ? api.updateCodexAccountProxy(account.id, proxy)
-        : api.updateClaudeAccountProxy(account.id, proxy));
+      const next = await (provider === "Gemini"
+        ? api.updateGeminiAccountProxy(account.id, proxy)
+        : provider === "Codex"
+          ? api.updateCodexAccountProxy(account.id, proxy)
+          : api.updateClaudeAccountProxy(account.id, proxy));
       if (aliveRef.current) onSaved(next);
     } catch (caught) {
       if (aliveRef.current)
@@ -818,7 +897,9 @@ function AccountWizard({
     setBusy(true);
     setError(null);
     try {
-      const next = await api.submitClaudeLoginCode(login.id, code.trim());
+      const next = await (provider === "Gemini"
+        ? api.submitGeminiAccountLoginCode(login.id, code.trim())
+        : api.submitClaudeLoginCode(login.id, code.trim()));
       if (aliveRef.current && generation === generationRef.current) {
         setLogin(next);
         setCode("");
@@ -837,6 +918,37 @@ function AccountWizard({
     }
   }
 
+  async function submitRefreshToken(event: FormEvent) {
+    event.preventDefault();
+    if (provider !== "Gemini" || !refreshToken.trim() || busy) return;
+    setBusy(true);
+    setError(null);
+    const tokenValue = refreshToken.trim();
+    try {
+      const body =
+        account && !changed
+          ? { refreshToken: tokenValue, accountId: account.id }
+          : { refreshToken: tokenValue, proxy, ...(account ? { accountId: account.id } : {}) };
+      const next = await api.importGeminiAccountRefreshToken(body);
+      if (aliveRef.current) {
+        setRefreshToken("");
+        onSaved(next);
+      }
+    } catch (caught) {
+      if (aliveRef.current) {
+        setError(
+          knownError(
+            caught,
+            t("Не удалось войти через выбранное подключение. Проверьте токен и прокси."),
+            language,
+          ),
+        );
+      }
+    } finally {
+      if (aliveRef.current) setBusy(false);
+    }
+  }
+
   const connection =
     account && !changed
       ? proxyDescription(account.proxy, t)
@@ -845,7 +957,13 @@ function AccountWizard({
         : t("Без прокси");
   const title =
     step === "login"
-      ? t(provider === "Codex" ? "Войти в Codex" : "Войти в Claude")
+      ? t(
+          provider === "Gemini"
+            ? "Войти в Google"
+            : provider === "Codex"
+              ? "Войти в Codex"
+              : "Войти в Claude",
+        )
       : dialog.mode === "proxy"
         ? t("Подключение аккаунта")
         : t("Добавить аккаунт");
@@ -864,15 +982,21 @@ function AccountWizard({
           <p>
             {step === "login"
               ? t(
-                  provider === "Codex"
-                    ? "Откройте страницу ChatGPT и введите код ниже. Завершите вход в нужный аккаунт."
-                    : "Откройте страницу Claude и войдите в нужный аккаунт. Вернитесь сюда, чтобы завершить подключение.",
+                  provider === "Gemini"
+                    ? loginMethod === "token"
+                      ? "Вставьте refresh-токен Google. Вход и обновление сессии пройдут через выбранное подключение."
+                      : "Откройте страницу Google и войдите в аккаунт с подпиской Google AI Ultra. Вставьте код или URL перенаправления ниже."
+                    : provider === "Codex"
+                      ? "Откройте страницу ChatGPT и введите код ниже. Завершите вход в нужный аккаунт."
+                      : "Откройте страницу Claude и войдите в нужный аккаунт. Вернитесь сюда, чтобы завершить подключение.",
                 )
               : (account?.email ??
                 t(
-                  provider === "Codex"
-                    ? "Сначала настройте подключение. Почта аккаунта появится после входа в ChatGPT."
-                    : "Сначала настройте подключение. Почта аккаунта появится после входа в Claude.",
+                  provider === "Gemini"
+                    ? "Сначала настройте подключение. Почта аккаунта появится после входа в Google."
+                    : provider === "Codex"
+                      ? "Сначала настройте подключение. Почта аккаунта появится после входа в ChatGPT."
+                      : "Сначала настройте подключение. Почта аккаунта появится после входа в Claude.",
                 ))}
           </p>
         </div>
@@ -1064,12 +1188,16 @@ function AccountWizard({
           <p className="claude-account-hint">
             {t(
               enabled
-                ? provider === "Codex"
-                  ? "Запросы Codex для этого аккаунта будут идти через выбранный прокси. При ошибке прокси прямого подключения не будет."
-                  : "Запросы Claude Code для этого аккаунта будут идти через выбранный прокси."
-                : provider === "Codex"
-                  ? "Запросы Codex для этого аккаунта будут идти без прокси."
-                  : "Запросы Claude Code для этого аккаунта будут идти без прокси.",
+                ? provider === "Gemini"
+                  ? "Запросы Gemini для этого аккаунта будут идти через выбранный прокси. При ошибке прокси прямого подключения не будет."
+                  : provider === "Codex"
+                    ? "Запросы Codex для этого аккаунта будут идти через выбранный прокси. При ошибке прокси прямого подключения не будет."
+                    : "Запросы Claude Code для этого аккаунта будут идти через выбранный прокси."
+                : provider === "Gemini"
+                  ? "Запросы Gemini для этого аккаунта будут идти без прокси."
+                  : provider === "Codex"
+                    ? "Запросы Codex для этого аккаунта будут идти без прокси."
+                    : "Запросы Claude Code для этого аккаунта будут идти без прокси.",
             )}
           </p>
           <div className="claude-dialog-actions">
@@ -1101,135 +1229,235 @@ function AccountWizard({
               </span>
             </p>
           </div>
-          {login?.url && (
-            <>
-              <a
-                className="settings-action-link claude-login-open claude-account-primary"
-                href={login.url}
-                target="_blank"
-                rel="noopener noreferrer"
-                onClick={(event) => {
-                  if (!Capacitor.isNativePlatform()) return;
-                  event.preventDefault();
-                  void Browser.open({ url: login.url! }).catch(() =>
-                    setError(
-                      t(
-                        "Не удалось открыть страницу входа. Скопируйте ссылку и откройте её в браузере.",
-                      ),
-                    ),
-                  );
-                }}
-              >
-                <BrowserIcon />
-                {t("Открыть страницу входа")}
-              </a>
-              <button
-                type="button"
-                onClick={() => {
-                  void copyText(login.url!).then(
-                    () => setCopied(true),
-                    () => setError(t("Не удалось скопировать ссылку.")),
-                  );
-                }}
-              >
-                <CopyIcon />
-                {t(copied ? "Ссылка скопирована" : "Скопировать ссылку")}
-              </button>
-            </>
+          {provider === "Gemini" && (
+            <fieldset className="claude-connection-options" disabled={busy}>
+              <legend>{t("Способ входа")}</legend>
+              <div>
+                <label className={loginMethod === "google" ? "selected" : ""}>
+                  <input
+                    type="radio"
+                    name={`${headingId}-login-method`}
+                    checked={loginMethod === "google"}
+                    onChange={() => {
+                      if (loginMethod === "google") return;
+                      setLoginMethod("google");
+                      setRefreshToken("");
+                      setError(null);
+                      void startLogin();
+                    }}
+                  />
+                  {t("Через Google")}
+                </label>
+                <label className={loginMethod === "token" ? "selected" : ""}>
+                  <input
+                    type="radio"
+                    name={`${headingId}-login-method`}
+                    checked={loginMethod === "token"}
+                    onChange={() => {
+                      if (loginMethod === "token") return;
+                      cancelActive();
+                      setLogin(null);
+                      setCode("");
+                      setBusy(false);
+                      setError(null);
+                      setLoginMethod("token");
+                    }}
+                  />
+                  {t("По токену")}
+                </label>
+              </div>
+            </fieldset>
           )}
-          <p className="claude-login-status claude-account-meta" role="status">
-            <span
-              className={
-                login?.state === "checking" ||
-                !["waitingCode", "waiting", "completed", "failed", "cancelled"].includes(
-                  login?.state ?? "",
-                )
-                  ? "working-text"
-                  : undefined
-              }
-            >
-              {t(
-                login?.state === "waiting"
-                  ? "Ожидаем вход в ChatGPT…"
-                  : login?.state === "waitingCode"
-                    ? "Ожидаем код авторизации…"
-                    : login?.state === "checking"
-                      ? "Проверяем авторизацию…"
-                      : login?.state === "completed"
-                        ? "Вход выполнен"
-                        : login?.state === "failed"
-                          ? "Вход не завершён. Начните заново."
-                          : login?.state === "cancelled"
-                            ? "Вход отменён"
-                            : "Готовим страницу входа…",
-              )}
-            </span>
-          </p>
-          {login && "userCode" in login && login.userCode && (
-            <div className="claude-login-code">
-              <label htmlFor={`${headingId}-device-code`}>{t("Код для входа в ChatGPT")}</label>
-              <input
-                id={`${headingId}-device-code`}
-                value={login.userCode}
-                readOnly
-                autoComplete="off"
-              />
-              <button
-                type="button"
-                onClick={() =>
-                  void copyText(login.userCode!).then(
-                    () => setCopied(true),
-                    () => setError(t("Не удалось скопировать код.")),
-                  )
-                }
-              >
-                <CopyIcon />
-                {t("Скопировать код")}
-              </button>
-            </div>
-          )}
-          {provider === "Codex" && login?.state === "failed" && (
-            <p className="settings-notice danger" role="alert">
-              {knownError(
-                new Error(login.error ?? ""),
-                t(
-                  "Вход Codex не завершён. Проверьте прокси и разрешите вход по коду устройства в настройках безопасности ChatGPT.",
-                ),
-                language,
-              )}
-            </p>
-          )}
-          {login?.state === "waitingCode" && (
-            <form className="claude-login-code" onSubmit={submitCode}>
+          {provider === "Gemini" && loginMethod === "token" ? (
+            <form className="claude-login-code" onSubmit={submitRefreshToken}>
               <p className="claude-account-hint">
-                {t("Скопируйте выданный Claude код целиком и вставьте сюда.")}
+                {t(
+                  "Antigravity CLI обменяет токен и проверит доступ к моделям через выбранное подключение.",
+                )}
               </p>
-              <label htmlFor={`${headingId}-code`}>{t("Код авторизации")}</label>
+              <label htmlFor={`${headingId}-refresh-token`}>{t("Refresh-токен Google")}</label>
               <input
-                id={`${headingId}-code`}
+                id={`${headingId}-refresh-token`}
                 type="password"
                 autoComplete="off"
                 spellCheck={false}
-                placeholder={t("Вставьте код из браузера")}
+                maxLength={4096}
+                placeholder="1//0g..."
                 disabled={busy}
-                value={code}
-                onChange={(event) => setCode(event.target.value)}
+                value={refreshToken}
+                onChange={(event) => setRefreshToken(event.target.value)}
               />
-              <button type="submit" disabled={busy || !code.trim()}>
+              <button
+                type="submit"
+                className="claude-account-primary"
+                disabled={busy || !refreshToken.trim()}
+              >
                 <CheckIcon />
-                <ActionLabel idle={t("Подтвердить код")} busy={t("Проверяем…")} pending={busy} />
+                <ActionLabel
+                  idle={t("Подключить аккаунт")}
+                  busy={t("Проверяем вход…")}
+                  pending={busy}
+                />
               </button>
             </form>
-          )}
-          {(login?.state === "failed" || login?.state === "cancelled" || (!login && !busy)) && (
-            <button
-              type="button"
-              className="claude-account-primary"
-              disabled={busy}
-              onClick={() => void startLogin()}
-            >
-              {t("Начать вход заново")}
-            </button>
+          ) : (
+            <>
+              {login?.url && (
+                <>
+                  <a
+                    className="settings-action-link claude-login-open claude-account-primary"
+                    href={login.url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    onClick={(event) => {
+                      if (!Capacitor.isNativePlatform()) return;
+                      event.preventDefault();
+                      void Browser.open({ url: login.url! }).catch(() =>
+                        setError(
+                          t(
+                            "Не удалось открыть страницу входа. Скопируйте ссылку и откройте её в браузере.",
+                          ),
+                        ),
+                      );
+                    }}
+                  >
+                    <BrowserIcon />
+                    {t("Открыть страницу входа")}
+                  </a>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void copyText(login.url!).then(
+                        () => setCopied(true),
+                        () => setError(t("Не удалось скопировать ссылку.")),
+                      );
+                    }}
+                  >
+                    <CopyIcon />
+                    {t(copied ? "Ссылка скопирована" : "Скопировать ссылку")}
+                  </button>
+                </>
+              )}
+              <p className="claude-login-status claude-account-meta" role="status">
+                <span
+                  className={
+                    login?.state === "checking" ||
+                    !["waitingCode", "waiting", "completed", "failed", "cancelled"].includes(
+                      login?.state ?? "",
+                    )
+                      ? "working-text"
+                      : undefined
+                  }
+                >
+                  {t(
+                    login?.state === "waiting"
+                      ? "Ожидаем вход в ChatGPT…"
+                      : login?.state === "waitingCode"
+                        ? "Ожидаем код авторизации…"
+                        : login?.state === "checking"
+                          ? "Проверяем авторизацию…"
+                          : login?.state === "completed"
+                            ? "Вход выполнен"
+                            : login?.state === "failed"
+                              ? "Вход не завершён. Начните заново."
+                              : login?.state === "cancelled"
+                                ? "Вход отменён"
+                                : "Готовим страницу входа…",
+                  )}
+                </span>
+              </p>
+              {login && "userCode" in login && login.userCode && (
+                <div className="claude-login-code">
+                  <label htmlFor={`${headingId}-device-code`}>{t("Код для входа в ChatGPT")}</label>
+                  <input
+                    id={`${headingId}-device-code`}
+                    value={login.userCode}
+                    readOnly
+                    autoComplete="off"
+                  />
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void copyText(login.userCode!).then(
+                        () => setCopied(true),
+                        () => setError(t("Не удалось скопировать код.")),
+                      )
+                    }
+                  >
+                    <CopyIcon />
+                    {t("Скопировать код")}
+                  </button>
+                </div>
+              )}
+              {provider === "Codex" && login?.state === "failed" && (
+                <p className="settings-notice danger" role="alert">
+                  {knownError(
+                    new Error(login.error ?? ""),
+                    t(
+                      "Вход Codex не завершён. Проверьте прокси и разрешите вход по коду устройства в настройках безопасности ChatGPT.",
+                    ),
+                    language,
+                  )}
+                </p>
+              )}
+              {provider === "Gemini" && login?.state === "failed" && login.error && (
+                <p className="settings-notice danger" role="alert">
+                  {knownError(
+                    new Error(login.error),
+                    t(
+                      "Вход не завершён. Проверьте прокси и повторите вход с новой ссылкой Google.",
+                    ),
+                    language,
+                  )}
+                </p>
+              )}
+              {login?.state === "waitingCode" && (
+                <form className="claude-login-code" onSubmit={submitCode}>
+                  <p className="claude-account-hint">
+                    {t(
+                      provider === "Gemini"
+                        ? "Страница Google использует сеть вашего браузера. После входа скопируйте код или полный URL страницы и вставьте сюда."
+                        : "Скопируйте выданный Claude код целиком и вставьте сюда.",
+                    )}
+                  </p>
+                  <label htmlFor={`${headingId}-code`}>
+                    {t(provider === "Gemini" ? "Код или URL после входа" : "Код авторизации")}
+                  </label>
+                  <input
+                    id={`${headingId}-code`}
+                    type="password"
+                    autoComplete="off"
+                    spellCheck={false}
+                    placeholder={t(
+                      provider === "Gemini"
+                        ? "Вставьте код или URL из браузера"
+                        : "Вставьте код из браузера",
+                    )}
+                    disabled={busy}
+                    value={code}
+                    onChange={(event) => setCode(event.target.value)}
+                  />
+                  <button type="submit" disabled={busy || !code.trim()}>
+                    <CheckIcon />
+                    <ActionLabel
+                      idle={t("Подтвердить код")}
+                      busy={t("Проверяем…")}
+                      pending={busy}
+                    />
+                  </button>
+                </form>
+              )}
+              {(login?.state === "failed" || login?.state === "cancelled" || (!login && !busy)) && (
+                <button
+                  type="button"
+                  className="claude-account-primary"
+                  disabled={busy}
+                  onClick={() => void startLogin()}
+                >
+                  {t("Начать вход заново")}
+                </button>
+              )}
+            </>
           )}
           {error && (
             <p className="settings-notice danger" role="alert">
@@ -1247,6 +1475,8 @@ function AccountWizard({
                 onClick={() => {
                   cancelActive();
                   setLogin(null);
+                  setLoginMethod("google");
+                  setRefreshToken("");
                   setBusy(false);
                   setError(null);
                   setStep("connection");
@@ -1302,7 +1532,7 @@ function proxyDescription(proxy: ClaudeProxyStatus, t: Translate): string {
     : t("Без прокси");
 }
 
-function terminalLogin(login: ClaudeLoginStatus | CodexLoginStatus): boolean {
+function terminalLogin(login: AnyLoginStatus): boolean {
   return login.state === "completed" || login.state === "failed" || login.state === "cancelled";
 }
 

@@ -51,7 +51,7 @@ import { ClaudeAccountsSettings } from "./ClaudeAccountsSettings";
 import { CodexAccountsSettings } from "./CodexAccountsSettings";
 import { OpenConnectionSettings } from "./OpenConnectionSettings";
 import { OpenProxySettings } from "./OpenProxySettings";
-import { GeminiConnectionSettings } from "./GeminiConnectionSettings";
+import { GeminiAccountsSettings } from "./GeminiAccountsSettings";
 import { WorkspaceHeader } from "./WorkspaceHeader";
 import { RecoverySettingsCard } from "./RecoverySettingsCard";
 import { SettingsGroup, SettingsRow } from "./SettingsPresentation";
@@ -642,7 +642,7 @@ export function SettingsPage({
           >
             {application.isClaude && activeSection === "codex" && <ClaudeAccountsSettings />}
             {application.isCodex && activeSection === "codex" && <CodexAccountsSettings />}
-            {application.isGemini && activeSection === "codex" && <GeminiConnectionSettings />}
+            {application.isGemini && activeSection === "codex" && <GeminiAccountsSettings />}
             {application.isOpen && activeSection === "codex" && (
               <>
                 <OpenProxySettings />

@@ -300,6 +300,27 @@ describe("clientReducer", () => {
     ).toBe(state);
     const restored = clientReducer(state, { type: "network", network: "offline" });
     expect(restored.snapshot?.claudeAccounts?.currentAccountId).toBe("b");
+
+    const geminiAccounts = {
+      cliVersion: "1.5.9",
+      autoSwitch: true,
+      warmLimits: false,
+      currentAccountId: "g1",
+      accounts: [],
+    };
+    let geminiState = clientReducer(initialState, {
+      type: "snapshot",
+      snapshot: { ...snapshot, geminiAccounts },
+    });
+    geminiState = clientReducer(geminiState, {
+      type: "event",
+      version: { instanceId: "legacy", sequence: 5 },
+      event: {
+        type: "geminiAccounts.changed",
+        geminiAccounts: { ...geminiAccounts, currentAccountId: "g2" },
+      },
+    });
+    expect(geminiState.snapshot?.geminiAccounts?.currentAccountId).toBe("g2");
   });
 
   it("restores cached limits and applies only current, ordered server updates", () => {
