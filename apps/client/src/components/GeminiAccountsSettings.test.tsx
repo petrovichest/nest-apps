@@ -48,6 +48,78 @@ describe("GeminiAccountsSettings", () => {
     },
   );
 
+  it.each([
+    { replyRevision: 3, selected: "reserve@gmail.com" },
+    { replyRevision: 2, selected: "main@gmail.com" },
+    { replyRevision: 1, selected: "main@gmail.com" },
+    { replyRevision: undefined, selected: "main@gmail.com" },
+  ])(
+    "orders an HTTP reply with revision $replyRevision against a pushed status",
+    async ({ replyRevision, selected }) => {
+      const h = mock();
+      const version = (revision: number) => ({ instanceId: "gemini", revision });
+      h.state.snapshot.geminiAccounts = { ...h.initial, version: version(1) };
+      let resolveStatus!: (status: GeminiAccountsStatus) => void;
+      h.api.readGeminiAccounts.mockReturnValueOnce(
+        new Promise<GeminiAccountsStatus>((resolve) => {
+          resolveStatus = resolve;
+        }),
+      );
+      const { rerender } = render(<GeminiAccountsSettings />);
+      const pushed = { ...h.initial, version: version(2) };
+      h.state.snapshot.geminiAccounts = pushed;
+      rerender(<GeminiAccountsSettings />);
+
+      await act(async () =>
+        resolveStatus({
+          ...h.initial,
+          currentAccountId: "second",
+          version: replyRevision === undefined ? undefined : version(replyRevision),
+        }),
+      );
+
+      // Same-instance snapshots and legacy payloads cannot reset the accepted revision.
+      for (const snapshot of [pushed, { ...h.initial, version: undefined }]) {
+        h.state.snapshot.geminiAccounts = { ...snapshot };
+        rerender(<GeminiAccountsSettings />);
+        expect(
+          within(screen.getByRole("article", { name: selected })).getByText("Используется"),
+        ).toBeInTheDocument();
+      }
+    },
+  );
+
+  it("accepts the reset revision of a new snapshot and rejects a pending reply from the old instance", async () => {
+    const h = mock();
+    h.state.snapshot.geminiAccounts = {
+      ...h.initial,
+      version: { instanceId: "gemini", revision: 5 },
+    };
+    let resolveStatus!: (status: GeminiAccountsStatus) => void;
+    h.api.readGeminiAccounts.mockReturnValueOnce(
+      new Promise<GeminiAccountsStatus>((resolve) => {
+        resolveStatus = resolve;
+      }),
+    );
+    const { rerender } = render(<GeminiAccountsSettings />);
+
+    h.state.snapshot = {
+      instanceId: "restarted",
+      geminiAccounts: {
+        ...h.initial,
+        currentAccountId: "second",
+        version: { instanceId: "restarted", revision: 1 },
+      },
+    };
+    rerender(<GeminiAccountsSettings />);
+    await act(async () =>
+      resolveStatus({ ...h.initial, version: { instanceId: "gemini", revision: 6 } }),
+    );
+    expect(
+      within(screen.getByRole("article", { name: "reserve@gmail.com" })).getByText("Используется"),
+    ).toBeInTheDocument();
+  });
+
   it("renders accounts, toggles auto-switch and warm-up, selects and updates per-account proxy", async () => {
     const h = mock();
     render(<GeminiAccountsSettings />);
@@ -223,6 +295,7 @@ function mock() {
   };
   const state = {
     snapshot: {
+      instanceId: "gemini",
       geminiAccounts: initial,
     },
   };
