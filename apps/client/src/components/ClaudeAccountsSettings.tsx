@@ -65,9 +65,22 @@ export function ClaudeAccountsSettings({ provider = "Claude" }: { provider?: Acc
   const accountsRef = useRef<HTMLElement>(null);
   const addAccountRef = useRef<HTMLButtonElement>(null);
   const wizardReturnFocusRef = useRef<HTMLElement>(null);
+  const restoreFirstAccountFocusRef = useRef(false);
   const statusRevisionRef = useRef(0);
   const localizationRef = useRef({ language, t });
   localizationRef.current = { language, t };
+
+  useLayoutEffect(() => {
+    if (dialog || !restoreFirstAccountFocusRef.current) return;
+    restoreFirstAccountFocusRef.current = false;
+
+    const addButton = addAccountRef.current;
+    const menu = accountsRef.current?.querySelector<HTMLElement>(".claude-account-card summary");
+    if (!addButton || !menu || isFocusTargetVisible(addButton)) return;
+
+    if (!isFocusTargetVisible(menu)) menu.scrollIntoView({ block: "center" });
+    menu.focus({ preventScroll: true });
+  }, [dialog]);
 
   const beginStatusRequest = useCallback(() => {
     const revision = ++statusRevisionRef.current;
@@ -412,6 +425,8 @@ export function ClaudeAccountsSettings({ provider = "Claude" }: { provider?: Acc
           onSaved={(next, isCurrent) => {
             if (isCurrent()) setStatus(next);
             if (provider === "Gemini" && dialog.mode === "add") {
+              restoreFirstAccountFocusRef.current =
+                wizardReturnFocusRef.current !== addAccountRef.current;
               wizardReturnFocusRef.current = addAccountRef.current;
             }
             setDialog(null);
@@ -420,6 +435,11 @@ export function ClaudeAccountsSettings({ provider = "Claude" }: { provider?: Acc
       )}
     </section>
   );
+}
+
+function isFocusTargetVisible(target: HTMLElement): boolean {
+  const { left, top, width, height } = target.getBoundingClientRect();
+  return target.contains(document.elementFromPoint(left + width / 2, top + height / 2));
 }
 
 export function AccountCard({
