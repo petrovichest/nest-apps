@@ -2,7 +2,7 @@
 <html lang="{{LANG}}">
   <head>
     <meta charset="utf-8" />
-    <title>CodexNest — {{TITLE}}</title>
+    <title>Nest Apps — {{TITLE}}</title>
     <style>
       @font-face {
         font-family: Onest;
@@ -27,35 +27,43 @@
         inset: 28px 40px auto;
       }
       .brand {
-        display: flex;
+        display: inline-flex;
         align-items: center;
         justify-content: center;
         gap: 10px;
+        color: #181918;
         font-size: 21px;
-        font-weight: 600;
-        letter-spacing: -0.5px;
+        font-weight: 500;
+        letter-spacing: -0.02em;
       }
-      .brand img {
-        width: 30px;
-        height: 30px;
+      .brand-marks {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+      }
+      .brand-marks img {
+        width: 22px;
+        height: 22px;
+        border-radius: 50%;
+        object-fit: cover;
       }
       h1 {
-        margin: 18px 0 10px;
+        margin: 16px 0 10px;
         color: #181918;
-        font-size: 48px;
-        line-height: 1.12;
+        font-size: 46px;
+        line-height: 1.1;
         font-weight: 600;
-        letter-spacing: -1.8px;
+        letter-spacing: -0.028em;
       }
       .subtitle {
         margin: 0;
         color: #646660;
-        font-size: 21px;
+        font-size: 20px;
         line-height: 1.4;
       }
       .scene {
         position: absolute;
-        top: 225px;
+        top: 222px;
         left: 40px;
         width: 1120px;
         height: 487px;
@@ -67,11 +75,11 @@
       }
       .device {
         position: absolute;
-        width: 300px;
+        width: 310px;
         transform: translateX(-50%);
         margin: 0;
-        font-size: 18px;
-        line-height: 26px;
+        font-size: 17.5px;
+        line-height: 25px;
         color: #646660;
       }
       .laptop,
@@ -92,66 +100,79 @@
       }
       .host {
         position: absolute;
-        top: 301px;
+        top: 294px;
         left: 50%;
-        width: 410px;
+        width: 460px;
         transform: translateX(-50%);
       }
       .host strong {
         display: block;
-        font-size: 21px;
+        color: #181918;
+        font-size: 20px;
         font-weight: 600;
-        line-height: 28px;
+        line-height: 26px;
       }
       .host p {
         margin: 4px 0 3px;
-        font-size: 19px;
-        line-height: 26px;
+        color: #292a29;
+        font-size: 15.5px;
+        font-weight: 500;
+        line-height: 23px;
       }
       .host small {
+        display: block;
         color: #646660;
-        font-size: 16px;
-        line-height: 24px;
+        font-size: 14.5px;
+        line-height: 22px;
       }
       .unlimited {
         position: absolute;
-        top: 393px;
+        top: 392px;
         left: 50%;
-        width: 400px;
+        width: 420px;
         transform: translateX(-50%);
         color: #646660;
-        font-size: 17px;
-        line-height: 26px;
+        font-size: 16.5px;
+        line-height: 24px;
       }
       .unlimited span {
         display: block;
-        height: 43px;
+        height: 40px;
         color: #20211f;
-        font-size: 52px;
-        line-height: 43px;
+        font-size: 48px;
+        line-height: 40px;
         font-weight: 400;
       }
       footer {
         position: absolute;
-        inset: auto 40px 36px;
+        inset: auto 40px 32px;
       }
       .network {
-        margin: 0 0 20px;
-        font-size: 20px;
+        margin: 0 0 16px;
+        color: #292a29;
+        font-size: 19.5px;
         font-weight: 500;
         line-height: 28px;
       }
       .explanation {
         margin: 0;
-        font-size: 20px;
-        line-height: 30px;
+        font-size: 18.5px;
+        line-height: 28px;
         color: #646660;
       }
     </style>
   </head>
   <body>
     <header>
-      <div class="brand"><img src="{{LOGO}}" alt="" />CodexNest</div>
+      <div class="brand">
+        <span class="brand-marks" aria-hidden="true">
+          <img src="{{CODEX_LOGO}}" alt="" />
+          <img src="{{CLAUDE_LOGO}}" alt="" />
+          <img src="{{GEMINI_LOGO}}" alt="" />
+          <img src="{{OPEN_LOGO}}" alt="" />
+        </span>
+        <span>Nest Apps</span>
+      </div>
       <h1>{{HEADLINE}}</h1>
       <p class="subtitle">{{SUBTITLE}}</p>
     </header>
@@ -159,12 +180,12 @@
       <img class="illustration" src="{{ILLUSTRATION}}" alt="{{ILLUSTRATION_ALT}}" />
       <p class="device laptop">{{LAPTOP}}</p>
       <p class="device tablet">{{TABLET}}</p>
-      <p class="device android">Android · APK</p>
+      <p class="device android">{{ANDROID}}</p>
       <p class="device phone">{{PHONE}}</p>
       <div class="host">
         <strong>Linux · headless</strong>
-        <p>Codex + CodexNest backend</p>
-        <small>{{ACCOUNT}}</small>
+        <p>{{HOST_STACK}}</p>
+        <small>{{HOST_SHARED}}</small>
       </div>
       <div class="unlimited"><span>∞</span>{{UNLIMITED}}</div>
     </main>

@@ -2,7 +2,7 @@
 <html lang="en">
   <head>
     <meta charset="utf-8" />
-    <title>CodexNest — one ChatGPT account, all your devices</title>
+    <title>Nest Apps — one Linux host, all your AI agents and devices</title>
     <style>
       @font-face {
         font-family: Onest;
@@ -14,8 +14,8 @@
       }
       body {
         margin: 0;
-        width: 100vw;
-        height: 100vh;
+        width: 1600px;
+        height: 900px;
         overflow: hidden;
         background: #ffffff;
         color: #292a29;
@@ -24,22 +24,16 @@
       }
       .brand {
         position: absolute;
-        top: 38px;
+        top: 40px;
         left: 60px;
-        display: flex;
-        align-items: center;
-        gap: 12px;
+        color: #181918;
         font-size: 26px;
-        font-weight: 600;
-        letter-spacing: -0.6px;
-      }
-      .brand img {
-        width: 40px;
-        height: 40px;
+        font-weight: 500;
+        letter-spacing: -0.02em;
       }
       .platforms {
         position: absolute;
-        top: 47px;
+        top: 46px;
         right: 60px;
         margin: 0;
         color: #646660;
@@ -47,28 +41,46 @@
       }
       header {
         position: absolute;
-        inset: 115px 40px auto;
+        inset: 100px 48px auto;
         z-index: 1;
       }
       h1 {
         margin: 0;
         color: #181918;
-        font-size: 64px;
-        line-height: 1.08;
+        font-size: 60px;
+        line-height: 1.07;
         font-weight: 600;
-        letter-spacing: -2.4px;
+        letter-spacing: -0.03em;
       }
-      .subtitle {
-        margin: 16px 0 0;
-        color: #646660;
-        font-size: 25px;
-        line-height: 34px;
+      .apps {
+        margin: 20px auto 0;
+        padding: 0;
+        list-style: none;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: 24px;
+      }
+      .apps li {
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+        color: #292a29;
+        font-size: 19px;
+        font-weight: 500;
+        letter-spacing: -0.01em;
+      }
+      .apps img {
+        width: 22px;
+        height: 22px;
+        border-radius: 50%;
+        object-fit: cover;
       }
       .scene {
         position: absolute;
-        top: 293px;
-        left: 160px;
-        width: 1280px;
+        top: 294px;
+        left: 185px;
+        width: 1230px;
       }
       .illustration {
         display: block;
@@ -77,35 +89,36 @@
       }
       .host {
         position: absolute;
-        top: 345px;
+        top: 332px;
         left: 50%;
-        width: 410px;
+        width: 480px;
         transform: translateX(-50%);
-        font-size: 23px;
-        line-height: 32px;
+        color: #181918;
+        font-size: 21px;
+        line-height: 30px;
         font-weight: 500;
       }
       .host small {
         display: block;
         color: #646660;
-        font-size: 18px;
+        font-size: 17px;
         font-weight: 400;
-        line-height: 27px;
+        line-height: 26px;
       }
       .unlimited {
         position: absolute;
-        top: 422px;
+        top: 404px;
         left: 50%;
         transform: translateX(-50%);
         color: #20211f;
-        font-size: 64px;
-        line-height: 50px;
+        font-size: 60px;
+        line-height: 48px;
       }
       footer {
         position: absolute;
-        inset: auto 50px 34px;
+        inset: auto 50px 32px;
         color: #646660;
-        font-size: 19px;
+        font-size: 18.5px;
         line-height: 29px;
       }
       footer p {
@@ -115,80 +128,34 @@
         color: #292a29;
         font-weight: 500;
       }
-      @media (max-width: 1280px) {
-        .brand {
-          top: 28px;
-          left: 44px;
-          gap: 10px;
-          font-size: 23px;
-        }
-        .brand img {
-          width: 34px;
-          height: 34px;
-        }
-        .platforms {
-          top: 35px;
-          right: 44px;
-          font-size: 15px;
-        }
-        header {
-          top: 82px;
-        }
-        h1 {
-          font-size: 49px;
-          letter-spacing: -1.8px;
-        }
-        .subtitle {
-          margin-top: 10px;
-          font-size: 20px;
-          line-height: 28px;
-        }
-        .scene {
-          top: 204px;
-          left: 175px;
-          width: 930px;
-        }
-        .host {
-          top: 253px;
-          width: 360px;
-          font-size: 19px;
-          line-height: 26px;
-        }
-        .host small {
-          font-size: 15px;
-          line-height: 24px;
-        }
-        .unlimited {
-          top: 311px;
-          font-size: 49px;
-          line-height: 38px;
-        }
-        footer {
-          bottom: 22px;
-          font-size: 15px;
-          line-height: 24px;
-        }
-      }
     </style>
   </head>
   <body>
-    <div class="brand"><img src="{{LOGO}}" alt="" />CodexNest</div>
-    <p class="platforms">Self-hosted · Browser · Android</p>
+    <div class="brand">Nest Apps</div>
+    <p class="platforms">Self-hosted · Browser · Android · Chrome</p>
     <header>
-      <h1>One ChatGPT account.<br />All your devices.</h1>
-      <p class="subtitle">Shared projects, conversations and progress.</p>
+      <h1>One Linux host.<br />All your AI agents &amp; devices.</h1>
+      <ul class="apps" aria-label="Nest Apps family">
+        <li><img src="{{CODEX_LOGO}}" alt="" />CodexNest</li>
+        <li><img src="{{CLAUDE_LOGO}}" alt="" />ClaudeNest</li>
+        <li><img src="{{GEMINI_LOGO}}" alt="" />GeminiNest</li>
+        <li><img src="{{OPEN_LOGO}}" alt="" />OpenNest</li>
+      </ul>
     </header>
     <main class="scene">
       <img
         class="illustration"
         src="{{ILLUSTRATION}}"
-        alt="Four thin clients connected to one headless Linux host"
+        alt="Four thin clients connected to one headless Linux host running Nest Apps"
       />
-      <div class="host">Codex + CodexNest backend<small>On your headless Linux host</small></div>
+      <div class="host">
+        Any combination of Nest Apps
+        <small>AI runtimes, repositories &amp; dev tools on Linux</small>
+      </div>
       <div class="unlimited">∞</div>
     </main>
     <footer>
-      <p>Your development environment stays on the server.</p>
+      <p>Desktop &amp; Android APK · Shared Kanban &amp; Workers · Chrome Side Panel</p>
       <p>Connect through WireGuard, Tailscale or a trusted LAN.</p>
     </footer>
   </body>

@@ -2,7 +2,7 @@
 <html lang="en">
   <head>
     <meta charset="utf-8" />
-    <title>CodexNest — desktop and mobile</title>
+    <title>Nest Apps — self-hosted workspace for AI agents</title>
     <style>
       @font-face {
         font-family: Onest;
@@ -23,57 +23,85 @@
       }
       .brand {
         position: absolute;
-        top: 64px;
-        left: 72px;
-        display: flex;
-        align-items: center;
-        gap: 16px;
-        font-size: 32px;
-        font-weight: 650;
-        letter-spacing: -1px;
-      }
-      .brand img {
-        width: 52px;
-        height: 52px;
+        top: 58px;
+        left: 68px;
+        color: #181918;
+        font-size: 28px;
+        font-weight: 500;
+        letter-spacing: -0.025em;
       }
       .copy {
         position: absolute;
-        top: 208px;
-        left: 72px;
+        top: 158px;
+        left: 68px;
+        width: 440px;
       }
       h1 {
         margin: 0;
-        font-size: 76px;
+        color: #181918;
+        font-size: 60px;
         font-weight: 600;
         line-height: 1.06;
-        letter-spacing: -4px;
+        letter-spacing: -0.03em;
       }
       .subtitle {
-        margin: 26px 0 0;
-        font-size: 30px;
-        letter-spacing: -1px;
+        margin: 22px 0 0;
+        color: #292a29;
+        font-size: 25px;
+        font-weight: 400;
+        line-height: 1.3;
+        letter-spacing: -0.015em;
       }
       .note {
-        margin-top: 40px;
-        font-size: 19px;
-        line-height: 1.6;
-        color: #6a6c67;
+        margin: 24px 0 0;
+        font-size: 18px;
+        font-weight: 400;
+        line-height: 1.58;
+        color: #646660;
+      }
+      .apps {
+        position: absolute;
+        bottom: 126px;
+        left: 68px;
+        display: grid;
+        grid-template-columns: repeat(2, auto);
+        gap: 14px 26px;
+        padding: 0;
+        margin: 0;
+        list-style: none;
+      }
+      .apps li {
+        display: inline-flex;
+        align-items: center;
+        gap: 9px;
+        font-size: 16px;
+        font-weight: 500;
+        color: #292a29;
+        letter-spacing: -0.01em;
+      }
+      .apps img {
+        width: 22px;
+        height: 22px;
+        border-radius: 50%;
+        object-fit: cover;
+        flex: none;
       }
       .platforms {
         position: absolute;
-        bottom: 67px;
-        left: 72px;
+        bottom: 54px;
+        left: 68px;
         font-size: 13px;
-        line-height: 1.8;
-        letter-spacing: 1px;
-        color: #6a6c67;
+        font-weight: 500;
+        line-height: 1.75;
+        letter-spacing: 0.06em;
+        color: #646660;
       }
       .desktop {
         position: absolute;
-        width: 936px;
-        top: 150px;
-        right: 56px;
-        border-radius: 28px;
+        width: 952px;
+        top: 146px;
+        right: 48px;
+        border-radius: 26px;
         background: #171817;
         overflow: hidden;
         box-shadow:
@@ -86,9 +114,9 @@
       }
       .phone {
         position: absolute;
-        top: 350px;
-        left: 446px;
-        width: 230px;
+        top: 356px;
+        left: 472px;
+        width: 224px;
         padding: 8px;
         border-radius: 32px;
         background: #f8f9f6;
@@ -101,68 +129,27 @@
         width: 100%;
         border-radius: 24px;
       }
-      @media (max-width: 1280px) {
-        .brand {
-          top: 44px;
-          left: 52px;
-          font-size: 28px;
-          gap: 13px;
-        }
-        .brand img {
-          width: 46px;
-          height: 46px;
-        }
-        .copy {
-          top: 157px;
-          left: 52px;
-        }
-        h1 {
-          font-size: 62px;
-          letter-spacing: -3px;
-        }
-        .subtitle {
-          margin-top: 20px;
-          font-size: 25px;
-        }
-        .note {
-          font-size: 16px;
-          margin-top: 32px;
-        }
-        .platforms {
-          bottom: 44px;
-          left: 52px;
-          font-size: 11px;
-        }
-        .desktop {
-          width: 670px;
-          right: 36px;
-          top: 112px;
-          border-radius: 20px;
-        }
-        .phone {
-          width: 170px;
-          top: 246px;
-          left: 449px;
-          padding: 6px;
-          border-radius: 24px;
-        }
-        .phone img {
-          border-radius: 18px;
-        }
-      }
     </style>
   </head>
   <body>
-    <div class="brand"><img src="{{LOGO}}" alt="" />CodexNest</div>
+    <div class="brand">Nest Apps</div>
     <div class="copy">
-      <h1>Your Codex<br />workspace.</h1>
-      <p class="subtitle">Desktop and mobile.</p>
-      <p class="note">Your projects. Your conversations.<br />On your own Linux machine.</p>
+      <h1>Self-hosted<br />AI workspace.</h1>
+      <p class="subtitle">Desktop, mobile &amp; Chrome.</p>
+      <p class="note">Projects, Kanban board and workers.<br />Running on your own Linux host.</p>
     </div>
-    <div class="platforms">SELF-HOSTED<br />BROWSER · ANDROID</div>
+    <ul class="apps" aria-label="Nest Apps family">
+      <li><img src="{{CODEX_LOGO}}" alt="" />CodexNest</li>
+      <li><img src="{{CLAUDE_LOGO}}" alt="" />ClaudeNest</li>
+      <li><img src="{{GEMINI_LOGO}}" alt="" />GeminiNest</li>
+      <li><img src="{{OPEN_LOGO}}" alt="" />OpenNest</li>
+    </ul>
+    <div class="platforms">SELF-HOSTED WORKSPACE<br />DESKTOP · ANDROID · CHROME</div>
     <div class="desktop">
-      <img src="{{DESKTOP}}" alt="Project search session on desktop" />
+      <img src="{{DESKTOP}}" alt="Launchpad session in Nest Apps on desktop" />
     </div>
-    <div class="phone"><img src="{{MOBILE}}" alt="The same session on mobile" /></div>
+    <div class="phone">
+      <img src="{{MOBILE}}" alt="The same Launchpad session on mobile" />
+    </div>
   </body>
 </html>
