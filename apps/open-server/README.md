@@ -1,114 +1,104 @@
 # OpenNest backend
 
-OpenNest is a separate Nest application that runs Claude Code through OpenRouter.
-Older installations can still use the OpenCode runtime. Its configuration, API token,
-drafts, queues and receipts are independent of the other Nest applications. The API defaults
-to `127.0.0.1:4313` and the independently managed OpenCode service to `127.0.0.1:4097`.
+OpenNest is a separate Nest application that runs **Claude Code `2.1.289` over
+OpenRouter** by default (`OPENNEST_RUNTIME=claude`). Older installations can
+continue running the [legacy OpenCode `1.19.5` runtime](#legacy-opencode-runtime).
+Its configuration, API token, drafts, queues, receipts, PWA, Android package
+(`com.opennest.app`), Chrome extension (`opennest-browser-latest.zip`), and
+private Kanban board are independent of CodexNest, ClaudeNest, and GeminiNest.
+The API defaults to `127.0.0.1:4313`.
 
-The `opennest-rolling` channel publishes after the source and native contract
-checks pass on `main`. The [release safety rules](../../docs/release-safety.md)
-describe the manual native diagnostics for changes to the runtime, installer, or recovery.
+The `opennest-rolling` channel publishes after `verify` and
+`opennest-native-contract` pass on `main`. The
+[release safety rules](../../docs/release-safety.md) describe the manual native
+diagnostics required for changes to the runtime, installer, or recovery.
 
 ## Installing a rolling release
 
 The published backend supports Linux **x86_64** and Node.js **24**. Install Git,
-npm, `flock`, bubblewrap, OpenCode **1.19.5**, and Claude Code **2.1.289** first.
-Set `OPENNEST_OPENCODE_BIN` and `OPENNEST_CLAUDE_BIN` to absolute paths when the
-executables are outside PATH.
+npm, `flock`, bubblewrap (`/usr/bin/bwrap`), Claude Code **2.1.289**, and
+OpenCode **1.19.5** first. Set `OPENNEST_CLAUDE_BIN` and `OPENNEST_OPENCODE_BIN`
+to absolute paths when the executables are outside `PATH`.
 
 ```sh
 curl -fsSL https://github.com/petrovichest/nest-apps/releases/download/opennest-rolling/install-opennest.sh | bash
 ```
 
-Open `http://127.0.0.1:4313`. The owner token is in
-`~/.config/opennest/token`; enter the OpenRouter key in OpenNest settings and
-choose a model. The release includes `OpenNest-latest.apk` and
-`opennest-browser-latest.zip`. [OpenNest rolling channel](https://github.com/petrovichest/nest-apps/releases/tag/opennest-rolling)
+Open `http://127.0.0.1:4313`. The owner token is in `~/.config/opennest/token`
+(`0600`); enter your OpenRouter API key in OpenNest settings (plus an optional
+upstream proxy) and choose a model from the live OpenRouter catalog. The
+[OpenNest rolling channel](https://github.com/petrovichest/nest-apps/releases/tag/opennest-rolling)
+also publishes signed `OpenNest-latest.apk` and `opennest-browser-latest.zip`.
 
-Use the OpenNest update button for regular updates. The updater can skip rolling
+Use **Settings → Maintenance** for regular updates. The updater can skip rolling
 releases when the candidate descends from the installed commit and supports the
-current runtime and recovery protocol. It restores the previous ready API when a
-candidate fails to become ready. [Upgrading a legacy installation](../../deploy/opennest/README.md#upgrading-a-legacy-installation)
+current runtime and recovery protocol, and restores the previous ready API if a
+candidate fails readiness checks. See
+[Upgrading a legacy installation](../../deploy/opennest/README.md#upgrading-a-legacy-installation)
+for migrating earlier OpenNest installations.
 
-## Implemented behavior
+## Default runtime: Claude Code over OpenRouter
 
-- Projects, native conversation history, drafts, model and reasoning selection
-  from the actual OpenCode OpenRouter catalog, streaming text/reasoning/tool
-  activity, questions, approvals, interruption and Git changes.
-- Persistent FIFO and stable admission receipts. Supplied native message IDs
-  reconcile uncertain delivery after API restart. Missing native evidence never
-  causes automatic replay. Unacknowledged native session creation remains
-  uncertain rather than silently creating another session.
-- Plan using the native planning agent, persisted goals with usage accounting,
-  and application-managed Team tasks with durable result delivery. Managed
-  parents and children disable native subagents. Child access is checked by the
-  native plugin, with filesystem/network isolation for shell commands. Goal
-  budgets use observed native usage; they cannot retroactively cap a model
-  request whose usage has not yet been reported.
-- Exact and compressed forks with stable operation IDs and queued messages;
-  private session-owned attachments, pasted text and actual native image parts;
-  explicitly published artifacts and scoped download tickets.
-- Browser extension bindings and tools, screenshot attachments, skills discovered
-  through native APIs, scoped skill disabling, local/OpenAI transcription,
-  durable voice jobs, notifications, and the shared task board.
-- Native permission presets and genuine session-scoped grants. Session grants
-  update only the relevant native session and reply `once`; OpenCode's durable
-  project-wide `always` approval is never presented as a session-only grant.
-- Full-text search directly against the native read-only SQLite history, scoped
-  to explicitly managed sessions and bounded in a worker. OpenNest creates no
-  second transcript database, search index or transcript cache. Unknown native
-  storage schemas return an explicit error rather than incomplete results.
-- Masked OpenRouter/proxy settings, connection checks, and in-app update controls.
-  A managed update restarts the API while retaining the native process.
+New installations set `OPENNEST_RUNTIME=claude` and run Claude Code `2.1.289`
+through OpenNest's OpenRouter gateway, keeping OpenNest's own state, runtime
+sockets, and session services isolated from ClaudeNest:
 
-OpenCode remains the conversation source of truth. OpenNest stores only its own
-metadata, workflow state, drafts, queues and receipts in private atomic JSON.
-API restart never kills the native service. SSE reconnect reconciles native
-snapshots before admitting queued work. Managed installations use the native
-plugin's authenticated private Unix socket for versioned active text snapshots
-and offsets, continuing live output after reconnect without per-token HTTP
-requests. The relay is bounded to 256 active parts and 8 MiB; overflow or an
-unavailable configured relay closes admission instead of declaring partial text
-ready. Overflow requires restarting the native owner. Direct connections without
-the relay conservatively suppress ambiguous snapshot-overlapping deltas until a
-canonical update or completion. These checks are separate from cold/warm
-lifecycle and rollback qualification.
+- **Core workspace & models:** project folders, native Claude sessions, live
+  OpenRouter model catalog and provider endpoint selection, reasoning/effort
+  controls, streaming text/thinking/tool activity, interactive questions,
+  session-scoped approval grants, steering, durable FIFO queues, drafts, file
+  and image attachments, Git changes, skills, and full-text history search.
+- **Plan, forks & artifacts:** Plan mode, exact and compressed forks with stable
+  operation IDs, and explicitly published artifacts with scoped download tickets.
+- **Private Kanban, Workers & messaging:** OpenNest keeps its own private
+  [Kanban board, Workers, Architect, Processes, and worker memory](../../docs/kanban.md)
+  inside its state directory (separate from the shared board used by CodexNest,
+  ClaudeNest, and GeminiNest), plus cross-session `nest_sessions` MCP messaging.
+- **Browser extension & voice:** `opennest-browser-latest.zip` for Chrome tab
+  control and network capture, durable Local STT voice transcription, and
+  self-hosted Android/browser notifications.
+- **Credentials & proxy:** OpenRouter API key stored privately under OpenNest's
+  config directory (`openrouter-key.json`), optional upstream HTTP/HTTPS/SOCKS5
+  proxy routed through a local bridge without exposing upstream credentials to
+  child processes, and in-app updates via `opennest-rolling`.
 
-Messages submitted during native work may be consumed on a subsequent model
-step. Instantaneous steering inside a running tool is not guaranteed by the
-native runtime. Concurrent external native clients are outside Nest's admission
-lock and must coordinate account or instance changes.
+In this default Claude Code + OpenRouter runtime, **Team**, **Goal**, and
+**OpenAI STT** are disabled.
 
-## Credentials, proxy and native boundaries
+## Legacy OpenCode runtime
 
-`GET/PUT /api/v1/settings/open` reads public state or saves an OpenRouter key
-through native `PUT /auth/openrouter`. Only a successful-write flag is persisted
-in Nest metadata. Existing keys configured outside OpenNest are not discovered by
-that flag. Catalog membership and `provider.connected` do not prove that a key
-exists or is valid. `POST /api/v1/settings/open/test` checks native readiness;
-OpenRouter authorization is observed only when a model request is made.
+Older OpenNest installations (or instances explicitly configured with
+`OPENNEST_RUNTIME=opencode`) run the external OpenCode **1.19.5** server
+(default `127.0.0.1:4097`) alongside OpenNest's API (`127.0.0.1:4313`).
 
-OpenCode 1.19.5 caches initialized provider credentials. Saving a key serializes
-Nest admissions and inventories all native session directories, including
-archived sessions, before checking model work, questions and permissions there.
-Only the default instance and managed project directories are refreshed after
-saving. Unknown directories are never disposed, and `/global/dispose` is never
-used. External clients cannot be atomically locked by the native API. This scope
-is deliberately narrower than a global cross-client rotation guarantee.
+Legacy OpenCode behavior includes:
 
-`GET/PUT /api/v1/settings/open/proxy` stores private upstream configuration. The
-native wrapper uses a local bridge, keeps upstream credentials out of its child
-environment, and does not fall back to direct requests if the configured proxy
-fails. Proxy testing uses a temporary bridge. Idle checks use raw native status
-when projection readiness is unavailable, allowing a first proxy to repair
-bootstrap connectivity while refusing changes if native activity is unknown.
+- **Additional workflows:** native planning agent, persisted **Goal** budgets
+  with observed native usage accounting, application-managed **Team** tasks with
+  bubblewrap shell/network isolation (disabling native subagents for managed
+  parents and children), and both **Local and OpenAI STT** transcription.
+- **Core features:** OpenCode OpenRouter model catalog, exact and compressed
+  forks, artifacts, browser extension tools, skills, private Kanban board
+  (migrating OpenNest-owned cards out of any older shared board on upgrade),
+  session-scoped `once` approval grants, and read-only worker-bounded full-text
+  search directly against OpenCode's SQLite history.
+- **Relay & recovery:** OpenCode remains the conversation source of truth. API
+  restarts never kill the native service; managed installations use the native
+  plugin's private Unix socket relay (bounded to 256 active parts and 8 MiB) to
+  resume live text offsets across reconnects.
+- **Legacy credentials & proxy boundaries:** `GET/PUT /api/v1/settings/open`
+  writes the OpenRouter key via native `PUT /auth/openrouter` and refreshes only
+  the default instance and managed project directories (never `/global/dispose`);
+  `POST /api/v1/settings/open/test` verifies native readiness.
+  `GET/PUT /api/v1/settings/open/proxy` routes the native wrapper through a local
+  proxy bridge with no direct fallback.
 
 ## Development and evidence
 
-Requirements: Node 24, external OpenCode **1.19.5**, and bubblewrap for managed
-Team shell isolation. Other native versions require measured contract checks.
-Use only isolated HOME/state/credentials/ports for native and lifecycle tests;
-never point a smoke at a user's running native service or authentication data.
+Requirements: Node 24, Claude Code **2.1.289**, OpenCode **1.19.5**, and
+bubblewrap (`/usr/bin/bwrap`). Use only isolated HOME, state, credentials, and
+ports for native and lifecycle tests; never point a smoke script at a user's
+running service or authentication data.
 
 ```sh
 npm run build:open
@@ -119,20 +109,19 @@ node apps/open-server/scripts/proxy-smoke.mjs /absolute/path/to/opencode apps/op
 node apps/open-server/scripts/workflows-smoke.mjs /absolute/path/to/opencode
 ```
 
-The workspace tests include transport, projection, facade, feature, workflow,
-isolation, connection and deployment-management tests. The native protocol smoke
-uses the real binary and a local controlled model. The proxy smoke additionally
-loads the production plugin; the workflows smoke exercises the actual facade,
-plugin and workflow controller together, including API restart without repeated
-model work. These are narrow integration probes, not a representative large
-history, installed upgrade or automatic rollback matrix.
+The workspace tests cover both the default Claude Code + OpenRouter runtime
+(forks, gateway, config, management) and the legacy OpenCode transport,
+projection, facade, workflows, isolation, and relay paths. The three OpenCode
+smoke scripts exercise the real OpenCode binary against a local controlled model
+as narrow integration probes (separate from full lifecycle and rollback
+qualification in [docs/release-safety.md](../../docs/release-safety.md)).
 
-`OPENNEST_CONFIG_DIR`, `OPENNEST_STATE_DIR`, `OPENNEST_RUNTIME_DIR`,
-`OPENNEST_EVENT_SOCKET`, `OPENNEST_NATIVE_URL`, `OPENNEST_NATIVE_USERNAME`, `OPENNEST_NATIVE_PASSWORD`,
+Environment configuration uses `OPENNEST_RUNTIME` (`claude` or `opencode`),
+`OPENNEST_CLAUDE_BIN`, `OPENNEST_OPENCODE_BIN`, `OPENNEST_CONFIG_DIR`,
+`OPENNEST_STATE_DIR`, `OPENNEST_RUNTIME_DIR`, `OPENNEST_EVENT_SOCKET`,
+`OPENNEST_NATIVE_URL`, `OPENNEST_NATIVE_USERNAME`, `OPENNEST_NATIVE_PASSWORD`,
 `OPENNEST_NATIVE_DATABASE_PATH`, `OPENNEST_PORT`, `OPENNEST_HOST`,
-`OPENNEST_RELEASE_PATH`, `OPENNEST_VERSION` and `OPENNEST_CLIENT_DIST` configure the
-backend. Native authentication also reads `OPENCODE_SERVER_USERNAME` and
-`OPENCODE_SERVER_PASSWORD`. API and native service may share one private
-`server.env`. Environment and token files must be private regular files (`0600`).
-Managed services preserve configured XDG paths so runtime and search read the
-same isolated native profile.
+`OPENNEST_RELEASE_PATH`, `OPENNEST_VERSION`, and `OPENNEST_CLIENT_DIST`.
+Legacy native authentication also reads `OPENCODE_SERVER_USERNAME` and
+`OPENCODE_SERVER_PASSWORD`. Environment and token files must be private regular
+files (`0600`).

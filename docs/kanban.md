@@ -1,10 +1,10 @@
 # Project boards
 
-Each project has a board shared by the local CodexNest and ClaudeNest instances.
-Open **Task board** from the project's menu, a session's actions or the board icon
-in the session header. From a task's session the board opens with that task.
-Both applications must run as the same operating-system user and resolve the
-project to the same directory.
+Each project has a board shared by the local CodexNest, ClaudeNest, and
+GeminiNest instances. Open **Task board** from the project's menu, a session's
+actions, or the board icon in the session header. From a task's session the
+board opens with that task. The applications sharing a board must run as the
+same operating-system user and resolve the project to the same directory.
 
 The navigation's Projects tab lists the projects with their menu, **+** and drag handle;
 a project's name opens or folds it without closing the others, and the open projects
@@ -48,7 +48,7 @@ appear in the execution session. There is no permanent board chat.
 
 In CodexNest, classification runs in a temporary helper session that never appears
 in the session list. If classification fails, use **Retry classification** in the
-card to start a new attempt. In both apps, an attempt that does not report within
+card to start a new attempt. Across all apps, an attempt that does not report within
 two minutes of starting is stopped automatically and marked as failed; queued time
 while the provider is unavailable does not count. Settings → New tasks can turn classification off for
 tasks created in that application (their title is then the start of the task text,
@@ -151,8 +151,9 @@ The card follows the session:
 - the agent asks through a question, an approval or a plan, or the session stops,
   fails or becomes unavailable — **Waiting for answer**, with the reason;
 - a turn ends — the application's quick model (Haiku in ClaudeNest, the fastest
-  subscription model in CodexNest, or the task check model chosen in Settings → New
-  tasks) reads the agent's last message. A question,
+  subscription model in CodexNest, `gemini-3.8-flash` by default in GeminiNest,
+  or the task check model chosen in Settings → New tasks) reads the agent's last
+  message. A question,
   a request for a decision or a reported failure keeps the card in **Waiting for
   answer** with that question; otherwise the card goes to **Ready**;
 - the operator answers in the session — back to **In progress**.
@@ -182,11 +183,12 @@ The application itself checks neither Git nor GitHub.
 
 ## Shared storage and links
 
-Boards, queued work and agent receipts live in
-`~/.local/share/nest-apps/kanban`, outside project repositories. Set
-`KANBAN_DATA_DIR` to use another shared directory; both applications must use the
-same value. State is written atomically under interprocess locks. Restarting an
-application preserves cards and queued continuations.
+Boards, queued work and agent receipts for CodexNest, ClaudeNest, and GeminiNest
+live in `~/.local/share/nest-apps/kanban`, outside project repositories. Set
+`KANBAN_DATA_DIR` to use another shared directory; all participating
+applications must use the same value. State is written atomically under
+interprocess locks. Restarting an application preserves cards and queued
+continuations.
 
 OpenNest keeps boards in its own state directory, including when it runs Claude
 Code. On upgrade it copies cards associated with its own sessions into its private
@@ -194,9 +196,10 @@ board. Card and session history already on the shared board stays there. A pendi
 classification that used the shared board can be retried in OpenNest.
 
 Session links use the current hostname with the default application ports
-(`4310` for CodexNest and `4311` for ClaudeNest). Reverse proxies and custom ports
-can override the sibling application addresses with `KANBAN_CODEX_URL` and
-`KANBAN_CLAUDE_URL` on both servers.
+(`4310` for CodexNest, `4311` for ClaudeNest, and `4312` for GeminiNest). Reverse
+proxies and custom ports can override sibling application addresses with
+`KANBAN_CODEX_URL`, `KANBAN_CLAUDE_URL`, and `KANBAN_GEMINI_URL` on the
+participating servers.
 
 Only task classification talks to the board, through a file-based helper limited to
 reporting one card's title and category, or the parts of a split task.

@@ -14,7 +14,7 @@ this mode disabled.
 
 First qualify the exact Antigravity version in a disposable Linux VM using the
 checks below. Use the host owner account and its private group in the following
-steps (for example, `hon:hon`). Review and install the launcher from this release
+steps (for example, `<user>:<user>`). Review and install the launcher from this release
 into `/usr/local/libexec/gemininest-working-acp` as root-owned mode 0755. Install a
 verified Antigravity binary and its trusted dependencies into root-owned paths.
 The launcher expects the executable at `/usr/local/libexec/gemininest-root/agy`.
@@ -29,13 +29,13 @@ before executing the pinned CLI.
 Drain and stop the user services to prepare the separate native working
 history. Record the configured GeminiNest directory, native state directory
 and gateway port. Create `/etc/gemininest-root.json` as a regular root-owned
-file with mode 0644. For example, on HONOR:
+file with mode 0644. For example, on `workstation`:
 
 ```json
 {
   "uid": 1000,
-  "configDir": "/home/hon/.config/gemininest",
-  "nativeDir": "/home/hon/.local/state/gemininest/native",
+  "configDir": "/home/<user>/.config/gemininest",
+  "nativeDir": "/home/<user>/.local/state/gemininest/native",
   "gatewayPort": 4314
 }
 ```
@@ -79,10 +79,10 @@ transport types, additional headers and cross-thread capabilities are rejected.
 
 Use `visudo` to authorize **only** the fixed launcher as the host user who runs
 GeminiNest. This entry works with sudo implementations that lack argument
-regex support, including the sudo-rs build on HONOR. For the `hon` account:
+regex support, including `sudo-rs` builds. For the `<user>` account:
 
 ```sudoers
-hon ALL=(root) NOPASSWD: NOSETENV: /usr/local/libexec/gemininest-working-acp
+<user> ALL=(root) NOPASSWD: NOSETENV: /usr/local/libexec/gemininest-working-acp
 ```
 
 Validate the rule with `visudo` and the VM. The helper checks the account and generation IDs, file identity, proxy port

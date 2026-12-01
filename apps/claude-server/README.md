@@ -44,22 +44,28 @@ Do not launch the Codex development stack over an installed Codex instance.
 The compatibility API `/api/v1/threads`, `/projects`, `/attention`, `/settings`
 and global WebSocket `/api/v1/ui/events` reuse the same App, ThreadPage, Composer
 and SettingsPage as Codex. It supports project folders, native Claude sessions,
-streaming text and thinking, tools, permissions, AskUserQuestion, model selection,
-drafts, direct steering, durable FIFO messages, file/image attachments, pin/archive/read state and
-title search. Model choices come from CLI initialization. Effort is a launch
-setting; model changes require an idle compatible owner. The browser defaults to
-full access (`bypassPermissions`), with no tool confirmation. Settings can select
-manual approval or automatic edit approval instead. Changes apply to compatible
-live owners and future launches; older owners receive tool grants through the
-facade until they can upgrade while idle. `AskUserQuestion` remains interactive.
-Native history stays under Claude's config directory;
-`ui.json` holds only Nest metadata, pending input and receipt identifiers.
+streaming text and thinking, tools, permissions, AskUserQuestion, Plan mode,
+model selection, multi-account management (with per-account HTTP/HTTPS/SOCKS5
+proxies, `autoSwitch`, and `warmLimits`), shared project Kanban boards with
+Workers, Architect, Processes, and worker memory, cross-session `nest_sessions`
+MCP messaging, Chrome browser integration (`claudenest-browser-*` /
+`claudenest_browser` MCP), skills, Git changes, session-scoped approval grants,
+full-text history search, drafts, direct steering, durable FIFO messages,
+file/image attachments, pin/archive/read state, and title search. Model choices
+come from CLI initialization. Effort is a launch setting; model changes require
+an idle compatible owner. The browser defaults to full access
+(`bypassPermissions`), with no tool confirmation. Settings can select manual
+approval or automatic edit approval instead. Changes apply to compatible live
+owners and future launches; older owners receive tool grants through the facade
+until they can upgrade while idle. `AskUserQuestion` remains interactive. Native
+history stays under Claude's config directory; `ui.json` holds only Nest
+metadata, pending input, and receipt identifiers.
 
-Team, Plan, Goal, forks, Codex management, browser integration, artifacts and full
-text history search are gated off in this milestone. Imported native sessions
-resume with their original UUID; a session controlled by another live Claude
-process cannot be taken over. Earlier prototype owners keep protocol v1 and text
-chat; their missing attachment/control capabilities are reported explicitly.
+Team, Goal, forks, artifacts, Codex management, and OpenAI STT remain disabled
+in ClaudeNest. Imported native sessions resume with their original UUID; a
+session controlled by another live Claude process cannot be taken over. Earlier
+prototype owners keep protocol v1 and text chat; their missing
+attachment/control capabilities are reported explicitly.
 
 During active work, ordinary Send/Enter delivers input immediately to Claude's
 stream-json stdin. Tool-phase instructions can join the current native turn;
@@ -75,28 +81,29 @@ ambiguous native receipts are never resent automatically.
 
 The backend serves `apps/client/dist-claude` itself. Caddy proxies the whole host
 to `127.0.0.1:4311`, so it needs no access to a user's private home directory.
-Add `https://claude.home.arpa` to `CLAUDENEST_ALLOWED_ORIGINS` in Claude's own
-private server.env. Point LAN DNS for that hostname at this machine.
+Add `https://claude.lan` to `CLAUDENEST_ALLOWED_ORIGINS` in Claude's own
+private `server.env`. Point LAN DNS for that hostname at this machine.
 
-The current home lab keeps its existing CA on `pi5@192.168.2.216`, under
-`/home/pi5/certs`. Keep `local-root-ca.key` on that CA host. Generate a dedicated
-Claude service key and CSR, then sign the CSR on pi5 with that existing CA. The
-issued leaf must contain explicit `DNS:claude.home.arpa` in `subjectAltName`,
-`CA:FALSE`, server-auth extended key usage, and digital-signature/key-encipherment
-key usage. Transfer only the dedicated leaf/service key and public
-`local-root-ca.crt` to a private temporary directory on the service host.
-Chromium rejects `*.home.arpa` because `home.arpa` is a public suffix; a
-wildcard-only certificate is insufficient even when OpenSSL accepts it.
+If you keep an existing private CA on a separate host (for example `ca-host`,
+under `/path/to/certs`), keep `local-root-ca.key` on that CA host. Generate a
+dedicated Claude service key and CSR, then sign the CSR on the CA host with that
+existing CA. The issued leaf must contain an explicit `DNS:claude.lan` entry in
+`subjectAltName`, `CA:FALSE`, server-auth extended key usage, and
+digital-signature/key-encipherment key usage. Transfer only the dedicated
+leaf/service key and public `local-root-ca.crt` to a private temporary directory
+on the service host. Always issue an explicit leaf SAN rather than a wildcard
+certificate, because Chromium rejects wildcard certificates on private or
+public-suffix TLDs even when OpenSSL accepts them.
 
 For a new host configuration:
 
 ```sh
 sudo bash deploy/claudenest/install-lan.sh --certificate \
-  /absolute/claude.home.arpa.crt /absolute/claude.home.arpa.key /absolute/local-root-ca.crt
+  /absolute/claude.lan.crt /absolute/claude.lan.key /absolute/local-root-ca.crt
 ```
 
 The script checks the existing Codex certificate against that CA, verifies the
-supplied certificate for `claude.home.arpa`, and checks its private key before
+supplied certificate for `claude.lan`, and checks its private key before
 installing Claude's separate certificate files and vhost. Remove the temporary
 service-key copy afterward; never commit it.
 
@@ -104,7 +111,7 @@ To replace only the certificate in an existing Claude installation:
 
 ```sh
 sudo bash deploy/claudenest/install-lan.sh --replace-certificate \
-  /absolute/claude.home.arpa.crt /absolute/claude.home.arpa.key /absolute/local-root-ca.crt
+  /absolute/claude.lan.crt /absolute/claude.lan.key /absolute/local-root-ca.crt
 ```
 
 Replacement checks the expected Claude certificate paths and backend, backs up
@@ -127,7 +134,7 @@ adds only the Claude host, validates Caddy's full candidate configuration, keeps
 a backup and reloads Caddy. Existing Codex blocks and its certificate remain intact.
 It never restarts either Nest service. The CA private key must stay outside Git.
 
-Open `https://claude.home.arpa`, enter the token stored in
+Open `https://claude.lan`, enter the token stored in
 `~/.config/claudenest/token` locally, and install the PWA from the browser.
 Tokens are never included in frontend assets or printed by management scripts.
 
@@ -153,8 +160,10 @@ when they are busy simultaneously; neither instance is reconfigured by Claude.
 ## Rolling releases and browser updates
 
 Successful CI on `main` publishes `rolling-latest` in `petrovichest/nest-apps`.
-Its `NestApps-latest.json` pins both applications to one tested Git commit.
-Install ClaudeNest as a regular Linux user with an installed, signed-in Claude CLI:
+Its `NestApps-latest.json` pins CodexNest, ClaudeNest, and GeminiNest to one
+tested Git commit, alongside signed `ClaudeNest-latest.apk` and
+`claudenest-browser-latest.zip`. Install ClaudeNest as a regular Linux user with
+an installed, signed-in Claude CLI:
 
 ```sh
 curl -fsSL https://github.com/petrovichest/nest-apps/releases/download/rolling-latest/install-claudenest.sh | bash
@@ -168,8 +177,9 @@ The independent `claudenest-update.service` builds the server and web client bef
 switching, then uses the existing protocol/readiness checks and automatic rollback.
 A kernel lock excludes concurrent management and releases automatically on exit.
 The browser loads the new client after saving drafts. Existing session services
-and releases remain intact; only the Claude API restarts. CodexNest updates remain
-independent. Android APKs are not published in this release pipeline.
+and releases remain intact; only the Claude API restarts. CodexNest and
+GeminiNest updates remain independent. Download the latest `ClaudeNest-latest.apk`
+from Settings → Maintenance or the `rolling-latest` release.
 
 Maintenance API: `GET /api/v1/settings/app`, `POST .../app/check`,
 `POST .../app/update`, using the existing bearer token. Status is read locally;

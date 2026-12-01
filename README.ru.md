@@ -1,417 +1,239 @@
-<h1 align="center">CodexNest</h1>
+<h1 align="center">Nest Apps</h1>
 
 <p align="center"><a href="./README.md">English</a> · Русский</p>
 
 <p align="center">
-  <a href="./docs/assets/cover.png"><img src="./docs/assets/cover.png" width="1600" alt="CodexNest: одна сессия с поиском по проектам на компьютере и телефоне" /></a>
+  <a href="./docs/assets/cover.png"><img src="./docs/assets/cover.png" width="1600" alt="Nest Apps: рабочие пространства на компьютере и телефоне для CodexNest, ClaudeNest, GeminiNest и OpenNest" /></a>
 </p>
 
 <p align="center">
-  <strong>Ваше рабочее пространство Codex. На компьютере и телефоне.</strong><br />
-  Управляйте проектами и диалогами Codex CLI на своей Linux-машине из браузера или Android-приложения.
+  <strong>Self-hosted рабочие пространства для coding-CLI на компьютере и телефоне.</strong><br />
+  Запустите Codex CLI, Claude Code, Antigravity (Gemini) и OpenRouter на одном Linux-хосте — работайте из любого браузера, PWA или Android-приложения.
 </p>
 
 <p align="center">
   <a href="https://github.com/petrovichest/nest-apps/actions/workflows/ci.yml"><img src="https://github.com/petrovichest/nest-apps/actions/workflows/ci.yml/badge.svg" alt="Статус CI" /></a>
-  <a href="https://github.com/petrovichest/nest-apps/releases/latest"><img src="https://img.shields.io/github/v/release/petrovichest/nest-apps?label=release&amp;color=646660" alt="Последний релиз" /></a>
+  <a href="https://github.com/petrovichest/nest-apps/releases/tag/rolling-latest"><img src="https://img.shields.io/github/v/release/petrovichest/nest-apps?label=rolling-latest&amp;color=646660" alt="Релиз rolling-latest" /></a>
+  <a href="https://github.com/petrovichest/nest-apps/releases/tag/opennest-rolling"><img src="https://img.shields.io/badge/release-opennest--rolling-4f5b66" alt="Релиз opennest-rolling" /></a>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-292a29" alt="Лицензия Apache 2.0" /></a>
 </p>
 
 <p align="center">
+  <a href="#какое-приложение-выбрать">Выбор приложения</a> ·
   <a href="#быстрый-старт">Быстрый старт</a> ·
   <a href="#как-это-работает">Как это работает</a> ·
+  <a href="#возможности-экосистемы">Возможности</a> ·
   <a href="#скриншоты">Скриншоты</a> ·
-  <a href="./apps/claude-server/README.md">ClaudeNest</a> ·
-  <a href="./apps/open-server/README.md">OpenNest</a> ·
-  <a href="./deploy/DEPLOYMENT.md">Документация</a>
+  <a href="./docs/getting-started.ru.md">Онбординг</a> ·
+  <a href="#граница-безопасности">Безопасность</a>
 </p>
 
-CodexNest — неофициальный self-hosted проект для одного владельца. Он не связан
-с OpenAI и не поддерживается ею.
+Nest Apps — неофициальный self-hosted набор приложений для одного владельца. Проект не связан с
+OpenAI, Anthropic, Google или OpenRouter и не поддерживается ими.
+
+## Какое приложение выбрать
+
+Все четыре приложения разделяют единый интерфейс и работают независимо рядом друг с другом на одном
+Linux-хосте со своими портами, токенами, PWA, Android APK и Chrome-расширениями:
+
+- **Выберите [CodexNest](./deploy/DEPLOYMENT.md)**, если используете подписки ChatGPT/Codex и нужен
+  максимум возможностей: Plan, оркестрация Team, бюджеты Goal, форки, артефакты и общая Kanban-доска.
+- **Выберите [ClaudeNest](./apps/claude-server/README.md)**, если работаете с подписками Claude Code
+  и нужны мультиаккаунтность, режим Plan, инструменты Chrome и общая Kanban-доска.
+- **Выберите [GeminiNest](./apps/gemini-server/README.md)**, если используете Google AI Ultra через
+  Antigravity CLI (ACP v1) и нужны per-account прокси, маршрутизация `google-only`, артефакты и общая Kanban-доска.
+- **Выберите [OpenNest](./apps/open-server/README.md)**, если предпочитаете pay-as-you-go модели
+  OpenRouter через Claude Code с форками, артефактами и приватной Kanban-доской.
+
+| Приложение (порт)                                          | Нативный runtime                                                                         | Канал              | Аккаунты и сеть                                                                                                                                                                               | Режимы и доска                                                                           | Расширение, голос и APK                                                             |
+| ---------------------------------------------------------- | ---------------------------------------------------------------------------------------- | ------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------- |
+| **[CodexNest](./deploy/DEPLOYMENT.md)** (`:4310`)          | Codex CLI `>=0.172.0` (свой Node `24.18.0`)                                              | `rolling-latest`   | ChatGPT OAuth device-code; мультиаккаунтность, прокси, `autoSwitch`, `warmLimits`                                                                                                             | Plan, Team, Goal, форки, артефакты, **общая Kanban** и Работники, `nest_sessions`        | `codexnest-browser-*`, Local + OpenAI STT, `CodexNest-latest.apk`                   |
+| **[ClaudeNest](./apps/claude-server/README.md)** (`:4311`) | Claude Code `2.1.289` (свой Node `24.18.0`)                                              | `rolling-latest`   | Штатный вход CLI; мультиаккаунтность, прокси, `autoSwitch`, `warmLimits`                                                                                                                      | Plan, **общая Kanban** и Работники, `nest_sessions` (без Team, Goal, форков, артефактов) | `claudenest-browser-*`, Local STT, `ClaudeNest-latest.apk`                          |
+| **[GeminiNest](./apps/gemini-server/README.md)** (`:4312`) | Antigravity CLI ACP v1 (`agy`/`antigravity`, Node 24 хоста)                              | `rolling-latest`   | Google AI Ultra OAuth и refresh-токен (`bwrap`); мультиаккаунтность, прокси на аккаунт, `google-only`, `autoSwitch`, `warmLimits`, [opt-in root ACP](./deploy/gemininest/root-working-acp.md) | Артефакты, **общая Kanban** и Работники, `nest_sessions` (без Plan, Team, Goal, форков)  | `gemininest-browser-*`, Local + OpenAI STT, `GeminiNest-latest.apk`, обновление CLI |
+| **[OpenNest](./apps/open-server/README.md)** (`:4313`)     | По умолчанию: Claude Code `2.1.289` поверх OpenRouter (Linux `x86_64`, Node 24, `bwrap`) | `opennest-rolling` | OpenRouter API key + опциональный прокси                                                                                                                                                      | Plan, форки, артефакты, **приватная Kanban** и Работники, `nest_sessions`                | `opennest-browser-*`, Local STT, `OpenNest-latest.apk`                              |
+
+> **Legacy-режим OpenNest:** Старые установки на базе OpenCode `1.19.5` (с Team, Goal и OpenAI STT)
+> описаны отдельно в [apps/open-server/README.md](./apps/open-server/README.md#legacy-opencode-runtime).
 
 ## Быстрый старт
 
-Нужна машина с Ubuntu или Debian (`amd64` или `arm64`), последним стабильным Codex CLI
-(сейчас 0.172.0) и выполненным входом в него. Запустите установщик от обычного пользователя:
+> **Только приватный доступ.** Держите порты `4310–4313` на самом хосте, в полностью доверенной LAN
+> или вашей приватной VPN (WireGuard/Tailscale). Не открывайте Nest Apps в интернет. Перед
+> подключением прочитайте о [границе безопасности](#граница-безопасности).
 
-> **Только приватный доступ.** Используйте CodexNest на самом хосте, в полностью
-> доверенной LAN или своей приватной VPN. Не открывайте порт `4310` в интернет.
-> Перед подключением прочитайте о [границе безопасности](#граница-безопасности).
+Запустите установщик нужного приложения от обычного пользователя Linux (не от `root`):
 
 ```bash
-curl -fsSL https://github.com/petrovichest/nest-apps/releases/latest/download/install.sh | bash
+# CodexNest (:4310)
+curl -fsSL https://github.com/petrovichest/nest-apps/releases/download/rolling-latest/install.sh | bash
+
+# ClaudeNest (:4311)
+curl -fsSL https://github.com/petrovichest/nest-apps/releases/download/rolling-latest/install-claudenest.sh | bash
+
+# GeminiNest (:4312)
+curl -fsSL https://github.com/petrovichest/nest-apps/releases/download/rolling-latest/install-gemininest.sh | bash
+
+# OpenNest (:4313, отдельный канал opennest-rolling)
+curl -fsSL https://github.com/petrovichest/nest-apps/releases/download/opennest-rolling/install-opennest.sh | bash
 ```
 
-Установщик предоставляет закреплённую версию Node.js и управляемые
-пользовательские службы, но не устанавливает Codex CLI и не выполняет вход в него.
-Следуйте [инструкции первого подключения](./deploy/DEPLOYMENT.md#6-проверка-и-первый-вход),
-чтобы открыть клиент в браузере или подключить
-web/PWA-клиент (выпуск APK добавим позже).
+### Требования перед установкой
 
-## Возможности
+| Приложение     | ОС / Архитектура                             | Node.js              | Обязательный CLI и утилиты хоста                                                            | Токен владельца                       |
+| -------------- | -------------------------------------------- | -------------------- | ------------------------------------------------------------------------------------------- | ------------------------------------- |
+| **CodexNest**  | Ubuntu/Debian (`amd64`, `arm64`) + `systemd` | Встроенный `24.18.0` | Авторизованный Codex CLI `>=0.172.0`, `curl`, `git`                                         | Выводится один раз при установке      |
+| **ClaudeNest** | Linux (`amd64`, `arm64`) + `systemd`         | Встроенный `24.18.0` | Авторизованный Claude Code `2.1.289`, `curl`, `git`, `flock`                                | `~/.config/claudenest/token` (`0600`) |
+| **GeminiNest** | Linux + `systemd`                            | Системный Node `24`  | Antigravity CLI (`agy`/`antigravity`), `git`, `curl`, `flock` (`bwrap` для входа по токену) | `~/.config/gemininest/token` (`0600`) |
+| **OpenNest**   | Linux `x86_64` + `systemd`                   | Системный Node `24`  | Claude Code `2.1.289`, OpenCode `1.19.5`, `bwrap`, `git`, `npm`, `flock`                    | `~/.config/opennest/token` (`0600`)   |
 
-- **Держите проекты под рукой.** Объединяйте серверные папки и сессии;
-  продолжайте диалоги, создавайте ответвления и отправляйте завершённое в архив.
-- **Направляйте работу по ходу.** Следите за ответами и планами, проверяйте
-  команды и изменения файлов, отвечайте на вопросы, ставьте сообщения в очередь
-  или прерывайте выполнение.
-- **Ведите несколько сессий.** Следите за параллельной работой и используйте
-  [CodexNest Team](#codexnest-team) для дочерних задач под управлением приложения.
-- **Берите рабочее пространство с собой.** Работайте в браузере или Android,
-  сохраняйте черновики и недавние данные при временной потере связи. На iOS
-  HTTPS-сайт можно добавить на экран «Домой» как веб-приложение.
-- **Настройте интерфейс под себя.** Выберите русский или английский язык,
-  системную, светлую или тёмную тему и отдельные размеры текста для навигации,
-  диалогов и редакторов.
-- **Открывайте результат.** Просматривайте артефакты рядом с диалогом
-  и скачивайте готовые файлы.
-- **Используйте голос и браузер.** Диктуйте промпты, получайте уведомления
-  о завершении работы и запросах внимания, подключайте вкладки Chrome через
-  [браузерное расширение](#браузерное-расширение).
+Пройдите пошаговый **[10-минутный онбординг](./docs/getting-started.ru.md)**, чтобы выполнить вход,
+подключить браузер и Android, настроить аккаунты с прокси и запустить первую карточку Kanban и
+Работника.
 
 ## Как это работает
 
-**Один аккаунт ChatGPT. Все ваши устройства.** Запустите Codex и CodexNest backend
-на своём Linux-компьютере, мини-ПК или сервере. Хост может работать в headless-режиме,
-без графического интерфейса. Вход в ChatGPT выполняется через Codex на этом хосте;
-файлы проектов, инструменты разработки и выполняемые задачи остаются там.
+**Один Linux-хост. До четырёх независимых приложений. Любое число ваших устройств.** Запустите
+серверы Nest и нативные CLI на рабочей станции, мини-ПК или headless-сервере. Репозитории,
+инструменты сборки, токены и активные задачи остаются на хосте; браузерам, PWA и Android-приложениям
+не нужны ни CLI, ни локальные копии проектов.
 
-[![Один headless Linux-сервер с Codex и CodexNest backend связан через приватную VPN или доверенную LAN с любым числом браузерных и Android-клиентов владельца](./docs/assets/how-it-works-ru.png)](./docs/assets/how-it-works-ru.png)
+[![Один Linux-хост запускает CodexNest, ClaudeNest, GeminiNest и OpenNest с общей шиной Kanban и Работников для трёх подписочных приложений, обслуживая любое число компьютерных и мобильных клиентов через приватную VPN или доверенную LAN](./docs/assets/how-it-works-ru.png)](./docs/assets/how-it-works-ru.png)
 
-Подключайте любое число **своих устройств** через Android APK или браузер.
-Доступ к хосту — по WireGuard, Tailscale, другой приватной VPN либо полностью
-доверенной LAN. Устанавливать Codex, инструменты разработки и рабочую копию
-проекта на каждом клиенте не требуется.
+CodexNest (`:4310`), ClaudeNest (`:4311`) и GeminiNest (`:4312`) разделяют одну локальную шину
+[Kanban-доски, Работников, Архитектора и Процессов](./docs/kanban.md) в
+`~/.local/share/nest-apps/kanban`: один проект может сочетать сессии разных провайдеров и напрямую
+открывать нужное приложение. OpenNest (`:4313`) хранит изолированную приватную доску в своём
+каталоге состояния.
 
-Подключённые клиенты видят общие проекты, историю диалогов и текущее состояние
-выполнения; на каждом устройстве можно независимо переключаться между сессиями.
-Настройки, данные входа, черновики и недавние данные сессий могут сохраняться
-локально, а среда разработки остаётся на хосте.
+## Возможности экосистемы
 
-## Аккаунты Codex
-
-В разделе **Настройки → Codex → Аккаунты** можно добавлять аккаунты ChatGPT и
-переключаться между ними. Текущий вход в Codex подхватывается автоматически.
-Разрешите вход по коду устройства в настройках безопасности ChatGPT, получите код
-в Nest и введите его на странице ChatGPT по предложенной ссылке. Затем нажмите
-**Использовать аккаунт** у сохранённого аккаунта.
-
-Выбор синхронизируется между устройствами и сохраняется после переподключения.
-История чатов остаётся на месте; для всех аккаунтов используются существующие
-настройки подключения Codex. Переключение доступно после завершения активных
-ответов. Перед удалением текущего аккаунта выберите другой. Данные OAuth хранятся
-на хосте в закрытом штатном хранилище Codex.
+- **Kanban, Работники, Архитектор, Процессы и память:** Создавайте задачи текстом, голосом или
+  картинками; классификатор сам назовёт, распределит и разделит составные карточки. Проектируйте
+  проектных Работников через **Архитектора**, делегируйте и уточняйте задачи между коллегами,
+  смотрите дерево запусков разных приложений в **Процессах**, ведите память работников и
+  переписывайтесь между сессиями через MCP `nest_sessions` во всех четырёх приложениях.
+- **Мультиаккаунтность, автопереключение и прокси:** Управляйте пулами аккаунтов ChatGPT, Claude и
+  Google AI Ultra с индивидуальными HTTP/HTTPS/SOCKS5-прокси, отслеживанием квот, автопереключением
+  (`autoSwitch`) и прогревом лимитов (`warmLimits`). GeminiNest дополнительно маршрутизирует рабочие
+  сессии через доменный мост `google-only`, чтобы сторонние инструменты ходили напрямую.
+- **Структурированные режимы и управление по ходу:** Следите за рассуждениями, командами, диффами и
+  уточняющими вопросами; корректируйте активный ход (steer) или ставьте сообщения в надёжную FIFO-очередь;
+  используйте режим Plan, управляемые задачи Team и бюджеты Goal (CodexNest), точные/сжатые форки,
+  просмотр артефактов, полнотекстовый поиск по истории и просмотр изменений Git.
+- **Chrome-расширение и захват сети:** Четыре независимых расширения (`codexnest-browser-*`,
+  `claudenest-browser-*`, `gemininest-browser-*`, `opennest-browser-*`) работают рядом друг с другом:
+  компактный popup, Chrome Side Panel, группы вкладок на сессию, управление через `chrome.debugger` и
+  полный нередактируемый захват сети (1 000 обменов на вкладку, до 100 МиБ на тело, до 1 ГиБ на привязку).
+- **Android APK, PWA, уведомления и голос:** Устанавливайте отдельные подписанные APK
+  (`com.codexnest.app`, `com.claudenest.app`, `com.gemininest.app`, `com.opennest.app`) или добавьте
+  HTTPS-интерфейс на экран «Домой» в iOS. Android-уведомления полностью self-hosted через фоновый
+  WebSocket (без Firebase и Google Play Services). Голосовой ввод работает через локальный STT
+  (`whisper.cpp` или [`deploy/local-stt-server.py`](./deploy/local-stt-server.py)) и OpenAI STT
+  (CodexNest и GeminiNest).
 
 ## Скриншоты
 
-Обновлённый интерфейс объединяет парящие панели, компактное поле ввода и единое
-оформление элементов управления на компьютере и телефоне. Демонстрационный
-проект **Launchpad** показывает добавление поиска, проверку хода работы и просмотр
-результата. Все проекты и диалоги на изображениях — подготовленные примеры.
-Нажмите на изображение, чтобы открыть его в полном размере.
+Все проекты, аккаунты, доски и диалоги ниже — подготовленные демонстрационные данные. Нажмите на
+любое изображение, чтобы открыть его в полном размере.
 
-Снято с интерфейса v0.1.9 на коммите [`b8805aa`](https://github.com/petrovichest/nest-apps/commit/b8805aa0ee30e5617de06497ff310d0bbc0c24cc), 21 сентября 2026 года.
+### Рабочее пространство чата и общая Kanban-доска проекта
 
-### Рабочее пространство для ваших проектов
+[![Тёмная тема на компьютере: парящая панель проектов, диалог, план и компактное поле ввода](./docs/assets/desktop-session.png)](./docs/assets/desktop-session.png)
 
-Парящая боковая панель держит проекты и сессии рядом с диалогом. Читайте план,
-следите за ходом работы и отправляйте следующую инструкцию из компактного поля
-ввода внизу экрана.
+[![Светлая тема на компьютере: общая Kanban-доска проекта со стадиями, карточками и панелью задачи](./docs/assets/desktop-kanban.png)](./docs/assets/desktop-kanban.png)
 
-[![Тёмная тема на компьютере: проекты, план и завершённая задача по добавлению поиска](./docs/assets/desktop-session.png)](./docs/assets/desktop-session.png)
+### Работники, Архитектор, Процессы и мультиаккаунтность
 
-### Следующий шаг всегда под рукой
+[![Экран компьютера: каталог проектных Работников и встроенный Архитектор (Работники → Работники)](./docs/assets/desktop-workers.png)](./docs/assets/desktop-workers.png)
 
-Выберите вариант ответа или напишите свой, пока следующее сообщение ждёт
-в очереди. В светлой и тёмной темах одинаковое расположение элементов управления.
+[![Экран компьютера: обзор межприложенческих процессов и сессий работников (Работники → Процессы)](./docs/assets/desktop-processes.png)](./docs/assets/desktop-processes.png)
 
-[![Светлая тема на компьютере: уточняющий вопрос и сообщение в очереди](./docs/assets/desktop-queue.png)](./docs/assets/desktop-queue.png)
+[![Настройки на компьютере: пул аккаунтов, квоты, автопереключение и прокси на аккаунт](./docs/assets/desktop-accounts.png)](./docs/assets/desktop-accounts.png)
 
-### Сохраняйте контекст решений
+### Проверка активности, уточняющие вопросы и очередь
 
-Отправленные ответы сохраняют полный вопрос рядом с вашим выбором, в одной
-парящей карточке. Вернитесь к диалогу, чтобы увидеть, о чём договорились и почему.
+[![Раскрытый ход работы на компьютере: команды, результаты тестов и изменения файлов](./docs/assets/desktop-activity.png)](./docs/assets/desktop-activity.png)
 
-[![Светлая тема на компьютере: отправленные ответы с полными вопросами в одной парящей карточке](./docs/assets/desktop-answers.png)](./docs/assets/desktop-answers.png)
+[![Уточняющий вопрос на компьютере рядом с сообщением в очереди](./docs/assets/desktop-queue.png)](./docs/assets/desktop-queue.png)
 
-### Проверьте, что стоит за ответом
-
-Откройте ход работы, чтобы посмотреть команды, результаты тестов и изменения
-файлов рядом с ответом. Раскрывайте отдельные записи, когда нужны подробности.
-
-[![Раскрытый ход работы на компьютере: команда проверки, результат тестов и изменения файла](./docs/assets/desktop-activity.png)](./docs/assets/desktop-activity.png)
-
-### То же рабочее пространство на телефоне
-
-Откройте список сессий, чтобы переключаться между проектами и диалогами.
-Прочитайте план, продолжите сессию, ответьте на уточнение или откройте готовый
-отчёт. Здесь показан мобильный веб-интерфейс, который также используется внутри
-Android-приложения.
+### Мобильный веб и Android APK
 
 <p align="center">
-  <a href="./docs/assets/mobile-sessions.png"><img src="./docs/assets/mobile-sessions.png" width="260" alt="Светлая тема на телефоне: открытая панель с проектами, закреплёнными и активными сессиями" /></a>
-  <a href="./docs/assets/mobile-session.png"><img src="./docs/assets/mobile-session.png" width="260" alt="Светлая тема на телефоне: план, завершённая задача и поле ввода" /></a>
+  <a href="./docs/assets/mobile-sessions.png"><img src="./docs/assets/mobile-sessions.png" width="260" alt="Мобильный список сессий с проектами, закреплёнными и активными чатами" /></a>
+  <a href="./docs/assets/mobile-session.png"><img src="./docs/assets/mobile-session.png" width="260" alt="Мобильное рабочее пространство чата с планом и компактным полем ввода" /></a>
 </p>
 
-<p align="center"><sub>Переключайтесь между сессиями · Продолжайте диалог</sub></p>
+<p align="center"><sub>Переключайте сессии · Продолжайте работу с телефона</sub></p>
 
 <p align="center">
-  <a href="./docs/assets/mobile-question.png"><img src="./docs/assets/mobile-question.png" width="260" alt="Тёмная тема на телефоне: варианты ответа и сообщение в очереди" /></a>
-  <a href="./docs/assets/mobile-report.png"><img src="./docs/assets/mobile-report.png" width="260" alt="Тёмная тема на телефоне: отчёт о поиске в просмотрщике Markdown" /></a>
+  <a href="./docs/assets/mobile-question.png"><img src="./docs/assets/mobile-question.png" width="260" alt="Мобильный интерфейс: варианты ответа на вопрос и сообщение в очереди" /></a>
+  <a href="./docs/assets/mobile-report.png"><img src="./docs/assets/mobile-report.png" width="260" alt="Мобильный просмотрщик артефактов и отчётов Markdown" /></a>
 </p>
 
-<p align="center"><sub>Принимайте решения · Читайте результат</sub></p>
-
----
+<p align="center"><sub>Отвечайте на вопросы · Открывайте артефакты</sub></p>
 
 ## Граница безопасности
 
-CodexNest — локальное приложение для одного владельца. Запускайте его только на
-самом хосте, в полностью доверенной частной LAN или в приватной сети
-WireGuard/Tailscale владельца. Никогда не публикуйте порт `4310` через публичный
-port forwarding, UPnP, reverse proxy, tunnel или правило cloud firewall.
+Nest Apps — локальное ПО для одного владельца. Используйте порты `4310–4313` только на самом хосте,
+в полностью доверенной частной LAN или в приватной сети WireGuard/Tailscale. Никогда не публикуйте
+их через публичный port forwarding, UPnP, публичные туннели или открытые правила cloud firewall.
 
-Bearer token даёт права владельца CodexNest, а сервер имеет те же права на
-файлы, что Linux-пользователь Codex CLI. Обычный HTTP не защищает token,
-промпты, вывод, пути или решения по approval; используйте его только внутри
-зашифрованной приватной VPN или в полностью доверенной LAN. В общей или иной
-недоверенной сети используйте приватный HTTPS. Подробности приведены в
-[инструкции по развёртыванию](./deploy/DEPLOYMENT.md) и
-[предупреждении для Android](./apps/client/android/README.md).
+Bearer token даёт права владельца, а серверы работают с правами Linux-пользователя (включение
+[opt-in root ACP](./deploy/gemininest/root-working-acp.md) в GeminiNest передаёт авторизованным
+клиентам GeminiNest выполнение с правами `root`). Обычный HTTP не шифрует токены, промпты, вывод и
+подтверждения — применяйте его только внутри зашифрованной VPN или доверенной LAN, а в остальных
+случаях используйте приватный HTTPS. Ставьте Chrome-расширения только в доверенный профиль браузера.
+Подробнее: [deploy/DEPLOYMENT.md](./deploy/DEPLOYMENT.md) и
+[apps/client/android/README.md](./apps/client/android/README.md).
 
-OpenNest использует Claude Code через OpenRouter и поставляется с общим интерфейсом Nest, собственными настройками, состоянием, PWA, Android-пакетом и расширением браузера. Rolling-канал OpenNest публикует обновления после CI. [Установка и обновление OpenNest](./apps/open-server/README.md#installing-a-rolling-release).
+## Архитектура репозитория
 
-## Архитектура и источники истины
+Репозиторий организован как npm workspace на Node.js 24 LTS:
 
-```text
-Браузер / Android-приложение Capacitor
-                 |
-       authenticated HTTP + WebSocket
-                 |
-          сервер CodexNest (Fastify)
-             |                 |
-             |                 +-- metadata CodexNest (SQLite + rollback JSON)
-             |
-             +-- daemon Codex app-server через локальный Unix socket (production)
-                 или JSONL через stdio (разработка)
-```
+- `apps/server` — API/WebSocket-сервер CodexNest, мост к Codex app-server и runtime аккаунтов.
+- `apps/claude-server` — API/WebSocket-сервер ClaudeNest, per-session systemd-раннеры и аккаунты.
+- `apps/gemini-server` — шлюз GeminiNest, демон Antigravity ACP v1, прокси-мост и аккаунты.
+- `apps/open-server` — API-сервер OpenNest (основной Claude Code + OpenRouter; legacy OpenCode).
+- `apps/client` — общий React/Vite web/PWA-интерфейс (отдельная сборка на приложение) и Android-проект Capacitor.
+- `apps/extension` — расширение управления Chrome, упаковываемое отдельно для всех четырёх приложений.
+- `packages/kanban` — [общие доски проектов, Работники, Архитектор, Процессы и память](./docs/kanban.md).
+- `packages/protocol` — общий TypeScript-контракт DTO и событий между серверами и клиентами.
+- `deploy` — установщики, systemd-юниты, конфиги прокси, локальный STT-сервер, восстановление обновлений и проверки.
 
-Только сервер общается с Codex app-server. В production можно использовать
-managed daemon, чтобы активные turn переживали перезапуск CodexNest; прямой
-stdio остаётся простым вариантом для разработки. Codex служит источником истины
-для threads, turns и истории диалогов. CodexNest хранит только собственное
-состояние: проекты, verifier токена, read/pin/outcome metadata, очереди,
-настройки и состояние Team orchestration.
+## Разработка, CI и релизы
 
-Репозиторий организован как npm workspace:
-
-- `apps/server` — authenticated API/WebSocket server и мост к Codex;
-- `apps/client` — React/Vite UI и Android-проект Capacitor;
-- `apps/extension` — отдельно собираемое расширение для управления Chrome;
-- `packages/protocol` — публичный DTO-контракт клиента и сервера;
-- `packages/kanban` — [общие доски проектов](./docs/kanban.md), рабочие папки и выполнение задач; и
-- `deploy` — installer, services, proxy, STT, update и recovery artifacts.
-
-Текущая реализация и тесты определяют поведение продукта. Сгенерированные типы
-app-server в `apps/server/src/codex/generated` закреплены через
-`apps/server/src/codex/PROTOCOL_VERSION`. Этот README — основная точка входа в
-продукт, а [deploy/DEPLOYMENT.md](./deploy/DEPLOYMENT.md) — источник истины для
-эксплуатации.
-
-## CodexNest Team
-
-CodexNest Team — собственный механизм managed orchestration приложения, а не
-нативный multi-agent или subagent mode Codex. Корневая сессия CodexNest
-координирует managed child tasks через инструменты CodexNest и сохранённое
-состояние `teamOrchestration`, отвечает за интеграцию и финальный ответ, и только
-она имеет право делегировать. Дочерние сессии не могут создавать новых детей.
-
-По умолчанию дочерние сессии работают без записи и сети. Корень может выдать
-ограниченный доступ к сети или путям внутри репозитория; изменения обычно
-изолированы в detached worktrees до интеграции корнем. В Team parent и child
-sessions нативные agent tools отключены для сохранения этой границы. Нативные
-subagents в других частях проекции Codex отделены и не реализуют Team.
-
-## Браузерное расширение
-
-Расширение Chrome даёт CodexNest инструменты управления браузером и полное
-хранилище сетевых обменов.
-
-Иконка расширения открывает компактный popup. Нажмите **Открыть сбоку**, чтобы
-оставить те же элементы управления в Chrome Side Panel во
-время работы со страницами. Панель следует за активной вкладкой и остаётся
-открытой, пока вы не закроете её штатной кнопкой браузера; само расширение её не
-открывает.
-
-Скачайте `codexnest-browser-<version>.zip` из того же GitHub Release, что и сервер
-CodexNest. Распакуйте архив, откройте `chrome://extensions`, включите режим
-разработчика, нажмите **Загрузить распакованное расширение** и выберите полученную
-папку. Зафиксированный ключ manifest сохраняет один ID расширения между релизами.
-
-Для ClaudeNest есть отдельное расширение `claudenest-browser-<version>.zip` из того же
-релиза. Оно собирается из того же кода со своим именем, иконками и ID, поэтому оба
-расширения можно установить одновременно. Укажите адрес ClaudeNest (по умолчанию
-`http://127.0.0.1:4311`) и его токен владельца. Включите **Browser** в сессии
-ClaudeNest и подключите вкладку. Claude получает инструменты как MCP-сервер
-`claudenest_browser`, заранее разрешённый только для этой сессии, начиная со следующего
-сообщения; уже запущенная сессия перезапускается с тем же нативным сеансом при следующем
-сообщении в простое.
-
-Откройте popup и укажите HTTP(S)-адрес CodexNest и токен владельца. Для текущей
-вкладки выберите существующую доступную корневую сессию. CodexNest поддерживает
-одну группу вкладок Chrome на сессию; через popup и боковую панель можно
-управлять несколькими сессиями и открывать их чат.
-
-Расширение использует `chrome.debugger` и намеренно даёт подключённой сессии Codex
-доступ ко всем обычным вкладкам Chrome: навигации, кликам, вводу, JavaScript,
-скриншотам, метаданным консоли/сети и загрузке файлов. Устанавливайте его только в
-доверенный профиль Chrome. Токен владельца хранится в `chrome.storage.local`, а
-обычный HTTP раскрывает его в недоверенной сети.
-
-### Захват сетевых запросов
-
-Для каждого сохранённого запроса CodexNest записывает полные исходные события
-провайдера, все поля и заголовки запроса и ответа, а также оба тела без
-редактирования. Бинарные тела выдаются в base64 вместе с SHA-256. Хранятся
-последние 1 000 полных обменов на каждую подключённую вкладку. Размер одного
-тела ограничен 100 МиБ, хранилище одной привязки — 1 ГиБ, а один фрагмент чтения
-тела — 512 КиБ. Если обмен невозможно получить целиком или он превышает лимит,
-он полностью отбрасывается и учитывается в счётчике пропусков.
-
-Отключение сохраняет вкладки, убирает их группу CodexNest и отсоединяет браузерный
-адаптер. Сервер сохраняет владельца привязки, поэтому повторно подключить её
-может только тот же экземпляр расширения. Переноса или восстановления после
-потери данных профиля расширения нет.
-
-## Уведомления
-
-Android-уведомления полностью self-hosted. Foreground service держит
-authenticated WebSocket к серверу CodexNest владельца, переподключается после
-потери сети или перезагрузки и создаёт локальные уведомления. Поэтому при
-активной фоновой доставке Android показывает постоянное низкоприоритетное
-уведомление о соединении. Firebase, Google Play Services, сторонний push provider
-и дополнительные credentials для уведомлений не требуются.
-
-Браузерные уведомления используют тот же WebSocket. Вкладка должна оставаться
-открытой или свёрнутой, а правила безопасности браузера могут требовать HTTPS
-для выдачи разрешения на уведомления.
-
-## Распознавание речи
-
-Голосовые записи можно распознавать моделью OpenAI Audio API или локальным
-сервисом. Оба поддерживаемых локальных backend используют единый контракт
-`CODEXNEST_STT_LOCAL_URL`:
-
-- HTTP-сервер `whisper.cpp`; или
-- входящий в репозиторий адаптер
-  [`deploy/local-stt-server.py`](./deploy/local-stt-server.py) на базе
-  `faster-whisper`.
-
-На настроенном endpoint должен работать только один локальный backend. Provider,
-язык, timeout и необязательное улучшение локального текста через Codex можно
-настроить в UI или окружении сервера. Установка и service examples для обоих
-backend описаны в [инструкции по развёртыванию](./deploy/DEPLOYMENT.md#speech-to-text).
-
-## Разработка и тестирование
-
-Требуются Node.js 24 LTS, npm 10 или новее и авторизованный Codex CLI. Для
-Android также нужны JDK 21 и Android SDK.
-
-Перед изменением UI откройте [дизайн-кит](./docs/design-kit.md): общие токены,
-паттерны элементов, оговорённые исключения и проверка новой фичи.
-CI проверяет форматирование, lint, модульные тесты, сборку, зависимости через audit
-и скрипты установщика. Типы протокола, клиента и расширения проверяются при сборке;
-типы сервера — отдельной командой. Браузерные тесты, проверки совместимости Codex
-и проверки установщика на разных платформах доступны для локального запуска.
-После успешных проверок обоих серверов и web-клиентов каждый push в `main`
-публикует `rolling-latest`. Теги `v*` публикуют отдельные версионные релизы.
-Манифест `NestApps-latest.json` закрепляет один проверенный коммит для обоих
-приложений. Установщики собирают отдельные неизменяемые релизы на хосте;
-обновление в настройках переключает выбранный сервер вместе с web-интерфейсом.
-Rolling pipeline публикует установщики, расширение CodexNest и подписанный
-`CodexNest-latest.apk` из одного коммита. Перед публикацией должны пройти модульные
-тесты Android и проверки подписи, идентификатора приложения и версии APK.
-`CodexNest-latest.json` повторяет основной манифест `NestApps-latest.json`, который
-загружается после всех остальных assets. Версионные релизы APK не публикуют.
-
-При переносе настроек GitHub сохраните все шесть repository secrets:
-`CODEXNEST_ANDROID_KEYSTORE_BASE64`, `CODEXNEST_ANDROID_KEY_ALIAS`,
-`CODEXNEST_ANDROID_KEYSTORE_PASSWORD` и `CODEXNEST_ANDROID_KEY_PASSWORD` нужны для
-подписи APK прежним ключом. `WEB_EXT_API_KEY` и `WEB_EXT_API_SECRET` сохраняются,
-но не используются: сборка и подпись Firefox остаются отключёнными. Совместимость
-обновлений описана в [инструкции Android](./apps/client/android/README.md).
-
-ClaudeNest использует собственные API, каталоги релизов, авторизацию и PWA.
-[Установка и обновление ClaudeNest](./apps/claude-server/README.md).
+Требования: Node.js `24` LTS, npm `>=10`, `bubblewrap` и нативный CLI разрабатываемого бэкенда. Для
+сборки Android также нужны JDK `21` и Android SDK.
 
 ```bash
 npm install
-npm run protocol:generate
-npm run dev
+npm run format:check && npm run lint && npm run typecheck && npm test && npm run build
+npm run package:build -w @codexnest/extension   # dist/chrome, dist/claude, dist/gemini, dist/open + ZIP
 ```
 
-Vite запускает браузерный UI на `http://localhost:5173`; API по умолчанию
-слушает `http://127.0.0.1:4310`. До обращения к защищённым endpoint создайте
-token единственного владельца:
+Для локального запуска используйте `npm run dev` (CodexNest `:4310`/`:5173`), `npm run dev:claude`
+(`:4311`/`:5174`), `npm run dev:gemini` (`:4312`/`:5175`) или `npm run dev:open` (`:4313`/`:5176` —
+не занимайте порт уже установленного сервиса).
 
-```bash
-npm run auth:generate -w @codexnest/server
-```
+**Каналы релизов:**
 
-Обычная проверка использует локальные fixtures и не обращается к OpenAI:
+- **`rolling-latest`** публикуется при push в `main` после прохождения `verify` и
+  `native-account-network`. Включает `install.sh`, `install-claudenest.sh`, `install-gemininest.sh`,
+  подписанные `CodexNest-latest.apk`, `ClaudeNest-latest.apk`, `GeminiNest-latest.apk`, расширения
+  Chrome (`codexnest-browser-*`, `claudenest-browser-*`, `gemininest-browser-*`), `SHA256SUMS` и
+  `NestApps-latest.json` (с зеркалом `CodexNest-latest.json`).
+- **`opennest-rolling`** публикуется независимо на `main` после `verify` и
+  `opennest-native-contract`: включает `install-opennest.sh`, подписанный `OpenNest-latest.apk`,
+  `opennest-browser-latest.zip` и теги `opennest-v*`. Перед правками нативного runtime или
+  обновления следуйте [docs/release-safety.md](./docs/release-safety.md).
 
-```bash
-npm run format:check
-npm run lint
-npm run typecheck
-npm test
-npm run build
-```
+## Документация и лицензия
 
-Реальный integration-набор app-server запускается только явно. Он обращается к настроенному
-провайдеру модели, создаёт и удаляет временные сессии и проверяет как протокольный smoke path,
-так и осмысленный следующий ход после переноса неизменённой нативной компактизации в чистый тред:
+- [10-минутный онбординг](./docs/getting-started.ru.md) · [Kanban-доски и Работники](./docs/kanban.md)
+- [Развёртывание CodexNest](./deploy/DEPLOYMENT.md) · [Аккаунты Codex](./docs/codex-accounts.md)
+- [ClaudeNest](./apps/claude-server/README.md) · [GeminiNest](./apps/gemini-server/README.md) · [OpenNest](./apps/open-server/README.md)
+- [Сборка и подпись Android](./apps/client/android/README.md) · [Безопасность релизов](./docs/release-safety.md) · [Дизайн-кит](./docs/design-kit.md)
+- [Участие в разработке](./CONTRIBUTING.md) · [Скриншоты и обложки](./docs/media/README.md)
 
-```bash
-RUN_CODEX_INTEGRATION=1 npm run test:integration -w @codexnest/server
-```
-
-Чтобы дополнительно проверить полный сценарий на большой существующей сессии, укажите отдельный
-флаг и путь к rollout. Тест сначала делает изолированный снимок, проверяет неизменность его размера,
-mtime и inode, а затем удаляет только снимок и созданные им новые треды:
-
-```bash
-RUN_CODEX_INTEGRATION=1 \
-RUN_CODEX_COMPACTION_ACCEPTANCE=1 \
-CODEXNEST_COMPACTION_SOURCE_PATH=/absolute/path/to/rollout.jsonl \
-npm run test:integration -w @codexnest/server
-```
-
-Собрать папки для load-unpacked (`dist/chrome`, `dist/claude`) и детерминированные Chrome ZIP:
-
-```bash
-npm run package:build -w @codexnest/extension
-```
-
-E2E-тест расширения с постоянным профилем Chromium:
-
-```bash
-npm exec -w @codexnest/extension -- playwright install chromium
-NODE_ENV=test npm run test:e2e -w @codexnest/extension
-```
-
-## Установка и эксплуатация
-
-Установка последней успешной rolling-сборки описана в
-[быстром старте](#быстрый-старт) выше. Настройка и дальнейшая эксплуатация:
-
-- [Развёртывание, конфигурация, обновление, backup и recovery](./deploy/DEPLOYMENT.md)
-- [Сборка, подпись, сеть и уведомления Android](./apps/client/android/README.md)
-- [Участие в разработке](./CONTRIBUTING.md)
-- [Обновление скриншотов и обложек README](./docs/media/README.md)
-
-## Лицензия
-
-CodexNest распространяется по [Apache License 2.0](./LICENSE). Лицензии
-встроенных шрифтов находятся рядом с font assets в
-`apps/client/src/assets/fonts`.
+Nest Apps распространяется по лицензии [Apache License 2.0](./LICENSE). Лицензии встроенных шрифтов
+хранятся рядом с ресурсами в `apps/client/src/assets/fonts`.
