@@ -15,7 +15,7 @@ export async function installAgentHelper(directory: string): Promise<string> {
   await mkdir(join(directory, "results"), { recursive: true, mode: 0o700 });
   await mkdir(join(directory, "capabilities"), { recursive: true, mode: 0o700 });
   const path = join(directory, "agent.mjs");
-  const source = `import {readFile,writeFile,rename} from 'node:fs/promises';
+  const source = `import {open,readFile,rename,rm,stat} from 'node:fs/promises';
 import {watch} from 'node:fs';
 import {randomUUID} from 'node:crypto';
 import {join} from 'node:path';
@@ -23,19 +23,37 @@ const [capPath,command,raw='{}']=process.argv.slice(2);
 if(!capPath||!command)throw new Error('Usage: node agent.mjs capability.json COMMAND JSON');
 const cap=JSON.parse(await readFile(capPath,'utf8'));
 const id=randomUUID(), resultPath=join(cap.directory,'results',id+'.json');
-const watcher=watch(join(cap.directory,'results'));
-const finished=new Promise((resolve,reject)=>{
+const inbox=join(cap.directory,'inbox');
+const path=join(inbox,id+'.json'), temporary=path+'.tmp';
+const request=JSON.stringify({id,boardId:cap.boardId,runId:cap.runId,token:cap.token,command,payload:JSON.parse(raw)});
+// Root workers hand off to the service user who owns the inbox.
+const owner=process.geteuid?.()===0 ? await stat(inbox) : null;
+const file=await open(temporary,'wx',0o600);
+let watcher,timeout,published=false;
+try{
+ try{
+  await file.writeFile(request);
+  if(owner)await file.chown(owner.uid,owner.gid);
+ }finally{await file.close();}
+ watcher=watch(join(cap.directory,'results'));
+ const finished=new Promise((resolve,reject)=>{
  let checking=false,changed=false;
  const check=async()=>{changed=true;if(checking)return;checking=true;try{while(changed){changed=false;try{const r=JSON.parse(await readFile(resultPath,'utf8'));if(r.ok)resolve(r);else reject(new Error(r.error));return;}catch(e){if(e.code!=='ENOENT'){reject(e);return;}}}}finally{checking=false;}};
  watcher.on('change',()=>void check());watcher.on('error',reject);
- watcher.once('close',()=>{});void check();
-});
-const path=join(cap.directory,'inbox',id+'.json');
-await writeFile(path+'.tmp',JSON.stringify({id,boardId:cap.boardId,runId:cap.runId,token:cap.token,command,payload:JSON.parse(raw)}),{mode:0o600});
-await rename(path+'.tmp',path);
-let timeout;
-try{const result=await Promise.race([finished,new Promise((_,reject)=>{timeout=setTimeout(()=>reject(new Error('Board service has not answered. Durable request '+id+' remains pending; inspect its result before retrying.')),300000);})]);if(result.memorySaved)process.stderr.write(${JSON.stringify(WORKER_MEMORY_SAVED_MARKER)}+'\\n');process.stdout.write(JSON.stringify(result.result)+'\\n');}
-finally{clearTimeout(timeout);watcher.close();}
+ void check();
+ });
+ // Hold watcher errors until publication has finished.
+ void finished.catch(()=>{});
+ await rename(temporary,path);
+ published=true;
+ const result=await Promise.race([finished,new Promise((_,reject)=>{timeout=setTimeout(()=>reject(new Error('Board service has not answered. Durable request '+id+' remains pending; inspect its result before retrying.')),300000);})]);
+ if(result.memorySaved)process.stderr.write(${JSON.stringify(WORKER_MEMORY_SAVED_MARKER)}+'\\n');
+ process.stdout.write(JSON.stringify(result.result)+'\\n');
+}finally{
+ clearTimeout(timeout);
+ watcher?.close();
+ if(!published)await rm(temporary,{force:true});
+}
 `;
   const temporary = `${path}.${process.pid}.${randomUUID()}.tmp`;
   try {

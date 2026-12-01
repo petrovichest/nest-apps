@@ -1,5 +1,5 @@
 import { execFile, spawn } from "node:child_process";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -73,6 +73,23 @@ describe("agent file bridge", () => {
     expect(prompt).toContain("report");
     expect(prompt).not.toContain("scope");
   });
+  it("cleans up an unpublished request when the results directory is missing", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "kanban-cli-"));
+    directories.push(directory);
+    const helper = await installAgentHelper(directory);
+    const capability = await agentCapability(
+      directory,
+      "board",
+      { id: "run" } as KanbanRun,
+      "token",
+    );
+    await rm(join(directory, "results"), { recursive: true });
+
+    await expect(
+      execute(process.execPath, [helper, capability, "read"], { timeout: 2000 }),
+    ).rejects.toMatchObject({ stderr: expect.stringContaining("ENOENT"), killed: false });
+    expect(await readdir(join(directory, "inbox"))).toEqual([]);
+  });
   it("sends a durable request and wakes the CLI on an atomic response without polling", async () => {
     const directory = await mkdtemp(join(tmpdir(), "kanban-cli-"));
     directories.push(directory);
@@ -130,7 +147,6 @@ syncBuiltinESMExports();
       child.on("exit", resolve);
       child.on("error", reject);
     });
-    const { readdir } = await import("node:fs/promises");
     let requestName = "";
     const deadline = Date.now() + 3000;
     while (!requestName) {
