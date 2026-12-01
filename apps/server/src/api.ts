@@ -25,6 +25,7 @@ import {
   SESSION_MCP_PATH,
   SESSION_MESSAGE_ID_PREFIX,
   WORKER_MEMORY_GUIDANCE,
+  WORKER_TASK_GUIDANCE,
 } from "@nest-apps/kanban";
 import { constants, createReadStream, type Stats } from "node:fs";
 import { access, lstat, mkdir, realpath, stat } from "node:fs/promises";
@@ -9269,6 +9270,7 @@ function turnSettings(
       "codexnest.questions": { kind: "application", value: QUESTION_CONTEXT },
       ...(workerMemory
         ? {
+            "codexnest.worker.task-guidance": { kind: "application", value: WORKER_TASK_GUIDANCE },
             "codexnest.worker.memory-guidance": {
               kind: "application",
               value: WORKER_MEMORY_GUIDANCE,

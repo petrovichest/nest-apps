@@ -325,6 +325,7 @@ it("routes simultaneous assignments of one project worker to their original sess
   };
   const a = await start("Import", team[0]!.id, codex);
   const b = await start("Release", team[1]!.id, claude);
+  expect(f.prompts.get(a.id)).toContain("При запуске с доски укажи cardId исходной карточки");
   const ids = [randomUUID(), randomUUID()] as const;
   const request = (title: string) => ({
     workerId: team[2]!.id,
@@ -504,7 +505,7 @@ it("delegates from an existing project worker session without a board", async ()
     {
       name: "Lead",
       role: "Coordinates",
-      instructions: "",
+      instructions: "Требуй карточку Kanban перед началом работы.",
       settings: { codex: { collaborationMode: "default" } },
     },
     projectKey,
@@ -534,6 +535,9 @@ it("delegates from an existing project worker session without a board", async ()
     sessionId: source,
   };
   expect(service.workerSession(threadId)).toEqual(summary);
+  expect(f.prompts.get(source)).toContain("Требуй карточку Kanban перед началом работы.");
+  expect(f.prompts.get(source)).toContain("начинай работу без карточки");
+  expect(f.prompts.get(source)).toContain("предложи прислать задачу прямо в этот чат");
   expect(f.prompts.get(source)).not.toContain("worker_delegate");
   const request = {
     workerId: reviewer.id,

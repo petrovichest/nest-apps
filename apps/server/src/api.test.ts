@@ -3281,6 +3281,10 @@ describe("worker memory on continued turns", () => {
       expect(params).toMatchObject({
         input: [{ type: "text", text: input }],
         additionalContext: {
+          "codexnest.worker.task-guidance": {
+            kind: "application",
+            value: expect.stringContaining("начинай работу без карточки"),
+          },
           "codexnest.worker.memory-guidance": { kind: "application" },
           "codexnest.worker.memory": { kind: "untrusted", value: expect.stringContaining(note) },
         },
@@ -3294,12 +3298,12 @@ describe("worker memory on continued turns", () => {
         payload: { clientMessageId: "ordinary-no-worker-memory", input },
       });
       expect(ordinary.statusCode).toBe(201);
-      expect(
-        bridge.request.mock.calls.find(
-          ([method, params]) =>
-            method === "turn/start" && params.clientUserMessageId === "ordinary-no-worker-memory",
-        )?.[1].additionalContext,
-      ).not.toHaveProperty(["codexnest.worker.memory"]);
+      const ordinaryContext = bridge.request.mock.calls.find(
+        ([method, params]) =>
+          method === "turn/start" && params.clientUserMessageId === "ordinary-no-worker-memory",
+      )?.[1].additionalContext;
+      expect(ordinaryContext).not.toHaveProperty(["codexnest.worker.memory"]);
+      expect(ordinaryContext).not.toHaveProperty(["codexnest.worker.task-guidance"]);
     } finally {
       await app.close();
     }

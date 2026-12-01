@@ -103,8 +103,9 @@ profile for that project. Each application uses its own model catalogue. An unav
 model is reported on the card so you can retry or change the worker's settings.
 
 Workers open directly in their project and can be assigned to cards on that
-project's board. The Architect inspects the selected project when designing a
-profile and uses relevant files and conventions in its proposal. During the
+project's board. To start work from chat, open a worker and send the task in that
+conversation. A card is optional. The Architect inspects the selected project
+when designing a profile and uses relevant files and conventions in its proposal. During the
 transition, cards assigned to former shared workers switch to the standard
 session for future launches and retain their existing sessions. Use the Architect to grant or revoke permission to coordinate tasks,
 then approve the proposal. Workers can ask a colleague a question from a project
