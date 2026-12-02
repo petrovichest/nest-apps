@@ -165,6 +165,81 @@ describe("Gemini state persistence", () => {
     }
   });
 
+  it("starts a turn when /turns retries a failed queue write and deduplicates concurrent repeats", async () => {
+    const writeState = vi.fn(writeJsonAtomic);
+    const { engine, fake, config, thread } = await setup({ writeState });
+    const app = await buildApp(engine);
+    cleanups.push(() => app.close());
+    writeState.mockImplementation(async (path, value) => {
+      if ((value as Engine["data"]).threads[thread.id]?.detail.queuedMessages.length) {
+        writeState.mockImplementation(writeJsonAtomic);
+        throw new Error("queue write failed");
+      }
+      await writeJsonAtomic(path, value);
+    });
+    const send = () =>
+      app.inject({
+        method: "POST",
+        url: `/api/v1/threads/${thread.id}/turns`,
+        headers: { authorization: `Bearer ${config.token}` },
+        payload: { input: "retry normally", clientMessageId: "retry-turn" },
+      });
+
+    expect((await send()).statusCode).toBe(500);
+    expect(fake.pending).toHaveLength(0);
+    const [first, repeat] = await Promise.all([send(), send()]);
+    expect(first.statusCode).toBe(200);
+    expect(repeat.statusCode).toBe(200);
+    expect(first.json().turnId).toEqual(expect.any(String));
+    expect(repeat.json()).toEqual(first.json());
+    expect(fake.pending).toHaveLength(1);
+    expect(engine.detail(thread.id).queuedMessages).toEqual([]);
+  });
+
+  it("retries an explicit queue write without sending while a chat is busy", async () => {
+    const writeState = vi.fn(writeJsonAtomic);
+    const { engine, fake, config, thread } = await setup({ writeState });
+    await engine.send(thread.id, { input: "first", clientMessageId: "first" });
+    const queued = { input: "wait for first", clientMessageId: "queued-retry" };
+    writeState.mockRejectedValueOnce(new Error("queue write failed"));
+    await expect(engine.send(thread.id, queued, true)).rejects.toThrow("queue write failed");
+    await expect(engine.send(thread.id, queued, true)).resolves.toMatchObject({ status: "queued" });
+    await engine.send(thread.id, queued, true);
+
+    const saved = (await readJson<Engine["data"]>(join(config.stateDir, "state.json")))!;
+    expect(saved.threads[thread.id]!.detail.queuedMessages).toEqual([
+      expect.objectContaining({ id: "queued-retry", status: "queued", deliveryMode: "queue" }),
+    ]);
+    expect(fake.pending).toHaveLength(1);
+    fake.pending[0]!.resolve({ stopReason: "end_turn" });
+    await vi.waitFor(() => expect(fake.pending).toHaveLength(2));
+    await engine.send(thread.id, queued, true);
+    expect(fake.pending).toHaveLength(2);
+  });
+
+  it("keeps a retried message queued if ACP disconnects after the queue write", async () => {
+    const writeState = vi.fn(writeJsonAtomic);
+    const { engine, fake, thread } = await setup({ writeState });
+    const message = { input: "persist before disconnect", clientMessageId: "disconnect" };
+    writeState.mockImplementation(async (path, value) => {
+      if ((value as Engine["data"]).threads[thread.id]?.detail.queuedMessages.length) {
+        writeState.mockImplementation(writeJsonAtomic);
+        throw new Error("queue write failed");
+      }
+      await writeJsonAtomic(path, value);
+    });
+    await expect(engine.send(thread.id, message)).rejects.toThrow("queue write failed");
+    writeState.mockImplementationOnce(async (path, value) => {
+      await writeJsonAtomic(path, value);
+      fake.close();
+    });
+    await expect(engine.send(thread.id, message)).rejects.toMatchObject({ code: "conflict" });
+    await expect(engine.send(thread.id, message)).resolves.toMatchObject({ status: "queued" });
+    expect(fake.pending).toHaveLength(0);
+    await engine.sendQueued(thread.id, message.clientMessageId);
+    expect(fake.pending).toHaveLength(1);
+  });
+
   it("requires durable queue and dispatch writes before prompting and never replays a dispatched message after restart", async () => {
     const dispatchWrite = Promise.withResolvers<void>();
     const writeState = vi.fn(writeJsonAtomic);
@@ -198,14 +273,13 @@ describe("Gemini state persistence", () => {
       expect((await readThread()).receipts).toEqual({});
       expect(prompts()).toHaveLength(0);
       queueFailure = false;
-      await expect(engine.send(thread.id, message)).resolves.toMatchObject({ status: "queued" });
+      await expect(engine.send(thread.id, message)).rejects.toThrow("dispatch write failed");
       const queued = await readThread();
       expect(queued.receipts.durable?.message.status).toBe("queued");
       expect(queued.detail.queuedMessages.map(({ id }) => id)).toEqual(["durable"]);
 
-      await expect(engine.sendQueued(thread.id, "durable")).rejects.toThrow(
-        "dispatch write failed",
-      );
+      await expect(engine.send(thread.id, message)).resolves.toMatchObject({ status: "queued" });
+      expect(dispatchAttempts).toBe(1);
       expect(prompts()).toHaveLength(0);
       expect(engine.detail(thread.id).queuedMessages[0]).toMatchObject({
         status: "queued",

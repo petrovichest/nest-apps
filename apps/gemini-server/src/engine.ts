@@ -1407,10 +1407,11 @@ export class Engine extends EventEmitter {
     if (receipt) {
       if (receipt.fingerprint !== hash)
         throw new AppError("Этот ID уже использован для другого сообщения.", 409, "conflict");
-      if (this.unsavedAdmissions.has(receipt.message)) await this.saveAdmission(receipt.message);
-      return receipt.message;
+      if (!this.unsavedAdmissions.has(receipt.message)) return receipt.message;
     }
-    const files = await this.attachments.validate(id, input.files ?? []);
+    const files = receipt
+      ? receipt.message.files
+      : await this.attachments.validate(id, input.files ?? []);
     const images = input.images ?? [];
     if (
       !Array.isArray(images) ||
@@ -1442,7 +1443,7 @@ export class Engine extends EventEmitter {
     if (!this.active.has(id)) {
       await this.applySettings(thread, entry.client, thread.detail.summary.settings);
     }
-    const message: QueuedMessage = {
+    const message: QueuedMessage = receipt?.message ?? {
       id: clientId,
       threadId: id,
       text: rawText,
@@ -1453,26 +1454,29 @@ export class Engine extends EventEmitter {
       status: "queued",
       deliveryMode: queue ? "queue" : "steer",
     };
-    thread.receipts[clientId] = { fingerprint: hash, message };
-    thread.detail.queuedMessages.push(message);
-    if (thread.detail.draft && input.draftUpdatedAt === thread.detail.draft.updatedAt)
-      thread.detail.draft = null;
-    const projectDraft = input.projectDraft;
-    if (
-      projectDraft &&
-      projectDraft.projectId === thread.detail.summary.projectId &&
-      this.data.projectDrafts[projectDraft.projectId]?.updatedAt === projectDraft.updatedAt
-    ) {
-      const cleared = blankDraft();
-      this.data.projectDrafts[projectDraft.projectId] = cleared;
-      this.publish({
-        type: "projectDraft.changed",
-        projectId: projectDraft.projectId,
-        draft: cleared,
-      });
+    let wasDefaultTitle = false;
+    if (!receipt) {
+      thread.receipts[clientId] = { fingerprint: hash, message };
+      thread.detail.queuedMessages.push(message);
+      if (thread.detail.draft && input.draftUpdatedAt === thread.detail.draft.updatedAt)
+        thread.detail.draft = null;
+      const projectDraft = input.projectDraft;
+      if (
+        projectDraft &&
+        projectDraft.projectId === thread.detail.summary.projectId &&
+        this.data.projectDrafts[projectDraft.projectId]?.updatedAt === projectDraft.updatedAt
+      ) {
+        const cleared = blankDraft();
+        this.data.projectDrafts[projectDraft.projectId] = cleared;
+        this.publish({
+          type: "projectDraft.changed",
+          projectId: projectDraft.projectId,
+          draft: cleared,
+        });
+      }
+      wasDefaultTitle = thread.detail.summary.title === "Новая сессия" && !thread.customTitle;
+      if (wasDefaultTitle) thread.detail.summary.title = rawText.trim().slice(0, 100) || "Вложения";
     }
-    const wasDefaultTitle = thread.detail.summary.title === "Новая сессия" && !thread.customTitle;
-    if (wasDefaultTitle) thread.detail.summary.title = rawText.trim().slice(0, 100) || "Вложения";
     await this.saveAdmission(message);
     this.changed(id);
     if (wasDefaultTitle && rawText.trim() && this.generateTitle && !options.isContinuation) {
@@ -1498,7 +1502,12 @@ export class Engine extends EventEmitter {
         .catch(() => undefined);
     }
     if (!queue || !this.active.has(id))
-      await this.dispatch(id, message, entry, serializePastedMessage(rawText, input));
+      await this.dispatch(
+        id,
+        message,
+        entry,
+        receipt ? undefined : serializePastedMessage(rawText, input),
+      );
     return message;
   }
 
