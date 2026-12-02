@@ -235,6 +235,7 @@ export interface EngineOptions {
   readModels?: (preferredDefaultModelId?: string | null) => Promise<ModelOption[]>;
   pollModels?: boolean;
   accounts?: Omit<GeminiAccountsOptions, "instanceId">;
+  writeState?: typeof writeJsonAtomic;
 }
 
 type AccountClientEntry = {
@@ -277,6 +278,7 @@ export class Engine extends EventEmitter {
   private clientStarts = new Map<string, Promise<AccountClientEntry>>();
   private loading = new Map<string, Promise<void>>();
   private admissions = new Map<string, Promise<QueuedMessage>>();
+  private readonly unsavedAdmissions = new WeakSet<QueuedMessage>();
   private creations = new Map<
     string,
     Promise<{ thread: ThreadSummary; draft: ThreadDraft | null }>
@@ -289,7 +291,9 @@ export class Engine extends EventEmitter {
   private outcomes = new Map<string, { status: "failed" | "interrupted"; error?: string }>();
   private replaying = new Set<string>();
   private recoveries = new Map<string, Promise<void>>();
-  private writing: Promise<unknown> = Promise.resolve();
+  private writing = Promise.resolve();
+  private pendingWrite?: Promise<void>;
+  private readonly writeState: typeof writeJsonAtomic;
   private timers = new Map<string, NodeJS.Timeout>();
   private active = new Map<string, number>();
   private activeAccount = new Map<string, string>();
@@ -311,6 +315,7 @@ export class Engine extends EventEmitter {
   ) {
     super();
     this.accepting = !config.startPaused;
+    this.writeState = options.writeState ?? writeJsonAtomic;
     const isTestFake = config.agyBin === "/bin/true";
     this.customReadRateLimits = options.readRateLimits;
     this.pollRateLimitsEnabled = options.pollRateLimits ?? !isTestFake;
@@ -793,12 +798,20 @@ export class Engine extends EventEmitter {
 
   save(): Promise<void> {
     this.data.uiLanguage = this.data.language;
-    const snapshot = structuredClone(this.data);
-    const task = this.writing
+    if (this.pendingWrite) return this.pendingWrite;
+    // Requests share the next write until it takes its snapshot. Changes made
+    // during that write need a new snapshot and wait for its own result.
+    this.pendingWrite = this.writing
       .catch(() => undefined)
-      .then(() => writeJsonAtomic(join(this.config.stateDir, "state.json"), snapshot));
-    this.writing = task;
-    return task;
+      .then(() => {
+        this.pendingWrite = undefined;
+        return this.writeState(
+          join(this.config.stateDir, "state.json"),
+          structuredClone(this.data),
+        );
+      });
+    this.writing = this.pendingWrite;
+    return this.pendingWrite;
   }
 
   async addProject(path: string, displayName?: string) {
@@ -1362,6 +1375,13 @@ export class Engine extends EventEmitter {
     return task;
   }
 
+  private async saveAdmission(message: QueuedMessage) {
+    // Keep the receipt on failure so a retry can persist the same queue entry.
+    this.unsavedAdmissions.add(message);
+    await this.save();
+    this.unsavedAdmissions.delete(message);
+  }
+
   private async admit(
     id: string,
     input: QueueMessageRequest,
@@ -1387,6 +1407,7 @@ export class Engine extends EventEmitter {
     if (receipt) {
       if (receipt.fingerprint !== hash)
         throw new AppError("Этот ID уже использован для другого сообщения.", 409, "conflict");
+      if (this.unsavedAdmissions.has(receipt.message)) await this.saveAdmission(receipt.message);
       return receipt.message;
     }
     const files = await this.attachments.validate(id, input.files ?? []);
@@ -1452,7 +1473,7 @@ export class Engine extends EventEmitter {
     }
     const wasDefaultTitle = thread.detail.summary.title === "Новая сессия" && !thread.customTitle;
     if (wasDefaultTitle) thread.detail.summary.title = rawText.trim().slice(0, 100) || "Вложения";
-    await this.save();
+    await this.saveAdmission(message);
     this.changed(id);
     if (wasDefaultTitle && rawText.trim() && this.generateTitle && !options.isContinuation) {
       const fallbackTitle = thread.detail.summary.title;
@@ -1489,6 +1510,7 @@ export class Engine extends EventEmitter {
   ) {
     const thread = this.thread(id);
     const detail = thread.detail;
+    if (this.unsavedAdmissions.has(message)) await this.saveAdmission(message);
     if (message.status !== "queued" || !detail.queuedMessages.includes(message)) return;
     if (!entry.loaded.has(id))
       throw new AppError("Соединение прервано. Повторите отправку из очереди.", 409, "conflict");

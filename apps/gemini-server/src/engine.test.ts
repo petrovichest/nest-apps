@@ -5,10 +5,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Readable } from "node:stream";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { blankDraft, Engine } from "./engine";
+import { blankDraft, Engine, type EngineOptions } from "./engine";
 import { paths } from "./config";
 import type { AcpClient } from "./acp";
-import { writeJsonAtomic } from "../../claude-server/src/io";
+import { readJson, writeJsonAtomic } from "../../claude-server/src/io";
 
 class FakeAcp extends EventEmitter {
   onRequest!: AcpClient["onRequest"];
@@ -52,7 +52,7 @@ const cleanups: Array<() => Promise<unknown>> = [];
 afterEach(async () => {
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
 });
-async function setup() {
+async function setup(options?: EngineOptions) {
   const root = await mkdtemp(join(tmpdir(), "gemininest-test-"));
   cleanups.push(() => rm(root, { recursive: true, force: true }));
   const config = {
@@ -69,13 +69,180 @@ async function setup() {
     authenticated: true,
   });
   const fake = new FakeAcp();
-  const engine = new Engine(config, () => fake as unknown as AcpClient);
+  const engine = new Engine(config, () => fake as unknown as AcpClient, options);
   await engine.initialize();
   cleanups.push(() => engine.close());
   const project = await engine.addProject(root);
   const { thread } = await engine.createThread(project.id, "creation");
   return { engine, fake, thread, project, root, config };
 }
+
+describe("Gemini state persistence", () => {
+  it("shares the next snapshot across overlapping saves and waits for it during close", async () => {
+    const first = Promise.withResolvers<void>();
+    const second = Promise.withResolvers<void>();
+    const writeState = vi.fn(writeJsonAtomic);
+    const { engine, config } = await setup({ writeState });
+    const path = join(config.stateDir, "state.json");
+    writeState.mockClear();
+    writeState
+      .mockImplementationOnce(async (path, value) => {
+        await first.promise;
+        await writeJsonAtomic(path, value);
+      })
+      .mockImplementationOnce(async (path, value) => {
+        await second.promise;
+        await writeJsonAtomic(path, value);
+      });
+
+    try {
+      engine.data.permissionVersion = 2;
+      const active = engine.save();
+      await vi.waitFor(() => expect(writeState).toHaveBeenCalledTimes(1));
+      engine.data.permissionVersion = 3;
+      const pending = engine.save();
+      engine.data.permissionVersion = 4;
+      engine.data.language = "en";
+      const later = engine.save();
+      const flush = vi.spyOn(engine, "save");
+      const closing = engine.close();
+      const pendingCommitted = vi.fn();
+      const laterCommitted = vi.fn();
+      const closed = vi.fn();
+      const committed = Promise.all([
+        pending.then(pendingCommitted),
+        later.then(laterCommitted),
+        closing.then(closed),
+      ]);
+      await vi.waitFor(() => expect(flush).toHaveBeenCalledOnce());
+
+      first.resolve();
+      await active;
+      await vi.waitFor(() => expect(writeState).toHaveBeenCalledTimes(2));
+      expect(await readJson(path)).toMatchObject({ version: 1, permissionVersion: 2 });
+      expect(pendingCommitted).not.toHaveBeenCalled();
+      expect(laterCommitted).not.toHaveBeenCalled();
+      expect(closed).not.toHaveBeenCalled();
+
+      second.resolve();
+      await committed;
+      expect(writeState).toHaveBeenCalledTimes(2);
+      expect(await readJson(path)).toMatchObject({
+        version: 1,
+        permissionVersion: 4,
+        language: "en",
+        uiLanguage: "en",
+      });
+    } finally {
+      first.resolve();
+      second.resolve();
+    }
+  });
+
+  it("rejects each waiter for a failed snapshot and writes newer state afterward", async () => {
+    const blocked = Promise.withResolvers<void>();
+    const writeState = vi.fn(writeJsonAtomic);
+    const { engine, config } = await setup({ writeState });
+    const error = new Error("state write failed");
+    writeState.mockClear();
+    writeState.mockImplementationOnce(() => blocked.promise);
+
+    try {
+      const active = engine.save();
+      const first = expect(active).rejects.toBe(error);
+      const second = expect(engine.save()).rejects.toBe(error);
+      await vi.waitFor(() => expect(writeState).toHaveBeenCalledTimes(1));
+      const path = join(config.stateDir, "state.json");
+      expect(await readJson(path)).toMatchObject({ permissionVersion: 1 });
+      engine.data.permissionVersion = 5;
+      const pending = engine.save();
+      blocked.reject(error);
+      await Promise.all([first, second, pending]);
+      expect(writeState).toHaveBeenCalledTimes(2);
+      expect(await readJson(path)).toMatchObject({ permissionVersion: 5 });
+    } finally {
+      blocked.resolve();
+    }
+  });
+
+  it("requires durable queue and dispatch writes before prompting and never replays a dispatched message after restart", async () => {
+    const dispatchWrite = Promise.withResolvers<void>();
+    const writeState = vi.fn(writeJsonAtomic);
+    const { engine, fake, config, thread } = await setup({ writeState });
+    const path = join(config.stateDir, "state.json");
+    const readThread = async () => (await readJson<Engine["data"]>(path))!.threads[thread.id]!;
+    let queueFailure = true;
+    let dispatchFailure = true;
+    let dispatchAttempts = 0;
+    writeState.mockImplementation(async (path, value) => {
+      const status = (value as Engine["data"]).threads[thread.id]?.detail.queuedMessages[0]?.status;
+      if (status === "queued" && queueFailure) {
+        throw new Error("queue write failed");
+      }
+      if (status === "dispatching") {
+        dispatchAttempts++;
+        if (dispatchFailure) {
+          dispatchFailure = false;
+          throw new Error("dispatch write failed");
+        }
+        await dispatchWrite.promise;
+      }
+      await writeJsonAtomic(path, value);
+    });
+    const message = { input: "persist first", clientMessageId: "durable" };
+    const prompts = () => fake.calls.filter(({ method }) => method === "session/prompt");
+
+    try {
+      await expect(engine.send(thread.id, message)).rejects.toThrow("queue write failed");
+      await expect(engine.send(thread.id, message)).rejects.toThrow("queue write failed");
+      expect((await readThread()).receipts).toEqual({});
+      expect(prompts()).toHaveLength(0);
+      queueFailure = false;
+      await expect(engine.send(thread.id, message)).resolves.toMatchObject({ status: "queued" });
+      const queued = await readThread();
+      expect(queued.receipts.durable?.message.status).toBe("queued");
+      expect(queued.detail.queuedMessages.map(({ id }) => id)).toEqual(["durable"]);
+
+      await expect(engine.sendQueued(thread.id, "durable")).rejects.toThrow(
+        "dispatch write failed",
+      );
+      expect(prompts()).toHaveLength(0);
+      expect(engine.detail(thread.id).queuedMessages[0]).toMatchObject({
+        status: "queued",
+        deliveryError: { retryable: true },
+      });
+
+      const sending = engine.sendQueued(thread.id, "durable");
+      await vi.waitFor(() => expect(dispatchAttempts).toBe(2));
+      expect(prompts()).toHaveLength(0);
+      expect((await readThread()).detail.queuedMessages[0]?.status).toBe("queued");
+      dispatchWrite.resolve();
+      await sending;
+      expect(prompts()).toHaveLength(1);
+      expect((await readThread()).detail.queuedMessages[0]?.status).toBe("dispatching");
+
+      // Restore the last durable snapshot while the first ACP prompt is still in flight.
+      const resumed = new FakeAcp();
+      const restored = new Engine(config, () => resumed as unknown as AcpClient);
+      await restored.initialize();
+      cleanups.push(() => restored.close());
+      expect(restored.detail(thread.id).queuedMessages[0]).toMatchObject({
+        status: "dispatching",
+        deliveryError: { retryable: false },
+      });
+      await restored.send(thread.id, message);
+      await expect(restored.sendQueued(thread.id, "durable")).rejects.toMatchObject({
+        code: "conflict",
+      });
+      expect(resumed.calls).toEqual([]);
+      expect(restored.detail(thread.id).turns.flatMap((turn) => turn.items)).toContainEqual(
+        expect.objectContaining({ type: "userMessage", id: "durable", text: message.input }),
+      );
+    } finally {
+      dispatchWrite.resolve();
+    }
+  });
+});
 
 describe("Gemini session ownership", () => {
   it("loads the session tool and queues a message addressed to another chat by its copied native ID", async () => {
