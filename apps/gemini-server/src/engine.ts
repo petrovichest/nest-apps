@@ -3,6 +3,7 @@ import { EventEmitter } from "node:events";
 import { createReadStream } from "node:fs";
 import { realpath, stat } from "node:fs/promises";
 import { basename, join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import type {
   ActivityItem,
   AppCapabilities,
@@ -28,7 +29,7 @@ import type {
   UserInputDraft,
 } from "@codexnest/protocol";
 import { pastedText, serializePastedMessage, validPastedText } from "@codexnest/protocol";
-import { readJson, writeJsonAtomic } from "../../claude-server/src/io";
+import { readJson, writeSerializedJsonAtomic } from "../../claude-server/src/io";
 import { AttachmentStore } from "../../claude-server/src/attachments";
 import {
   AUTH_CONTINUATION_MESSAGE,
@@ -235,7 +236,7 @@ export interface EngineOptions {
   readModels?: (preferredDefaultModelId?: string | null) => Promise<ModelOption[]>;
   pollModels?: boolean;
   accounts?: Omit<GeminiAccountsOptions, "instanceId">;
-  writeState?: typeof writeJsonAtomic;
+  writeState?: typeof writeSerializedJsonAtomic;
 }
 
 type AccountClientEntry = {
@@ -293,7 +294,7 @@ export class Engine extends EventEmitter {
   private recoveries = new Map<string, Promise<void>>();
   private writing = Promise.resolve();
   private pendingWrite?: Promise<void>;
-  private readonly writeState: typeof writeJsonAtomic;
+  private readonly writeState: typeof writeSerializedJsonAtomic;
   private timers = new Map<string, NodeJS.Timeout>();
   private active = new Map<string, number>();
   private activeAccount = new Map<string, string>();
@@ -315,7 +316,7 @@ export class Engine extends EventEmitter {
   ) {
     super();
     this.accepting = !config.startPaused;
-    this.writeState = options.writeState ?? writeJsonAtomic;
+    this.writeState = options.writeState ?? writeSerializedJsonAtomic;
     const isTestFake = config.agyBin === "/bin/true";
     this.customReadRateLimits = options.readRateLimits;
     this.pollRateLimitsEnabled = options.pollRateLimits ?? !isTestFake;
@@ -805,10 +806,7 @@ export class Engine extends EventEmitter {
       .catch(() => undefined)
       .then(() => {
         this.pendingWrite = undefined;
-        return this.writeState(
-          join(this.config.stateDir, "state.json"),
-          structuredClone(this.data),
-        );
+        return this.writeState(join(this.config.stateDir, "state.json"), JSON.stringify(this.data));
       });
     this.writing = this.pendingWrite;
     return this.pendingWrite;
@@ -1168,6 +1166,7 @@ export class Engine extends EventEmitter {
         mcpServers,
         ...(this.config.rootWorkingAcp ? { _meta: { threadId: id } } : {}),
       };
+      const bindingChanged = !thread.nativeId || thread.accountId !== targetAccountId;
       let result: any;
       if (thread.nativeId) {
         this.replaying.add(thread.nativeId);
@@ -1186,6 +1185,8 @@ export class Engine extends EventEmitter {
           throw new Error("Antigravity did not return a session ID");
         thread.nativeId = result.sessionId;
       }
+      const { defaults, options } = thread;
+      const models = this.data.models;
       this.configure(thread, result);
       for (const other of this.clients.values()) {
         if (other !== entry) other.loaded.delete(id);
@@ -1193,7 +1194,15 @@ export class Engine extends EventEmitter {
       entry.loaded.add(id);
       thread.accountId = targetAccountId;
       resolvedEntry = entry;
-      await this.save();
+      // Reopening an unchanged session only changes the in-memory loaded set.
+      if (
+        bindingChanged ||
+        defaults !== thread.defaults ||
+        models !== this.data.models ||
+        !isDeepStrictEqual(options, thread.options)
+      ) {
+        await this.save();
+      }
     })().finally(() => this.loading.delete(id));
     this.loading.set(id, task);
     await task;
