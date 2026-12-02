@@ -4,10 +4,12 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Readable } from "node:stream";
+import { setTimeout as delay } from "node:timers/promises";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { blankDraft, Engine, type EngineOptions } from "./engine";
 import { paths } from "./config";
 import type { AcpClient } from "./acp";
+import { SendTiming } from "./send-timing";
 import { readJson, writeJsonAtomic, writeSerializedJsonAtomic } from "../../claude-server/src/io";
 
 class FakeAcp extends EventEmitter {
@@ -76,6 +78,161 @@ async function setup(options?: EngineOptions) {
   const { thread } = await engine.createThread(project.id, "creation");
   return { engine, fake, thread, project, root, config };
 }
+
+describe("Gemini send timing", () => {
+  it("cleans up an unanswered observation after 60 seconds and reports only once", () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+    try {
+      const records = vi.fn();
+      const cleanup = vi.fn();
+      const timing = new SendTiming(0, "turns", records);
+      timing.validate();
+      timing.promptStarted();
+      timing.watch(cleanup);
+      timing.response(20, 200);
+      timing.handlerFinished();
+      vi.advanceTimersByTime(59_999);
+      expect(records).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(1);
+      timing.update(true);
+      timing.stop("ended");
+      expect(cleanup).toHaveBeenCalledTimes(1);
+      expect(records).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({
+          observation: "timeout",
+          observedMs: 60_000,
+          firstUpdateMs: undefined,
+        }),
+      );
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("reports slow ACP activity after HTTP finish and keeps an earlier metadata update distinct", async () => {
+    const { engine, fake, config, thread, root } = await setup();
+    const app = await buildApp(engine);
+    cleanups.push(() => app.close());
+    const records = vi.fn();
+    engine.on("sendTiming", records);
+    const response = await app.inject({
+      method: "POST",
+      url: `/api/v1/threads/${thread.id}/turns`,
+      headers: { authorization: `Bearer ${config.token}` },
+      payload: { input: "private-message", clientMessageId: "private-client-id" },
+    });
+    expect(response.statusCode).toBe(200);
+    fake.update({ sessionUpdate: "session_info_update", title: "private-title" });
+    expect(records).not.toHaveBeenCalled();
+    await delay(1_050);
+    fake.update({
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: "private-output" },
+    });
+    expect(records).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        event: "gemini.send.timing",
+        id: expect.stringMatching(/^[a-f0-9-]{36}$/),
+        route: "turns",
+        status: 200,
+        client: "cold",
+        session: "new",
+        phasesMs: expect.objectContaining({
+          acquisition: expect.any(Number),
+          initialize: expect.any(Number),
+          sessionLoad: expect.any(Number),
+          sessionSave: expect.any(Number),
+          settings: expect.any(Number),
+          queueSave: expect.any(Number),
+          dispatchSave: expect.any(Number),
+        }),
+        observation: "activity",
+      }),
+    );
+    const record = records.mock.calls[0]![0];
+    expect(record.promptAtMs).toBeLessThanOrEqual(record.httpMs);
+    expect(record.firstUpdateMs).toBeLessThan(1_000);
+    expect(record.observedMs).toBeGreaterThanOrEqual(1_000);
+    const serialized = JSON.stringify(record);
+    for (const value of ["private-", root, config.token, thread.id, "native-session"])
+      expect(serialized).not.toContain(value);
+    fake.pending[0]!.resolve({ stopReason: "end_turn" });
+    await vi.waitFor(() => expect(engine.summary(thread.id).state).toBe("completed"));
+    expect(records).toHaveBeenCalledTimes(1);
+  });
+
+  it("marks an overlap without attaching the shared ACP stream to either steer or a deferred queue entry", async () => {
+    const { engine, fake, config, thread } = await setup();
+    const app = await buildApp(engine);
+    cleanups.push(() => app.close());
+    const records = vi.fn();
+    engine.on("sendTiming", records);
+    const send = (route: string) =>
+      app.inject({
+        method: "POST",
+        url: `/api/v1/threads/${thread.id}/${route}`,
+        headers: { authorization: `Bearer ${config.token}` },
+        payload: { input: route, clientMessageId: route },
+      });
+
+    expect((await send("turns")).statusCode).toBe(200);
+    expect((await send("queue")).json()).toMatchObject({ status: "queued" });
+    expect(fake.pending).toHaveLength(1);
+    await delay(1_050);
+    expect((await send("steer")).statusCode).toBe(200);
+    expect(fake.pending).toHaveLength(2);
+    fake.update({
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: "shared" },
+    });
+    expect(records).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        route: "turns",
+        observation: "overlap",
+        firstUpdateMs: undefined,
+      }),
+    );
+    fake.pending[0]!.resolve({ stopReason: "end_turn" });
+    fake.pending[1]!.resolve({ stopReason: "end_turn" });
+    await vi.waitFor(() => expect(fake.pending).toHaveLength(3));
+    expect(records).toHaveBeenCalledTimes(1);
+  });
+
+  it("reports a slow failed persistence phase and never hands that prompt to ACP", async () => {
+    const writeState = vi.fn(writeSerializedJsonAtomic);
+    const { engine, fake, config, thread } = await setup({ writeState });
+    const app = await buildApp(engine);
+    cleanups.push(() => app.close());
+    const records = vi.fn();
+    engine.on("sendTiming", records);
+    writeState.mockImplementation(async (path, json) => {
+      const state = JSON.parse(json) as Engine["data"];
+      if (state.threads[thread.id]?.detail.queuedMessages[0]?.status === "dispatching") {
+        await delay(1_050);
+        throw new Error("private-storage-error");
+      }
+      await writeSerializedJsonAtomic(path, json);
+    });
+    const response = await app.inject({
+      method: "POST",
+      url: `/api/v1/threads/${thread.id}/turns`,
+      headers: { authorization: `Bearer ${config.token}` },
+      payload: { input: "failed-write" },
+    });
+    expect(response.statusCode).toBe(500);
+    expect(fake.pending).toHaveLength(0);
+    expect(records).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        status: 500,
+        promptAtMs: undefined,
+        phasesMs: expect.objectContaining({ dispatchSave: expect.any(Number) }),
+      }),
+    );
+    expect(records.mock.calls[0]![0].phasesMs.dispatchSave).toBeGreaterThanOrEqual(1_000);
+    expect(JSON.stringify(records.mock.calls)).not.toContain("private-storage-error");
+  });
+});
 
 describe("Gemini state persistence", () => {
   it("shares the next snapshot across overlapping saves and waits for it during close", async () => {

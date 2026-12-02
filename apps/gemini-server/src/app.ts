@@ -46,6 +46,7 @@ import { type Engine, AppError, blankDraft, object, text } from "./engine";
 import { GeminiAccountError } from "./accounts";
 import { registerGeminiKanban } from "./kanban";
 import { nativeTranscriptPath, threadMessageMatch, turnOccurrences } from "./search";
+import { sendTimingHooks } from "./send-timing";
 import { listGeminiSkills, resolveGeminiSkillPath, syncNativeSkillsConfig } from "./skills";
 import {
   GeminiVoiceJobs,
@@ -797,24 +798,37 @@ export async function buildApp(engine: Engine, options: BuildAppOptions = {}) {
       return detail.draft;
     },
   );
-  app.post<{ Params: { id: string } }>("/api/v1/threads/:id/turns", async (req) => {
-    await engine.send(req.params.id, object(req.body) as QueueMessageRequest);
-    return { turnId: engine.thread(req.params.id).detail.summary.currentTurnId };
-  });
+  const sendTimings = sendTimingHooks((event) => engine.emit("sendTiming", event));
+  const sendHooks = { onResponse: sendTimings.onResponse };
+  app.post<{ Params: { id: string } }>("/api/v1/threads/:id/turns", sendHooks, (req, reply) =>
+    sendTimings.run(req, reply, "turns", async (timing) => {
+      await engine.send(req.params.id, object(req.body) as QueueMessageRequest, false, timing);
+      return { turnId: engine.thread(req.params.id).detail.summary.currentTurnId };
+    }),
+  );
   for (const action of ["queue", "steer"] as const)
-    app.post<{ Params: { id: string } }>(`/api/v1/threads/:id/${action}`, (req) =>
-      engine.send(req.params.id, object(req.body) as QueueMessageRequest, action === "queue"),
+    app.post<{ Params: { id: string } }>(`/api/v1/threads/:id/${action}`, sendHooks, (req, reply) =>
+      sendTimings.run(req, reply, action, (timing) =>
+        engine.send(
+          req.params.id,
+          object(req.body) as QueueMessageRequest,
+          action === "queue",
+          timing,
+        ),
+      ),
     );
   app.post<{ Params: { id: string; messageId: string } }>(
     "/api/v1/threads/:id/queue/:messageId/send",
-    async (req) => {
-      await engine.sendQueued(req.params.id, req.params.messageId);
-      const detail = engine.detail(req.params.id);
-      return {
-        turnId: detail.summary.currentTurnId ?? detail.turns.at(-1)?.id,
-        thread: detail.summary,
-      };
-    },
+    sendHooks,
+    (req, reply) =>
+      sendTimings.run(req, reply, "sendQueued", async (timing) => {
+        await engine.sendQueued(req.params.id, req.params.messageId, false, timing);
+        const detail = engine.detail(req.params.id);
+        return {
+          turnId: detail.summary.currentTurnId ?? detail.turns.at(-1)?.id,
+          thread: detail.summary,
+        };
+      }),
   );
   app.delete<{ Params: { id: string; messageId: string } }>(
     "/api/v1/threads/:id/queue/:messageId",

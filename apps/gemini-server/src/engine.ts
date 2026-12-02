@@ -47,6 +47,7 @@ import type { StoredArtifactRecord } from "./artifacts";
 import type { Config } from "./config";
 import { readGeminiModels } from "./models";
 import { readGeminiUsage } from "./rate-limits";
+import { sendPhase, type SendTiming } from "./send-timing";
 import { ROOT_ACP_WORKSPACE, spawnRootWorkingAcp } from "./root-working-acp";
 import {
   geminiReplyCheck,
@@ -297,6 +298,7 @@ export class Engine extends EventEmitter {
   private readonly writeState: typeof writeSerializedJsonAtomic;
   private timers = new Map<string, NodeJS.Timeout>();
   private active = new Map<string, number>();
+  private readonly sendObservations = new Map<string, { client: AcpClient; timing: SendTiming }>();
   private activeAccount = new Map<string, string>();
   private requests = new Map<
     string,
@@ -1042,19 +1044,28 @@ export class Engine extends EventEmitter {
     return status;
   }
 
-  private async getClient(accountId: string): Promise<AccountClientEntry> {
+  private async getClient(accountId: string, timing?: SendTiming): Promise<AccountClientEntry> {
     if (this.changingAccounts.has(accountId)) {
       throw new AppError("Настройки подключения меняются. Повторите попытку.", 409, "conflict");
     }
     const existing = this.clients.get(accountId);
-    if (existing) return existing;
+    if (existing) {
+      if (timing) timing.client = "warm";
+      return existing;
+    }
     const pending = this.clientStarts.get(accountId);
-    if (pending) return pending;
+    if (pending) {
+      if (timing) timing.client = "starting";
+      return pending;
+    }
+    if (timing) timing.client = "cold";
 
     const task = (async () => {
       let connection: AccountNativeConnection;
       try {
-        connection = await this.accounts.connection(accountId);
+        connection = await sendPhase(timing, "acquisition", () =>
+          this.accounts.connection(accountId),
+        );
       } catch (error) {
         if (error instanceof GeminiAccountError)
           throw new AppError(error.code, error.message, error.statusCode);
@@ -1069,7 +1080,7 @@ export class Engine extends EventEmitter {
       };
       client.onRequest = (method, params) => this.request(method, params);
       client.on("notification", (method: string, params: any) => {
-        if (method === "session/update") this.update(params);
+        if (method === "session/update") this.update(params, client);
       });
       client.once("disconnected", () => {
         if (this.clients.get(accountId) === entry) {
@@ -1099,7 +1110,7 @@ export class Engine extends EventEmitter {
         }
       });
       try {
-        await client.start();
+        await sendPhase(timing, "initialize", () => client.start());
         this.clients.set(accountId, entry);
         return entry;
       } catch (error) {
@@ -1137,15 +1148,21 @@ export class Engine extends EventEmitter {
     }
   }
 
-  private async load(id: string, forcedAccountId?: string): Promise<AccountClientEntry> {
+  private async load(
+    id: string,
+    forcedAccountId?: string,
+    timing?: SendTiming,
+  ): Promise<AccountClientEntry> {
     const thread = this.thread(id);
     const targetAccountId = this.resolveTargetAccountId(thread, forcedAccountId);
     const existingClient = this.clients.get(targetAccountId);
     if (existingClient?.loaded.has(id) && thread.accountId === targetAccountId) {
+      if (timing) timing.client = "warm";
       return existingClient;
     }
-    if (this.loading.has(id)) {
-      await this.loading.get(id)!;
+    const loading = this.loading.get(id);
+    if (loading) {
+      await sendPhase(timing, "sessionWait", () => loading);
       const loadedClient = this.clients.get(thread.accountId ?? targetAccountId);
       if (
         loadedClient?.loaded.has(id) &&
@@ -1156,7 +1173,9 @@ export class Engine extends EventEmitter {
     }
     let resolvedEntry!: AccountClientEntry;
     const task = (async () => {
-      const entry = await this.getClient(targetAccountId);
+      const entry = await sendPhase(timing, "clientWait", () =>
+        this.getClient(targetAccountId, timing),
+      );
       const cwd = this.config.rootWorkingAcp ? ROOT_ACP_WORKSPACE : thread.detail.summary.cwd;
       const mcpServers = this.browserMcpProvider?.(id) ?? [];
       const messaging = this.sessionMessagingMcpProvider?.(id);
@@ -1168,19 +1187,24 @@ export class Engine extends EventEmitter {
       };
       const bindingChanged = !thread.nativeId || thread.accountId !== targetAccountId;
       let result: any;
+      if (timing) timing.session = thread.nativeId ? "load" : "new";
       if (thread.nativeId) {
         this.replaying.add(thread.nativeId);
         try {
-          result = await entry.client.request(
-            "session/load",
-            { ...workspace, sessionId: thread.nativeId },
-            90_000,
+          result = await sendPhase(timing, "sessionLoad", () =>
+            entry.client.request(
+              "session/load",
+              { ...workspace, sessionId: thread.nativeId },
+              90_000,
+            ),
           );
         } finally {
           this.replaying.delete(thread.nativeId);
         }
       } else {
-        result = await entry.client.request("session/new", workspace, 90_000);
+        result = await sendPhase(timing, "sessionLoad", () =>
+          entry.client.request("session/new", workspace, 90_000),
+        );
         if (typeof result.sessionId !== "string")
           throw new Error("Antigravity did not return a session ID");
         thread.nativeId = result.sessionId;
@@ -1201,7 +1225,7 @@ export class Engine extends EventEmitter {
         models !== this.data.models ||
         !isDeepStrictEqual(options, thread.options)
       ) {
-        await this.save();
+        await sendPhase(timing, "sessionSave", () => this.save());
       }
     })().finally(() => this.loading.delete(id));
     this.loading.set(id, task);
@@ -1362,8 +1386,13 @@ export class Engine extends EventEmitter {
     }
   }
 
-  send(id: string, input: QueueMessageRequest, queue = false): Promise<QueuedMessage> {
-    return this.admission(id, () => this.admit(id, input, queue));
+  send(
+    id: string,
+    input: QueueMessageRequest,
+    queue = false,
+    timing?: SendTiming,
+  ): Promise<QueuedMessage> {
+    return this.admission(id, () => this.admit(id, input, queue, { timing }));
   }
 
   private admission(id: string, action: () => Promise<QueuedMessage>): Promise<QueuedMessage> {
@@ -1395,7 +1424,7 @@ export class Engine extends EventEmitter {
     id: string,
     input: QueueMessageRequest,
     queue: boolean,
-    options: { forcedAccountId?: string; isContinuation?: boolean } = {},
+    options: { forcedAccountId?: string; isContinuation?: boolean; timing?: SendTiming } = {},
   ) {
     const thread = this.thread(id);
     if (!validPastedText(input, input.input)) throw new AppError("Invalid pasted input");
@@ -1412,11 +1441,15 @@ export class Engine extends EventEmitter {
       input.files ?? [],
       queue,
     ]);
+    const timing = options.timing;
     const receipt = thread.receipts[clientId];
     if (receipt) {
       if (receipt.fingerprint !== hash)
         throw new AppError("Этот ID уже использован для другого сообщения.", 409, "conflict");
-      if (!this.unsavedAdmissions.has(receipt.message)) return receipt.message;
+      if (!this.unsavedAdmissions.has(receipt.message)) {
+        timing?.validate();
+        return receipt.message;
+      }
     }
     const files = receipt
       ? receipt.message.files
@@ -1439,6 +1472,7 @@ export class Engine extends EventEmitter {
         503,
         "unavailable",
       );
+    timing?.validate();
     if (!options.isContinuation) {
       this.accounts.markUserWork();
       if (
@@ -1448,9 +1482,11 @@ export class Engine extends EventEmitter {
         thread.quotaRecovery.state = "cancelled";
       }
     }
-    const entry = await this.load(id, options.forcedAccountId);
+    const entry = await this.load(id, options.forcedAccountId, timing);
     if (!this.active.has(id)) {
-      await this.applySettings(thread, entry.client, thread.detail.summary.settings);
+      await sendPhase(timing, "settings", () =>
+        this.applySettings(thread, entry.client, thread.detail.summary.settings),
+      );
     }
     const message: QueuedMessage = receipt?.message ?? {
       id: clientId,
@@ -1486,7 +1522,7 @@ export class Engine extends EventEmitter {
       wasDefaultTitle = thread.detail.summary.title === "Новая сессия" && !thread.customTitle;
       if (wasDefaultTitle) thread.detail.summary.title = rawText.trim().slice(0, 100) || "Вложения";
     }
-    await this.saveAdmission(message);
+    await sendPhase(timing, "queueSave", () => this.saveAdmission(message));
     this.changed(id);
     if (wasDefaultTitle && rawText.trim() && this.generateTitle && !options.isContinuation) {
       const fallbackTitle = thread.detail.summary.title;
@@ -1516,6 +1552,7 @@ export class Engine extends EventEmitter {
         message,
         entry,
         receipt ? undefined : serializePastedMessage(rawText, input),
+        timing,
       );
     return message;
   }
@@ -1525,10 +1562,12 @@ export class Engine extends EventEmitter {
     message: QueuedMessage,
     entry: AccountClientEntry,
     promptText = serializePastedMessage(message.text, message),
+    timing?: SendTiming,
   ) {
     const thread = this.thread(id);
     const detail = thread.detail;
-    if (this.unsavedAdmissions.has(message)) await this.saveAdmission(message);
+    if (this.unsavedAdmissions.has(message))
+      await sendPhase(timing, "queueSave", () => this.saveAdmission(message));
     if (message.status !== "queued" || !detail.queuedMessages.includes(message)) return;
     if (!entry.loaded.has(id))
       throw new AppError("Соединение прервано. Повторите отправку из очереди.", 409, "conflict");
@@ -1565,7 +1604,7 @@ export class Engine extends EventEmitter {
     this.active.set(id, (this.active.get(id) ?? 0) + 1);
     this.activeAccount.set(id, entry.accountId);
     try {
-      await this.save();
+      await sendPhase(timing, "dispatchSave", () => this.save());
     } catch (error) {
       message.status = "queued";
       message.deliveryError = {
@@ -1596,17 +1635,20 @@ export class Engine extends EventEmitter {
           "Attached local files:\n" +
           JSON.stringify(message.files.map((f) => ({ name: f.name, path: f.path }))),
       });
+    this.observeSend(id, entry.client, timing);
     const request = entry.client.request(
       "session/prompt",
       { sessionId: thread.nativeId, prompt },
       0,
     );
+    timing?.promptWritten();
     detail.queuedMessages = detail.queuedMessages.filter((m) => m.id !== message.id);
     this.changed(id);
     const failedAccountId = entry.accountId;
     const turnId = turn.id;
     void request.then(
       (result) => {
+        timing?.stop("ended");
         this.completePrompt(
           id,
           turnId,
@@ -1614,6 +1656,7 @@ export class Engine extends EventEmitter {
         );
       },
       (error: unknown) => {
+        timing?.stop("failed");
         const failure = classifyGeminiTurnFailure(error);
         const shouldRecover =
           failure !== null &&
@@ -1633,6 +1676,21 @@ export class Engine extends EventEmitter {
         );
       },
     );
+  }
+
+  private observeSend(id: string, client: AcpClient, timing?: SendTiming) {
+    // ACP updates have a session ID but no prompt ID. A concurrent steer
+    // makes attribution unsafe even if one of the sends is internal.
+    this.sendObservations.get(id)?.timing.stop("overlap");
+    if (!timing) return;
+    timing.promptStarted();
+    if ((this.active.get(id) ?? 0) > 1) {
+      timing.stop("overlap");
+      return;
+    }
+    const observation = { client, timing };
+    this.sendObservations.set(id, observation);
+    timing.watch(() => this.sendObservations.delete(id));
   }
 
   private completePrompt(
@@ -1770,6 +1828,7 @@ export class Engine extends EventEmitter {
   }
 
   private finish(id: string, status: "completed" | "failed" | "interrupted", error?: string) {
+    this.sendObservations.get(id)?.timing.stop(status === "completed" ? "ended" : "failed");
     this.active.delete(id);
     const ownerAccountId = this.activeAccount.get(id);
     this.activeAccount.delete(id);
@@ -1817,11 +1876,19 @@ export class Engine extends EventEmitter {
       .catch(() => this.emit("storageError"));
   }
 
-  private update(params: any) {
+  private update(params: any, client: AcpClient) {
     const thread = Object.values(this.data.threads).find((t) => t.nativeId === params.sessionId);
     if (!thread || this.replaying.has(params.sessionId)) return;
     const update = params.update;
     const id = thread.detail.summary.id;
+    const observation = this.sendObservations.get(id);
+    if (observation?.client === client) {
+      observation.timing.update(
+        update.sessionUpdate === "agent_message_chunk" ||
+          update.sessionUpdate === "agent_thought_chunk" ||
+          update.sessionUpdate === "tool_call",
+      );
+    }
     if (update.sessionUpdate === "config_option_update") this.configure(thread, update);
     if (update.sessionUpdate === "session_info_update" && update.title && !thread.customTitle)
       thread.detail.summary.title = String(update.title).slice(0, 200);
@@ -2000,7 +2067,7 @@ export class Engine extends EventEmitter {
     }
   }
 
-  sendQueued(id: string, messageId: string, onlyWhenIdle = false) {
+  sendQueued(id: string, messageId: string, onlyWhenIdle = false, timing?: SendTiming) {
     return this.admission(id, async () => {
       const message = this.thread(id).detail.queuedMessages.find((m) => m.id === messageId);
       if (onlyWhenIdle && (!message || this.active.has(id))) return message!;
@@ -2010,14 +2077,17 @@ export class Engine extends EventEmitter {
           409,
           "conflict",
         );
-      const entry = await this.load(id);
+      timing?.validate();
+      const entry = await this.load(id, undefined, timing);
       if (!this.active.has(id))
-        await this.applySettings(
-          this.thread(id),
-          entry.client,
-          this.thread(id).detail.summary.settings,
+        await sendPhase(timing, "settings", () =>
+          this.applySettings(
+            this.thread(id),
+            entry.client,
+            this.thread(id).detail.summary.settings,
+          ),
         );
-      await this.dispatch(id, message, entry);
+      await this.dispatch(id, message, entry, undefined, timing);
       return message;
     });
   }
