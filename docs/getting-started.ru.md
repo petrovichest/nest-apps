@@ -16,7 +16,7 @@
 
 | Приложение     | Порт по умолчанию | Требуемый нативный CLI                    | Node.js              | Прочие требования хоста                                                                |
 | -------------- | ----------------- | ----------------------------------------- | -------------------- | -------------------------------------------------------------------------------------- |
-| **CodexNest**  | `4310`            | Авторизованный Codex CLI `>=0.172.0`      | Встроенный `24.18.0` | Ubuntu/Debian (`amd64`/`arm64`), `systemd`, `curl`, `git`                              |
+| **CodexNest**  | `4310`            | Авторизованный Codex CLI `>=0.173.0`      | Встроенный `24.18.0` | Ubuntu/Debian (`amd64`/`arm64`), `systemd`, `curl`, `git`                              |
 | **ClaudeNest** | `4311`            | Авторизованный Claude Code `2.1.289`      | Встроенный `24.18.0` | Linux (`amd64`/`arm64`), `systemd`, `curl`, `git`, `flock`                             |
 | **GeminiNest** | `4312`            | Antigravity CLI (`agy` или `antigravity`) | Системный Node `24`  | Linux, `systemd`, `git`, `curl`, `flock`; `/usr/bin/bwrap` для входа по refresh-токену |
 | **OpenNest**   | `4313`            | Claude Code `2.1.289` + OpenCode `1.19.5` | Системный Node `24`  | Linux `x86_64`, `systemd`, `git`, `npm`, `flock`, `/usr/bin/bwrap`                     |

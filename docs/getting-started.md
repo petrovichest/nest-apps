@@ -16,7 +16,7 @@ its own port, bearer token, PWA identity, Android APK, and Chrome extension.
 
 | App            | Default port | Native CLI prerequisite                   | Node.js           | Other host tools                                                                   |
 | -------------- | ------------ | ----------------------------------------- | ----------------- | ---------------------------------------------------------------------------------- |
-| **CodexNest**  | `4310`       | Codex CLI `>=0.172.0` (signed in)         | Bundled `24.18.0` | Ubuntu/Debian (`amd64`/`arm64`), `systemd`, `curl`, `git`                          |
+| **CodexNest**  | `4310`       | Codex CLI `>=0.173.0` (signed in)         | Bundled `24.18.0` | Ubuntu/Debian (`amd64`/`arm64`), `systemd`, `curl`, `git`                          |
 | **ClaudeNest** | `4311`       | Claude Code `2.1.289` (signed in)         | Bundled `24.18.0` | Linux (`amd64`/`arm64`), `systemd`, `curl`, `git`, `flock`                         |
 | **GeminiNest** | `4312`       | Antigravity CLI (`agy` or `antigravity`)  | Host Node `24`    | Linux, `systemd`, `git`, `curl`, `flock`; `/usr/bin/bwrap` for refresh-token login |
 | **OpenNest**   | `4313`       | Claude Code `2.1.289` + OpenCode `1.19.5` | Host Node `24`    | Linux `x86_64`, `systemd`, `git`, `npm`, `flock`, `/usr/bin/bwrap`                 |
