@@ -45,6 +45,12 @@ import {
 import { AcpClient, RpcError } from "./acp";
 import type { StoredArtifactRecord } from "./artifacts";
 import type { Config } from "./config";
+import {
+  applyDispatchIntent,
+  replayDeliveryJournal,
+  retireDeliveryJournal,
+  type DeliveryWatermark,
+} from "./delivery-journal";
 import { readGeminiModels } from "./models";
 import { readGeminiUsage } from "./rate-limits";
 import { sendPhase, type SendTiming } from "./send-timing";
@@ -112,8 +118,9 @@ export type StoredThread = {
   customTitle?: boolean;
 };
 
-type State = {
+export type State = {
   version: 1;
+  deliveryJournal?: DeliveryWatermark;
   projects: Project[];
   threads: Record<string, StoredThread>;
   creations: Record<string, string>;
@@ -149,15 +156,6 @@ const initial = (): State => ({
   voiceTimings: {},
   skillOverrides: {},
   userInputDrafts: {},
-});
-
-const blankProgress = () => ({
-  startedAt: null,
-  explanation: null,
-  steps: [],
-  filesChanged: 0,
-  additions: 0,
-  deletions: 0,
 });
 
 export const blankDraft = (): ThreadDraft => ({
@@ -455,6 +453,7 @@ export class Engine extends EventEmitter {
         uiLanguage: lang,
       };
     }
+    const recoveredJournal = await replayDeliveryJournal(this.config.stateDir, this.data);
     for (const thread of Object.values(this.data.threads)) {
       const summary = thread.detail.summary;
       if (summary.currentTurnId) {
@@ -472,12 +471,20 @@ export class Engine extends EventEmitter {
       ) {
         thread.quotaRecovery.state = "cancelled";
       }
-      for (const message of thread.detail.queuedMessages)
-        if (message.status === "dispatching")
-          message.deliveryError = {
-            message: "Доставка прервана. Сообщение автоматически повторно не отправлялось.",
-            retryable: false,
-          };
+      for (const message of thread.detail.queuedMessages) {
+        if (message.status !== "dispatching") continue;
+        message.deliveryError = {
+          message: "Доставка прервана. Сообщение автоматически повторно не отправлялось.",
+          retryable: false,
+        };
+        if (recoveredJournal && Object.hasOwn(thread.receipts, message.id)) {
+          thread.receipts[message.id]!.message.deliveryError = message.deliveryError;
+        }
+      }
+    }
+    if (recoveredJournal) {
+      await this.save();
+      await retireDeliveryJournal(this.config.stateDir);
     }
     await this.accounts.initialize();
     if (!this.customReadRateLimits) {
@@ -1571,36 +1578,15 @@ export class Engine extends EventEmitter {
     if (message.status !== "queued" || !detail.queuedMessages.includes(message)) return;
     if (!entry.loaded.has(id))
       throw new AppError("Соединение прервано. Повторите отправку из очереди.", 409, "conflict");
-    message.status = "dispatching";
-    delete message.deliveryError;
-    let turn = detail.turns.find((t) => t.id === detail.summary.currentTurnId);
-    if (!turn) {
-      turn = {
-        id: randomUUID(),
-        status: "inProgress",
-        startedAt: Date.now(),
-        completedAt: null,
-        durationMs: null,
-        progress: blankProgress(),
-        items: [],
-      };
-      detail.turns.push(turn);
-      detail.summary.currentTurnId = turn.id;
-    }
-    turn.items.push({
-      type: "userMessage",
-      id: message.id,
-      status: "completed",
-      text: message.text,
-      ...pastedText(message),
-      images: message.images ?? [],
-      files: message.files,
-      timestamp: message.createdAt,
-      phase: null,
-      deliveryReceipt: { version: 0, clientId: message.id, threadId: id, turnId: turn.id },
-    });
-    detail.summary.state = "running";
-    detail.summary.updatedAt = Date.now();
+    const current = detail.turns.find((candidate) => candidate.id === detail.summary.currentTurnId);
+    const turn = applyDispatchIntent(
+      thread,
+      message,
+      current?.id ?? randomUUID(),
+      current?.startedAt ?? Date.now(),
+      Date.now(),
+      current,
+    );
     this.active.set(id, (this.active.get(id) ?? 0) + 1);
     this.activeAccount.set(id, entry.accountId);
     try {

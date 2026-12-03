@@ -1,6 +1,7 @@
 import { buildApp } from "./app";
+import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Readable } from "node:stream";
@@ -492,6 +493,225 @@ describe("Gemini state persistence", () => {
     } finally {
       dispatchWrite.resolve();
     }
+  });
+});
+
+describe("Gemini delivery journal recovery", () => {
+  function frame(record: unknown) {
+    const payload = Buffer.from(JSON.stringify(record), "utf8");
+    const length = Buffer.alloc(8);
+    length.writeUInt32LE(payload.length);
+    length.writeUInt32LE(~payload.length >>> 0, 4);
+    return Buffer.concat([length, createHash("sha256").update(payload).digest(), payload]);
+  }
+
+  async function fixture() {
+    const { engine, config, thread, project } = await setup();
+    const epoch = "a".repeat(32);
+    const statePath = join(config.stateDir, "state.json");
+    const journalPath = join(config.stateDir, "delivery.journal");
+    const draft = { ...blankDraft(), updatedAt: 44, input: "newer draft" };
+    const stored = engine.thread(thread.id);
+    stored.detail.draft = draft;
+    engine.data.projectDrafts[project.id] = { ...draft, updatedAt: 23 };
+    stored.detail.summary.settings.model = "fast";
+    stored.browserBinding = { bindingId: "binding", instanceId: "browser", attachedAt: 5 };
+    stored.detail.turns.push({
+      id: "prior",
+      status: "completed",
+      startedAt: 2,
+      completedAt: 4,
+      durationMs: 2,
+      items: [
+        {
+          type: "agentMessage",
+          id: "old-answer",
+          status: "completed",
+          text: "prior response",
+          phase: null,
+        },
+      ],
+    });
+    await engine.close();
+    const snapshot = (await readJson<Engine["data"]>(statePath))!;
+    snapshot.deliveryJournal = { epoch, seq: 0 };
+    await writeJsonAtomic(statePath, snapshot);
+
+    const makeEnqueue = (id: string, seq: number) => ({
+      kind: "enqueue",
+      seq,
+      message: {
+        id,
+        threadId: thread.id,
+        text: id,
+        createdAt: 50,
+        status: "queued",
+        deliveryMode: "queue",
+        images: [],
+        files: [],
+      },
+      fingerprint: createHash("sha256")
+        .update(JSON.stringify([id, undefined, undefined, [], [], true]))
+        .digest("hex"),
+      binding: {
+        nativeId: "native-session",
+        accountId: "native-account",
+        options: [{ id: "model", currentValue: "fast" }],
+        defaults: { model: "gemini" },
+      },
+      draftUpdatedAt: 40,
+      projectDraft: { projectId: project.id, updatedAt: 23, clearedAt: 51 },
+    });
+    const header = frame({ format: 1, epoch });
+    const enqueue = makeEnqueue("unknown", 1);
+    const dispatch = {
+      seq: 2,
+      kind: "dispatch",
+      threadId: thread.id,
+      messageId: "unknown",
+      turnId: "interrupted",
+      startedAt: 56,
+      updatedAt: 57,
+    };
+    const queued = makeEnqueue("queued", 3);
+    const fake = new FakeAcp();
+    const newEngine = (options?: EngineOptions) =>
+      new Engine(config, () => fake as unknown as AcpClient, options);
+    return {
+      thread,
+      project,
+      draft,
+      fake,
+      newEngine,
+      header,
+      enqueue,
+      dispatch,
+      queued,
+      statePath,
+      journalPath,
+    };
+  }
+
+  it("folds the durable prefix before startup, preserving history, binding and newer drafts without a prompt", async () => {
+    const f = await fixture();
+    await writeFile(
+      f.journalPath,
+      Buffer.concat([
+        f.header,
+        frame(f.enqueue),
+        frame(f.dispatch),
+        frame(f.queued),
+        frame({ ...f.dispatch, seq: 4, messageId: "queued", turnId: "not-durable" }).subarray(
+          0,
+          58,
+        ),
+      ]),
+    );
+    const restored = f.newEngine();
+    await restored.initialize();
+    cleanups.push(() => restored.close());
+
+    const thread = restored.thread(f.thread.id);
+    expect(thread).toMatchObject({
+      nativeId: "native-session",
+      accountId: "native-account",
+      defaults: { model: "gemini" },
+      options: [{ id: "model", currentValue: "fast" }],
+      browserBinding: { bindingId: "binding" },
+      detail: {
+        draft: f.draft,
+        summary: {
+          state: "interrupted",
+          currentTurnId: null,
+          queuedMessageCount: 2,
+          settings: { model: "fast" },
+        },
+        turns: [
+          { id: "prior", status: "completed", items: [{ text: "prior response" }] },
+          { id: "interrupted", status: "interrupted", items: [{ id: "unknown", text: "unknown" }] },
+        ],
+        queuedMessages: [
+          { id: "unknown", status: "dispatching", deliveryError: { retryable: false } },
+          { id: "queued", status: "queued" },
+        ],
+      },
+    });
+    expect(restored.data.projectDrafts[f.project.id]).toMatchObject({ input: "", updatedAt: 51 });
+    await expect(readFile(f.journalPath)).rejects.toMatchObject({ code: "ENOENT" });
+    const snapshot = await readJson<Engine["data"]>(f.statePath);
+    expect(snapshot).toMatchObject({ version: 1, deliveryJournal: { seq: 3 } });
+    expect(snapshot?.threads[f.thread.id]).toEqual(JSON.parse(JSON.stringify(thread)));
+
+    await expect(
+      restored.send(f.thread.id, { input: "queued", clientMessageId: "queued" }, true),
+    ).resolves.toMatchObject({ status: "queued" });
+    await expect(
+      restored.send(f.thread.id, { input: "unknown", clientMessageId: "unknown" }, true),
+    ).resolves.toMatchObject({ status: "dispatching", deliveryError: { retryable: false } });
+    await expect(
+      restored.send(f.thread.id, { input: "different", clientMessageId: "queued" }, true),
+    ).rejects.toMatchObject({ code: "conflict" });
+    await expect(restored.sendQueued(f.thread.id, "unknown")).rejects.toMatchObject({
+      code: "conflict",
+    });
+    expect(f.fake.calls).toEqual([]);
+  });
+
+  it.each(["before", "after"])("can restart after a failure %s snapshot commit", async (phase) => {
+    const f = await fixture();
+    const journal = Buffer.concat([f.header, frame(f.enqueue), frame(f.dispatch)]);
+    await writeFile(f.journalPath, journal);
+    const original = await readFile(f.statePath);
+    const failed = f.newEngine({
+      writeState: async (path, value) => {
+        if (phase === "after") await writeSerializedJsonAtomic(path, value);
+        throw new Error("checkpoint interrupted");
+      },
+    });
+    await expect(failed.initialize()).rejects.toThrow("checkpoint interrupted");
+    expect(await readFile(f.journalPath)).toEqual(journal);
+    if (phase === "before") expect(await readFile(f.statePath)).toEqual(original);
+
+    const restored = f.newEngine();
+    await restored.initialize();
+    cleanups.push(() => restored.close());
+    expect(restored.detail(f.thread.id).turns.map((turn) => turn.id)).toEqual([
+      "prior",
+      "interrupted",
+    ]);
+    expect(restored.thread(f.thread.id).receipts.unknown?.message.status).toBe("dispatching");
+    expect(f.fake.calls).toEqual([]);
+  });
+
+  it.each([
+    "checksum",
+    "length",
+    "gap",
+    "duplicate frame",
+    "duplicate receipt",
+    "unknown delivery",
+    "header",
+    "epoch",
+  ])("rejects %s and leaves the journal and snapshot intact", async (fault) => {
+    const f = await fixture();
+    const original = await readFile(f.statePath);
+    const first = frame(f.enqueue);
+    let bytes = Buffer.concat([f.header, first]);
+    if (fault === "checksum") bytes[f.header.length + first.length - 1]! ^= 1;
+    if (fault === "length") bytes[f.header.length]! ^= 1;
+    if (fault === "gap") bytes = Buffer.concat([bytes, frame(f.queued)]);
+    if (fault === "duplicate frame") bytes = Buffer.concat([bytes, first]);
+    if (fault === "duplicate receipt")
+      bytes = Buffer.concat([bytes, frame({ ...f.enqueue, seq: 2 })]);
+    if (fault === "unknown delivery")
+      bytes = Buffer.concat([bytes, frame({ ...f.dispatch, messageId: "missing" })]);
+    if (fault === "header") bytes = f.header.subarray(0, 45);
+    if (fault === "epoch") bytes = frame({ format: 1, epoch: "b".repeat(32) });
+    await writeFile(f.journalPath, bytes);
+    await expect(f.newEngine().initialize()).rejects.toThrow("Invalid GeminiNest delivery journal");
+    expect(await readFile(f.statePath)).toEqual(original);
+    expect(await readFile(f.journalPath)).toEqual(bytes);
+    expect(f.fake.calls).toEqual([]);
   });
 });
 

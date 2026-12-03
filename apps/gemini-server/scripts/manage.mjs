@@ -5,6 +5,7 @@ import {
   access,
   chmod,
   copyFile,
+  lstat,
   mkdir,
   readFile,
   realpath,
@@ -224,9 +225,25 @@ async function waitHealthy(target, recoveryState = "ready") {
   throw new Error("GeminiNest did not recover readiness");
 }
 
+async function requireLegacyState() {
+  // Match the daemon's state directory, including on installations with XDG_STATE_HOME.
+  const path = join(
+    process.env.GEMININEST_STATE_DIR || join(homedir(), ".local/state/gemininest"),
+    "delivery.journal",
+  );
+  try {
+    await lstat(path);
+  } catch (error) {
+    if (error.code === "ENOENT") return;
+    throw error;
+  }
+  throw new Error("GeminiNest must recover its delivery journal before switching releases");
+}
+
 async function updateRelease(target) {
   await verifyRelease(target);
   const old = await currentReleasePath();
+  await requireLegacyState();
   await api("internal/restart/prepare", { supportedRunnerProtocols: [1] }).catch(() => undefined);
   try {
     await setRelease(target, true);
@@ -240,6 +257,7 @@ async function updateRelease(target) {
     await waitHealthy(target, "draining");
   } catch (error) {
     await exec("systemctl", ["--user", "stop", "gemininest.service", "gemininest-daemon.service"]);
+    await requireLegacyState();
     await setRelease(old, false);
     await writeService(old);
     await exec("systemctl", ["--user", "start", "gemininest-daemon.service", "gemininest.service"]);
@@ -455,6 +473,7 @@ if (
             `${name} is running. Setup only installs a new or stopped GeminiNest instance.`,
           );
       }
+      await requireLegacyState();
       const agy = await executable(process.env.GEMININEST_AGY_BIN || "agy");
       await mkdir(configRoot, { recursive: true, mode: 0o700 });
       await chmod(configRoot, 0o700);
