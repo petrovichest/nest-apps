@@ -11,10 +11,10 @@ import {
 } from "@codexnest/protocol";
 import type { State, StoredThread } from "./engine";
 
-const journalName = "delivery.journal";
+export const journalName = "delivery.journal";
 const frameHeaderBytes = 40;
-const maxPayloadBytes = 128 * 1024 * 1024;
-const maxJournalBytes = 256 * 1024 * 1024;
+export const maxPayloadBytes = 128 * 1024 * 1024;
+export const maxJournalBytes = 256 * 1024 * 1024;
 const decoder = new TextDecoder("utf-8", { fatal: true });
 
 export type DeliveryWatermark = { epoch: string; seq: number };
@@ -59,7 +59,7 @@ function timestamp(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 }
 
-function isRecord(value: Record<string, unknown>): value is DeliveryRecord {
+export function isDeliveryRecord(value: Record<string, unknown>): value is DeliveryRecord {
   if (value.kind === "dispatch") {
     return (
       validId(value.threadId) &&
@@ -289,7 +289,7 @@ export async function replayDeliveryJournal(stateDir: string, state: State): Pro
   );
   let seq = 0;
   for (let entry = nextFrame(); entry; entry = nextFrame()) {
-    requireJournal(entry.seq === ++seq && isRecord(entry), "invalid record or sequence");
+    requireJournal(entry.seq === ++seq && isDeliveryRecord(entry), "invalid record or sequence");
     if (seq > watermark.seq) applyRecord(state, entry);
   }
   requireJournal(seq >= watermark.seq, "journal ends before snapshot watermark");

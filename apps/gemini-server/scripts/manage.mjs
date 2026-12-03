@@ -19,14 +19,10 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import {
   clearHandoff,
-  measureOrigin,
-  recordPrepared,
-  recordPromoted,
+  readPromotedHandoff,
   releaseCommit,
   releaseLink,
   requireManagementLock,
-  syncPath,
-  verifyOrigin,
 } from "./update-handoff.mjs";
 
 const exec = promisify(execFile);
@@ -54,6 +50,8 @@ const manifestUrl =
   process.env.GEMININEST_UPDATE_MANIFEST_URL ||
   "https://github.com/petrovichest/nest-apps/releases/download/rolling-latest/NestApps-latest.json";
 const command = process.argv[2];
+const deliveryReaderCommit = "8348928cd6c9000ea702f02c8e1c865a4b3a3063";
+const managerPath = fileURLToPath(import.meta.url);
 const releaseIndex = process.argv.indexOf("--release");
 const release = releaseIndex < 0 ? null : await realpath(process.argv[releaseIndex + 1]);
 const quote = (value) => {
@@ -261,7 +259,7 @@ async function waitHealthy(target, recoveryState = "ready", exact = false) {
   throw new Error("GeminiNest did not recover readiness");
 }
 
-async function requireLegacyState() {
+async function hasDeliveryJournal() {
   // Match the daemon's state directory, including on installations with XDG_STATE_HOME.
   const path = join(
     process.env.GEMININEST_STATE_DIR || join(homedir(), ".local/state/gemininest"),
@@ -270,87 +268,77 @@ async function requireLegacyState() {
   try {
     await lstat(path);
   } catch (error) {
-    if (error.code === "ENOENT") return;
+    if (error.code === "ENOENT") return false;
     throw error;
   }
-  throw new Error("GeminiNest must recover its delivery journal before switching releases");
+  return true;
 }
 
-async function prepareHandoff(old, target, manifest) {
-  if (
-    !manifest ||
-    old === target ||
-    fileURLToPath(import.meta.url) !== join(old, "apps/gemini-server/scripts/manage.mjs")
-  )
-    return;
-  const health = await api("health").catch(() => null);
-  if (!healthyRelease(health, old, "ready")) return;
-  await releaseLink(root, "current", old);
-  await verifyRelease(old);
-  const origin = await measureOrigin(old, process.execPath);
-  return recordPrepared(configRoot, origin, { path: target, commit: manifest.commit });
+async function requireLegacyState() {
+  if (await hasDeliveryJournal())
+    throw new Error("GeminiNest must recover its delivery journal before switching releases");
+}
+
+async function deliveryProof(current) {
+  if (managerPath !== join(current, "apps/gemini-server/scripts/manage.mjs")) return null;
+  return readPromotedHandoff({
+    directory: configRoot,
+    root,
+    target: { path: current, commit: await releaseCommit(current) },
+    approvedOrigin: deliveryReaderCommit,
+    node: process.execPath,
+  });
 }
 
 async function updateRelease(target, manifest) {
   await verifyRelease(target);
-  if (
-    manifest &&
-    ((await realpath(target)) !== target || (await releaseCommit(target)) !== manifest.commit)
-  )
+  const targetCommit = await releaseCommit(target);
+  if (manifest && ((await realpath(target)) !== target || targetCommit !== manifest.commit))
     throw new Error("Built release does not match its manifest");
   const old = await currentReleasePath();
-  await requireLegacyState();
-  await clearHandoff(configRoot);
-  const handoff = await prepareHandoff(old, target, manifest);
+  const services = ["gemininest-daemon.service", "gemininest.service"];
   const restart = await api("internal/restart/prepare", { supportedRunnerProtocols: [1] }).catch(
     () => undefined,
   );
-  if (restart?.canRestart === false || (handoff && restart?.canRestart !== true)) {
-    await clearHandoff(configRoot);
-    throw new Error("GeminiNest rejected the release switch");
-  }
+  if (restart?.canRestart === false) throw new Error("GeminiNest rejected the release switch");
+
+  // The writer is stopped before inspecting the journal. A concurrent admission
+  // cannot create a generation between that inspection and the release switch.
+  await exec("systemctl", ["--user", "stop", ...services]);
+  let switched = false;
   try {
+    const journal = await hasDeliveryJournal();
+    if (journal) {
+      const proof = targetCommit === deliveryReaderCommit ? await deliveryProof(old) : null;
+      if (proof?.origin.path !== target) await requireLegacyState();
+    }
+    switched = true;
     await setRelease(target, true);
     await writeService(target);
-    await exec("systemctl", [
-      "--user",
-      "restart",
-      "gemininest-daemon.service",
-      "gemininest.service",
-    ]);
-    await waitHealthy(target, "draining", !!handoff);
+    await exec("systemctl", ["--user", "start", ...services]);
+    await waitHealthy(target, "draining", true);
+    await requireLegacyState(); // The selected reader must have retired the journal.
     await setRelease(target, false);
     await api("internal/restart/resume", {});
-    await waitHealthy(target, "ready", !!handoff);
-    await requireLegacyState();
-    if (handoff) {
-      await verifyOrigin(handoff.origin, process.execPath);
-      if ((await releaseCommit(target)) !== handoff.target.commit)
-        throw new Error("GeminiNest target commit changed during promotion");
-    }
+    await waitHealthy(target, "ready", true);
     const previousLink = join(root, `.previous-${randomUUID()}`);
     await symlink(old, previousLink);
     await rename(previousLink, join(root, "previous"));
-    if (handoff) {
-      await syncPath(envPath);
-      await syncPath(configRoot);
-      await syncPath(root);
-      await recordPromoted(
-        configRoot,
-        handoff,
-        await releaseLink(root, "current", target),
-        await releaseLink(root, "previous", old),
-      );
-    }
-  } catch (error) {
-    await exec("systemctl", ["--user", "stop", "gemininest.service", "gemininest-daemon.service"]);
     await clearHandoff(configRoot);
+  } catch (error) {
+    if (!switched) {
+      // Leave the release selection intact. The same owner's startup recovery
+      // can retire the journal before a subsequent ordinary update.
+      await exec("systemctl", ["--user", "start", ...services]);
+      await waitHealthy(old, "ready", true);
+      throw error;
+    }
+    await exec("systemctl", ["--user", "stop", ...services]);
     await requireLegacyState();
-    if (handoff) await verifyOrigin(handoff.origin, process.execPath);
     await setRelease(old, false);
     await writeService(old);
-    await exec("systemctl", ["--user", "start", "gemininest-daemon.service", "gemininest.service"]);
-    await waitHealthy(old, "ready", !!handoff);
+    await exec("systemctl", ["--user", "start", ...services]);
+    await waitHealthy(old, "ready", true);
     throw new Error(`Update failed; previous GeminiNest release restored: ${error.message}`, {
       cause: error,
     });
@@ -521,6 +509,7 @@ const managesInstall = [
   "check-update",
   "restart",
   "stop",
+  "delivery-writer-proof",
 ].includes(command);
 if (managesInstall && !process.argv.includes("--locked")) {
   await mkdir(configRoot, { recursive: true, mode: 0o700 });
@@ -528,7 +517,7 @@ if (managesInstall && !process.argv.includes("--locked")) {
     const result = await exec(
       "flock",
       [
-        "--nonblock",
+        ...(command === "delivery-writer-proof" ? ["--wait", "240"] : ["--nonblock"]),
         "--no-fork",
         "--conflict-exit-code",
         "75",
@@ -552,7 +541,9 @@ if (managesInstall && !process.argv.includes("--locked")) {
 } else
   try {
     if (managesInstall) await requireManagementLock(configRoot);
-    if (command === "setup") {
+    if (command === "delivery-writer-proof") {
+      if (await deliveryProof(await currentReleasePath())) process.stdout.write("verified\n");
+    } else if (command === "setup") {
       await verifyRelease(release);
       for (const name of ["gemininest.service", "gemininest-daemon.service"]) {
         const active = await exec("systemctl", ["--user", "is-active", name]).then(

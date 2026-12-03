@@ -10,6 +10,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { blankDraft, Engine, type EngineOptions } from "./engine";
 import { paths } from "./config";
 import type { AcpClient } from "./acp";
+import { DeliverySnapshot } from "./delivery-writer";
 import { SendTiming } from "./send-timing";
 import { readJson, writeJsonAtomic, writeSerializedJsonAtomic } from "../../claude-server/src/io";
 
@@ -1117,5 +1118,128 @@ describe("Gemini session ownership", () => {
     await expect(engine.settings(classifyThread.id, { reasoningEffort: "high" })).rejects.toThrow(
       "уровня рассуждений",
     );
+  });
+});
+
+describe("Gemini delivery writer", () => {
+  it("prepares checkpoints off the append path while protecting the affected thread", async () => {
+    const { engine, fake, config, project, thread } = await setup();
+    const { thread: other } = await engine.createThread(project.id, "other");
+    await engine.enableDeliveryJournal();
+    const path = join(config.stateDir, "state.json");
+    const original = DeliverySnapshot.prototype.stage;
+    const captured = Promise.withResolvers<void>();
+    const permit = Promise.withResolvers<void>();
+    const stage = vi
+      .spyOn(DeliverySnapshot.prototype, "stage")
+      .mockImplementationOnce(async function (this: DeliverySnapshot, file, state) {
+        const publish = await original.call(this, file, state);
+        captured.resolve();
+        await permit.promise;
+        return publish;
+      });
+    const checkpoint = engine.patchThread(thread.id, { title: "durable title" });
+    try {
+      await captured.promise;
+      await engine.send(other.id, { input: "independent", clientMessageId: "independent" });
+      expect(fake.pending).toHaveLength(1);
+      const saved = await readJson<Engine["data"]>(path);
+      expect(saved?.deliveryJournal?.seq).toBe(0);
+      expect(saved?.threads[thread.id]?.detail.summary.title).not.toBe("durable title");
+
+      const dependent = engine.send(thread.id, {
+        input: "dependent",
+        clientMessageId: "dependent",
+      });
+      await vi.waitFor(() =>
+        expect(fake.calls.filter((call) => call.method === "session/new")).toHaveLength(2),
+      );
+      expect(fake.pending).toHaveLength(1);
+      permit.resolve();
+      await Promise.all([checkpoint, dependent]);
+      expect(fake.pending).toHaveLength(2);
+      const folded = await readJson<Engine["data"]>(path);
+      expect(folded?.deliveryJournal?.seq).toBe(0);
+      expect(folded?.threads[thread.id]?.detail.summary.title).toBe("durable title");
+    } finally {
+      permit.resolve();
+      stage.mockRestore();
+    }
+  });
+
+  it("journals a cold admission and intent, and folds an edited queue and interrupted prompts", async () => {
+    const { engine, fake, config, project, thread, root } = await setup();
+    const app = await buildApp(engine);
+    cleanups.push(() => app.close());
+    const draft = { ...blankDraft(), input: "draft", updatedAt: 123 };
+    engine.thread(thread.id).detail.draft = draft;
+    engine.data.projectDrafts[project.id] = draft;
+    await engine.enableDeliveryJournal();
+
+    const path = join(config.stateDir, "state.json");
+    const send = (input: string, queue = false) =>
+      engine.send(thread.id, { input, clientMessageId: input }, queue);
+    const before = await readFile(path);
+    await engine.send(thread.id, {
+      input: "cold",
+      clientMessageId: "cold",
+      draftUpdatedAt: 123,
+      projectDraft: { projectId: project.id, updatedAt: 123 },
+    });
+    expect(await readFile(path)).toEqual(before);
+    expect(engine.detail(thread.id).draft).toBeNull();
+    expect(engine.data.projectDrafts[project.id]?.input).toBe("");
+    expect(fake.pending).toHaveLength(1);
+    await send("cold");
+    expect(fake.pending).toHaveLength(1);
+    await send("edited", true);
+    await send("deleted", true);
+    const queue = `/api/v1/threads/${thread.id}/queue/`;
+    const headers = { authorization: `Bearer ${config.token}` };
+    expect(
+      (
+        await app.inject({
+          method: "PATCH",
+          url: queue + "edited",
+          headers,
+          payload: { input: "new text" },
+        })
+      ).statusCode,
+    ).toBe(200);
+    expect(
+      (await app.inject({ method: "DELETE", url: queue + "deleted", headers })).statusCode,
+    ).toBe(200);
+    await engine.sendQueued(thread.id, "edited");
+    expect(fake.calls.filter((c) => c.method === "session/prompt").at(-1)?.params.prompt).toEqual([
+      { type: "text", text: "new text" },
+    ]);
+    await send("waiting", true);
+    await engine.save(); // A background checkpoint during two outstanding ACP requests.
+    const recoveryDir = join(root, "recovery");
+    const journal = "delivery.journal";
+    await writeJsonAtomic(join(recoveryDir, "state.json"), await readJson(path));
+    await writeFile(join(recoveryDir, journal), await readFile(join(config.stateDir, journal)));
+    const recoveredAcp = new FakeAcp();
+    const recovered = new Engine(
+      { ...config, stateDir: recoveryDir },
+      () => recoveredAcp as unknown as AcpClient,
+    );
+    await recovered.initialize();
+    cleanups.push(() => recovered.close());
+    expect(recovered.detail(thread.id).turns.at(-1)?.status).toBe("interrupted");
+    expect(recovered.summary(thread.id).queuedMessageCount).toBe(2);
+    const entries = recovered.detail(thread.id).queuedMessages;
+    expect(entries.map(({ id, status }) => [id, status])).toEqual([
+      ["waiting", "queued"],
+      ["cold", "dispatching"],
+      ["edited", "dispatching"],
+    ]);
+    expect(entries.slice(1).every((m) => m.deliveryError?.retryable === false)).toBe(true);
+    expect(
+      await recovered.send(thread.id, { input: "cold", clientMessageId: "cold" }),
+    ).toMatchObject({ status: "dispatching", deliveryError: { retryable: false } });
+    await expect(recovered.sendQueued(thread.id, "cold")).rejects.toThrow();
+    expect(recoveredAcp.calls).toHaveLength(0);
+    await expect(readFile(join(recoveryDir, journal))).rejects.toMatchObject({ code: "ENOENT" });
   });
 });

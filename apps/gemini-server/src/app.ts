@@ -838,7 +838,7 @@ export async function buildApp(engine: Engine, options: BuildAppOptions = {}) {
       if (message?.status === "dispatching" && !message.deliveryError)
         throw new AppError("Сообщение уже отправляется.", 409, "conflict");
       detail.queuedMessages = detail.queuedMessages.filter((m) => m.id !== req.params.messageId);
-      await engine.save();
+      await engine.saveThread(req.params.id);
       engine.changed(req.params.id);
       return { deleted: true };
     },
@@ -860,7 +860,7 @@ export async function buildApp(engine: Engine, options: BuildAppOptions = {}) {
       delete message.pasteBlocks;
       delete message.inlinePastes;
       Object.assign(message, pastedText(body));
-      await engine.save();
+      await engine.saveThread(req.params.id);
       engine.changed(req.params.id);
       return message;
     },

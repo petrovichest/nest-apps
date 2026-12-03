@@ -25,6 +25,7 @@ import type {
   ThreadDetail,
   ThreadDraft,
   ThreadSummary,
+  TurnView,
   UiLanguage,
   UserInputDraft,
 } from "@codexnest/protocol";
@@ -51,6 +52,7 @@ import {
   retireDeliveryJournal,
   type DeliveryWatermark,
 } from "./delivery-journal";
+import { DeliverySnapshot, DeliveryWriter, type DeliveryEntry } from "./delivery-writer";
 import { readGeminiModels } from "./models";
 import { readGeminiUsage } from "./rate-limits";
 import { sendPhase, type SendTiming } from "./send-timing";
@@ -279,6 +281,15 @@ export class Engine extends EventEmitter {
   private loading = new Map<string, Promise<void>>();
   private admissions = new Map<string, Promise<QueuedMessage>>();
   private readonly unsavedAdmissions = new WeakSet<QueuedMessage>();
+  private readonly deliveryBindings = new Set<string>();
+  private readonly checkpointThreads = new Map<string, symbol>();
+  private stagingCheckpoint?: { captured: boolean; done: Promise<void> };
+  private publishing = Promise.resolve();
+  private deliveryWriter?: DeliveryWriter;
+  private readonly journalPrompts = new Map<string, Set<QueuedMessage>>();
+  private readonly deliverySnapshot = new DeliverySnapshot();
+  private storageFailure?: Error;
+  private activatingDelivery = false;
   private creations = new Map<
     string,
     Promise<{ thread: ThreadSummary; draft: ThreadDraft | null }>
@@ -294,6 +305,7 @@ export class Engine extends EventEmitter {
   private writing = Promise.resolve();
   private pendingWrite?: Promise<void>;
   private readonly writeState: typeof writeSerializedJsonAtomic;
+  private readonly customWriteState: boolean;
   private timers = new Map<string, NodeJS.Timeout>();
   private active = new Map<string, number>();
   private readonly sendObservations = new Map<string, { client: AcpClient; timing: SendTiming }>();
@@ -317,6 +329,7 @@ export class Engine extends EventEmitter {
     super();
     this.accepting = !config.startPaused;
     this.writeState = options.writeState ?? writeSerializedJsonAtomic;
+    this.customWriteState = Boolean(options.writeState);
     const isTestFake = config.agyBin === "/bin/true";
     this.customReadRateLimits = options.readRateLimits;
     this.pollRateLimitsEnabled = options.pollRateLimits ?? !isTestFake;
@@ -593,7 +606,7 @@ export class Engine extends EventEmitter {
       summary.projectId = patch.projectId;
     }
     summary.updatedAt = Date.now();
-    await this.save();
+    await this.saveThread(id);
     this.changed(id);
     return this.summary(id);
   }
@@ -801,24 +814,192 @@ export class Engine extends EventEmitter {
       setTimeout(() => {
         this.timers.delete(id);
         this.changed(id);
-        void this.save().catch(() => this.emit("storageError"));
+        void this.saveThread(id).catch(() => this.emit("storageError"));
       }, 100),
     );
   }
 
-  save(): Promise<void> {
-    this.data.uiLanguage = this.data.language;
-    if (this.pendingWrite) return this.pendingWrite;
-    // Requests share the next write until it takes its snapshot. Changes made
-    // during that write need a new snapshot and wait for its own result.
-    this.pendingWrite = this.writing
+  private failDeliveryStorage(error: unknown) {
+    if (this.storageFailure) return;
+    this.storageFailure = new Error("GeminiNest delivery storage requires recovery", {
+      cause: error,
+    });
+    this.accepting = false;
+    this.emit("deliveryStorageFailed", this.storageFailure);
+  }
+
+  private commit(action: () => Promise<void>, isJournalOperation = false): Promise<void> {
+    const result = this.writing
       .catch(() => undefined)
-      .then(() => {
-        this.pendingWrite = undefined;
-        return this.writeState(join(this.config.stateDir, "state.json"), JSON.stringify(this.data));
+      .then(async () => {
+        if (this.storageFailure) throw this.storageFailure;
+        try {
+          await action();
+        } catch (error) {
+          if (isJournalOperation || this.deliveryWriter) this.failDeliveryStorage(error);
+          throw error;
+        }
       });
-    this.writing = this.pendingWrite;
+    this.writing = result;
+    return result;
+  }
+
+  private publishStorage(action: () => Promise<void>) {
+    const result = this.publishing.then(() => {
+      if (this.storageFailure) throw this.storageFailure;
+      return action();
+    });
+    this.publishing = result.catch(() => undefined);
+    return result;
+  }
+
+  private checkpointState() {
+    this.data.uiLanguage = this.data.language;
+    let snapshot = this.data;
+    if (this.journalPrompts.size) {
+      // Live clients see the usual removal after ACP handoff. Until ACP
+      // resolves, snapshots retain the intent so recovery can show ambiguity.
+      snapshot = { ...this.data, threads: { ...this.data.threads } };
+      for (const [id, pending] of this.journalPrompts) {
+        const thread = this.data.threads[id]!;
+        const detail = thread.detail;
+        const queuedMessages = [...detail.queuedMessages];
+        for (const message of pending)
+          if (!queuedMessages.includes(message)) queuedMessages.push(message);
+        snapshot.threads[id] = {
+          ...thread,
+          detail: {
+            ...detail,
+            summary: {
+              ...detail.summary,
+              queuedMessageCount: queuedMessages.filter(
+                (message) => message.deliveryMode !== "steer",
+              ).length,
+            },
+            queuedMessages,
+          },
+        };
+      }
+    }
+    return snapshot;
+  }
+
+  private capturedCheckpoint() {
+    return this.stagingCheckpoint?.captured ? this.stagingCheckpoint.done : undefined;
+  }
+
+  private async writeCheckpoint(journal = Boolean(this.deliveryWriter)) {
+    const staged = this.capturedCheckpoint();
+    if (staged) await staged;
+    this.deliveryBindings.clear();
+    this.checkpointThreads.clear();
+    const path = join(this.config.stateDir, "state.json");
+    const snapshot = this.checkpointState();
+    if (journal && !this.customWriteState) await this.deliverySnapshot.write(path, snapshot);
+    else await this.writeState(path, JSON.stringify(snapshot));
+  }
+
+  saveThread(id: string): Promise<void> {
+    if (this.storageFailure) return Promise.reject(this.storageFailure);
+    if (this.deliveryWriter) this.checkpointThreads.set(id, Symbol());
+    if (
+      !this.deliveryWriter ||
+      this.customWriteState ||
+      this.stagingCheckpoint ||
+      this.pendingWrite ||
+      this.deliveryWriter.needsRetirement
+    )
+      return this.save();
+
+    let resolve!: () => void;
+    let reject!: (error: unknown) => void;
+    const promise = new Promise<void>((onResolve, onReject) => {
+      resolve = onResolve;
+      reject = onReject;
+    });
+    const staged = { captured: false, done: promise };
+    this.stagingCheckpoint = staged;
+    const finish = () => {
+      this.stagingCheckpoint = undefined;
+    };
+    const fail = (error: unknown) => {
+      this.failDeliveryStorage(error);
+      finish();
+      reject(error);
+    };
+    void this.commit(async () => {
+      const covered = new Map(this.checkpointThreads);
+      staged.captured = true;
+      // Bytes are captured within the state order. Preparing the temporary file
+      // cannot publish a watermark, so replay-safe appends may proceed meanwhile.
+      void this.deliverySnapshot
+        .stage(join(this.config.stateDir, "state.json"), this.checkpointState())
+        .then((publish) => this.publishStorage(() => publish()))
+        .then(() => {
+          for (const [threadId, version] of covered)
+            if (this.checkpointThreads.get(threadId) === version)
+              this.checkpointThreads.delete(threadId);
+          finish();
+          resolve();
+        }, fail);
+    }, true).catch(fail);
+    return promise;
+  }
+
+  save(): Promise<void> {
+    if (this.storageFailure) return Promise.reject(this.storageFailure);
+    if (this.pendingWrite) return this.pendingWrite;
+    this.pendingWrite = this.commit(async () => {
+      this.pendingWrite = undefined;
+      await this.writeCheckpoint();
+      if (this.deliveryWriter?.needsRetirement) await this.deliveryWriter.retire();
+    });
     return this.pendingWrite;
+  }
+
+  async enableDeliveryJournal() {
+    if (this.activatingDelivery || this.deliveryWriter || this.closing) return;
+    this.activatingDelivery = true;
+    const writer = new DeliveryWriter(this.config.stateDir);
+    await this.commit(async () => {
+      if (this.closing) return;
+      await this.startJournal(writer);
+      this.deliveryWriter = writer;
+    }, true);
+  }
+
+  private startJournal(writer: DeliveryWriter) {
+    return writer.start((watermark) => {
+      this.data.deliveryJournal = watermark;
+      return this.writeCheckpoint(true);
+    });
+  }
+
+  private commitDelivery(
+    id: string,
+    change: () => { entry: DeliveryEntry; checkpoint?: boolean } | undefined,
+  ) {
+    return this.commit(async () => {
+      const writer = this.deliveryWriter!;
+      const staged = this.capturedCheckpoint();
+      if (staged && this.checkpointThreads.has(id)) await staged;
+      if (!writer.started) await this.startJournal(writer);
+      const delivery = change();
+      if (!delivery) return;
+      const watermark = this.data.deliveryJournal!;
+      const bytes =
+        !delivery.checkpoint && !this.checkpointThreads.has(id)
+          ? writer.encode(delivery.entry, watermark)
+          : undefined;
+      if (bytes) {
+        await this.publishStorage(() => writer.append(bytes));
+        this.data.deliveryJournal = { ...watermark, seq: watermark.seq + 1 };
+      } else {
+        // The change is represented only by this full snapshot.
+        await this.writeCheckpoint();
+        if (writer.needsRetirement) await writer.retire();
+      }
+    }, true);
   }
 
   async addProject(path: string, displayName?: string) {
@@ -948,7 +1129,7 @@ export class Engine extends EventEmitter {
       ...(customTitle ? { customTitle: true } : {}),
     };
     this.data.creations[key] = id;
-    await this.save();
+    await this.saveThread(id);
     this.changed(id);
     return { thread: summary, draft: draft ?? null };
   }
@@ -1098,6 +1279,7 @@ export class Engine extends EventEmitter {
         for (const [threadId, owner] of [...this.activeAccount.entries()]) {
           if (owner !== accountId) continue;
           if (this.active.has(threadId)) {
+            this.markUnknownPrompts(threadId);
             this.finish(
               threadId,
               "interrupted",
@@ -1159,6 +1341,7 @@ export class Engine extends EventEmitter {
     id: string,
     forcedAccountId?: string,
     timing?: SendTiming,
+    bindingInAdmission = false,
   ): Promise<AccountClientEntry> {
     const thread = this.thread(id);
     const targetAccountId = this.resolveTargetAccountId(thread, forcedAccountId);
@@ -1232,7 +1415,8 @@ export class Engine extends EventEmitter {
         models !== this.data.models ||
         !isDeepStrictEqual(options, thread.options)
       ) {
-        await sendPhase(timing, "sessionSave", () => this.save());
+        if (this.deliveryWriter) this.deliveryBindings.add(id);
+        if (!bindingInAdmission) await sendPhase(timing, "sessionSave", () => this.save());
       }
     })().finally(() => this.loading.delete(id));
     this.loading.set(id, task);
@@ -1241,6 +1425,7 @@ export class Engine extends EventEmitter {
   }
 
   private configure(thread: StoredThread, result: any) {
+    const { options: oldOptions, defaults: oldDefaults } = thread;
     if (Array.isArray(result.configOptions)) thread.options = result.configOptions;
     const options = thread.options ?? [];
     const model = options.find((o) => o.category === "model" || o.id === "model");
@@ -1251,6 +1436,11 @@ export class Engine extends EventEmitter {
       model: model?.currentValue ?? result.models?.currentModelId,
       reasoningEffort: effort?.currentValue,
     };
+    if (
+      this.deliveryWriter &&
+      (!isDeepStrictEqual(oldOptions, thread.options) || oldDefaults !== thread.defaults)
+    )
+      this.deliveryBindings.add(thread.detail.summary.id);
     const values = (option: any): any[] =>
       (option?.options ?? []).flatMap((o: any) => o.options ?? [o]);
     const existingById = new Map(this.data.models.map((item) => [item.id, item]));
@@ -1403,6 +1593,7 @@ export class Engine extends EventEmitter {
   }
 
   private admission(id: string, action: () => Promise<QueuedMessage>): Promise<QueuedMessage> {
+    if (this.storageFailure) return Promise.reject(this.storageFailure);
     if (this.changingConnection || this.settingThreads.has(id) || this.closing)
       return Promise.reject(
         new AppError("Дождитесь завершения изменения настроек.", 409, "conflict"),
@@ -1489,7 +1680,8 @@ export class Engine extends EventEmitter {
         thread.quotaRecovery.state = "cancelled";
       }
     }
-    const entry = await this.load(id, options.forcedAccountId, timing);
+    const journalAdmission = Boolean(this.deliveryWriter) && !receipt;
+    const entry = await this.load(id, options.forcedAccountId, timing, journalAdmission);
     if (!this.active.has(id)) {
       await sendPhase(timing, "settings", () =>
         this.applySettings(thread, entry.client, thread.detail.summary.settings),
@@ -1507,12 +1699,15 @@ export class Engine extends EventEmitter {
       deliveryMode: queue ? "queue" : "steer",
     };
     let wasDefaultTitle = false;
-    if (!receipt) {
+    let clearedProject: { projectId: string; updatedAt: number; clearedAt: number } | undefined;
+    const admitMessage = () => {
+      if (receipt) return;
+      const draftUpdatedAt = thread.detail.draft?.updatedAt;
+      const projectDraft = input.projectDraft;
       thread.receipts[clientId] = { fingerprint: hash, message };
       thread.detail.queuedMessages.push(message);
       if (thread.detail.draft && input.draftUpdatedAt === thread.detail.draft.updatedAt)
         thread.detail.draft = null;
-      const projectDraft = input.projectDraft;
       if (
         projectDraft &&
         projectDraft.projectId === thread.detail.summary.projectId &&
@@ -1520,16 +1715,52 @@ export class Engine extends EventEmitter {
       ) {
         const cleared = blankDraft();
         this.data.projectDrafts[projectDraft.projectId] = cleared;
-        this.publish({
-          type: "projectDraft.changed",
+        clearedProject = {
           projectId: projectDraft.projectId,
-          draft: cleared,
-        });
+          updatedAt: projectDraft.updatedAt,
+          clearedAt: cleared.updatedAt,
+        };
       }
       wasDefaultTitle = thread.detail.summary.title === "Новая сессия" && !thread.customTitle;
       if (wasDefaultTitle) thread.detail.summary.title = rawText.trim().slice(0, 100) || "Вложения";
+      return {
+        kind: "enqueue" as const,
+        message: message as Extract<DeliveryEntry, { kind: "enqueue" }>["message"],
+        fingerprint: hash,
+        binding: {
+          nativeId: thread.nativeId!,
+          accountId: thread.accountId!,
+          options: thread.options,
+          defaults: thread.defaults,
+        },
+        models: this.data.models,
+        draftUpdatedAt: input.draftUpdatedAt === draftUpdatedAt ? draftUpdatedAt : undefined,
+        projectDraft: clearedProject,
+      };
+    };
+    if (journalAdmission) {
+      await sendPhase(timing, "queueSave", () =>
+        this.commitDelivery(id, () => {
+          const entry = admitMessage()!;
+          thread.detail.summary.queuedMessageCount = thread.detail.queuedMessages.filter(
+            (queued) => queued.deliveryMode !== "steer",
+          ).length;
+          this.deliveryBindings.delete(id);
+          // Quota recovery state is outside the delivery record.
+          return { entry, checkpoint: Boolean(thread.quotaRecovery) };
+        }),
+      );
+    } else {
+      admitMessage();
+      await sendPhase(timing, "queueSave", () => this.saveAdmission(message));
     }
-    await sendPhase(timing, "queueSave", () => this.saveAdmission(message));
+    if (clearedProject) {
+      this.publish({
+        type: "projectDraft.changed",
+        projectId: clearedProject.projectId,
+        draft: this.data.projectDrafts[clearedProject.projectId]!,
+      });
+    }
     this.changed(id);
     if (wasDefaultTitle && rawText.trim() && this.generateTitle && !options.isContinuation) {
       const fallbackTitle = thread.detail.summary.title;
@@ -1553,53 +1784,114 @@ export class Engine extends EventEmitter {
         })
         .catch(() => undefined);
     }
-    if (!queue || !this.active.has(id))
-      await this.dispatch(
-        id,
-        message,
-        entry,
-        receipt ? undefined : serializePastedMessage(rawText, input),
-        timing,
-      );
+    if (!queue || !this.active.has(id)) await this.dispatch(id, message, entry, timing);
     return message;
+  }
+
+  private markUnknownPrompts(id: string) {
+    const pending = this.journalPrompts.get(id);
+    if (!pending) return;
+    const { detail, receipts } = this.thread(id);
+    for (const message of pending) {
+      message.deliveryError = {
+        message: "Доставка прервана. Сообщение автоматически повторно не отправлялось.",
+        retryable: false,
+      };
+      const receipt = receipts[message.id];
+      if (receipt) receipt.message.deliveryError = message.deliveryError;
+      if (!detail.queuedMessages.includes(message)) detail.queuedMessages.push(message);
+    }
+    this.journalPrompts.delete(id);
   }
 
   private async dispatch(
     id: string,
     message: QueuedMessage,
     entry: AccountClientEntry,
-    promptText = serializePastedMessage(message.text, message),
     timing?: SendTiming,
   ) {
     const thread = this.thread(id);
     const detail = thread.detail;
     if (this.unsavedAdmissions.has(message))
       await sendPhase(timing, "queueSave", () => this.saveAdmission(message));
-    if (message.status !== "queued" || !detail.queuedMessages.includes(message)) return;
-    if (!entry.loaded.has(id))
-      throw new AppError("Соединение прервано. Повторите отправку из очереди.", 409, "conflict");
-    const current = detail.turns.find((candidate) => candidate.id === detail.summary.currentTurnId);
-    const turn = applyDispatchIntent(
-      thread,
-      message,
-      current?.id ?? randomUUID(),
-      current?.startedAt ?? Date.now(),
-      Date.now(),
-      current,
-    );
-    this.active.set(id, (this.active.get(id) ?? 0) + 1);
-    this.activeAccount.set(id, entry.accountId);
-    try {
-      await sendPhase(timing, "dispatchSave", () => this.save());
-    } catch (error) {
-      message.status = "queued";
-      message.deliveryError = {
-        message: "Не удалось сохранить сообщение. Оно не отправлено в Gemini.",
-        retryable: true,
+    let turn: TurnView | undefined;
+    let promptText = "";
+    let disconnected = false;
+    const journaled = Boolean(this.deliveryWriter);
+    const prepare = () => {
+      if (message.status !== "queued" || !detail.queuedMessages.includes(message)) return;
+      if (!entry.loaded.has(id)) {
+        disconnected = true;
+        return;
+      }
+      const current = detail.turns.find(
+        (candidate) => candidate.id === detail.summary.currentTurnId,
+      );
+      const startedAt = current?.startedAt ?? Date.now();
+      const updatedAt = Date.now();
+      const receipt = Object.hasOwn(thread.receipts, message.id)
+        ? thread.receipts[message.id]
+        : undefined;
+      const checkpoint = this.deliveryBindings.has(id) || receipt?.message.status !== "queued";
+      promptText = serializePastedMessage(message.text, message);
+      turn = applyDispatchIntent(
+        thread,
+        message,
+        current?.id ?? randomUUID(),
+        startedAt,
+        updatedAt,
+        current,
+      );
+      if (journaled) {
+        if (receipt) {
+          receipt.message.status = "dispatching";
+          delete receipt.message.deliveryError;
+        }
+        const pending = this.journalPrompts.get(id) ?? new Set();
+        pending.add(message);
+        this.journalPrompts.set(id, pending);
+      }
+      this.active.set(id, (this.active.get(id) ?? 0) + 1);
+      this.activeAccount.set(id, entry.accountId);
+      return {
+        entry: {
+          kind: "dispatch" as const,
+          threadId: id,
+          messageId: message.id,
+          turnId: turn.id,
+          startedAt,
+          updatedAt,
+        },
+        checkpoint,
       };
-      turn.items = turn.items.filter((item) => item.id !== message.id);
-      this.completePrompt(id, turn.id, "failed", message.deliveryError.message);
-      throw error;
+    };
+    if (journaled) {
+      await sendPhase(timing, "dispatchSave", () => this.commitDelivery(id, prepare));
+    } else if (prepare()) {
+      try {
+        await sendPhase(timing, "dispatchSave", () => this.save());
+      } catch (error) {
+        message.status = "queued";
+        message.deliveryError = {
+          message: "Не удалось сохранить сообщение. Оно не отправлено в Gemini.",
+          retryable: true,
+        };
+        turn!.items = turn!.items.filter((item) => item.id !== message.id);
+        this.completePrompt(id, turn!.id, "failed", message.deliveryError.message);
+        throw error;
+      }
+    }
+    if (disconnected)
+      throw new AppError("Соединение прервано. Повторите отправку из очереди.", 409, "conflict");
+    if (!turn) return;
+    if (journaled && !entry.loaded.has(id)) {
+      this.markUnknownPrompts(id);
+      await this.save();
+      throw new AppError(
+        "Доставка прервана. Сообщение автоматически повторно не отправлялось.",
+        409,
+        "conflict",
+      );
     }
     this.changed(id);
     const prompt: any[] = [
@@ -1632,8 +1924,13 @@ export class Engine extends EventEmitter {
     this.changed(id);
     const failedAccountId = entry.accountId;
     const turnId = turn.id;
+    const settleDelivery = () => {
+      const pending = this.journalPrompts.get(id);
+      if (pending?.delete(message) && pending.size === 0) this.journalPrompts.delete(id);
+    };
     void request.then(
       (result) => {
+        settleDelivery();
         timing?.stop("ended");
         this.completePrompt(
           id,
@@ -1642,6 +1939,7 @@ export class Engine extends EventEmitter {
         );
       },
       (error: unknown) => {
+        settleDelivery();
         timing?.stop("failed");
         const failure = classifyGeminiTurnFailure(error);
         const shouldRecover =
@@ -1853,7 +2151,7 @@ export class Engine extends EventEmitter {
     ) {
       void this.resetAccountClient(ownerAccountId).catch(() => undefined);
     }
-    void this.save()
+    void this.saveThread(id)
       .then(async () => {
         if (status !== "completed" || this.closing) return;
         const next = detail.queuedMessages.find((m) => m.status === "queued" && !m.deliveryError);
@@ -1876,8 +2174,10 @@ export class Engine extends EventEmitter {
       );
     }
     if (update.sessionUpdate === "config_option_update") this.configure(thread, update);
-    if (update.sessionUpdate === "session_info_update" && update.title && !thread.customTitle)
+    if (update.sessionUpdate === "session_info_update" && update.title && !thread.customTitle) {
       thread.detail.summary.title = String(update.title).slice(0, 200);
+      if (this.deliveryWriter) this.checkpointThreads.set(id, Symbol());
+    }
     const turn = thread.detail.turns.find((t) => t.id === thread.detail.summary.currentTurnId);
     if (!turn) {
       this.schedule(id);
@@ -2073,7 +2373,7 @@ export class Engine extends EventEmitter {
             this.thread(id).detail.summary.settings,
           ),
         );
-      await this.dispatch(id, message, entry, undefined, timing);
+      await this.dispatch(id, message, entry, timing);
       return message;
     });
   }
@@ -2100,5 +2400,6 @@ export class Engine extends EventEmitter {
     }
     this.clients.clear();
     await this.save();
+    if (this.deliveryWriter) await this.commit(() => this.deliveryWriter!.retire(), true);
   }
 }

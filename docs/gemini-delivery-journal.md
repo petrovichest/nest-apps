@@ -170,3 +170,36 @@ W can probe after promotion with a nonblocking lock acquisition and must keep
 legacy writes on any missing or invalid proof. W must revalidate the measured
 artifact before choosing it for a managed rollback, retain it while a journal
 exists, and apply the retirement ordering above before any other switch.
+
+## W
+
+The W daemon starts with legacy writes. A separate local process waits for the
+installed updater to release the management lock, verifies format 1 handoff
+for its own installed release and the pinned R′ SHA
+`8348928cd6c9000ea702f02c8e1c865a4b3a3063`, and enables journaling only on
+success. Daemon readiness does not depend on that process. A missing or
+invalid proof leaves legacy writes enabled.
+
+The engine orders state capture and delivery records. A thread-local
+checkpoint can prepare and sync its temporary file while unrelated threads
+append to the journal. Snapshot rename and directory sync share the append
+durability order. The snapshot carries the watermark from its original
+capture, so every subsequent frame still replays. Changes to the same
+thread's delivery prerequisites either wait for the prepared snapshot or
+use a full checkpoint. An enqueue can
+carry a new session binding and model discovery. A dispatch uses an ordinary
+checkpoint when its changed prerequisites cannot be represented by the
+dispatch record. A checkpoint captures immutable bytes and its watermark
+together. Completed turns are encoded once and their bytes are reused for
+subsequent v1 checkpoints. Live queues remove messages at ACP handoff as before.
+Checkpoints keep the dispatching entry until ACP resolves so that recovery can
+report ambiguity even when the intent's sequence is already folded. Any
+uncertain write stops the writer and daemon. The next owner checks and replays
+the valid prefix. Large or unrepresentable records use ordinary snapshots, and
+a checkpoint retires a generation above 64 MiB.
+
+The W manager stops the old owner before checking for an unfolded journal.
+With a journal, the only release it can select is the measured R′ path from
+the valid handoff. It waits for the R′ reader to retire the journal before
+unpausing the installation. Without a journal, ordinary release switches can
+continue. Normal W shutdown checkpoints and retires its generation.
