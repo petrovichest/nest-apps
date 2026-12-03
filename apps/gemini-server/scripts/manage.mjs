@@ -15,7 +15,19 @@ import {
 } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, delimiter, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import {
+  clearHandoff,
+  measureOrigin,
+  recordPrepared,
+  recordPromoted,
+  releaseCommit,
+  releaseLink,
+  requireManagementLock,
+  syncPath,
+  verifyOrigin,
+} from "./update-handoff.mjs";
 
 const exec = promisify(execFile);
 process.env.PATH = `${resolve(process.execPath, "..")}${delimiter}${process.env.PATH || ""}`;
@@ -177,9 +189,11 @@ async function writeService(targetRelease) {
   const target = targetRelease || (await currentReleasePath());
   await mkdir(unitDir, { recursive: true });
   await mkdir(root, { recursive: true, mode: 0o700 });
-  const temporaryLink = join(root, `.current-${randomUUID()}`);
-  await symlink(target, temporaryLink);
-  await rename(temporaryLink, join(root, "current"));
+  if (!(await releaseLink(root, "current", target).catch(() => null))) {
+    const temporaryLink = join(root, `.current-${randomUUID()}`);
+    await symlink(target, temporaryLink);
+    await rename(temporaryLink, join(root, "current"));
+  }
 
   const nodeBin = await realpath(process.execPath);
   for (const [name, file, description] of [
@@ -211,12 +225,34 @@ async function writeService(targetRelease) {
   await exec("systemctl", ["--user", "daemon-reload"]);
 }
 
-async function waitHealthy(target, recoveryState = "ready") {
+function healthyRelease(value, target, recoveryState) {
+  return (
+    value?.status === "ok" &&
+    value.releasePath === target &&
+    value.recoveryState === recoveryState &&
+    value.restartProtocolVersion === 1 &&
+    value.transport === "daemon" &&
+    value.appServer?.state === "ready"
+  );
+}
+
+async function waitHealthy(target, recoveryState = "ready", exact = false) {
   for (let attempt = 0; attempt < 360; attempt++) {
     try {
       const value = await api("health");
-      if (value.recoveryState === recoveryState && value.releasePath === target) return;
-      if (recoveryState === "ready" && value.status === "ok" && !("recoveryState" in value)) return;
+      if (
+        exact
+          ? healthyRelease(value, target, recoveryState)
+          : value.recoveryState === recoveryState && value.releasePath === target
+      )
+        return;
+      if (
+        !exact &&
+        recoveryState === "ready" &&
+        value.status === "ok" &&
+        !("recoveryState" in value)
+      )
+        return;
     } catch {
       /* Restart still in progress. */
     }
@@ -240,11 +276,39 @@ async function requireLegacyState() {
   throw new Error("GeminiNest must recover its delivery journal before switching releases");
 }
 
-async function updateRelease(target) {
+async function prepareHandoff(old, target, manifest) {
+  if (
+    !manifest ||
+    old === target ||
+    fileURLToPath(import.meta.url) !== join(old, "apps/gemini-server/scripts/manage.mjs")
+  )
+    return;
+  const health = await api("health").catch(() => null);
+  if (!healthyRelease(health, old, "ready")) return;
+  await releaseLink(root, "current", old);
+  await verifyRelease(old);
+  const origin = await measureOrigin(old, process.execPath);
+  return recordPrepared(configRoot, origin, { path: target, commit: manifest.commit });
+}
+
+async function updateRelease(target, manifest) {
   await verifyRelease(target);
+  if (
+    manifest &&
+    ((await realpath(target)) !== target || (await releaseCommit(target)) !== manifest.commit)
+  )
+    throw new Error("Built release does not match its manifest");
   const old = await currentReleasePath();
   await requireLegacyState();
-  await api("internal/restart/prepare", { supportedRunnerProtocols: [1] }).catch(() => undefined);
+  await clearHandoff(configRoot);
+  const handoff = await prepareHandoff(old, target, manifest);
+  const restart = await api("internal/restart/prepare", { supportedRunnerProtocols: [1] }).catch(
+    () => undefined,
+  );
+  if (restart?.canRestart === false || (handoff && restart?.canRestart !== true)) {
+    await clearHandoff(configRoot);
+    throw new Error("GeminiNest rejected the release switch");
+  }
   try {
     await setRelease(target, true);
     await writeService(target);
@@ -254,23 +318,43 @@ async function updateRelease(target) {
       "gemininest-daemon.service",
       "gemininest.service",
     ]);
-    await waitHealthy(target, "draining");
+    await waitHealthy(target, "draining", !!handoff);
+    await setRelease(target, false);
+    await api("internal/restart/resume", {});
+    await waitHealthy(target, "ready", !!handoff);
+    await requireLegacyState();
+    if (handoff) {
+      await verifyOrigin(handoff.origin, process.execPath);
+      if ((await releaseCommit(target)) !== handoff.target.commit)
+        throw new Error("GeminiNest target commit changed during promotion");
+    }
+    const previousLink = join(root, `.previous-${randomUUID()}`);
+    await symlink(old, previousLink);
+    await rename(previousLink, join(root, "previous"));
+    if (handoff) {
+      await syncPath(envPath);
+      await syncPath(configRoot);
+      await syncPath(root);
+      await recordPromoted(
+        configRoot,
+        handoff,
+        await releaseLink(root, "current", target),
+        await releaseLink(root, "previous", old),
+      );
+    }
   } catch (error) {
     await exec("systemctl", ["--user", "stop", "gemininest.service", "gemininest-daemon.service"]);
+    await clearHandoff(configRoot);
     await requireLegacyState();
+    if (handoff) await verifyOrigin(handoff.origin, process.execPath);
     await setRelease(old, false);
     await writeService(old);
     await exec("systemctl", ["--user", "start", "gemininest-daemon.service", "gemininest.service"]);
-    await waitHealthy(old, "ready");
+    await waitHealthy(old, "ready", !!handoff);
     throw new Error(`Update failed; previous GeminiNest release restored: ${error.message}`, {
       cause: error,
     });
   }
-  await setRelease(target, false);
-  await api("internal/restart/resume", {});
-  const previousLink = join(root, `.previous-${randomUUID()}`);
-  await symlink(old, previousLink);
-  await rename(previousLink, join(root, "previous"));
   process.stdout.write("GeminiNest updated successfully.\n");
 }
 
@@ -417,7 +501,7 @@ async function updateWorker() {
     await writeStatus("building", "none", "Собираем сервер и веб-клиент GeminiNest", latest);
     const target = await buildRelease(latest);
     await writeStatus("restarting", "none", "Активируем новую версию GeminiNest", latest);
-    await updateRelease(target);
+    await updateRelease(target, latest);
     await writeStatus("idle", "updated", "GeminiNest успешно обновлён", latest);
   } catch (error) {
     await writeStatus(
@@ -430,16 +514,22 @@ async function updateWorker() {
   }
 }
 
-if (
-  ["setup", "update", "update-worker", "check-update", "restart", "stop"].includes(command) &&
-  !process.argv.includes("--locked")
-) {
+const managesInstall = [
+  "setup",
+  "update",
+  "update-worker",
+  "check-update",
+  "restart",
+  "stop",
+].includes(command);
+if (managesInstall && !process.argv.includes("--locked")) {
   await mkdir(configRoot, { recursive: true, mode: 0o700 });
   try {
     const result = await exec(
       "flock",
       [
         "--nonblock",
+        "--no-fork",
         "--conflict-exit-code",
         "75",
         join(configRoot, "manage.lock"),
@@ -461,6 +551,7 @@ if (
   }
 } else
   try {
+    if (managesInstall) await requireManagementLock(configRoot);
     if (command === "setup") {
       await verifyRelease(release);
       for (const name of ["gemininest.service", "gemininest-daemon.service"]) {
@@ -474,6 +565,7 @@ if (
           );
       }
       await requireLegacyState();
+      await clearHandoff(configRoot);
       const agy = await executable(process.env.GEMININEST_AGY_BIN || "agy");
       await mkdir(configRoot, { recursive: true, mode: 0o700 });
       await chmod(configRoot, 0o700);

@@ -127,3 +127,46 @@ dispatch intent, including loss of the W process without shutdown. Subsequent
 rollback to B0 is allowed only after R has completed recovery and retired the
 journal. R provides the reader and blocks unsupported switches. W activation,
 writer serialization, and the exact-target proof are future release gates.
+
+## Updater bridge (R′)
+
+R′ keeps the same reader and legacy writes as R. The installed R′ manager
+creates a handoff only for a normal manifest-driven update from its own
+healthy release. R and B0 can install R′ normally. A transition initiated by
+either older manager, setup, or an installer invoking the target's manager
+does not create a handoff.
+
+The manager owns `manage.lock` for the entire switch. It verifies the
+manifest's full target Git SHA against the detached release and measures the
+running origin, identified by the installed manager's path and exact daemon
+health. The origin includes the full detached Git SHA, matching
+`.gemininest-built` provenance, canonical release path, and SHA-256 of the
+installed server and client bundles, workspace packages, npm dependencies,
+manager scripts, and Node binary. This measures the local build at preparation
+and assumes the publisher, installation owner, and system runtime are
+trusted. The lock serializes supported management operations. An actor who
+can execute code as the owner can also modify the installation or its key.
+
+`update-handoff.json` in the private config directory contains
+`{record, mac}`. The HMAC-SHA-256 key is installation-local. Format 1 records
+contain `format`, `phase`, a random `attempt`, `origin: {path, commit, digest}`
+and `target: {path, commit}`. Only `phase: "promoted"` can authorize W.
+The manager writes and syncs `prepared` before draining or switching services.
+After the target proves exact draining and then exact ready with the existing
+restart protocol, the manager rechecks the origin digest and target SHA. It
+syncs the environment and release links, then atomically writes and syncs the
+matching `promoted` record with the `current` and `previous` link identities
+(device, inode and ctime). Failed promotions remove the record before verifying
+the rollback artifact and waiting for the origin to recover. The journal guard
+still applies to release switches and failed-promotion rollback. An interruption
+that leaves `prepared` grants no authorization.
+
+W must pin the **published full SHA of the accepted R′** as its approved origin
+and supply its own running path and full Git SHA to `readPromotedHandoff`.
+The reader requires the same management lock, validates the MAC, phase, SHAs,
+paths and links, and remeasures the rollback artifact. The target daemon must
+start in legacy mode and must never wait on this lock to report readiness.
+W can probe after promotion with a nonblocking lock acquisition and must keep
+legacy writes on any missing or invalid proof. W must revalidate the measured
+artifact before choosing it for a managed rollback, retain it while a journal
+exists, and apply the retirement ordering above before any other switch.
