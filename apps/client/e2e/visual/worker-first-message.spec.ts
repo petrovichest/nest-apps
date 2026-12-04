@@ -63,7 +63,13 @@ async function installWorkerFixture(
     settings: { ...mainThread.settings, collaborationMode: "default" },
     relation: { kind: "session", sessionId: threadId },
   };
-  const seed = { ...snapshot, attention: [], projects: [project], threads: [] };
+  const seed = {
+    ...snapshot,
+    instanceId: "worker-first-message-fixture",
+    attention: [],
+    projects: [project],
+    threads: [],
+  };
   const emptyDraft = { input: "", annotations: [], images: [], goalMode: false };
   let detail: ThreadDetail | undefined;
   let sequence = seed.sequence;
@@ -143,7 +149,9 @@ async function installWorkerFixture(
     route.fulfill({
       status: detail ? 200 : 404,
       headers,
-      json: detail ?? { error: { code: "not_found" } },
+      json: detail
+        ? { ...detail, version: { instanceId: seed.instanceId, sequence } }
+        : { error: { code: "not_found" } },
     }),
   );
   const messages: QueueMessageRequest[] = [];
