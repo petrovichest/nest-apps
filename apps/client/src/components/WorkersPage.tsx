@@ -149,7 +149,11 @@ export function WorkersPage({
     try {
       const { threadId } = await api.startWorker(workerId, projectId, creationId);
       lastAttempt.current = undefined;
-      if (mounted.current) await navigate(`/threads/${encodeURIComponent(threadId)}`);
+      if (mounted.current) {
+        await navigate(`/threads/${encodeURIComponent(threadId)}`, {
+          state: { focusComposer: true },
+        });
+      }
     } catch (cause) {
       if (mounted.current)
         setLaunchError({
