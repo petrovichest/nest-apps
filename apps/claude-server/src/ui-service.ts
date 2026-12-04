@@ -122,6 +122,14 @@ function blankThread(
 }
 
 /** Adapts independent Claude owners to the existing Nest UI contract. */
+type ThreadWorkspace = {
+  cwd: string;
+  title: string;
+  model?: string;
+  workerContext?: string;
+  settings?: SessionSettings;
+};
+
 export class UiService extends EventEmitter {
   readonly store: UiStore;
   readonly attachments: AttachmentStore;
@@ -398,7 +406,9 @@ export class UiService extends EventEmitter {
   ): void {
     this.workerSessionProvider = provider;
     this.workerTurnMemory = turnMemory;
-    if (turnMemory) this.manager.setWorkerMemorySessions((id) => Boolean(provider(id)));
+    this.manager.setWorkerMemorySessions((id) =>
+      Boolean(this.store.data.threads[id]?.initialWorkerContext || (turnMemory && provider(id))),
+    );
   }
 
   setBrowserStatusProvider(provider: (threadId: string) => BrowserThreadStatus): void {
@@ -1487,7 +1497,7 @@ export class UiService extends EventEmitter {
     projectId: string,
     clientCreationId: string,
     draft?: UpdateThreadDraftRequest,
-    workspace?: { cwd: string; title: string; model?: string },
+    workspace?: ThreadWorkspace,
     beforePublish?: (threadId: string) => void,
   ): Promise<{ thread: ThreadSummary; draft: ThreadDraft | null }> {
     assertUuid(clientCreationId, "clientCreationId");
@@ -1518,7 +1528,7 @@ export class UiService extends EventEmitter {
     clientCreationId: string,
     fingerprint: string,
     draft?: UpdateThreadDraftRequest,
-    workspace?: { cwd: string; title: string; model?: string },
+    workspace?: ThreadWorkspace,
     beforePublish?: (threadId: string) => void,
   ): Promise<{ thread: ThreadSummary; draft: ThreadDraft | null }> {
     const project = projectId ? this.project(projectId) : null,
@@ -1569,6 +1579,20 @@ export class UiService extends EventEmitter {
             ? { reasoningEffort: defaultEffort }
             : {}),
         };
+        if (workspace?.workerContext) {
+          thread.initialWorkerContext = workspace.workerContext;
+          if (workspace.settings) {
+            const { model, reasoningEffort, openRouterEndpoint, collaborationMode } =
+              workspace.settings;
+            thread.settings = {
+              ...thread.settings,
+              collaborationMode: collaborationMode === "plan" ? "plan" : "default",
+              ...(model === undefined ? {} : { model }),
+              ...(openRouterEndpoint === undefined ? {} : { openRouterEndpoint }),
+              reasoningEffort,
+            };
+          }
+        }
         if (draft)
           thread.draft = {
             ...draft,
@@ -2053,6 +2077,7 @@ export class UiService extends EventEmitter {
     if (owner?.state === "interrupted" && owner.awaitingResult) return;
     const idle = owner && ["idle", "interrupted", "failed", "closed"].includes(owner.state);
     const worker = this.workerTurnMemory && this.workerSessionProvider?.(id);
+    const needsWorkerContext = Boolean(worker || this.thread(id).initialWorkerContext);
     const requestedModel = this.manager.config.openRouter
       ? (this.thread(id).settings.model ??
         this.manager.config.openRouter.models.find((item) => item.isDefault)?.id)
@@ -2089,7 +2114,7 @@ export class UiService extends EventEmitter {
       !(
         candidate.deliveryMode === "steer" &&
         owner.capabilities?.steer &&
-        (!worker || owner.capabilities.workerTurnMemory) &&
+        (!needsWorkerContext || owner.capabilities.workerTurnMemory) &&
         ["running", "waiting"].includes(owner.state)
       )
     )
@@ -2103,7 +2128,7 @@ export class UiService extends EventEmitter {
       (owner.state === "failed" ||
         owner.releasePath !== this.manager.config.releasePath ||
         !owner.capabilities?.steer ||
-        (worker && !owner.capabilities.workerTurnMemory) ||
+        (needsWorkerContext && !owner.capabilities.workerTurnMemory) ||
         browserChanged ||
         openRouterConnectionChanged ||
         accountConnectionChanged ||
@@ -2176,8 +2201,9 @@ export class UiService extends EventEmitter {
         );
       // The launch message already contains the initial snapshot. Read later snapshots
       // at dispatch, so time spent waiting in the queue does not leave them stale.
+      const workerContext = thread.initialWorkerContext;
       const workerMemory =
-        worker && !/^kanban:[\da-f-]{36}:start$/i.test(clientMessageId)
+        worker && !workerContext && !/^kanban:[\da-f-]{36}:start$/i.test(clientMessageId)
           ? await this.workerTurnMemory?.(id, thread.cwd).catch(() => {
               process.stderr.write("OpenNest: Worker memory is unavailable.\n");
               return undefined;
@@ -2187,6 +2213,7 @@ export class UiService extends EventEmitter {
         ...(message.files?.length ? { files: message.files } : {}),
         ...(delivery.imageFiles?.length ? { images: delivery.imageFiles } : {}),
         ...(workerMemory === undefined ? {} : { workerMemory }),
+        ...(workerContext === undefined ? {} : { workerContext }),
       };
       const prompt = serializePastedMessage(message.text, pastedText(message));
       const result =
@@ -2287,6 +2314,7 @@ export class UiService extends EventEmitter {
     await this.store.update((data) => {
       const thread = data.threads[id]!;
       thread.nativeHistory = true;
+      delete thread.initialWorkerContext;
       thread.queue = thread.queue.filter((item) => item.id !== messageId);
       for (const delivery of Object.values(thread.deliveries))
         if (delivery.messageId === messageId) {

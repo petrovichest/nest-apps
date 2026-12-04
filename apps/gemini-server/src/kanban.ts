@@ -69,24 +69,28 @@ export async function registerGeminiKanban(
           {
             cwd: job.cwd,
             title: job.title,
+            ...(job.workerContext
+              ? { workerContext: job.workerContext, settings: job.settings }
+              : {}),
             ...(job.kind === "classify"
               ? { model: engine.data.taskDefaults.classificationModel ?? "gemini-3.8-flash" }
               : {}),
           },
           beforePublish,
         );
-        if (job.settings) {
+        if (job.settings && !job.workerContext) {
           await engine.settings(thread.id, {
             collaborationMode: job.settings.collaborationMode,
             model: job.settings.model ?? null,
             reasoningEffort: job.settings.reasoningEffort ?? null,
           });
         }
-        await engine.send(thread.id, {
-          input: job.prompt,
-          ...(job.images?.length ? { images: job.images } : {}),
-          clientMessageId: `kanban:${job.id}:start`,
-        });
+        if (!job.workerContext)
+          await engine.send(thread.id, {
+            input: job.prompt,
+            ...(job.images?.length ? { images: job.images } : {}),
+            clientMessageId: `kanban:${job.id}:start`,
+          });
         return { threadId: thread.id, sessionUrl: `/threads/${encodeURIComponent(thread.id)}` };
       },
       async resume(job) {

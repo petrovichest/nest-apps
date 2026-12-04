@@ -3086,9 +3086,11 @@ describe("skills API and explicit invocation", () => {
     await harness.app.close();
   });
 
-  it("attaches the Architect's grilling skill from the selected project on a cold catalog", async () => {
+  it("opens the Architect empty and supplies its grilling instructions on the first user turn", async () => {
     const { app, bridge, headers, projectPath } = await createSkillsHarness({ realProject: true });
     const skillPath = join(projectPath, ".agents", "skills", "grilling", "SKILL.md");
+    await mkdir(dirname(skillPath), { recursive: true });
+    await writeFile(skillPath, "Ask for the worker's responsibilities.");
     bridge.skills.push({
       name: "grilling",
       description: "Agree on a worker profile",
@@ -3106,19 +3108,39 @@ describe("skills API and explicit invocation", () => {
         payload: { creationId: "6b86e3ae-b101-4fef-8ca2-86f2aa272248" },
       });
       expect(started.statusCode).toBe(200);
-      await vi.waitFor(() =>
-        expect(
-          bridge.request.mock.calls.findLast(([method]) => method === "turn/start")?.[1],
-        ).toMatchObject({
-          input: [
-            { type: "text", text: expect.stringContaining("$grilling") },
-            { type: "skill", name: "grilling", path: skillPath },
-          ],
-        }),
-      );
+      const { threadId } = started.json<{ threadId: string }>();
+      expect(started.json()).toEqual({ threadId });
+      const detail = await app.inject({ url: `/api/v1/threads/${threadId}`, headers });
+      expect(detail.json()).toMatchObject({
+        summary: { state: "idle", currentTurnId: null },
+        turns: [],
+        queuedMessages: [],
+      });
+      expect(detail.json().summary.canAcceptDirectInput).not.toBe(false);
+      expect(bridge.request.mock.calls.some(([method]) => method === "turn/start")).toBe(false);
       expect(bridge.request.mock.calls.filter(([method]) => method === "skills/list")).toEqual([
         ["skills/list", { cwds: [projectPath], forceReload: false }],
       ]);
+
+      bridge.request.mockClear();
+      const input = "Help me design a worker";
+      const sent = await app.inject({
+        method: "POST",
+        url: `/api/v1/threads/${threadId}/turns`,
+        headers,
+        payload: { input, clientMessageId: "architect-first-message" },
+      });
+      expect(sent.statusCode).toBe(201);
+      expect(bridge.request.mock.calls.map(([method]) => method)).toEqual(["turn/start"]);
+      expect(bridge.request.mock.calls[0]?.[1]).toMatchObject({
+        input: [{ type: "text", text: input }],
+        additionalContext: {
+          "codexnest.worker.start": {
+            kind: "application",
+            value: expect.stringContaining("Ask for the worker's responsibilities."),
+          },
+        },
+      });
     } finally {
       await app.close();
     }
@@ -3246,6 +3268,13 @@ describe("worker memory on continued turns", () => {
       });
       expect(started.statusCode).toBe(200);
       const { threadId } = started.json<{ threadId: string }>();
+      const firstSend = await app.inject({
+        method: "POST",
+        url: `/api/v1/threads/${threadId}/turns`,
+        headers,
+        payload: { input: "Set up a reviewer", clientMessageId: "worker-memory-first" },
+      });
+      expect(firstSend.statusCode).toBe(201);
       await vi.waitFor(() => expect(bridge.threadTurns.get(threadId)).toHaveLength(1));
       const first = { ...bridge.threadTurns.get(threadId)![0]!, status: "completed" as const };
       bridge.threadTurns.set(threadId, [first]);
@@ -3289,6 +3318,7 @@ describe("worker memory on continued turns", () => {
           "codexnest.worker.memory": { kind: "untrusted", value: expect.stringContaining(note) },
         },
       });
+      expect(params.additionalContext).not.toHaveProperty(["codexnest.worker.start"]);
       expect(JSON.stringify(params)).not.toContain("production tenant");
 
       const ordinary = await app.inject({
@@ -11706,7 +11736,7 @@ function dismissibleQuestion(itemId: string, isBlocking = true): ServerRequest {
   } as ServerRequest;
 }
 
-async function createForkHarness(deliveryVersion: number | undefined = 1) {
+async function createForkHarness(deliveryVersion: number | undefined = 1, realProject = false) {
   const directory = await mkdtemp(join(tmpdir(), "codexnest-fork-api-test-"));
   directories.push(directory);
   const store = new StateStore(join(directory, "state.json"));
@@ -11716,7 +11746,7 @@ async function createForkHarness(deliveryVersion: number | undefined = 1) {
     state.projects.push({
       id: "project",
       displayName: "Project",
-      path: "/work",
+      path: realProject ? directory : "/work",
       createdAt: "2026-01-01",
       updatedAt: "2026-01-01",
     });
@@ -12823,16 +12853,27 @@ describe.each([1, 0])("missing first-session recovery (delivery version %s)", (d
     },
   );
 
-  it("moves the preserved first message and its attachment once when explicitly retried", async () => {
-    const { app, bridge, headers, store, projection } = await createForkHarness(deliveryVersion);
+  it.each([false, true])("moves first message on explicit retry (worker=%s)", async (worker) => {
+    const { app, bridge, headers, store, projection } = await createForkHarness(
+      deliveryVersion,
+      worker,
+    );
     try {
-      const created = await app.inject({
-        method: "POST",
-        url: "/api/v1/projects/project/threads",
+      const create = {
+        method: "POST" as const,
         headers,
-        payload: { clientCreationId: "original" },
-      });
-      expect(created.statusCode).toBe(201);
+        ...(worker
+          ? {
+              url: "/api/v1/workers/architect/sessions?projectId=project",
+              payload: { creationId: "6b86e3ae-b101-4fef-8ca2-86f2aa272248" },
+            }
+          : {
+              url: "/api/v1/projects/project/threads",
+              payload: { clientCreationId: "original" },
+            }),
+      };
+      const created = await app.inject(create);
+      expect(created.statusCode).toBe(worker ? 200 : 201);
       const upload = await app.inject({
         method: "POST",
         url: "/api/v1/threads/created/attachments?name=notes.txt&mediaType=text%2Fplain",
@@ -12903,6 +12944,14 @@ describe.each([1, 0])("missing first-session recovery (delivery version %s)", (d
         ([method, params]) => method === "turn/start" && params.threadId === "replacement",
       );
       expect(started?.[1]).toMatchObject({ serviceTier: null });
+      if (worker) {
+        expect(response.json().thread.workerSession).toMatchObject({ workerId: "architect" });
+        expect((await app.inject(create)).json()).toEqual({ threadId: "replacement" });
+        expect(started?.[1].additionalContext).toMatchObject({
+          "codexnest.worker.start": { value: expect.stringContaining("agent.mjs") },
+        });
+        expect(JSON.stringify(started?.[1].input)).not.toContain("agent.mjs");
+      }
       expect(started?.[1].input).toEqual(
         expect.arrayContaining([
           expect.objectContaining({ type: "image", url: "data:image/png;base64,AA==" }),

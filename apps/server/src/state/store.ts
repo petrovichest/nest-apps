@@ -262,6 +262,7 @@ export interface ThreadMetaState {
   dismissedPlanTurnId?: string;
   timelineArtifacts?: Record<string, TimelineArtifact[]>;
   // A separate optional key lets older versions still validate timelineArtifacts during rollback.
+  initialWorkerContext?: string;
   workerMemoryNotices?: Record<string, TimelineArtifact[]>;
   /** Historical state key retained for backwards compatibility. */
   interruptedReasoning?: Record<string, InterruptedTextActivityState[]>;
@@ -388,6 +389,7 @@ export interface CodexNestState {
       projectId: string;
       params: Record<string, unknown>;
       settings?: SessionSettings;
+      initialWorkerContext?: string;
       threadId: string | null;
     }
   >;

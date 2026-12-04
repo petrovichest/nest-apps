@@ -77,6 +77,9 @@ export async function registerClaudeKanban(
           {
             cwd: job.cwd,
             title: job.title,
+            ...(job.workerContext
+              ? { workerContext: job.workerContext, settings: job.settings }
+              : {}),
             // Task classification is a short routine step: unless settings choose a model, run it
             // on the fastest, cheapest one.
             ...(job.kind === "classify" ? { model: classifyModel } : {}),
@@ -84,7 +87,7 @@ export async function registerClaudeKanban(
           beforePublish,
         );
         // Settings chosen in the task field, applied like a new session's before its first message.
-        if (job.settings)
+        if (job.settings && !job.workerContext)
           await ui.settings(thread.id, {
             collaborationMode: job.settings.collaborationMode,
             model: job.settings.model ?? "default",
@@ -93,11 +96,12 @@ export async function registerClaudeKanban(
               : {}),
             reasoningEffort: job.settings.reasoningEffort,
           });
-        await ui.enqueue(thread.id, {
-          input: job.prompt,
-          ...(job.images?.length ? { images: job.images } : {}),
-          clientMessageId: `kanban:${job.id}:start`,
-        });
+        if (!job.workerContext)
+          await ui.enqueue(thread.id, {
+            input: job.prompt,
+            ...(job.images?.length ? { images: job.images } : {}),
+            clientMessageId: `kanban:${job.id}:start`,
+          });
         return { threadId: thread.id, sessionUrl: `/threads/${encodeURIComponent(thread.id)}` };
       },
       async resume(job) {

@@ -643,7 +643,9 @@ export async function buildApp(engine: Engine, options: BuildAppOptions = {}) {
       const match = await threadMessageMatch(
         candidate.detail.turns,
         config.nativeDir,
-        candidate.nativeId,
+        // Catalogue sessions use the local projection even for global search.
+        // Their raw ACP transcript includes engine-only startup context.
+        candidate.initialWorkerContext === undefined ? candidate.nativeId : undefined,
         q,
       );
       if (match) {

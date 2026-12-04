@@ -1,7 +1,8 @@
 import { buildApp } from "./app";
-import { createHash } from "node:crypto";
+import { WorkerStore } from "@nest-apps/kanban";
+import { createHash, randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Readable } from "node:stream";
@@ -80,6 +81,101 @@ async function setup(options?: EngineOptions) {
   const { thread } = await engine.createThread(project.id, "creation");
   return { engine, fake, thread, project, root, config };
 }
+
+it("opens an unconfigured worker empty and keeps ACP startup context out of messages and search", async () => {
+  const { engine, fake, config, project } = await setup();
+  const workers = new WorkerStore(join(config.stateDir, "kanban", "workers"));
+  const projectKey = await workers.projectKey(project.path);
+  const worker = await workers.create(
+    {
+      name: "Reviewer",
+      role: "Review",
+      instructions: "internal-review-instructions",
+      settings: {},
+    },
+    projectKey,
+  );
+  const app = await buildApp(engine);
+  cleanups.push(() => app.close());
+  const headers = { authorization: `Bearer ${config.token}` };
+  const open = {
+    method: "POST" as const,
+    url: `/api/v1/workers/${worker.id}/sessions?projectId=${project.id}`,
+    headers,
+    payload: { creationId: randomUUID() },
+  };
+  const created = await app.inject(open);
+  expect(created.statusCode).toBe(200);
+  const { threadId } = created.json();
+  expect(created.json()).toEqual({ threadId });
+  expect((await app.inject({ url: `/api/v1/threads/${threadId}`, headers })).json()).toMatchObject({
+    summary: { state: "idle", canAcceptDirectInput: true },
+    turns: [],
+    queuedMessages: [],
+  });
+  expect(fake.calls.some(({ method }) => method === "session/prompt")).toBe(false);
+  await app.close();
+  await engine.close();
+
+  const restored = new Engine(config, () => fake as unknown as AcpClient);
+  await restored.initialize();
+  cleanups.push(() => restored.close());
+  const next = await buildApp(restored);
+  cleanups.push(() => next.close());
+  expect((await next.inject(open)).json()).toEqual({ threadId });
+  const send = (payload: Record<string, unknown>) =>
+    next.inject({
+      method: "POST",
+      url: `/api/v1/threads/${threadId}/turns`,
+      headers,
+      payload,
+    });
+  const first = {
+    input: "Review this report",
+    clientMessageId: "first",
+    pasteBlocks: [{ id: "paste", text: "Report contents" }],
+    images: ["data:image/png;base64,AA=="],
+  };
+  expect((await send(first)).statusCode).toBe(200);
+  expect((await send(first)).statusCode).toBe(200);
+  const prompts = () => fake.calls.filter(({ method }) => method === "session/prompt");
+  expect(prompts()).toHaveLength(1);
+  const prompt = prompts()[0]!.params.prompt;
+  expect(prompt[0].text).toContain(worker.instructions);
+  expect(prompt[0].text).toContain("agent.mjs");
+  expect(prompt[0].text).toContain("Report contents");
+  expect(prompt[1]).toEqual({ type: "image", mimeType: "image/png", data: "AA==" });
+  expect(restored.detail(threadId).turns[0]?.items[0]).toMatchObject({
+    text: first.input,
+    pasteBlocks: first.pasteBlocks,
+    images: first.images,
+  });
+  fake.pending.shift()!.resolve({ stopReason: "end_turn" });
+  await vi.waitFor(() => expect(restored.summary(threadId).state).toBe("completed"));
+  const logDir = join(
+    config.nativeDir,
+    "gemininest",
+    "brain",
+    "native-session",
+    ".system_generated",
+    "logs",
+  );
+  await mkdir(logDir, { recursive: true });
+  await writeFile(
+    join(logDir, "transcript.jsonl"),
+    JSON.stringify({ content: prompt[0].text }) + "\n",
+  );
+  const searched = await next.inject({
+    url: `/api/v1/threads/search?scope=messages&q=${worker.instructions}`,
+    headers,
+  });
+  expect(searched.json().data).toEqual([]);
+  expect((await send({ input: "Now check line two", clientMessageId: "second" })).statusCode).toBe(
+    200,
+  );
+  expect(prompts()).toHaveLength(2);
+  expect(prompts()[1]!.params.prompt[0].text).toBe("Now check line two");
+});
 
 describe("Gemini send timing", () => {
   it("cleans up an unanswered observation after 60 seconds and reports only once", () => {

@@ -38,6 +38,7 @@ export interface UiThread {
   draft: ThreadDraft | null;
   queue: QueuedMessage[];
   nativeHistory?: boolean;
+  initialWorkerContext?: string;
   forkedFromId?: string;
   /** End of the native prefix inherited by a fork. Its usage was billed to the source. */
   inheritedThrough?: string;

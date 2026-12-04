@@ -165,6 +165,7 @@ type MessageContent = {
   files?: RunnerAttachment[];
   images?: RunnerAttachment[];
   workerMemory?: string;
+  workerContext?: string;
 };
 type CreateSession = {
   endpoint?: string | null;
@@ -407,7 +408,7 @@ export class SessionManager {
       ...(openRouter && messaging
         ? { artifactSigningKey: artifactSessionKey(this.config.token, id) }
         : {}),
-      ...(openRouter && this.workerSession?.(id) ? { workerTurnMemory: true } : {}),
+      ...(this.workerSession?.(id) ? { workerTurnMemory: true } : {}),
       protocolVersion: RUNNER_PROTOCOL_VERSION,
     };
   }
@@ -527,6 +528,7 @@ export class SessionManager {
         ...(input.files?.length ? { files: input.files } : {}),
         ...(input.images?.length ? { images: input.images } : {}),
         ...(input.workerMemory === undefined ? {} : { workerMemory: input.workerMemory }),
+        ...(input.workerContext === undefined ? {} : { workerContext: input.workerContext }),
       });
     });
   }

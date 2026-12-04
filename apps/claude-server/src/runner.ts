@@ -30,6 +30,7 @@ export interface RunnerTransport extends EventEmitter {
     text: string,
     content?: Record<string, unknown>[],
     workerMemory?: string,
+    workerContext?: string,
   ): void;
   respond(requestId: string, response: Record<string, unknown>): void;
   interrupt(): Promise<void>;
@@ -398,7 +399,7 @@ export class SessionRunner {
         : undefined;
     const response = method === "respond" ? record(params.response) : undefined;
     // A new snapshot can arrive on retry. It does not change the user's delivery identity.
-    const { workerMemory, ...delivery } = params;
+    const { workerMemory, workerContext, ...delivery } = params;
     const fingerprint = createHash("sha256")
       .update(canonical({ method, params: delivery }))
       .digest("hex");
@@ -479,6 +480,14 @@ export class SessionRunner {
         workerMemory.length > 32_768)
     )
       throw new RunnerError("invalid_request", "Invalid worker memory context");
+    if (
+      prepared &&
+      workerContext !== undefined &&
+      (!this.descriptor.workerTurnMemory ||
+        typeof workerContext !== "string" ||
+        workerContext.length > 1024 * 1024)
+    )
+      throw new RunnerError("invalid_request", "Invalid worker startup context");
     const receipt: CommandReceipt = { requestId, kind: method, fingerprint, status: "accepted" };
     this.receipts.set(requestId, receipt);
     await this.persistReceipts();
@@ -512,6 +521,7 @@ export class SessionRunner {
           prepared!.text,
           prepared!.content,
           typeof workerMemory === "string" ? workerMemory : undefined,
+          typeof workerContext === "string" ? workerContext : undefined,
         );
       } else if (method === "respond") {
         this.transport.respond(targetRequestId!, response!);

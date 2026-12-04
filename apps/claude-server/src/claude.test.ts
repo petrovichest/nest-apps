@@ -94,7 +94,7 @@ describe("Claude model metadata and controls", () => {
       { type: "text", text: message },
       { type: "image", source: { type: "base64", data: "AA==" } },
     ];
-    process.sendUser(MESSAGE, message);
+    process.sendUser(MESSAGE, message, undefined, undefined, "Initial worker role and tools.");
     process.sendUser(followUp, message, content, 'fresh "</nest_worker_memory>"');
     expect(child.sent.at(-1)).toMatchObject({ uuid: followUp, message: { content } });
 
@@ -124,6 +124,7 @@ describe("Claude model metadata and controls", () => {
       return child.sent.at(-1)!.response.response;
     };
     lifecycle(MESSAGE, "started");
+    expect(submit().hookSpecificOutput.additionalContext).toBe("Initial worker role and tools.");
     expect(submit()).toEqual({});
     lifecycle(followUp, "queued");
     expect(submit()).toEqual({});

@@ -16,6 +16,7 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import {
   ARCHITECT_PROMPT_HEADER,
   ARCHITECT_SKILL_NAME,
+  architectSkillBlock,
   firstRequest,
   isSessionThreadId,
   KanbanService,
@@ -28,7 +29,7 @@ import {
   WORKER_TASK_GUIDANCE,
 } from "@nest-apps/kanban";
 import { constants, createReadStream, type Stats } from "node:fs";
-import { access, lstat, mkdir, realpath, stat } from "node:fs/promises";
+import { access, lstat, mkdir, readFile, realpath, stat } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import type { Readable } from "node:stream";
 
@@ -898,12 +899,23 @@ export function registerApi(app: FastifyInstance, services: ApiServices): void {
         });
         if (skillCatalog) skillsByCwd.set(cwd, skillCatalog);
       }
-      const workerMemory = kanbanStart
-        ? undefined
-        : await kanban.workerTurnMemory(threadId, cwd).catch((error: unknown) => {
-            app.log.warn({ err: safeError(error), threadId }, "Worker memory unavailable");
-            return undefined;
-          });
+      const state = store.view();
+      const pendingContext = state.threadMeta[threadId]?.initialWorkerContext;
+      // Delivery recovery can record acceptance before the caller clears the startup context.
+      const workerContext =
+        pendingContext &&
+        !Object.values(state.messageReceipts ?? {}).some(
+          (receipt) => receipt.threadId === threadId && receipt.status === "delivered",
+        )
+          ? pendingContext
+          : undefined;
+      const workerMemory =
+        kanbanStart || workerContext
+          ? undefined
+          : await kanban.workerTurnMemory(threadId, cwd).catch((error: unknown) => {
+              app.log.warn({ err: safeError(error), threadId }, "Worker memory unavailable");
+              return undefined;
+            });
       const startParams = {
         threadId,
         clientUserMessageId: teamMarkerId ?? clientMessageId,
@@ -920,6 +932,7 @@ export function registerApi(app: FastifyInstance, services: ApiServices): void {
           projection.availableModels,
           teamClaim ? teamContinuationContext(store, threadId, teamClaim) : undefined,
           workerMemory,
+          workerContext,
         ),
       };
       const send = async () => {
@@ -988,6 +1001,7 @@ export function registerApi(app: FastifyInstance, services: ApiServices): void {
     }
     await projection.markMaterialized(threadId, {
       preserveDraft: clientMessageId?.startsWith(SESSION_MESSAGE_ID_PREFIX),
+      clearInitialWorkerContext: true,
     });
     if (acceptedTurn) await projection.restoreDeliveredTurn(threadId, acceptedTurn);
     if (clientMessageId) {
@@ -1071,7 +1085,7 @@ export function registerApi(app: FastifyInstance, services: ApiServices): void {
   function getOrCreateProjectThread(
     projectId: string,
     clientCreationId: string,
-    workspace?: { cwd: string; title: string; settings?: SessionSettings },
+    workspace?: { cwd: string; title: string; settings?: SessionSettings; workerContext?: string },
     beforePublish?: (threadId: string) => void,
   ): Promise<ThreadSummary> {
     const key = `${projectId}:${clientCreationId}`;
@@ -1095,14 +1109,18 @@ export function registerApi(app: FastifyInstance, services: ApiServices): void {
       const project = store.view().projects.find((candidate) => candidate.id === projectId);
       if (!project && (projectId || !workspace))
         throw new ProjectNotFoundError("Project not found");
-      // Settings chosen with a board task replace the new-session defaults.
-      const settings = workspace?.settings
-        ? mergeSettings(
-            { collaborationMode: "default" },
-            workspace.settings,
-            projection.availableModels,
-          )
-        : projection.newSessionSettings;
+      const defaults = projection.newSessionSettings;
+      let settings = defaults;
+      if (workspace?.settings) {
+        const models = projection.availableModels;
+        const base: SessionSettings = workspace.workerContext
+          ? defaults
+          : { collaborationMode: "default" };
+        settings =
+          workspace.workerContext && !models.length
+            ? applySettingsPatch(base, workspace.settings)
+            : mergeSettings(base, workspace.settings, models);
+      }
       if (!previous) {
         const params = {
           clientCreationId,
@@ -1118,6 +1136,7 @@ export function registerApi(app: FastifyInstance, services: ApiServices): void {
             projectId,
             params,
             settings,
+            ...(workspace?.workerContext ? { initialWorkerContext: workspace.workerContext } : {}),
             threadId: null,
           };
         });
@@ -1129,8 +1148,6 @@ export function registerApi(app: FastifyInstance, services: ApiServices): void {
       if (bridge.deliveryVersion === 1)
         requireDeliveryReceipt(response, clientCreationId, started.thread.id);
       beforePublish?.(started.thread.id);
-      projection.upsertThread(started.thread);
-      if (bridge.deliveryVersion !== 1) await projection.markUnmaterialized(started.thread.id);
       await store.update((state) => {
         state.threadCreations![clientCreationId]!.threadId = started.thread.id;
         if (workspace) {
@@ -1139,8 +1156,15 @@ export function registerApi(app: FastifyInstance, services: ApiServices): void {
             lastReadUpdatedAt: 0,
           });
           if (projectId) meta.kanbanProjectId = projectId;
+          const receipt = state.threadCreations![clientCreationId]!;
+          if (receipt.initialWorkerContext) {
+            meta.initialWorkerContext = receipt.initialWorkerContext;
+            delete receipt.initialWorkerContext;
+          }
         }
       });
+      projection.upsertThread(started.thread);
+      if (bridge.deliveryVersion !== 1) await projection.markUnmaterialized(started.thread.id);
       if (workspace) {
         await bridge.request("thread/name/set", {
           threadId: started.thread.id,
@@ -1186,7 +1210,12 @@ export function registerApi(app: FastifyInstance, services: ApiServices): void {
     }
     const pending = cloneView<QueuedMessage[]>(store.view().messageQueues![source.id]!);
     const draft = cloneView<ThreadDraft | null>(store.view().threadMeta[source.id]?.draft ?? null);
-    const thread = await getOrCreateProjectThread(source.projectId, `recover-first:${source.id}`);
+    const workerContext = store.view().threadMeta[source.id]?.initialWorkerContext;
+    const thread = await getOrCreateProjectThread(
+      source.projectId,
+      `recover-first:${source.id}`,
+      workerContext ? { cwd: source.cwd, title: source.title } : undefined,
+    );
     const target = await updateThreadSettings(thread.id, {
       ...source.settings,
       serviceTier: source.settings.serviceTier ?? null,
@@ -1219,6 +1248,15 @@ export function registerApi(app: FastifyInstance, services: ApiServices): void {
       ) {
         throw new ProjectConflictError("The saved message changed during recovery");
       }
+      const workerCreation =
+        source.workerSession && state.threadCreations?.[`kanban:${source.workerSession.sessionId}`];
+      if (workerContext && workerCreation?.threadId === source.id) {
+        // Move the context and the worker creation receipt with the queue. Startup can
+        // rebuild the worker projection from this receipt if the API stops here.
+        state.threadMeta[target.id]!.initialWorkerContext = workerContext;
+        delete state.threadMeta[source.id]!.initialWorkerContext;
+        workerCreation.threadId = target.id;
+      }
       state.messageQueues![target.id] = pending.map((message) => ({
         ...message,
         threadId: target.id,
@@ -1232,6 +1270,7 @@ export function registerApi(app: FastifyInstance, services: ApiServices): void {
         if (receipt.threadId === source.id) delete state.messageReceipts![id];
       }
     });
+    if (workerContext) await kanban.restoreWorkerThread(source.id);
     projection.publishQueue(source.id, []);
     projection.publishQueue(target.id, queue.list(target.id));
     return projection.summary(target.id)!;
@@ -4294,6 +4333,14 @@ export function registerApi(app: FastifyInstance, services: ApiServices): void {
           effort: projection.newSessionSettings.reasoningEffort,
         }) ?? Promise.resolve(undefined),
       projects: () => store.view().projects,
+      async architectSkill(cwd) {
+        const entry = skillsByCwd.get(cwd) ?? (await listSkillsForCwd(bridge, cwd, false));
+        skillsByCwd.set(cwd, entry);
+        const skill = entry.skills.find(
+          ({ name, enabled }) => name === ARCHITECT_SKILL_NAME && enabled,
+        );
+        return skill && architectSkillBlock(skill.path, await readFile(skill.path, "utf8"));
+      },
       available: () => bridge.state === "ready" && (!lifecycle || lifecycle.acceptsMutations),
       createdThreadId: (id) => store.view().threadCreations?.[`kanban:${id}`]?.threadId,
       async launch(job, beforePublish) {
@@ -4351,13 +4398,16 @@ export function registerApi(app: FastifyInstance, services: ApiServices): void {
             cwd: job.cwd,
             title: job.title,
             ...(job.settings ? { settings: job.settings } : {}),
+            workerContext: job.workerContext,
           },
           beforePublish,
         );
-        await queue.enqueue(thread.id, job.prompt, job.images ?? [], `kanban:${job.id}:start`);
-        void queue.drain(thread.id).catch((error: unknown) => {
-          app.log.warn({ err: safeError(error), threadId: thread.id }, "Kanban delivery failed");
-        });
+        if (!job.workerContext) {
+          await queue.enqueue(thread.id, job.prompt, job.images ?? [], `kanban:${job.id}:start`);
+          void queue.drain(thread.id).catch((error: unknown) => {
+            app.log.warn({ err: safeError(error), threadId: thread.id }, "Kanban delivery failed");
+          });
+        }
         return { threadId: thread.id, sessionUrl: `/threads/${encodeURIComponent(thread.id)}` };
       },
       async resume(job) {
@@ -5706,7 +5756,10 @@ export function registerApi(app: FastifyInstance, services: ApiServices): void {
       const recoveredId = store.view().threadCreations?.[`recover-first:${summary.id}`]?.threadId;
       if (recoveredId && !queue.list(summary.id).length) {
         const thread = projection.summary(recoveredId);
-        if (thread) return sendRecoveredFirstMessage(thread, request.params.messageId);
+        if (thread) {
+          await kanban.restoreWorkerThread(summary.id);
+          return sendRecoveredFirstMessage(thread, request.params.messageId);
+        }
       }
       await cancelCapacityRetry(summary.id);
       const savedMessage = queue
@@ -9245,6 +9298,7 @@ function turnSettings(
   models: ModelOption[],
   continuationContext?: string,
   workerMemory?: string,
+  workerContext?: string,
 ): Record<string, unknown> {
   const model = effectiveModel(settings, models);
   if (!model) throw new ProjectValidationError("No model is available for collaboration mode");
@@ -9268,6 +9322,9 @@ function turnSettings(
     additionalContext: {
       "codexnest.images": { kind: "application", value: IMAGE_DELIVERY_CONTEXT },
       "codexnest.questions": { kind: "application", value: QUESTION_CONTEXT },
+      ...(workerContext
+        ? { "codexnest.worker.start": { kind: "application", value: workerContext } }
+        : {}),
       ...(workerMemory
         ? {
             "codexnest.worker.task-guidance": { kind: "application", value: WORKER_TASK_GUIDANCE },

@@ -67,6 +67,9 @@ async function fixture(
   const inputs = { codex: [] as KanbanLaunch[], claude: [] as KanbanLaunch[] };
   type ResumeInput = Parameters<KanbanProviderAdapter["resume"]>[0];
   const resumedInputs: ResumeInput[] = [];
+  const chooseModel = vi.fn(async (provider: "codex" | "claude") =>
+    JSON.stringify({ model: provider + "-model", reasoningEffort: "high" }),
+  );
   const resumes = { codex: [] as string[], claude: [] as string[] };
   const archived = { codex: [] as string[], claude: [] as string[] };
   const interrupted = { codex: [] as string[], claude: [] as string[] };
@@ -114,8 +117,7 @@ async function fixture(
         projects: () => [
           { id: "project", path: project, displayName: "Project", createdAt: "", updatedAt: "" },
         ],
-        chooseModel: async () =>
-          JSON.stringify({ model: provider + "-model", reasoningEffort: "high" }),
+        chooseModel: () => chooseModel(provider),
         ...(available ? { available } : {}),
         createdThreadId: (id) => createdThreads.get(id),
         launch: async (input, beforePublish) => {
@@ -281,6 +283,7 @@ async function fixture(
     threadSummaries,
     createdThreads,
     workerSessionsAtSend,
+    chooseModel,
     pushed,
     requests,
     running,
@@ -535,10 +538,15 @@ it("delegates from an existing project worker session without a board", async ()
     sessionId: source,
   };
   expect(service.workerSession(threadId)).toEqual(summary);
-  expect(f.prompts.get(source)).toContain("Требуй карточку Kanban перед началом работы.");
-  expect(f.prompts.get(source)).toContain("начинай работу без карточки");
-  expect(f.prompts.get(source)).toContain("предложи прислать задачу прямо в этот чат");
-  expect(f.prompts.get(source)).not.toContain("worker_delegate");
+  const launch = f.inputs.codex.find(({ id }) => id === source);
+  expect(launch?.workerContext).toContain("Требуй карточку Kanban перед началом работы.");
+  expect(launch?.workerContext).toContain("начинай работу без карточки");
+  expect(launch?.workerContext).not.toContain("worker_delegate");
+  expect(launch?.prompt).toBe("");
+  expect(f.chooseModel).not.toHaveBeenCalled();
+  expect(await service.processes.list()).toEqual([]);
+  expect(await service.startWorker(lead.id, f.project, source)).toEqual({ threadId });
+  expect(f.launches.codex.filter((id) => id === source)).toHaveLength(1);
   const request = {
     workerId: reviewer.id,
     title: "Review the patch",
@@ -555,8 +563,14 @@ it("delegates from an existing project worker session without a board", async ()
     coordinates: true,
   });
   await service.close();
+  // The provider persisted creation before Kanban could attach the empty session.
+  await service.processes.update((sessions) => {
+    sessions[source]!.threadId = null;
+  });
   await service.initialize();
   expect(service.workerSession(threadId)).toEqual(summary);
+  expect((await service.processes.read())[source]).toMatchObject({ threadId, status: "completed" });
+  expect(f.launches.codex.filter((id) => id === source)).toHaveLength(1);
   const listed = await f.workerTool("codex", source, "worker_list", {});
   expect(listed).toMatchObject({
     ok: true,
@@ -785,7 +799,7 @@ it.each(["completed", "needsAttention"] as const)(
       parentThreadId: threadId,
     };
     expect(f.workerSessionsAtSend.get(child)).toEqual(summary);
-    expect(f.workerSessionsAtSend.get(source)).toBeUndefined();
+    expect(f.workerSessionsAtSend.get(source)).toEqual(service.workerSession(threadId));
     expect(service.workerSession(threadId)).not.toHaveProperty("delegated");
     if (state === "completed") {
       await until(
@@ -1240,7 +1254,9 @@ it("creates a worker with explicit approval, groups its tasks and shares its pro
   expect(f.inputs.codex).toEqual([]);
   const { threadId } = await f.services.codex.startWorker("architect", f.project, architect);
   expect(f.inputs.codex[0]?.cwd).toBe(f.project);
-  expect(f.inputs.codex[0]?.prompt).toContain(JSON.stringify({ id: "project", path: f.project }));
+  expect(f.inputs.codex[0]?.workerContext).toContain(
+    JSON.stringify({ id: "project", path: f.project }),
+  );
   expect(f.inputs.codex[0]?.settings).toBeUndefined();
   const draft = await workerTool("codex", architect, "propose", {
     name: "Lead",
@@ -1433,7 +1449,7 @@ it("includes the discovered grilling instructions in the Architect startup promp
 
   await f.services.claude.startWorker("architect", f.project, randomUUID());
   expect(resolver).toHaveBeenCalledExactlyOnceWith(f.project);
-  const prompt = f.inputs.claude[0]?.prompt;
+  const prompt = f.inputs.claude[0]?.workerContext;
   expect(prompt).toContain("$grilling");
   expect(prompt).toContain(
     `<skill name="grilling" path=${JSON.stringify(path)}>\nRequest confirmation after the final interview round.\n</skill>`,
@@ -1502,8 +1518,8 @@ it("lets a worker curate memory and ends repeated consolidation failures for tha
     memorySaved: true,
   });
   await claude.startWorker(worker.id, f.project, randomUUID());
-  expect(f.inputs.claude[0]?.prompt).toContain("Run npm test -- --run");
-  expect(f.inputs.codex[0]?.prompt).not.toContain("Run npm test");
+  expect(f.inputs.claude[0]?.workerContext).toContain("Run npm test -- --run");
+  expect(f.inputs.codex[0]?.workerContext).not.toContain("Run npm test");
 });
 
 const stage = (board: KanbanBoard, id: string) =>

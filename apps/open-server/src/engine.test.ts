@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
@@ -6,6 +7,69 @@ import { buildApp } from "./app";
 import { cleanups, setup } from "./test-fixture";
 
 describe("durable OpenCode facade", () => {
+  it("opens the Architect idle and reconciles its first user turn without resending startup context", async () => {
+    const { engine, native, project, config } = await setup();
+    const app = await buildApp(engine);
+    cleanups.push(() => app.close());
+    const headers = { authorization: `Bearer ${config.token}` };
+    const open = {
+      method: "POST" as const,
+      url: `/api/v1/workers/architect/sessions?projectId=${project.id}`,
+      headers,
+      payload: { creationId: randomUUID() },
+    };
+    const created = await app.inject(open);
+    expect(created.statusCode).toBe(200);
+    const { threadId } = created.json();
+    expect(created.json()).toEqual({ threadId });
+    expect(
+      (await app.inject({ url: `/api/v1/threads/${threadId}`, headers })).json(),
+    ).toMatchObject({
+      summary: { state: "idle", canAcceptDirectInput: true },
+      turns: [],
+      queuedMessages: [],
+    });
+    expect(native.prompts()).toHaveLength(0);
+    expect((await app.inject(open)).json()).toEqual({ threadId });
+    native.ambiguous = true;
+    const first = {
+      input: "Design a reviewer",
+      clientMessageId: "first",
+      pasteBlocks: [{ id: "paste", text: "Review criteria" }],
+    };
+    const sent = await app.inject({
+      method: "POST",
+      url: `/api/v1/threads/${threadId}/turns`,
+      headers,
+      payload: first,
+    });
+    expect(sent.statusCode).toBe(200);
+    expect(native.prompts()).toHaveLength(1);
+    const { system, parts } = native.prompts()[0]!.body;
+    expect(system).toContain("Архитектор работников Nest");
+    expect(system).toContain("agent.mjs");
+    expect(parts[0].text).toContain(first.input);
+    expect(parts[0].text).toContain("Review criteria");
+    expect(parts[0].text).not.toContain("agent.mjs");
+    await app.close();
+    await engine.close();
+
+    native.ambiguous = false;
+    const restored = new Engine(config, { native: native.client() });
+    cleanups.push(() => restored.close());
+    await restored.initialize({ watch: false });
+    await restored.reconcile();
+    await restored.send(threadId, first);
+    expect(native.prompts()).toHaveLength(1);
+    expect(restored.detail(threadId).turns[0]?.items[0]).toMatchObject({
+      text: first.input,
+      pasteBlocks: first.pasteBlocks,
+    });
+    await restored.send(threadId, { input: "Ask a question", clientMessageId: "second" });
+    expect(native.prompts()).toHaveLength(2);
+    expect(native.prompts()[1]!.body.system ?? "").not.toContain("agent.mjs");
+  });
+
   it("imports the complete native session inventory beyond the native default first hundred", async () => {
     const { engine, native, project, config } = await setup();
     for (let index = 0; index < 125; index++) {

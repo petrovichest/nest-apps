@@ -79,6 +79,8 @@ export type KanbanLaunch = {
   projectPath: string;
   cwd: string;
   prompt: string;
+  /** Catalogue sessions open empty and provide this context at first dispatch. */
+  workerContext?: string;
   images?: string[];
   kind: KanbanRunKind;
   title: string;
@@ -459,21 +461,43 @@ export class KanbanService {
     this.processes = new WorkerProcessStore(this.workers.directory);
   }
 
-  private async prepareWorker(id: string, projectPath: string, runId: string, existingRun = false) {
+  private async prepareWorker(
+    id: string,
+    projectPath: string,
+    runId: string,
+    existingRun = false,
+    startsEmpty = false,
+  ) {
     const projectKey = await this.workers.projectKey(projectPath);
     const { profile, memory } = existingRun
       ? await this.workers.snapshot(id, projectKey)
       : await this.workers.availableSnapshot(id, projectKey);
     const architect = id === WORKER_ARCHITECT_ID;
     const models = this.options.adapter.models?.();
-    const settings =
-      profile.settings[this.options.provider] ??
-      (architect
-        ? undefined
-        : await this.workers.configure(id, projectKey, this.options.provider, (current) =>
-            this.chooseWorkerModel(current, models ?? [], projectPath),
-          ));
-    if (settings?.model && models && !models.some(({ id }) => id === settings.model))
+    const configured = profile.settings[this.options.provider];
+    let settings = configured;
+    if (startsEmpty) {
+      const model = models?.find(({ id }) => id === configured?.model);
+      if (!configured || (configured.model && models?.length && !model)) {
+        settings = this.matchWorkerModel(profile, models ?? []);
+      } else if (
+        model &&
+        configured.reasoningEffort &&
+        !model.reasoningEfforts.some(({ value }) => value === configured.reasoningEffort)
+      ) {
+        settings = { ...configured, reasoningEffort: undefined };
+      }
+    } else if (!configured && !architect) {
+      settings = await this.workers.configure(id, projectKey, this.options.provider, (current) =>
+        this.chooseWorkerModel(current, models ?? [], projectPath),
+      );
+    }
+    if (
+      !startsEmpty &&
+      settings?.model &&
+      models &&
+      !models.some(({ id }) => id === settings.model)
+    )
       throw new KanbanError(
         "worker_model_unavailable",
         `Модель «${settings.model}» работника «${profile.name}» недоступна. Повторите запуск после восстановления или измените настройки работника.`,
@@ -572,11 +596,10 @@ export class KanbanService {
     return { profile, settings, projectKey, context: `${context}\n\n${tools}` };
   }
 
-  private async chooseWorkerModel(
-    profile: Awaited<ReturnType<WorkerStore["snapshot"]>>["profile"],
+  private matchWorkerModel(
+    profile: WorkerProfile,
     models: readonly ModelOption[],
-    projectPath: string,
-  ): Promise<SessionSettings> {
+  ): SessionSettings | undefined {
     const existing = Object.values(profile.settings);
     const same = existing.find(
       (source) => source.model && models.some(({ id }) => id === source.model),
@@ -591,6 +614,15 @@ export class KanbanService {
           : {}),
       };
     }
+  }
+
+  private async chooseWorkerModel(
+    profile: WorkerProfile,
+    models: readonly ModelOption[],
+    projectPath: string,
+  ): Promise<SessionSettings> {
+    const matchSettings = this.matchWorkerModel(profile, models);
+    if (matchSettings) return matchSettings;
     if (!models.length || !this.options.adapter.chooseModel)
       throw new KanbanError(
         "worker_model_unavailable",
@@ -612,7 +644,7 @@ export class KanbanService {
         JSON.stringify({
           name: profile.name,
           role: profile.role,
-          settings: existing,
+          settings: Object.values(profile.settings),
           models: catalogue,
         }),
       ].join("\n"),
@@ -642,10 +674,30 @@ export class KanbanService {
       throw new KanbanError("app_server_unavailable", "The session engine is not ready", 503);
     this.workerCapabilityPath(creationId);
     return this.processes.exclusive(creationId, async () => {
+      const prior = (await this.processes.read())[creationId];
+      if (prior) {
+        if (
+          prior.workerId !== id ||
+          prior.projectPath !== projectPath ||
+          prior.provider !== this.options.provider ||
+          prior.parentId ||
+          prior.boardId
+        )
+          throw new KanbanError("conflict", "Worker session identifier was reused");
+        const created =
+          prior.startsEmpty && this.options.adapter.createdThreadId?.(creationId, projectPath);
+        if (created && created !== prior.threadId) {
+          await this.attachWorker(creationId, created);
+          return { threadId: created };
+        }
+        if (prior.threadId) return { threadId: prior.threadId };
+      }
       const { profile, settings, context, projectKey } = await this.prepareWorker(
         id,
         projectPath,
         creationId,
+        false,
+        true,
       );
       const { session } = await this.registerWorkerSession({
         id: creationId,
@@ -653,25 +705,23 @@ export class KanbanService {
         projectKey,
         projectPath,
         title: profile.name,
+        startsEmpty: true,
       });
-      if (session.threadId) return { threadId: session.threadId };
       try {
-        const greeting =
-          id === WORKER_ARCHITECT_ID
-            ? "Поприветствуй пользователя и спроси, какого работника он хочет создать для этого проекта."
-            : "Поприветствуй пользователя и предложи прислать задачу прямо в этот чат.";
-        return await this.launchWorker(
+        const { threadId } = await this.launchWorker(
           {
             id: creationId,
             kind: "execute",
             projectPath,
             cwd: projectPath,
             title: profile.name,
-            prompt: `${context}\n\n${greeting}`,
+            prompt: "",
+            workerContext: context,
             ...(settings ? { settings } : {}),
           },
           this.beforeWorkerThreadPublish(session),
         );
+        return { threadId };
       } catch (error) {
         await this.failWorker(creationId, message(error));
         throw error;
@@ -858,6 +908,7 @@ export class KanbanService {
     title: string;
     boardId?: string;
     cardIds?: string[];
+    startsEmpty?: true;
   }): Promise<{ session: WorkerSession; parent?: WorkerSession }> {
     const { id, profile, projectKey, projectPath, title, boardId, cardIds } = input;
     const provider = this.options.provider;
@@ -871,7 +922,15 @@ export class KanbanService {
           existing.boardId !== boardId
         )
           throw new KanbanError("conflict", "Worker session identifier was reused");
-        if (!existing.threadId && existing.status === "failed" && existing.kind === "session") {
+        if (!existing.threadId && input.startsEmpty) {
+          existing.startsEmpty = true;
+          existing.status = "completed";
+          delete existing.error;
+        } else if (
+          !existing.threadId &&
+          existing.status === "failed" &&
+          existing.kind === "session"
+        ) {
           existing.status = "queued";
           delete existing.error;
         }
@@ -900,7 +959,8 @@ export class KanbanService {
         threadId: null,
         title,
         kind: "session",
-        status: "queued",
+        status: input.startsEmpty ? "completed" : "queued",
+        ...(input.startsEmpty ? { startsEmpty: true } : {}),
         createdAt: now,
         updatedAt: now,
       };
@@ -1176,7 +1236,8 @@ export class KanbanService {
 
   private beforeWorkerThreadPublish(session?: WorkerSession, parent?: WorkerSession) {
     // OpenNest configures a worker's native context channel before its first dispatch.
-    if (!session || (!session.parentId && this.options.provider !== "open")) return undefined;
+    if (!session || (!session.startsEmpty && !session.parentId && this.options.provider !== "open"))
+      return undefined;
     return (threadId: string) => {
       // The creation event carries provenance. Attach durably after admission so a crash
       // before sending still retries with the original creation ID.
@@ -1184,17 +1245,38 @@ export class KanbanService {
     };
   }
 
+  async restoreWorkerThread(previousThreadId: string): Promise<void> {
+    const worker = this.workerThreads.get(previousThreadId);
+    if (!worker?.attached) return;
+    const created = this.options.adapter.createdThreadId?.(worker.id, worker.projectPath);
+    if (created && created !== previousThreadId) await this.attachWorker(worker.id, created);
+  }
+
   private async attachWorker(id: string, threadId: string): Promise<void> {
-    const sessions = await this.processes.update((sessions) => {
+    const { sessions, previousThreadId } = await this.processes.update((sessions) => {
       const session = sessions[id]!;
+      const previousThreadId = session.threadId;
       session.threadId = threadId;
-      if (session.status === "queued") {
+      if (session.startsEmpty && !session.started) {
+        session.status = "completed";
+        delete session.error;
+      } else if (session.status === "queued") {
         session.status = "running";
         delete session.error;
       }
       session.updatedAt = Date.now();
-      return sessions;
+      return { sessions, previousThreadId };
     });
+    if (
+      previousThreadId &&
+      previousThreadId !== threadId &&
+      this.workerThreads.get(previousThreadId)?.id === id
+    ) {
+      this.workerThreads.delete(previousThreadId);
+      this.observedStates.delete(previousThreadId);
+      this.observedSignals.delete(previousThreadId);
+      this.options.onWorkerSessionChanged?.(previousThreadId);
+    }
     for (const session of Object.values(sessions)) {
       if (
         (session.id === id || session.parentId === id) &&
@@ -1692,6 +1774,13 @@ export class KanbanService {
     const sessions = await this.processes.read();
     for (const session of Object.values(sessions)) {
       if (session.provider !== this.options.provider) continue;
+      if (session.startsEmpty) {
+        const created = this.options.adapter.createdThreadId?.(session.id, session.projectPath);
+        if (created && created !== session.threadId) {
+          await this.attachWorker(session.id, created);
+          continue;
+        }
+      }
       const threadId =
         session.threadId ??
         (session.parentId

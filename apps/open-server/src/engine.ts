@@ -127,6 +127,7 @@ type Receipt = {
 export type StoredThread = {
   summary: ThreadSummary;
   draft: ThreadDraft | null;
+  initialWorkerContext?: string;
   queue: QueuedMessage[];
   receipts: Record<string, Receipt>;
   /** Native parent session for subagents created outside OpenNest's managed tasks. */
@@ -612,6 +613,7 @@ export class Engine extends EventEmitter {
     options: {
       cwd?: string;
       title?: string;
+      workerContext?: string;
       settings?: Partial<SessionSettings>;
       parentThreadId?: string;
       beforePublish?: (threadId: string) => void;
@@ -653,6 +655,7 @@ export class Engine extends EventEmitter {
       stored.permissionVersion = this.data.permissionVersion;
       stored.summary.projectId = project?.id ?? null;
       stored.summary.settings = { ...stored.summary.settings, ...options.settings };
+      if (options.workerContext) stored.initialWorkerContext = options.workerContext;
       if (options.parentThreadId) {
         stored.parentThreadId = options.parentThreadId;
         stored.summary.relation = {
@@ -966,6 +969,7 @@ export class Engine extends EventEmitter {
         messages.some((message) => message.info.id === receipt.nativeMessageId)
       ) {
         receipt.status = "accepted";
+        delete thread.initialWorkerContext;
         delete receipt.message.deliveryError;
         thread.queue = thread.queue.filter((m) => m.id !== receipt.message.id);
         changed = true;
@@ -1660,6 +1664,7 @@ export class Engine extends EventEmitter {
       for (const file of receipt.message.files ?? [])
         if (file.mediaType.startsWith("image/"))
           fileImages.push(await this.attachments.imageDataUrl(id, file));
+      const system = [workflow?.system, thread.initialWorkerContext].filter(Boolean).join("\n\n");
       const parts: unknown[] = [];
       const expanded = await expandSkill(this, id, receipt.message.text);
       const skillPrefix =
@@ -1689,7 +1694,7 @@ export class Engine extends EventEmitter {
             workflow?.agent ??
             this.workflowHooks.collaborationAgent?.(thread.summary.settings.collaborationMode) ??
             "build",
-          ...(workflow?.system ? { system: workflow.system } : {}),
+          ...(system ? { system } : {}),
           ...(thread.summary.settings.reasoningEffort
             ? { variant: thread.summary.settings.reasoningEffort }
             : {}),
@@ -1697,6 +1702,7 @@ export class Engine extends EventEmitter {
         },
       });
       receipt.status = "accepted";
+      delete thread.initialWorkerContext;
       thread.queue = thread.queue.filter((m) => m.id !== messageId);
       await this.save();
     } catch (error) {

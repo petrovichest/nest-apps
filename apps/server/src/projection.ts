@@ -1109,7 +1109,7 @@ export class AppProjection extends EventEmitter {
       !cached.archived &&
       !cached.currentTurnId &&
       !cached.thread.turns.length &&
-      !cached.thread.name?.trim() &&
+      (!cached.thread.name?.trim() || meta?.initialWorkerContext) &&
       !cached.thread.preview.trim() &&
       !cached.thread.forkedFromId &&
       !meta?.logicalFork &&
@@ -1622,13 +1622,14 @@ export class AppProjection extends EventEmitter {
 
   async markMaterialized(
     threadId: string,
-    options: { preserveDraft?: boolean } = {},
+    options: { preserveDraft?: boolean; clearInitialWorkerContext?: boolean } = {},
   ): Promise<void> {
     this.unmaterializedThreads.delete(threadId);
     await this.store.update((state) => {
       const meta = state.threadMeta[threadId] ?? { pinned: false, lastReadUpdatedAt: 0 };
       meta.unmaterialized = false;
       if (!options.preserveDraft) delete meta.draft;
+      if (options.clearInitialWorkerContext) delete meta.initialWorkerContext;
       state.threadMeta[threadId] = meta;
     });
   }

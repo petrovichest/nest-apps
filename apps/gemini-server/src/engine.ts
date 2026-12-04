@@ -120,6 +120,14 @@ export interface StoredQuotaRecovery {
   error?: string;
 }
 
+type ThreadCreationOptions = {
+  cwd?: string;
+  title?: string;
+  model?: string;
+  workerContext?: string;
+  settings?: SessionSettings;
+};
+
 export type StoredThread = {
   detail: ThreadDetail;
   nativeId?: string;
@@ -133,6 +141,8 @@ export type StoredThread = {
   browserBinding?: BrowserBindingState;
   artifacts?: StoredArtifactRecord[];
   customTitle?: boolean;
+  /** Null after delivery. The raw ACP transcript may still contain this private context. */
+  initialWorkerContext?: string | null;
 };
 
 export type State = {
@@ -1087,7 +1097,7 @@ export class Engine extends EventEmitter {
     projectId: string,
     clientId: string,
     draft?: ThreadDraft,
-    options?: { cwd?: string; title?: string; model?: string },
+    options?: ThreadCreationOptions,
     beforePublish?: (threadId: string) => void,
   ) {
     const key = `${projectId}:${clientId}`;
@@ -1104,7 +1114,7 @@ export class Engine extends EventEmitter {
     projectId: string,
     clientId: string,
     draft?: ThreadDraft,
-    options?: { cwd?: string; title?: string; model?: string },
+    options?: ThreadCreationOptions,
     beforePublish?: (threadId: string) => void,
   ) {
     const key = `${projectId}:${clientId}`;
@@ -1158,6 +1168,14 @@ export class Engine extends EventEmitter {
     ) {
       delete initialSettings.reasoningEffort;
     }
+    if (options?.settings) {
+      const { model, reasoningEffort } = options.settings;
+      if (model && model !== initialSettings.model) {
+        initialSettings.model = model;
+        delete initialSettings.reasoningEffort;
+      }
+      if (reasoningEffort) initialSettings.reasoningEffort = reasoningEffort;
+    }
     const summary: ThreadSummary = {
       id,
       projectId: project?.id ?? null,
@@ -1189,6 +1207,7 @@ export class Engine extends EventEmitter {
       },
       receipts: {},
       ...(customTitle ? { customTitle: true } : {}),
+      ...(options?.workerContext ? { initialWorkerContext: options.workerContext } : {}),
     };
     this.data.creations[key] = id;
     await this.saveThread(id);
@@ -2092,6 +2111,7 @@ export class Engine extends EventEmitter {
       await sendPhase(timing, "queueSave", () => this.saveAdmission(message));
     let turn: TurnView | undefined;
     let promptText = "";
+    let workerContext: string | undefined;
     let disconnected = false;
     let newTurn = false;
     const journaled = Boolean(this.deliveryWriter);
@@ -2113,6 +2133,15 @@ export class Engine extends EventEmitter {
         : undefined;
       const checkpoint = this.deliveryBindings.has(id) || receipt?.message.status !== "queued";
       promptText = serializePastedMessage(message.text, message);
+      if (
+        thread.initialWorkerContext &&
+        !detail.turns.some(
+          (turn) =>
+            (turn.status === "inProgress" || turn.status === "completed") &&
+            turn.items.some((item) => item.type === "userMessage" && item.id !== message.id),
+        )
+      )
+        workerContext = thread.initialWorkerContext;
       turn = applyDispatchIntent(
         thread,
         message,
@@ -2190,6 +2219,9 @@ export class Engine extends EventEmitter {
       );
     }
     this.changed(id);
+    // ACP has no system-context field on session/prompt. Its user chunks are not
+    // imported; the delivery journal and projection use the original message.
+    if (workerContext) promptText = `${workerContext}\n\nСообщение пользователя:\n${promptText}`;
     const prompt: any[] = [
       {
         type: "text",
@@ -2232,6 +2264,7 @@ export class Engine extends EventEmitter {
     void request.then(
       (result) => {
         settleDelivery();
+        if (workerContext) thread.initialWorkerContext = null;
         timing?.stop("ended");
         this.completePrompt(
           id,

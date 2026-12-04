@@ -56,6 +56,7 @@ export async function registerOpenKanban(
           {
             cwd: job.cwd,
             title: job.title,
+            workerContext: job.workerContext,
             settings: {
               ...job.settings,
               ...(job.kind === "classify" && engine.data.taskDefaults.classificationModel
@@ -65,11 +66,12 @@ export async function registerOpenKanban(
             beforePublish,
           },
         );
-        await engine.send(thread.id, {
-          input: job.prompt,
-          ...(job.images?.length ? { images: job.images } : {}),
-          clientMessageId: `kanban:${job.id}:start`,
-        });
+        if (!job.workerContext)
+          await engine.send(thread.id, {
+            input: job.prompt,
+            ...(job.images?.length ? { images: job.images } : {}),
+            clientMessageId: `kanban:${job.id}:start`,
+          });
         return { threadId: thread.id, sessionUrl: `/threads/${encodeURIComponent(thread.id)}` };
       },
       async resume(job) {

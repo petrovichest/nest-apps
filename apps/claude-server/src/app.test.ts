@@ -2,20 +2,29 @@ import { randomUUID } from "node:crypto";
 import { EventEmitter, once } from "node:events";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { buildApp } from "./app.js";
 import type { Config } from "./config.js";
 import { SessionManager, type SessionLauncher } from "./manager.js";
 import { SessionRunner, type RunnerTransport } from "./runner.js";
 import type { RunnerDescriptor } from "./types.js";
+import { UiService } from "./ui-service.js";
 
 class FakeClaude extends EventEmitter implements RunnerTransport {
   readonly pid = 600002;
   readonly sends: Array<{ requestId: string; text: string }> = [];
+  readonly workerContexts: Array<string | undefined> = [];
   readonly responses: Array<{ requestId: string; response: Record<string, unknown> }> = [];
   stops = 0;
   async start(): Promise<void> {}
-  sendUser(requestId: string, text: string): void {
+  sendUser(
+    requestId: string,
+    text: string,
+    _content?: unknown,
+    _workerMemory?: string,
+    workerContext?: string,
+  ): void {
+    this.workerContexts.push(workerContext);
     this.sends.push({ requestId, text });
     this.emit("event", { type: "user", uuid: requestId, message: { role: "user", content: text } });
   }
@@ -82,13 +91,15 @@ async function fixture() {
     for (const { runner } of owners.values()) await runner.close();
     await rm(directory, { recursive: true, force: true });
   });
-  async function backend() {
+  async function backend(withUi = false) {
     const manager = new SessionManager(config, launcher);
     await manager.initialize();
-    const app = await buildApp(manager);
+    const ui = withUi ? new UiService(manager) : undefined;
+    await ui?.initialize({ probeModels: false });
+    const app = await buildApp(manager, ui);
     apps.push(app);
     await app.ready();
-    return { app, manager };
+    return { app, manager, ui };
   }
   const headers = { authorization: `Bearer ${config.token}`, origin: "http://localhost:4311" };
   const input = {
@@ -101,6 +112,64 @@ async function fixture() {
 }
 
 describe("Claude backend HTTP and WebSocket integration", () => {
+  it("opens an empty worker and dispatches its context once after a backend restart", async () => {
+    const { backend, headers, directory, owners, launchCount } = await fixture();
+    const initial = await backend(true);
+    const project = await initial.ui!.createProject(directory);
+    const open = {
+      method: "POST" as const,
+      url: `/api/v1/workers/architect/sessions?projectId=${project.id}`,
+      headers,
+      payload: { creationId: randomUUID() },
+    };
+    const created = await initial.app.inject(open);
+    expect(created.statusCode).toBe(200);
+    const { threadId } = created.json();
+    expect(created.json()).toEqual({ threadId });
+    expect(
+      (await initial.app.inject({ url: `/api/v1/threads/${threadId}`, headers })).json(),
+    ).toMatchObject({
+      summary: { state: "idle", canAcceptDirectInput: true },
+      turns: [],
+      queuedMessages: [],
+    });
+    expect(launchCount()).toBe(0);
+    await initial.app.close();
+    const { app, ui } = await backend(true);
+    expect((await app.inject(open)).json()).toEqual({ threadId });
+    const send = (input: string, clientMessageId: string) =>
+      app.inject({
+        method: "POST",
+        url: `/api/v1/threads/${threadId}/turns`,
+        headers,
+        payload: { input, clientMessageId },
+      });
+    const messageId = randomUUID();
+    expect((await send("Design a reviewer", messageId)).statusCode).toBe(202);
+    await vi.waitFor(() => expect(owners.get(threadId)?.transport.sends).toHaveLength(1));
+    const { transport } = owners.get(threadId)!;
+    expect(transport.sends[0]?.text).toBe("Design a reviewer");
+    expect(transport.workerContexts[0]).toContain("Архитектор работников Nest");
+    expect(transport.workerContexts[0]).toContain("agent.mjs");
+    expect((await send("Design a reviewer", messageId)).statusCode).toBe(202);
+    transport.emit("event", { type: "result", subtype: "success" });
+    await vi.waitFor(() => expect(ui!.summary(threadId).currentTurnId).toBeNull());
+    expect((await send("Ask me one question", randomUUID())).statusCode).toBe(202);
+    await vi.waitFor(() =>
+      expect(transport.sends.map(({ text }) => text)).toEqual([
+        "Design a reviewer",
+        "Ask me one question",
+      ]),
+    );
+    expect(transport.workerContexts[1]).toBeUndefined();
+    expect(
+      (await ui!.detail(threadId)).turns
+        .flatMap((turn) => turn.items)
+        .filter((item) => item.type === "userMessage")
+        .map((item) => item.text),
+    ).toEqual(["Design a reviewer", "Ask me one question"]);
+  });
+
   it("allows Android CORS preflight without credentials while enforcing origin and token on APIs", async () => {
     const { backend, config } = await fixture();
     const { app } = await backend();

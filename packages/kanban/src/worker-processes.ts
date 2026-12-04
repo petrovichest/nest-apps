@@ -15,6 +15,7 @@ export type WorkerSession = Omit<WorkerProcessSession, "waitingFor" | "signal"> 
   sourceCardId?: string;
   wait?: boolean;
   started?: boolean;
+  startsEmpty?: true;
   awaitingWorkers?: boolean;
   delivering?: boolean;
   /** False when a finished turn awaits admission to the sender's queue, true after admission. */
