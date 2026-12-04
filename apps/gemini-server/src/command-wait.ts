@@ -7,7 +7,8 @@ export type CommandWait = {
   toolCallId: string;
   turnId: string;
   label: string;
-  expiresAt: number;
+  /** Undefined while only the command result directory is reserved. */
+  expiresAt?: number;
 };
 
 export const commandWaitDurationMs = 24 * 60 * 60_000;

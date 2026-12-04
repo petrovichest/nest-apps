@@ -90,12 +90,48 @@ async function setup(rootWorking: boolean) {
       .split("\n")
       .map((line) => JSON.parse(line));
   };
-  async function launch(code: number, decision = "accept", foreground = false) {
-    await post(`threads/${thread.id}/turns`, {
+  async function useFullAccess() {
+    const response = await app.inject({
+      method: "PUT",
+      url: "/api/v1/settings/permissions",
+      headers: { authorization: `Bearer ${config.token}` },
+      payload: { preset: "full-access" },
+    });
+    expect(response.statusCode, response.body).toBe(200);
+  }
+  const sendCommand = (code: number, foreground = false) =>
+    post(`threads/${thread.id}/turns`, {
       input: `launch ${code}${foreground ? " foreground" : ""}`,
     });
+  const backgroundEvents = () =>
+    frames.flatMap((frame) =>
+      frame.type === "event" &&
+      frame.event.type === "turn.replaced" &&
+      frame.event.threadId === thread.id &&
+      frame.event.turn.backgroundCommand
+        ? [frame.event.turn.backgroundCommand]
+        : [],
+    );
+  async function launch(code: number, decision = "accept", foreground = false) {
+    await sendCommand(code, foreground);
     await waitFor(() => expect(engine.snapshot().attention[0]?.kind).toBe("commandApproval"));
     expect(existsSync(join(root, "runs"))).toBe(false);
+    const permission = await get(`threads/${thread.id}`);
+    expect(permission.summary.state).toBe("needsAttention");
+    expect(permission.turns[0].backgroundCommand?.state).not.toBe("waiting");
+    await waitFor(() =>
+      expect(frames).toContainEqual(
+        expect.objectContaining({
+          type: "event",
+          event: expect.objectContaining({
+            type: "turn.replaced",
+            threadId: thread.id,
+            turn: expect.objectContaining({ id: permission.turns[0].id, status: "inProgress" }),
+          }),
+        }),
+      ),
+    );
+    expect(backgroundEvents().some((event) => event.state === "waiting")).toBe(false);
     const approval = engine.snapshot().attention[0]!;
     await post(`attention/${approval.id}/respond`, { kind: "approval", decision });
     if (decision !== "accept" || foreground) return;
@@ -158,6 +194,9 @@ async function setup(rootWorking: boolean) {
     release,
     launch,
     trace,
+    sendCommand,
+    backgroundEvents,
+    useFullAccess,
     async close() {
       await release("release");
       socket.terminate();
@@ -374,7 +413,8 @@ it("removes the wait when the native shell approval is declined", async () => {
     await waitFor(() => expect(f.engine.summary(f.thread.id).state).toBe("completed"));
     expect(f.engine.thread(f.thread.id).commandWait).toBeUndefined();
     expect(existsSync(join(f.root, "runs"))).toBe(false);
-    expect(f.engine.detail(f.thread.id).turns[0]?.backgroundCommand).toBeUndefined();
+    expect((await f.get(`threads/${f.thread.id}`)).turns[0].backgroundCommand).toBeUndefined();
+    expect(f.backgroundEvents()).toEqual([]);
   } finally {
     await f.close();
   }
@@ -386,7 +426,8 @@ it.each([0, 7])("keeps the native foreground result %i in the first turn", async
     await f.launch(exitCode, "accept", true);
     await waitFor(() => expect(boardThreadState(f.engine.summary(f.thread.id))).toBe("completed"));
     expect(f.engine.thread(f.thread.id).commandWait).toBeUndefined();
-    expect(f.engine.detail(f.thread.id).turns[0]?.backgroundCommand).toBeUndefined();
+    expect((await f.get(`threads/${f.thread.id}`)).turns[0].backgroundCommand).toBeUndefined();
+    expect(f.backgroundEvents()).toEqual([]);
     expect(f.engine.detail(f.thread.id).turns[0]?.items).toContainEqual(
       expect.objectContaining({
         type: "agentMessage",
@@ -485,7 +526,7 @@ it("exposes a structured error when the registration directory cannot be created
   }
 });
 
-it("keeps the originating ACP failure alongside the cancelled wait", async () => {
+it("keeps the originating ACP failure before waiting begins", async () => {
   const f = await setup(false);
   try {
     await f.release("fail-origin");
@@ -495,10 +536,89 @@ it("keeps the originating ACP failure alongside the cancelled wait", async () =>
       expect(detail.summary.state).toBe("failed");
       expect(detail.turns[0]).toMatchObject({
         status: "failed",
-        backgroundCommand: { startedAt: expect.any(Number), state: "cancelled" },
         items: expect.arrayContaining([expect.objectContaining({ type: "error" })]),
       });
+      expect(detail.turns[0].backgroundCommand).toBeUndefined();
     });
+  } finally {
+    await f.close();
+  }
+});
+
+it.each(["manual", "full-access", "native-autoapproval"])(
+  "starts waiting at end_turn after %s approval and stops the wait",
+  async (mode) => {
+    const f = await setup(false);
+    try {
+      await f.release("hold-end-turn");
+      if (mode === "full-access") await f.useFullAccess();
+      if (mode === "native-autoapproval") await f.release("native-autoapproval");
+      await f.sendCommand(0);
+      if (mode === "manual") {
+        await waitFor(() => expect(f.engine.snapshot().attention[0]?.kind).toBe("commandApproval"));
+        const detail = await f.get(`threads/${f.thread.id}`);
+        expect(detail.summary.state).toBe("needsAttention");
+        expect(detail.turns[0].backgroundCommand).toBeUndefined();
+        await waitFor(async () => {
+          const saved = JSON.parse(await readFile(join(f.config.stateDir, "state.json"), "utf8"));
+          expect(saved.threads[f.thread.id].commandWait).toMatchObject({
+            turnId: detail.turns[0].id,
+          });
+          expect(saved.threads[f.thread.id].commandWait.expiresAt).toBeUndefined();
+          expect(saved.threads[f.thread.id].detail.turns[0].backgroundCommand).toBeUndefined();
+        });
+        const approval = f.engine.snapshot().attention[0]!;
+        await f.post(`attention/${approval.id}/respond`, { kind: "approval", decision: "accept" });
+      }
+      await waitFor(() => expect(existsSync(join(f.root, "runs"))).toBe(true));
+      await waitFor(() => expect(f.engine.summary(f.thread.id).state).toBe("running"));
+      expect(f.engine.snapshot().attention).toEqual([]);
+      expect((await f.get(`threads/${f.thread.id}`)).turns[0].backgroundCommand).toBeUndefined();
+      expect(f.backgroundEvents()).toEqual([]);
+      expect(f.engine.thread(f.thread.id).commandWait?.expiresAt).toBeUndefined();
+      const endTurn = Date.now();
+      await f.release("release-end-turn");
+      await waitFor(() =>
+        expect(f.backgroundEvents()).toContainEqual({
+          state: "waiting",
+          startedAt: expect.any(Number),
+        }),
+      );
+      const detail = await f.get(`threads/${f.thread.id}`);
+      const wait = detail.turns[0].backgroundCommand;
+      expect(wait.startedAt).toBeGreaterThanOrEqual(endTurn);
+      expect(f.engine.thread(f.thread.id).commandWait?.expiresAt).toBe(
+        wait.startedAt + 24 * 60 * 60_000,
+      );
+      await f.post(`threads/${f.thread.id}/interrupt`, { turnId: detail.summary.currentTurnId });
+      expect((await f.get(`threads/${f.thread.id}`)).turns[0].backgroundCommand).toEqual({
+        state: "cancelled",
+        reason: "stopped",
+        startedAt: wait.startedAt,
+      });
+      await waitFor(() =>
+        expect(f.backgroundEvents().at(-1)).toEqual({
+          state: "cancelled",
+          reason: "stopped",
+          startedAt: wait.startedAt,
+        }),
+      );
+    } finally {
+      await f.close();
+    }
+  },
+);
+
+it("does not begin waiting when ACP ends the originating prompt with max_tokens", async () => {
+  const f = await setup(false);
+  try {
+    await f.useFullAccess();
+    await f.release("limit-turn");
+    await f.sendCommand(7);
+    await waitFor(() => expect(f.engine.detail(f.thread.id).turns[0]?.status).toBe("completed"));
+    expect(f.engine.thread(f.thread.id).commandWait).toBeUndefined();
+    expect(f.backgroundEvents()).toEqual([]);
+    expect((await f.get(`threads/${f.thread.id}`)).turns[0].backgroundCommand).toBeUndefined();
   } finally {
     await f.close();
   }

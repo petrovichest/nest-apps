@@ -178,14 +178,20 @@ one continuation in the original native session. Exit status zero and nonzero
 both trigger delivery. If ACP reports a terminal exit code in the originating
 turn, Gemini already receives that result in the turn and the server clears the
 wait. An update that reports background launch without an exit code keeps the
-wait. While waiting, the originating turn is completed and the session stays
+registration. Antigravity 1.5.9 reports `in_progress` before approval and again
+on launch, including for commands that finish within the same turn. GeminiNest
+reserves the marker directory and saves the registration before forwarding
+an ACP approval. It begins waiting at a successful `end_turn` if the command
+is still registered without a terminal result. The 24-hour window starts then.
+
+While waiting, the originating turn is completed and the session stays
 running and can be stopped from chat or Kanban. The originating turn exposes
-`backgroundCommand` in HTTP and realtime responses with its registration time,
-state, and exit code or reason. The continuation input is internal to ACP and
-delivery storage. The server watches only
-registered waits and runs no shell
-commands itself. The normal and root-working modes use the same wrapper and queue.
-A registered wait keeps the root ACP process open while the command runs.
+`backgroundCommand` over HTTP and realtime with the start of waiting and the
+state, exit code, or reason. Preparation failures carry the failure time if
+waiting never began. The continuation input stays in ACP and delivery storage.
+The server watches only registered waits. Both ACP modes use the same wrapper
+and queue. A registered wait keeps the root ACP process open while the command
+runs.
 
 The wrapper is opt-in, supports one waiting command per session, and requires
 the command to return control to its shell. Commands launched without the wrapper,

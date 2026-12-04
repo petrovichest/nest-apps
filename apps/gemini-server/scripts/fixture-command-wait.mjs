@@ -56,6 +56,10 @@ async function receive(frame) {
           method: "session/update",
           params: { sessionId, update: { ...toolCall, sessionUpdate } },
         });
+      if (exists("native-autoapproval")) {
+        await startCommand();
+        return;
+      }
       send({
         method: "session/request_permission",
         id: approval.id,
@@ -89,49 +93,67 @@ async function receive(frame) {
       finish();
       return;
     }
-    if (exists("fail-origin")) {
-      approval = undefined;
-      send({ id: active, error: { code: -32603, message: "Fixture originating turn error" } });
-      active = undefined;
-      return;
-    }
-    command = spawn("/bin/sh", ["-c", approval.commandLine], { cwd: root, stdio: "ignore" });
-    const foreground = approval.foreground;
+    await startCommand();
+  }
+}
+
+async function startCommand() {
+  if (exists("fail-origin")) {
     approval = undefined;
-    const update = (rawOutput) =>
+    send({ id: active, error: { code: -32603, message: "Fixture originating turn error" } });
+    active = undefined;
+    return;
+  }
+  command = spawn("/bin/sh", ["-c", approval.commandLine], { cwd: root, stdio: "ignore" });
+  const foreground = approval.foreground;
+  const commandLine = approval.commandLine;
+  approval = undefined;
+  const update = (rawOutput) =>
+    send({
+      method: "session/update",
+      params: {
+        sessionId,
+        update: {
+          sessionUpdate: "tool_call_update",
+          toolCallId: "shell",
+          status: "completed",
+          rawOutput,
+        },
+      },
+    });
+  command.once("exit", (code) => {
+    record({ exitCode: code });
+    if (foreground) {
+      update({ exit_code: code, output: `Command exited with code ${code}.` });
       send({
         method: "session/update",
         params: {
           sessionId,
           update: {
-            sessionUpdate: "tool_call_update",
-            toolCallId: "shell",
-            status: "completed",
-            rawOutput,
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "Handled native exit." },
           },
         },
       });
-    command.once("exit", (code) => {
-      record({ exitCode: code });
-      if (foreground) {
-        update({ exit_code: code, output: `Command exited with code ${code}.` });
-        send({
-          method: "session/update",
-          params: {
-            sessionId,
-            update: {
-              sessionUpdate: "agent_message_chunk",
-              content: { type: "text", text: "Handled native exit." },
-            },
-          },
-        });
-        finish();
-      }
-    });
-    if (!foreground) {
-      update({ output: "Command started in the background." });
       finish();
     }
+  });
+  if (!foreground) {
+    send({
+      method: "session/update",
+      params: {
+        sessionId,
+        update: {
+          sessionUpdate: "tool_call_update",
+          toolCallId: "shell",
+          name: "run_command",
+          status: "in_progress",
+          rawInput: { CommandLine: commandLine },
+        },
+      },
+    });
+    while (exists("hold-end-turn") && !exists("release-end-turn") && active) await delay(25);
+    if (active) finish(exists("limit-turn") ? "max_tokens" : "end_turn");
   }
 }
 

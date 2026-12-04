@@ -1412,7 +1412,6 @@ export class Engine extends EventEmitter {
     )
       return;
 
-    const startedAt = Date.now();
     const wait: CommandWait = {
       toolCallId: tool.toolCallId,
       turnId,
@@ -1420,14 +1419,12 @@ export class Engine extends EventEmitter {
         typeof tool.rawInput.toolSummary === "string"
           ? tool.rawInput.toolSummary.slice(0, 200)
           : "run_command",
-      expiresAt: startedAt + commandWaitDurationMs,
     };
     try {
       // ACP reports the call before permission or launch. Reserve the private
       // directory now so the approved shell can write the result independently.
       createCommandMarkerDirectory(this.config.stateDir, wait);
       thread.commandWait = wait;
-      this.setBackgroundCommand(thread, turnId, { state: "waiting" }, startedAt);
       const saved = this.saveThread(id);
       this.commandWaits.set(id, { wait, saved });
       void saved.catch(() => {
@@ -1437,13 +1434,12 @@ export class Engine extends EventEmitter {
         }
         this.emit("storageError");
       });
-      this.scheduleCommandWaits();
     } catch {
       this.setBackgroundCommand(
         thread,
         turnId,
         { state: "failed", reason: "storageFailed" },
-        startedAt,
+        Date.now(),
       );
     }
   }
@@ -1452,9 +1448,7 @@ export class Engine extends EventEmitter {
     thread: StoredThread,
     turnId: string,
     outcome?: CommandWaitOutcome,
-    startedAt = thread.commandWait?.turnId === turnId
-      ? thread.commandWait.expiresAt - commandWaitDurationMs
-      : undefined,
+    startedAt?: number,
   ) {
     const index = thread.detail.turns.findIndex((candidate) => candidate.id === turnId);
     let turn = thread.detail.turns[index];
@@ -1464,10 +1458,11 @@ export class Engine extends EventEmitter {
       turn = { ...turn };
       thread.detail.turns[index] = turn;
     }
-    const registeredAt = turn.backgroundCommand?.startedAt ?? startedAt;
+    const visibleStartedAt =
+      outcome?.state === "waiting" ? startedAt : (turn.backgroundCommand?.startedAt ?? startedAt);
     if (!outcome) delete turn.backgroundCommand;
-    else if (registeredAt !== undefined)
-      turn.backgroundCommand = { startedAt: registeredAt, ...outcome };
+    else if (visibleStartedAt !== undefined)
+      turn.backgroundCommand = { startedAt: visibleStartedAt, ...outcome };
     if (turn !== thread.detail.turns.at(-1))
       this.publish({
         type: "turn.replaced",
@@ -1480,7 +1475,15 @@ export class Engine extends EventEmitter {
     const thread = this.thread(id);
     const wait = thread.commandWait;
     if (!wait) return false;
-    this.setBackgroundCommand(thread, wait.turnId, outcome);
+    if (outcome?.reason === "storageFailed") {
+      this.setBackgroundCommand(thread, wait.turnId, outcome, Date.now());
+    } else {
+      this.setBackgroundCommand(
+        thread,
+        wait.turnId,
+        wait.expiresAt === undefined ? undefined : outcome,
+      );
+    }
     delete thread.commandWait;
     this.commandWaits.delete(id);
     void removeCommandMarker(this.config.stateDir, wait);
@@ -1517,7 +1520,8 @@ export class Engine extends EventEmitter {
   }
 
   private scheduleCommandWaits() {
-    if (this.closing || this.commandWaitTimer || !this.commandWaits.size) return;
+    if (this.closing || this.commandWaitTimer) return;
+    if (![...this.commandWaits.values()].some(({ wait }) => wait.expiresAt !== undefined)) return;
     this.commandWaitTimer = setTimeout(() => {
       void Promise.allSettled(
         [...this.commandWaits].map(([id, { wait }]) => this.checkCommandWait(id, wait)),
@@ -1531,7 +1535,8 @@ export class Engine extends EventEmitter {
 
   private async checkCommandWait(id: string, wait: CommandWait) {
     const thread = this.thread(id);
-    if (this.closedOrStopping || thread.commandWait !== wait) return;
+    if (this.closedOrStopping || thread.commandWait !== wait || wait.expiresAt === undefined)
+      return;
     let reason: CommandWaitOutcome["reason"] = "deliveryFailed";
     try {
       if (this.active.has(id) || this.admissions.has(id) || this.settingThreads.has(id)) return;
@@ -2232,6 +2237,9 @@ export class Engine extends EventEmitter {
           id,
           turnId,
           result.stopReason === "cancelled" ? "interrupted" : "completed",
+          undefined,
+          undefined,
+          result.stopReason === "end_turn",
         );
       },
       (error: unknown) => {
@@ -2292,6 +2300,7 @@ export class Engine extends EventEmitter {
     status: "completed" | "failed" | "interrupted",
     error?: string,
     recovery?: { failedAccountId: string; reason: "quota" | "authentication" },
+    endedNormally = false,
   ) {
     if (!this.active.has(id) || this.thread(id).detail.summary.currentTurnId !== turnId) return;
     if (status !== "completed") this.outcomes.set(id, { status, error });
@@ -2299,7 +2308,7 @@ export class Engine extends EventEmitter {
     if (count > 0) this.active.set(id, count);
     else {
       const outcome = this.outcomes.get(id);
-      this.finish(id, outcome?.status ?? status, outcome?.error ?? error);
+      this.finish(id, outcome?.status ?? status, outcome?.error ?? error, endedNormally);
       if (recovery && (outcome?.status ?? status) === "failed") {
         const thread = this.thread(id);
         thread.quotaRecovery = {
@@ -2420,17 +2429,36 @@ export class Engine extends EventEmitter {
     return this.closing || !this.accepting;
   }
 
-  private finish(id: string, status: "completed" | "failed" | "interrupted", error?: string) {
+  private finish(
+    id: string,
+    status: "completed" | "failed" | "interrupted",
+    error?: string,
+    endedNormally = false,
+  ) {
     this.sendObservations.get(id)?.timing.stop(status === "completed" ? "ended" : "failed");
     this.active.delete(id);
     this.commandWaitPrompts.delete(id);
-    const { detail, commandWait } = this.thread(id);
-    if (
-      !this.closing &&
-      status !== "completed" &&
-      commandWait?.turnId === detail.summary.currentTurnId
-    )
-      this.discardCommandWait(id, { state: "cancelled" });
+    const thread = this.thread(id);
+    const { detail, commandWait } = thread;
+    if (!this.closing && commandWait && commandWait.turnId === detail.summary.currentTurnId) {
+      const awaitingApproval = [...this.requests.values()].some(
+        ({ attention }) =>
+          attention.kind === "commandApproval" &&
+          attention.threadId === id &&
+          attention.itemId === commandWait.toolCallId,
+      );
+      if (status === "completed" && endedNormally && !awaitingApproval) {
+        // Antigravity reports the same in_progress state before approval and
+        // when a command has only just started. A successful end_turn without
+        // a terminal tool result is where Nest takes over waiting.
+        const startedAt = Date.now();
+        commandWait.expiresAt = startedAt + commandWaitDurationMs;
+        this.setBackgroundCommand(thread, commandWait.turnId, { state: "waiting" }, startedAt);
+        this.scheduleCommandWaits();
+      } else {
+        this.discardCommandWait(id, { state: "cancelled" });
+      }
+    }
     const ownerAccountId = this.activeAccount.get(id);
     this.activeAccount.delete(id);
     this.outcomes.delete(id);
@@ -2451,7 +2479,7 @@ export class Engine extends EventEmitter {
       if (error)
         turn.items.push({ type: "error", id: randomUUID(), status: "failed", message: error });
     }
-    const waiting = Boolean(this.thread(id).commandWait);
+    const waiting = thread.commandWait?.expiresAt !== undefined;
     detail.summary.state = waiting ? "running" : status;
     detail.summary.currentTurnId = null;
     detail.summary.updatedAt = Date.now();
@@ -2533,10 +2561,10 @@ export class Engine extends EventEmitter {
         wait?.turnId === turn.id &&
         wait.toolCallId === update.toolCallId &&
         this.clients.get(thread.accountId ?? "")?.client === client &&
-        (tool.status === "completed" || tool.status === "failed") &&
-        Number.isInteger(update.rawOutput?.exit_code)
+        (tool.status === "failed" ||
+          (tool.status === "completed" && Number.isInteger(update.rawOutput?.exit_code)))
       ) {
-        // A native terminal result in the original turn already reaches Gemini.
+        // The original turn already gets the native failure or numeric exit status.
         this.discardCommandWait(id);
       }
       const content = (tool.content ?? [])
