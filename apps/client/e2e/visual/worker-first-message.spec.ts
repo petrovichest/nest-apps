@@ -146,6 +146,8 @@ async function installWorkerFixture(
     const request = route.request();
     if (request.method() === "OPTIONS") return route.fulfill({ status: 204, headers });
     const body: QueueMessageRequest = request.postDataJSON();
+    // Codex's ordinary queue does not accept the steering providers' draft revision.
+    expect(body).not.toHaveProperty("draftUpdatedAt");
     messages.push(body);
     if (failFirstEnqueue && messages.length === 1) {
       return route.fulfill({
@@ -357,7 +359,6 @@ for (const viewport of [DESKTOP_VIEWPORT, PHONE_VIEWPORT]) {
             {
               input: message,
               clientMessageId: expect.any(String),
-              draftUpdatedAt: 2,
             },
           ]);
           fixture.confirmMessage();

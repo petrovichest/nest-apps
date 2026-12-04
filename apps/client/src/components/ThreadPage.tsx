@@ -3511,7 +3511,7 @@ export function ThreadPage({
         thread.id,
         {
           input: completeInput,
-          ...(application.supportsSteering || preparationRef.current.workerId
+          ...(application.supportsSteering
             ? { draftUpdatedAt: savedDraftUpdatedAtRef.current.get(thread.id) ?? null }
             : {}),
           ...pastedText(trimPastedMessage(completeDraft.input, completeDraft)),
