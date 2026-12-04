@@ -1169,7 +1169,7 @@ export function ThreadPage({
               ),
           );
           const completionResponseId =
-            turn.status === "completed"
+            turn.status === "completed" && !turn.backgroundCommand
               ? entries
                   .flat()
                   .reverse()
@@ -7238,7 +7238,9 @@ function TurnActivityDisclosure({
       statusInFooter,
     ],
   );
-  if (!active && turn.status === "inProgress") return children(null, null);
+  if (!active && turn.status === "inProgress" && !turn.backgroundCommand) {
+    return children(null, null);
+  }
   const journal = canOpen ? (
     <div
       className={`turn-activity-journal${workerJournal ? " worker-activity-journal" : ""}`}
@@ -7775,27 +7777,29 @@ function TurnActivityStatus({
 }) {
   const { language, t } = useI18n();
   const isActive = active;
+  const command = turn?.backgroundCommand;
+  const commandWaiting = command?.state === "waiting";
   const capacityFailure =
     turn?.failureKind === "modelCapacity" ||
     turn?.items.some((item) => item.type === "error" && item.failureKind === "modelCapacity");
   const isWaiting = (isActive && waitingForUserInput) || capacityRetryAt !== undefined;
   const retryRemaining = useCountdown(capacityRetryAt);
-  const showSpinner = !isWaiting && (isActive || loading);
-  const working = isActive && !isWaiting && !capacityFailure;
+  const showSpinner = !command && !isWaiting && (isActive || loading);
+  const working = isActive && !command && !isWaiting && !capacityFailure;
   const startedAt = turn?.startedAt ?? progress?.startedAt ?? null;
-  const elapsed = useElapsed(
-    startedAt ?? 0,
-    isActive && !isWaiting && startedAt !== null,
-    language,
-  );
+  const elapsedFrom = command?.startedAt ?? startedAt;
+  const showElapsed = command ? commandWaiting : isActive && !isWaiting && startedAt !== null;
+  const elapsed = useElapsed(elapsedFrom ?? 0, showElapsed, language);
   const duration = turn
     ? (turn.durationMs ??
       (startedAt === null || turn.completedAt === null
         ? null
         : Math.max(0, turn.completedAt - startedAt)))
     : null;
+  const commandStatus = command ? backgroundCommandStatus(command, t) : null;
   const label =
-    capacityRetryAt !== undefined
+    commandStatus?.label ??
+    (capacityRetryAt !== undefined
       ? retryRemaining > 0
         ? t(
             "Возникла ошибка перегрузки модели. Продолжаем попытки — следующая через {{duration}}",
@@ -7814,19 +7818,30 @@ function TurnActivityStatus({
             ? progress?.explanation?.trim() || t("Codex работает")
             : turn
               ? turnOutcomeLabel(turn.status, duration, language, t)
-              : t("Codex работает");
+              : t("Codex работает"));
+  const state =
+    commandStatus?.state ??
+    (isWaiting || capacityFailure
+      ? "waiting"
+      : showSpinner
+        ? "active"
+        : (turn?.status ?? "active"));
+  const elapsedTime = showElapsed && (
+    <span className="turn-activity-duration" aria-live="off">
+      {elapsed}
+    </span>
+  );
   const content = (
     <>
-      {(isWaiting || showSpinner || turn?.status !== "completed") && (
-        <span
-          className={`turn-activity-state turn-activity-state-${isWaiting || capacityFailure ? "waiting" : showSpinner ? "active" : (turn?.status ?? "active")}`}
-          aria-hidden="true"
-        >
-          {isWaiting || capacityFailure ? (
+      {(commandStatus
+        ? state !== "completed"
+        : isWaiting || showSpinner || turn?.status !== "completed") && (
+        <span className={`turn-activity-state turn-activity-state-${state}`} aria-hidden="true">
+          {state === "waiting" ? (
             <ClockIcon />
           ) : showSpinner ? (
             <span className="spinner small" />
-          ) : turn?.status === "failed" ? (
+          ) : state === "failed" ? (
             <XIcon />
           ) : (
             <StopIcon />
@@ -7835,17 +7850,21 @@ function TurnActivityStatus({
       )}
       <span
         className={`turn-activity-phase${working ? " working-text" : ""}`}
-        role={isActive || isWaiting ? "status" : undefined}
+        role={command || isActive || isWaiting ? "status" : undefined}
       >
         {label}
       </span>
+      {command && elapsedTime}
     </>
   );
+  const showWorkerStatus = Boolean(command) || turn?.status !== "completed" || statusInFooter;
   return (
-    <div className={`turn-activity-row${disclosure ? "" : " turn-activity-static"}`}>
+    <div
+      className={`turn-activity-row${disclosure ? "" : " turn-activity-static"}${command ? " turn-activity-row-background" : ""}`}
+    >
       {disclosure && workerJournal ? (
         <>
-          {(turn?.status !== "completed" || statusInFooter) && (
+          {showWorkerStatus && (
             <span className="turn-activity-copy worker-journal-status">{content}</span>
           )}
           <button
@@ -7854,7 +7873,7 @@ function TurnActivityStatus({
             aria-expanded={disclosure.open}
             aria-controls={disclosure.journalId}
             aria-busy={loading || undefined}
-            title={turn?.status === "completed" && !statusInFooter ? label : undefined}
+            title={showWorkerStatus ? undefined : label}
             onClick={disclosure.onToggle}
           >
             <TerminalIcon />
@@ -7866,7 +7885,7 @@ function TurnActivityStatus({
         <button
           type="button"
           className="turn-activity-copy turn-activity-toggle"
-          aria-label={t("Технические детали")}
+          aria-label={command ? `${label} — ${t("Технические детали")}` : t("Технические детали")}
           aria-expanded={disclosure.open}
           aria-controls={disclosure.journalId}
           aria-busy={loading || undefined}
@@ -7877,13 +7896,62 @@ function TurnActivityStatus({
       ) : (
         <span className="turn-activity-copy">{content}</span>
       )}
-      {isActive && !isWaiting && startedAt !== null && (
-        <span className="turn-activity-duration" aria-live="off">
-          {elapsed}
-        </span>
-      )}
+      {!command && elapsedTime}
     </div>
   );
+}
+
+const backgroundCommandReasonLabels = {
+  stopped: "Ожидание фоновой команды остановлено",
+  archived: "Ожидание фоновой команды прервано при архивировании",
+  restart: "Ожидание фоновой команды прервано перезапуском",
+  disconnected: "Соединение потеряно во время ожидания фоновой команды",
+  expired: "Истекло время ожидания фоновой команды",
+  invalidMarker: "Получен некорректный результат фоновой команды",
+  deliveryFailed: "Не удалось передать результат фоновой команды в сессию",
+  storageFailed: "Не удалось сохранить состояние фоновой команды",
+} as const satisfies Record<
+  NonNullable<NonNullable<TurnView["backgroundCommand"]>["reason"]>,
+  string
+>;
+
+function backgroundCommandStatus(
+  command: NonNullable<TurnView["backgroundCommand"]>,
+  t: Translate,
+): { state: "waiting" | "completed" | "interrupted" | "failed"; label: string } {
+  switch (command.state) {
+    case "waiting":
+      return { state: "waiting", label: t("Ожидание фоновой команды") };
+    case "exited":
+      if (command.exitCode === 0) {
+        return { state: "completed", label: t("Фоновая команда завершилась (код 0)") };
+      }
+      return {
+        state: "failed",
+        label:
+          command.exitCode === undefined
+            ? t("Код завершения фоновой команды неизвестен")
+            : t("Ошибка фоновой команды (код {{code}})", { code: command.exitCode }),
+      };
+    case "cancelled":
+      return {
+        state: "interrupted",
+        label: t(
+          command.reason && command.reason !== "stopped"
+            ? backgroundCommandReasonLabels[command.reason]
+            : "Ожидание фоновой команды отменено",
+        ),
+      };
+    case "failed":
+      return {
+        state: "failed",
+        label: t(
+          command.reason
+            ? backgroundCommandReasonLabels[command.reason]
+            : "Ошибка ожидания фоновой команды",
+        ),
+      };
+  }
 }
 
 function turnOutcomeLabel(

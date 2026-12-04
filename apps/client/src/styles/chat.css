@@ -1176,6 +1176,14 @@ a.native-subagent-row:hover strong {
   gap: 8px;
 }
 
+.turn-activity-row-background {
+  flex-wrap: wrap;
+}
+
+.turn-activity-row-background .turn-activity-phase {
+  white-space: normal;
+}
+
 .thread-workspace :is(.timeline, .artifact-markdown) .markdown-table-scroll {
   border-radius: var(--chat-radius-card);
   background: var(--chat-surface);

@@ -457,6 +457,7 @@ export type VisualFixtureOptions = {
   preserveLocalStorage?: boolean;
   reducedMotion?: "reduce" | "no-preference";
   sidebarSide?: "left" | "right";
+  storagePrefix?: "codexnest" | "gemininest";
   theme: "light" | "dark";
   voiceFailure?: boolean;
 };
@@ -473,6 +474,7 @@ export async function installVisualFixture(
     preserveLocalStorage = false,
     reducedMotion = "reduce",
     sidebarSide = "left",
+    storagePrefix = "codexnest",
     snapshot: suppliedSnapshot,
     theme,
     voiceFailure = false,
@@ -517,24 +519,25 @@ export async function installVisualFixture(
       preserveLocalStorage: keepLocalStorage,
       serverOrigin,
       sidebarSide: seededSidebarSide,
+      storagePrefix: prefix,
       theme: seededTheme,
       token,
     }) => {
       Date.now = () => fixedNow;
       try {
         if (!keepLocalStorage) localStorage.clear();
-        localStorage.setItem("codexnest.theme", seededTheme);
-        localStorage.setItem("codexnest.uiLanguage", seededLanguage);
-        localStorage.setItem("codexnest.layoutDefaultsVersion", "1");
-        localStorage.setItem("codexnest.sidebarSide", seededSidebarSide);
-        localStorage.setItem("codexnest.projectListDirection", "top-down");
-        localStorage.setItem("codexnest.sessionListMode", "projects");
+        localStorage.setItem(`${prefix}.theme`, seededTheme);
+        localStorage.setItem(`${prefix}.uiLanguage`, seededLanguage);
+        localStorage.setItem(`${prefix}.layoutDefaultsVersion`, "1");
+        localStorage.setItem(`${prefix}.sidebarSide`, seededSidebarSide);
+        localStorage.setItem(`${prefix}.projectListDirection`, "top-down");
+        localStorage.setItem(`${prefix}.sessionListMode`, "projects");
         if (seedConnection) {
-          localStorage.setItem("codexnest.serverUrl", serverOrigin);
-          localStorage.setItem("codexnest.token", token);
+          localStorage.setItem(`${prefix}.serverUrl`, serverOrigin);
+          localStorage.setItem(`${prefix}.token`, token);
         }
         if (!showPrompt) {
-          localStorage.setItem("codexnest.notificationPromptDismissed", "true");
+          localStorage.setItem(`${prefix}.notificationPromptDismissed`, "true");
         }
       } catch {
         // The init script also runs in the initial opaque document.
@@ -575,6 +578,7 @@ export async function installVisualFixture(
       preserveLocalStorage,
       serverOrigin: SERVER_ORIGIN,
       sidebarSide,
+      storagePrefix,
       theme,
       token: TOKEN,
     },

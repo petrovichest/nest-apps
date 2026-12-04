@@ -1376,6 +1376,26 @@ const ENGLISH: Record<string, string> = {
     "This Codex version requested an action that CodexNest does not support yet.",
   "Codex работает": "Codex is working",
   "Ждёт вашего ответа": "Waiting for your answer",
+  "Ожидание фоновой команды": "Waiting for the background command",
+  "Фоновая команда завершилась (код 0)": "Background command finished (exit code 0)",
+  "Ошибка фоновой команды (код {{code}})": "Background command failed (exit code {{code}})",
+  "Код завершения фоновой команды неизвестен": "Background command exit code is unknown",
+  "Ожидание фоновой команды отменено": "Background command wait cancelled",
+  "Ожидание фоновой команды остановлено": "Background command wait stopped",
+  "Ожидание фоновой команды прервано при архивировании":
+    "Background command wait interrupted by archiving",
+  "Ожидание фоновой команды прервано перезапуском":
+    "Background command wait interrupted by a restart",
+  "Соединение потеряно во время ожидания фоновой команды":
+    "Connection lost while waiting for the background command",
+  "Истекло время ожидания фоновой команды": "Background command wait timed out",
+  "Получен некорректный результат фоновой команды": "Background command returned an invalid result",
+  "Не удалось передать результат фоновой команды в сессию":
+    "Could not deliver the background command result to the session",
+  "Не удалось сохранить состояние фоновой команды": "Could not save the background command state",
+  "Ошибка ожидания фоновой команды": "Failed while waiting for the background command",
+  "Gemini не завершил запрос. Проверьте вход, прокси и доступ к модели. Запрос автоматически не повторялся.":
+    "Gemini did not finish the request. Check sign-in, proxy, and model access. The request was not retried automatically.",
   Аннотация: "Annotate",
   "Аннотация {{number}}": "Annotation {{number}}",
   Аннотации: "Annotations",
