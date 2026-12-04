@@ -1100,6 +1100,7 @@ const ENGLISH: Record<string, string> = {
   "Новая задача": "New task",
   "Выберите проект": "Select a project",
   "Что поручим Codex?": "What should Codex do?",
+  "Введите сообщение или добавьте контекст.": "Enter a message or add context.",
   "Опишите задачу — работа продолжится на сервере, даже если закрыть приложение.":
     "Describe the task — work will continue on the server even if you close the app.",
   "Распознавание речи не настроено": "Speech recognition is not configured",

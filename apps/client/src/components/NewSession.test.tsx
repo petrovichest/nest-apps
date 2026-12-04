@@ -28,7 +28,8 @@ const drafts = vi.hoisted(() => ({
 }));
 
 vi.mock("../connection", () => ({ useConnection: connection }));
-vi.mock("../offline-store", () => ({
+vi.mock("../offline-store", async (importOriginal) => ({
+  ...(await importOriginal<Record<string, unknown>>()),
   deleteLocalDraft: drafts.deleteLocal,
   deleteNewSessionDraft: drafts.delete,
   loadNewSessionDraft: drafts.load,
@@ -81,66 +82,80 @@ afterEach(() => {
 });
 
 describe("NewSession", () => {
-  it("stages a minute of voice before creation, shows it immediately, and uploads it once", async () => {
-    const microphone = installRecorder();
-    const creation = deferred<{ thread: ThreadSummary }>();
-    const upload = deferred<void>();
-    const createProjectThread = vi.fn().mockReturnValue(creation.promise);
-    const queueVoiceRecording = vi.fn().mockReturnValue(upload.promise);
-    const context = mockConnection({ createProjectThread, queueVoiceRecording });
-    connection.mockReturnValue(context);
-    renderNewSession(voiceConfig);
-    const textbox = await screen.findByRole("textbox", { name: "Сообщение для Codex" });
-    fireEvent.change(textbox, { target: { value: "Контекст перед голосом" } });
-    fireEvent.click(screen.getByRole("button", { name: "Начать запись" }));
-    const stop = await screen.findByRole("button", { name: "Остановить запись" });
-    expect(createProjectThread).not.toHaveBeenCalled();
-    const now = Date.now();
-    vi.spyOn(Date, "now").mockReturnValue(now + 60_000);
-    fireEvent.click(stop);
-    fireEvent.click(stop);
+  it.each([undefined, "frontend"])(
+    "stages first voice before creation (worker %s)",
+    async (workerId) => {
+      const microphone = installRecorder();
+      const creation = deferred<{ thread: ThreadSummary }>();
+      const upload = deferred<void>();
+      const createProjectThread = vi.fn().mockReturnValue(creation.promise);
+      const queueVoiceRecording = vi.fn().mockReturnValue(upload.promise);
+      const context = mockConnection({ createProjectThread, queueVoiceRecording });
+      connection.mockReturnValue(context);
+      renderNewSession(voiceConfig, workerId);
+      const textbox = await screen.findByRole("textbox", { name: "Сообщение для Codex" });
+      fireEvent.change(textbox, { target: { value: "Контекст перед голосом" } });
+      fireEvent.click(screen.getByRole("button", { name: "Начать запись" }));
+      const stop = await screen.findByRole("button", { name: "Остановить запись" });
+      expect(createProjectThread).not.toHaveBeenCalled();
+      const now = Date.now();
+      vi.spyOn(Date, "now").mockReturnValue(now + 60_000);
+      fireEvent.click(stop);
+      fireEvent.click(stop);
 
-    expect(await screen.findByRole("status", { name: "Отправляем запись" })).toHaveTextContent(
-      "Контекст перед голосом",
-    );
-    expect(screen.queryByRole("button", { name: "Остановить запись" })).not.toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "Распознаём запись" })).not.toBeInTheDocument();
-    expect(context.api.transcribe).not.toHaveBeenCalled();
-    await waitFor(() => expect(createProjectThread).toHaveBeenCalledOnce());
-    const staged = drafts.save.mock.calls.find((call) => call[3]?.voiceSubmission)?.[3];
-    expect(staged.voiceSubmission.recording.durationMs).toBeGreaterThanOrEqual(60_000);
-    expect(staged.voiceSubmission.recording.audio.size).toBeGreaterThan(0);
-    expect(drafts.save.mock.invocationCallOrder[0]).toBeLessThan(
-      createProjectThread.mock.invocationCallOrder[0],
-    );
-    expect(drafts.delete).not.toHaveBeenCalled();
-    expect(context.api.updateProjectDraft).not.toHaveBeenCalled();
-    creation.resolve({ thread });
-    await waitFor(() => expect(queueVoiceRecording).toHaveBeenCalledOnce());
-    expect(queueVoiceRecording).toHaveBeenCalledWith(
-      expect.objectContaining({
-        id: staged.voiceSubmission.recording.id,
-        threadId: thread.id,
-        mode: "send",
-        audio: staged.voiceSubmission.recording.audio,
-        draft: expect.objectContaining({ input: "Контекст перед голосом" }),
-      }),
-    );
-    // The recording's text is not known yet: the board reads it from the session.
-    expect(context.api.createKanbanCard).toHaveBeenCalledWith(project.id, {
-      description: "",
-      clientCreationId: `session:${thread.id}`,
-      threadId: thread.id,
-    });
-    expect(drafts.delete).not.toHaveBeenCalled();
-    expect(context.api.updateProjectDraft).not.toHaveBeenCalled();
-    upload.resolve();
-    await waitFor(() => expect(drafts.delete).toHaveBeenCalled());
-    expect(microphone.getUserMedia).toHaveBeenCalledOnce();
-    expect(microphone.start).toHaveBeenCalledOnce();
-    expect(microphone.stop).toHaveBeenCalledOnce();
-    expect(context.sendReliable).not.toHaveBeenCalled();
-  });
+      expect(await screen.findByRole("status", { name: "Отправляем запись" })).toHaveTextContent(
+        "Контекст перед голосом",
+      );
+      expect(screen.queryByRole("button", { name: "Остановить запись" })).not.toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "Распознаём запись" })).not.toBeInTheDocument();
+      expect(context.api.transcribe).not.toHaveBeenCalled();
+      await waitFor(() => expect(createProjectThread).toHaveBeenCalledOnce());
+      const staged = drafts.save.mock.calls.find((call) => call[3]?.voiceSubmission)?.[3];
+      expect(staged.voiceSubmission.recording.durationMs).toBeGreaterThanOrEqual(60_000);
+      expect(staged.voiceSubmission.recording.audio.size).toBeGreaterThan(0);
+      expect(drafts.save.mock.invocationCallOrder[0]).toBeLessThan(
+        createProjectThread.mock.invocationCallOrder[0],
+      );
+      expect(drafts.delete).not.toHaveBeenCalled();
+      expect(context.api.updateProjectDraft).not.toHaveBeenCalled();
+      creation.resolve({ thread });
+      await waitFor(() => expect(queueVoiceRecording).toHaveBeenCalledOnce());
+      expect(queueVoiceRecording).toHaveBeenCalledWith(
+        expect.objectContaining({
+          id: staged.voiceSubmission.recording.id,
+          threadId: thread.id,
+          mode: "send",
+          audio: staged.voiceSubmission.recording.audio,
+          draft: expect.objectContaining({ input: "Контекст перед голосом" }),
+        }),
+      );
+      if (workerId) {
+        expect(createProjectThread).toHaveBeenCalledWith(
+          project.id,
+          expect.any(String),
+          expect.objectContaining({ input: "Контекст перед голосом" }),
+          workerId,
+        );
+        expect(context.api.readProjectDraft).not.toHaveBeenCalled();
+        expect(context.api.createKanbanCard).not.toHaveBeenCalled();
+      } else {
+        // The recording's text is not known yet: the board reads it from the session.
+        expect(context.api.createKanbanCard).toHaveBeenCalledWith(project.id, {
+          description: "",
+          clientCreationId: `session:${thread.id}`,
+          threadId: thread.id,
+        });
+      }
+      expect(drafts.delete).not.toHaveBeenCalled();
+      expect(context.api.updateProjectDraft).not.toHaveBeenCalled();
+      upload.resolve();
+      await waitFor(() => expect(drafts.delete).toHaveBeenCalled());
+      expect(microphone.getUserMedia).toHaveBeenCalledOnce();
+      expect(microphone.start).toHaveBeenCalledOnce();
+      expect(microphone.stop).toHaveBeenCalledOnce();
+      expect(context.sendReliable).not.toHaveBeenCalled();
+    },
+  );
 
   it("hands the first recording to the outbox after its workspace unmounts", async () => {
     installRecorder();
@@ -1236,17 +1251,17 @@ describe("NewSession", () => {
   });
 });
 
-function renderNewSession(transcriptionConfig?: TranscriptionConfigResponse) {
-  return render(newSessionElement(transcriptionConfig));
+function renderNewSession(transcriptionConfig?: TranscriptionConfigResponse, workerId?: string) {
+  return render(newSessionElement(transcriptionConfig, workerId));
 }
 
-function newSessionElement(transcriptionConfig?: TranscriptionConfigResponse) {
+function newSessionElement(transcriptionConfig?: TranscriptionConfigResponse, workerId?: string) {
   return (
     <MemoryRouter
       initialEntries={[
         {
           pathname: "/new",
-          search: "?projectId=project",
+          search: workerId ? `?projectId=project&workerId=${workerId}` : "?projectId=project",
           state: { newSessionProjectId: project.id },
         },
       ]}

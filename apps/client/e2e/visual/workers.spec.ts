@@ -72,7 +72,6 @@ for (const width of [1440, 390]) {
       coordinates: true,
     };
     const starts: string[] = [];
-    const projectCreationIds: string[] = [];
     await page.route("**/api/v1/workers/**", async (route) => {
       const request = route.request();
       if (request.method() === "OPTIONS") return route.fulfill({ status: 204, headers });
@@ -106,16 +105,7 @@ for (const width of [1440, 390]) {
       if (path.endsWith("/sessions")) {
         const projectId = new URL(request.url()).searchParams.get("projectId") ?? "";
         starts.push(projectId);
-        if (projectId === "project-nest") {
-          projectCreationIds.push(request.postDataJSON().creationId);
-          if (projectCreationIds.length === 1)
-            return route.fulfill({
-              status: 503,
-              headers,
-              json: { error: { code: "app_server_unavailable", message: "Network unavailable" } },
-            });
-        }
-        return route.fulfill({ headers, json: { threadId: "session-main" } });
+        return route.fulfill({ status: 410, headers });
       }
       return route.fulfill({
         status: 404,
@@ -187,8 +177,8 @@ for (const width of [1440, 390]) {
     await search.fill(" мИНЕральный ");
     await expect(options).toHaveCount(1);
     await search.press("Enter");
-    await expect(page).toHaveURL(/\/threads\/session-main$/u);
-    expect(starts).toEqual(["project-mineral"]);
+    await expect(page).toHaveURL("/new?projectId=project-mineral&workerId=architect");
+    expect(starts).toEqual([]);
     await page.goto("/workers");
     await page.getByRole("button", { name: "Настройки работника «Архитектор»" }).click();
     const architectSettings = page.getByRole("dialog", { name: "Архитектор", exact: true });
@@ -235,16 +225,10 @@ for (const width of [1440, 390]) {
       "innerHTML",
       leadPortrait,
     );
-    await tiles.last().focus();
     await tiles.last().press("Enter");
-    await expect(page.getByRole("alert")).toHaveText("Network unavailable");
-    await expect(page.getByRole("dialog")).toHaveCount(0);
-    await expect(tiles.last()).toBeFocused();
-    await tiles.last().press("Enter");
-    await expect(page).toHaveURL(/\/threads\/session-main$/u);
-    expect(starts).toEqual(["project-mineral", "project-nest", "project-nest"]);
-    expect(projectCreationIds[0]).toBeTruthy();
-    expect(projectCreationIds[1]).toBe(projectCreationIds[0]);
+    await expect(page).toHaveURL("/new?projectId=project-nest&workerId=lead");
+    await expect(page.locator(".workspace-worker-name")).toHaveText("Руководитель");
+    expect(starts).toEqual([]);
   });
 }
 

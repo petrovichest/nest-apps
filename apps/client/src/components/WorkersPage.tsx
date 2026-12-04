@@ -23,7 +23,6 @@ import { WorkersHeader } from "./WorkersHeader";
 import "./workers.css";
 
 type Selection = { worker: WorkerProfile; projectId?: string };
-type WorkerLaunch = { workerId: string; projectId: string };
 
 function WorkerDelegation({ id, coordinates }: { id: string; coordinates: boolean | undefined }) {
   const { t } = useI18n();
@@ -51,11 +50,6 @@ export function WorkersPage({
   const [catalogue, setCatalogue] = useState<WorkerCatalogue>();
   const [selection, setSelection] = useState<Selection>();
   const [launch, setLaunch] = useState<WorkerProfile>();
-  const [opening, setOpening] = useState<WorkerLaunch>();
-  const [launchError, setLaunchError] = useState<WorkerLaunch & { message: string }>();
-  const launchErrorId = useId();
-  const launchPending = useRef(false);
-  const lastAttempt = useRef<WorkerLaunch & { creationId: string }>(undefined);
   const mounted = useRef(false);
   const [error, setError] = useState<string>();
   const [refresh, setRefresh] = useState(0);
@@ -134,36 +128,20 @@ export function WorkersPage({
     }
   }
 
-  async function start(workerId: string, projectId: string) {
-    if (launchPending.current) return;
-    launchPending.current = true;
-    const target = { workerId, projectId };
-    setOpening(target);
-    setLaunchError(undefined);
-    const previous = lastAttempt.current;
-    const creationId =
-      previous?.workerId === workerId && previous.projectId === projectId
-        ? previous.creationId
-        : crypto.randomUUID();
-    lastAttempt.current = { ...target, creationId };
-    try {
-      const { threadId } = await api.startWorker(workerId, projectId, creationId);
-      lastAttempt.current = undefined;
-      if (mounted.current) {
-        await navigate(`/threads/${encodeURIComponent(threadId)}`, {
-          state: { focusComposer: true },
-        });
-      }
-    } catch (cause) {
-      if (mounted.current)
-        setLaunchError({
-          ...target,
-          message: cause instanceof Error ? cause.message : String(cause),
-        });
-    } finally {
-      launchPending.current = false;
-      if (mounted.current) setOpening(undefined);
-    }
+  function openWorkerDraft(worker: WorkerProfile, projectId: string) {
+    const { id: workerId, name, projectKey } = worker;
+    navigate(`/new?${new URLSearchParams({ projectId, workerId })}`, {
+      state: {
+        newSessionProjectId: projectId,
+        newSessionWorkspaceId: crypto.randomUUID(),
+        newSessionWorker: {
+          workerId,
+          name,
+          projectKey,
+          settings: worker.settings[application.provider],
+        },
+      },
+    });
   }
 
   function group(name: string | undefined, workers: WorkerProfile[], projectId?: string) {
@@ -179,11 +157,6 @@ export function WorkersPage({
             const architect = worker.id === WORKER_ARCHITECT_ID;
             const name = architect ? t("Архитектор") : worker.name;
             const role = architect ? t("Помогает создать работника") : worker.role;
-            const starting = opening?.workerId === worker.id && opening.projectId === projectId;
-            const failed =
-              launchError?.workerId === worker.id && launchError.projectId === projectId
-                ? launchError.message
-                : undefined;
             return (
               <li
                 key={worker.id}
@@ -195,10 +168,6 @@ export function WorkersPage({
                 <button
                   type="button"
                   className="worker-tile"
-                  aria-busy={starting || undefined}
-                  aria-disabled={starting || undefined}
-                  aria-describedby={failed ? launchErrorId : undefined}
-                  disabled={Boolean(opening) && !starting}
                   aria-keyshortcuts={
                     canReorder
                       ? "Alt+ArrowLeft Alt+ArrowRight Alt+ArrowUp Alt+ArrowDown"
@@ -207,7 +176,7 @@ export function WorkersPage({
                   onPointerDown={
                     canReorder
                       ? (event) => {
-                          if (!orderPending.current && !launchPending.current) {
+                          if (!orderPending.current) {
                             drag.begin(
                               event,
                               index,
@@ -231,13 +200,7 @@ export function WorkersPage({
                           }[event.key];
                           if (direction === undefined) return;
                           event.preventDefault();
-                          if (
-                            event.repeat ||
-                            drag.preview ||
-                            orderPending.current ||
-                            launchPending.current
-                          )
-                            return;
+                          if (event.repeat || drag.preview || orderPending.current) return;
                           const button = event.currentTarget;
                           let target = index + direction;
                           if (event.key === "ArrowUp" || event.key === "ArrowDown") {
@@ -271,26 +234,15 @@ export function WorkersPage({
                       : undefined
                   }
                   onClick={() => {
-                    if (launchPending.current) return;
-                    if (projectId) {
-                      void start(worker.id, projectId);
-                    } else {
-                      setLaunchError(undefined);
-                      setLaunch(worker);
-                    }
+                    if (projectId) openWorkerDraft(worker, projectId);
+                    else setLaunch(worker);
                   }}
                 >
                   <WorkerAvatar id={worker.id} projectKey={worker.projectKey} />
                   <strong title={name}>{name}</strong>
-                  {starting ? (
-                    <span className="worker-tile-role working-text" role="status">
-                      {t("Открываем диалог…")}
-                    </span>
-                  ) : (
-                    <span className="worker-tile-role" title={role}>
-                      {role}
-                    </span>
-                  )}
+                  <span className="worker-tile-role" title={role}>
+                    {role}
+                  </span>
                   <WorkerDelegation id={worker.id} coordinates={worker.coordinates} />
                 </button>
                 <button
@@ -298,16 +250,10 @@ export function WorkersPage({
                   className="icon-button worker-tile-settings"
                   aria-label={t("Настройки работника «{{name}}»", { name })}
                   title={t("Настройки")}
-                  disabled={Boolean(opening)}
                   onClick={() => setSelection({ worker, projectId })}
                 >
                   <SlidersIcon />
                 </button>
-                {failed && (
-                  <p className="worker-launch-error" id={launchErrorId} role="alert">
-                    {localizeKnownServerText(language, failed)}
-                  </p>
-                )}
               </li>
             );
           })}
@@ -359,13 +305,8 @@ export function WorkersPage({
         <WorkerProjectDialog
           worker={launch}
           projects={projects}
-          opening={opening?.projectId}
-          error={launchError?.message}
-          onStart={(projectId) => void start(launch.id, projectId)}
-          onClose={() => {
-            setLaunch(undefined);
-            setLaunchError(undefined);
-          }}
+          onStart={(projectId) => openWorkerDraft(launch, projectId)}
+          onClose={() => setLaunch(undefined)}
         />
       )}
       {selection && (
@@ -398,25 +339,20 @@ export function WorkersPage({
 function WorkerProjectDialog({
   worker,
   projects,
-  opening,
-  error,
   onStart,
   onClose,
 }: {
   worker: WorkerProfile;
   projects: Project[];
-  opening?: string;
-  error?: string;
   onStart(projectId: string): void;
   onClose(): void;
 }) {
-  const { language, t } = useI18n();
+  const { t } = useI18n();
   const titleId = useId();
   const searchRef = useRef<HTMLInputElement>(null);
   const resultsRef = useRef<HTMLDivElement>(null);
   const [query, setQuery] = useState("");
   const name = worker.id === WORKER_ARCHITECT_ID ? t("Архитектор") : worker.name;
-  const busy = opening !== undefined;
   const searchable = projects.length > 1;
   const term = searchable ? query.trim().toLowerCase() : "";
   const matches = term
@@ -430,8 +366,8 @@ function WorkerProjectDialog({
       className="chat-dialog worker-project-dialog"
       backdropClassName={searchable ? "worker-project-search-backdrop" : undefined}
       initialFocusRef={searchable ? searchRef : undefined}
-      closeOnBackdrop={!busy}
-      closeOnEscape={!busy}
+      closeOnBackdrop
+      closeOnEscape
       onClose={onClose}
     >
       <div className="dialog-header">
@@ -439,13 +375,7 @@ function WorkerProjectDialog({
           <h2 id={titleId}>{t("Запустить «{{name}}»", { name })}</h2>
           {projects.length > 0 && <p>{t("Выберите проект")}</p>}
         </div>
-        <button
-          type="button"
-          className="icon-button"
-          aria-label={t("Закрыть")}
-          disabled={busy}
-          onClick={onClose}
-        >
+        <button type="button" className="icon-button" aria-label={t("Закрыть")} onClick={onClose}>
           <XIcon />
         </button>
       </div>
@@ -461,7 +391,6 @@ function WorkerProjectDialog({
             autoComplete="off"
             autoCapitalize="none"
             spellCheck={false}
-            disabled={busy}
             value={query}
             onChange={(event) => {
               setQuery(event.currentTarget.value);
@@ -488,13 +417,12 @@ function WorkerProjectDialog({
               key={id}
               type="button"
               className="project-directory-entry worker-project-option"
-              disabled={busy}
               onClick={() => onStart(id)}
             >
               <FolderIcon />
               <span>
                 <strong>{displayName}</strong>
-                <small>{opening === id ? t("Открываем диалог…") : path}</small>
+                <small>{path}</small>
               </span>
               <ChevronRightIcon />
             </button>
@@ -510,11 +438,6 @@ function WorkerProjectDialog({
           {worker.projectKey
             ? t("Проект работника больше недоступен.")
             : t("Добавьте проект, чтобы запустить работника.")}
-        </p>
-      )}
-      {error && (
-        <p className="dialog-notice danger" role="alert">
-          {localizeKnownServerText(language, error)}
         </p>
       )}
     </Dialog>

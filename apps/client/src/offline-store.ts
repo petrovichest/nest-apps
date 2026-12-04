@@ -64,6 +64,7 @@ export type LocalNewSessionDraft = {
   phase?: "creating" | "transferring";
   threadId?: string | null;
   thread?: ThreadSummary | null;
+  threadDraftUpdatedAt?: number | null;
   revision?: number;
   settings?: SessionSettings;
   submission?: NewSessionSubmission;
@@ -73,15 +74,20 @@ export type LocalNewSessionDraft = {
   updatedAt: number;
 };
 
-export type NewSessionAttachment = {
+export type NewSessionAttachment<FileData = Blob> = {
   attachment: ThreadFileAttachment;
-  file: Blob;
+  file: FileData;
 };
 
-export type NewSessionVoiceSubmission = {
+type StoredNewSessionDraft = Omit<LocalNewSessionDraft, "attachments" | "voiceSubmission"> & {
+  attachments?: NewSessionAttachment<Blob | StoredBlob>[];
+  voiceSubmission?: NewSessionVoiceSubmission<Blob | StoredBlob>;
+};
+
+export type NewSessionVoiceSubmission<Audio = Blob> = {
   recording: {
     id: string;
-    audio: Blob;
+    audio: Audio;
     durationMs: number;
     selection: { start: number; end: number };
   };
@@ -128,7 +134,11 @@ export type OutboxMessage = PastedText & {
   };
 };
 
-export type MessageDraftSource = { draft: UpdateThreadDraftRequest; projectId?: string };
+export type MessageDraftSource = {
+  draft: UpdateThreadDraftRequest;
+  projectId?: string;
+  workerId?: string;
+};
 
 export type PendingVoiceRecording = {
   id: string;
@@ -156,7 +166,7 @@ let cleanupStartedAt = 0;
 
 /**
  * WebKit can silently fail a transaction that stores a Blob, or one that was read back from
- * IndexedDB. Voice recordings (24 MiB at most) are kept as bytes and rebuilt into a Blob on read.
+ * IndexedDB. Local attachments and voice recordings are kept as bytes and rebuilt on read.
  * Records written before this hold the Blob itself; it is copied out of the database when read,
  * and handed out unchanged when that copy fails, so a stored recording is never dropped.
  */
@@ -316,15 +326,35 @@ export async function discardConsumedLocalDraft(
 export async function loadNewSessionDraft(
   settings: ConnectionSettings,
   projectId: string,
+  workerId?: string,
 ): Promise<LocalNewSessionDraft | null> {
-  const draft = await readValue<LocalNewSessionDraft>(
+  const draft = await readValue<StoredNewSessionDraft>(
     DRAFT_STORE,
-    newSessionDraftKey(connectionCacheKey(settings), projectId),
+    scopedKey(connectionCacheKey(settings), newSessionScopeKey(projectId, workerId)),
   );
-  const voice = draft?.voiceSubmission;
-  if (!draft || !voice) return draft;
-  const audio = await restoredBlob(voice.recording.audio);
-  return { ...draft, voiceSubmission: { ...voice, recording: { ...voice.recording, audio } } };
+  if (!draft) return null;
+  const { attachments, voiceSubmission: voice, ...base } = draft;
+  return {
+    ...base,
+    ...(attachments
+      ? {
+          attachments: await Promise.all(
+            attachments.map(async ({ attachment, file }) => ({
+              attachment,
+              file: await restoredBlob(file),
+            })),
+          ),
+        }
+      : {}),
+    ...(voice
+      ? {
+          voiceSubmission: {
+            ...voice,
+            recording: { ...voice.recording, audio: await restoredBlob(voice.recording.audio) },
+          },
+        }
+      : {}),
+  };
 }
 
 export async function saveNewSessionDraft(
@@ -332,10 +362,12 @@ export async function saveNewSessionDraft(
   projectId: string,
   value: UpdateThreadDraftRequest,
   preparation: {
+    workerId?: string;
     clientCreationId?: string;
     phase: "creating" | "transferring";
     threadId: string | null;
     thread: ThreadSummary | null;
+    threadDraftUpdatedAt?: number | null;
     revision: number;
     settings?: SessionSettings;
     submission?: NewSessionSubmission;
@@ -347,7 +379,7 @@ export async function saveNewSessionDraft(
 ): Promise<boolean> {
   const connectionKey = connectionCacheKey(connectionSettings);
   const draft: LocalNewSessionDraft = {
-    key: newSessionDraftKey(connectionKey, projectId),
+    key: scopedKey(connectionKey, newSessionScopeKey(projectId, preparation.workerId)),
     connectionKey,
     projectId,
     value,
@@ -355,19 +387,29 @@ export async function saveNewSessionDraft(
     updatedAt,
   };
   try {
-    const voice = draft.voiceSubmission;
-    return await writeValue(
-      DRAFT_STORE,
-      voice
+    const { attachments, voiceSubmission: voice, ...base } = draft;
+    const stored: StoredNewSessionDraft = {
+      ...base,
+      ...(attachments
         ? {
-            ...draft,
+            attachments: await Promise.all(
+              attachments.map(async ({ attachment, file }) => ({
+                attachment,
+                file: await storedBlob(file),
+              })),
+            ),
+          }
+        : {}),
+      ...(voice
+        ? {
             voiceSubmission: {
               ...voice,
               recording: { ...voice.recording, audio: await storedBlob(voice.recording.audio) },
             },
           }
-        : draft,
-    );
+        : {}),
+    };
+    return await writeValue(DRAFT_STORE, stored);
   } catch {
     return false;
   }
@@ -376,8 +418,12 @@ export async function saveNewSessionDraft(
 export async function deleteNewSessionDraft(
   settings: ConnectionSettings,
   projectId: string,
+  workerId?: string,
 ): Promise<void> {
-  await deleteValue(DRAFT_STORE, newSessionDraftKey(connectionCacheKey(settings), projectId));
+  await deleteValue(
+    DRAFT_STORE,
+    scopedKey(connectionCacheKey(settings), newSessionScopeKey(projectId, workerId)),
+  );
 }
 
 /** An unsent board task: the text, pictures and settings of its task field. */
@@ -505,14 +551,14 @@ export async function putOutboxMessage(
     if (!source) return;
     const drafts = transaction.objectStore(DRAFT_STORE);
     const key = source.projectId
-      ? newSessionDraftKey(message.connectionKey, source.projectId)
+      ? scopedKey(message.connectionKey, newSessionScopeKey(source.projectId, source.workerId))
       : scopedKey(message.connectionKey, message.threadId);
     const request = drafts.get(key);
     request.onsuccess = () => {
-      const current = request.result as LocalDraft | LocalNewSessionDraft | undefined;
+      const current = request.result as LocalDraft | StoredNewSessionDraft | undefined;
       if (!current) return;
       if (source.projectId) {
-        const preparation = current as LocalNewSessionDraft;
+        const preparation = current as StoredNewSessionDraft;
         if (preparation.submission?.id !== message.id) return;
         // The URL can switch to this thread immediately after this transaction. Keep
         // the next composer draft at that URL, even if the HTTP acknowledgement is lost.
@@ -648,8 +694,10 @@ function scopedKey(connectionKey: string, id: string): string {
   return `${connectionKey}\0${id}`;
 }
 
-function newSessionDraftKey(connectionKey: string, projectId: string): string {
-  return scopedKey(connectionKey, `new-session:${projectId}`);
+export function newSessionScopeKey(projectId: string, workerId?: string): string {
+  return workerId
+    ? `new-worker-session:${JSON.stringify([projectId, workerId])}`
+    : `new-session:${projectId}`;
 }
 
 function boardTaskDraftKey(connectionKey: string, projectId: string): string {

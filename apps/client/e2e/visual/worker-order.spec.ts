@@ -132,7 +132,7 @@ async function fixture(
     if (url.pathname.endsWith("/sessions")) {
       expect(request.method()).toBe("POST");
       launches.push(id);
-      return route.fulfill({ headers, json: { threadId: "session-main" } });
+      return route.fulfill({ status: 410, headers });
     }
     if (id !== "order") {
       expect(request.method()).toBe("GET");
@@ -400,13 +400,14 @@ for (const viewport of [DESKTOP_VIEWPORT, PHONE_VIEWPORT]) {
           expect(catalogueReads()).toBe(beforeKanban + 2);
 
           await page.goto("/workers");
+          const draftPath = `/new?${new URLSearchParams({ projectId, workerId: workers[1]!.id })}`;
           if (touch) await cards.first().tap();
           else await cards.first().click();
-          await expect(page).toHaveURL(/\/threads\/session-main$/u);
+          await expect(page).toHaveURL(draftPath);
           await page.goto("/workers");
           await cards.first().press("Enter");
-          await expect(page).toHaveURL(/\/threads\/session-main$/u);
-          expect(launches).toEqual([workers[1]!.id, workers[1]!.id]);
+          await expect(page).toHaveURL(draftPath);
+          expect(launches).toEqual([]);
         } finally {
           await page.close();
         }

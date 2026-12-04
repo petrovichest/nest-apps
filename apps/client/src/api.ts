@@ -717,14 +717,6 @@ export class ApiClient {
     });
   }
 
-  startWorker(id: string, projectId: string, creationId: string): Promise<{ threadId: string }> {
-    return this.request(workerPath(id, projectId, "/sessions"), {
-      method: "POST",
-      body: { creationId },
-      timeoutMs: null,
-    });
-  }
-
   createKanbanCard(projectId: string, body: CreateKanbanCardRequest): Promise<KanbanBoard> {
     return this.request(`/api/v1/projects/${encodeURIComponent(projectId)}/kanban/cards`, {
       method: "POST",
@@ -804,10 +796,11 @@ export class ApiClient {
     clientCreationId: string = globalThis.crypto?.randomUUID?.() ??
       `${Date.now()}-${Math.random()}`,
     draft?: UpdateThreadDraftRequest,
+    workerId?: string,
   ): Promise<CreateProjectThreadResponse> {
     return this.request(`/api/v1/projects/${encodeURIComponent(projectId)}/threads`, {
       method: "POST",
-      body: { clientCreationId, ...(draft ? { draft } : {}) },
+      body: { clientCreationId, ...(workerId ? { workerId } : {}), ...(draft ? { draft } : {}) },
       timeoutMs: draft?.images.length ? null : undefined,
       retry: true,
     });

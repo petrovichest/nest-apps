@@ -63,6 +63,7 @@ import type {
   UpdateThreadSettingsRequest,
   VoiceTranscriptionMode,
   VoiceTranscriptionStatus,
+  WorkerSessionSummary,
 } from "@codexnest/protocol";
 
 import {
@@ -95,6 +96,7 @@ import {
   deleteNewSessionDraft,
   loadLocalDraft,
   loadNewSessionDraft,
+  newSessionScopeKey,
   saveLocalDraft,
   saveNewSessionDraft,
   type NewSessionSubmission,
@@ -190,20 +192,26 @@ const ORCHESTRATION_CHANGED_PATH_LIMIT = 20;
 const pendingNewSessionDraftSaves = new Map<string, Promise<void>>();
 // A reopened project must not recover a submission still owned by its previous workspace.
 const pendingNewSessionSubmissions = new WeakMap<ApiClient, Map<string, Promise<void>>>();
-function newSessionDraftSaveKey(settings: ApiClient["settings"], projectId: string): string {
-  return `${settings.baseUrl}\0${settings.token}\0${projectId}`;
+function newSessionDraftSaveKey(
+  settings: ApiClient["settings"],
+  projectId: string,
+  workerId?: string,
+): string {
+  return `${settings.baseUrl}\0${settings.token}\0${newSessionScopeKey(projectId, workerId)}`;
 }
 const QUESTION_REPLY_MESSAGE_ID_PREFIXES = ["user-input:", "async-answer:"] as const;
 
 type NewSessionPreparation = {
   active: boolean;
   projectId: string;
+  workerId?: string;
   clientCreationId: string;
   value: UpdateThreadDraftRequest;
   settings: SessionSettings;
   phase: "creating" | "transferring";
   threadId: string | null;
   thread: ThreadSummary | null;
+  threadDraftUpdatedAt?: number | null;
   revision: number;
   sharedBase?: ThreadDraft | null;
   sharedDraftUpdatedAt?: number;
@@ -595,12 +603,19 @@ export function ThreadPage({
   const location = useLocation();
   const navigate = useNavigate();
   const newSessionRoute = location.pathname === "/new";
-  const requestedProjectId = newSessionRoute
-    ? (new URLSearchParams(location.search).get("projectId") ?? "")
-    : "";
+  const newSessionParams = new URLSearchParams(newSessionRoute ? location.search : "");
+  const requestedProjectId = newSessionParams.get("projectId") ?? "";
+  const requestedWorkerId = newSessionParams.get("workerId") || undefined;
+  const selectedWorker = (
+    location.state as {
+      newSessionWorker?: WorkerSessionSummary & { settings?: SessionSettings };
+    } | null
+  )?.newSessionWorker;
   const initialNewSessionRef = useRef({
     active: newSessionRoute,
     projectId: requestedProjectId,
+    workerId: requestedWorkerId,
+    worker: selectedWorker?.workerId === requestedWorkerId ? selectedWorker : undefined,
     workspaceId:
       typeof (location.state as { newSessionWorkspaceId?: unknown } | null)
         ?.newSessionWorkspaceId === "string"
@@ -659,16 +674,20 @@ export function ThreadPage({
   const [preparationRetry, setPreparationRetry] = useState(0);
   const [storageWarning, setStorageWarning] = useState(false);
   const [pendingSettings, setPendingSettings] = useState<ClientSessionSettings>(() =>
-    initialSessionSettings(
-      state.snapshot?.defaultReasoningEffort,
-      state.snapshot?.models ?? [],
-      state.snapshot?.taskDefaults,
-    ),
+    clientSessionSettings({
+      ...initialSessionSettings(
+        state.snapshot?.defaultReasoningEffort,
+        state.snapshot?.models ?? [],
+        state.snapshot?.taskDefaults,
+      ),
+      ...initialNewSessionRef.current.worker?.settings,
+    }),
   );
   const pendingSettingsRef = useRef(pendingSettings);
   const preparationRef = useRef<NewSessionPreparation>({
     active: initialNewSessionRef.current.active,
     projectId: initialNewSessionRef.current.projectId,
+    workerId: initialNewSessionRef.current.workerId,
     clientCreationId: createClientMessageId(),
     value: emptyComposerDraft(),
     settings: pendingSettings,
@@ -1436,11 +1455,12 @@ export function ThreadPage({
       submissions = new Map();
       pendingNewSessionSubmissions.set(api, submissions);
     }
-    const projectId = preparationRef.current.projectId;
-    submissions.set(projectId, operation);
+    const { projectId, workerId } = preparationRef.current;
+    const scope = newSessionScopeKey(projectId, workerId);
+    submissions.set(scope, operation);
     void operation
       .finally(() => {
-        if (submissions.get(projectId) === operation) submissions.delete(projectId);
+        if (submissions.get(scope) === operation) submissions.delete(scope);
       })
       .catch(() => undefined);
   }
@@ -1449,17 +1469,21 @@ export function ThreadPage({
     snapshot: NewSessionPreparation,
     keepalive = false,
   ): Promise<boolean> {
-    const key = newSessionDraftSaveKey(api.settings, snapshot.projectId);
+    const key = newSessionDraftSaveKey(api.settings, snapshot.projectId, snapshot.workerId);
     const request = (pendingNewSessionDraftSaves.get(key) ?? preparationDraftSaveChainRef.current)
       .catch(() => undefined)
       .then(async () => {
         const persistSubmission = async () => {
-          if (!snapshot.submission && !snapshot.voiceSubmission) return true;
+          if (!snapshot.workerId && !snapshot.submission && !snapshot.voiceSubmission) return true;
           return saveNewSessionDraft(api.settings, snapshot.projectId, snapshot.value, {
+            ...(snapshot.workerId ? { workerId: snapshot.workerId } : {}),
             clientCreationId: snapshot.clientCreationId,
             phase: snapshot.phase,
             threadId: snapshot.threadId,
             thread: snapshot.thread,
+            ...(snapshot.threadDraftUpdatedAt !== undefined
+              ? { threadDraftUpdatedAt: snapshot.threadDraftUpdatedAt }
+              : {}),
             revision: snapshot.revision,
             settings: snapshot.settings,
             submission: snapshot.submission,
@@ -1614,7 +1638,7 @@ export function ThreadPage({
    * from the session when a recording carries it; the session works without its card.
    */
   function joinBoard(projectId: string, createdThreadId: string, description: string) {
-    if (!application.supportsKanban) return;
+    if (!application.supportsKanban || preparationRef.current.workerId) return;
     void api
       .createKanbanCard(projectId, {
         description,
@@ -1644,7 +1668,7 @@ export function ThreadPage({
           if (existingThreadId) {
             const existing = await api.readThread(existingThreadId, { fresh: true });
             thread = existing.summary;
-            if (application.supportsSteering)
+            if (application.supportsSteering || preparationRef.current.workerId)
               savedDraftUpdatedAtRef.current.set(
                 existingThreadId,
                 existing.draft?.updatedAt ?? null,
@@ -1656,29 +1680,42 @@ export function ThreadPage({
             assertPreparationGeneration(generation);
             const submittedDraft =
               earlySubmissionRef.current?.draft ?? preparationRef.current.voiceSubmission?.draft;
+            const { workerId } = preparationRef.current;
             const created = await api.createProjectThread(
               activeProject.id,
               preparationRef.current.clientCreationId,
-              submittedDraft?.files?.some((file) => file.path)
-                ? structuredClone(submittedDraft)
+              submittedDraft && (workerId || submittedDraft.files?.some((file) => file.path))
+                ? structuredClone({
+                    ...submittedDraft,
+                    ...(workerId && submittedDraft.files
+                      ? { files: submittedDraft.files.filter((file) => file.path) }
+                      : {}),
+                  })
                 : undefined,
+              ...(workerId ? ([workerId] as const) : ([] as const)),
             );
             assertPreparationGeneration(generation);
             thread = created.thread;
-            if (application.supportsSteering)
+            if (application.supportsSteering || workerId)
               savedDraftUpdatedAtRef.current.set(thread.id, created.draft?.updatedAt ?? null);
+            const transferredFiles = created.draft
+              ? mergeComposerFiles(
+                  created.draft.files ?? [],
+                  workerId ? (submittedDraft?.files ?? []).filter((file) => !file.path) : [],
+                )
+              : undefined;
             const voice = preparationRef.current.voiceSubmission;
             if (voice) {
               voice.draftUpdatedAt = created.draft?.updatedAt ?? null;
-              if (created.draft) {
-                voice.draft.files = created.draft.files ?? [];
-                preparationRef.current.value.files = created.draft.files ?? [];
+              if (transferredFiles) {
+                voice.draft.files = transferredFiles;
+                preparationRef.current.value.files = transferredFiles;
               }
             }
-            if (created.draft && earlySubmissionRef.current) {
-              earlySubmissionRef.current.draft.files = created.draft.files ?? [];
+            if (transferredFiles && earlySubmissionRef.current) {
+              earlySubmissionRef.current.draft.files = transferredFiles;
               if (preparationRef.current.submission)
-                preparationRef.current.submission.draft.files = created.draft.files ?? [];
+                preparationRef.current.submission.draft.files = transferredFiles;
             }
           }
           assertPreparationGeneration(generation);
@@ -1688,6 +1725,9 @@ export function ThreadPage({
           phase: "transferring",
           threadId: thread.id,
           thread,
+          ...(preparationRef.current.workerId
+            ? { threadDraftUpdatedAt: savedDraftUpdatedAtRef.current.get(thread.id) ?? null }
+            : {}),
         };
         await enqueuePreparationSave(snapshotPreparation());
         assertPreparationGeneration(generation);
@@ -1950,6 +1990,21 @@ export function ThreadPage({
   async function uploadFiles(selected: readonly File[]): Promise<ThreadFileAttachment[]> {
     const targetThreadId = preparationRef.current.threadId || activeThreadIdRef.current;
     if (preparationRef.current.active && !preparationRef.current.threadId) {
+      const preparation = preparationRef.current;
+      if (preparation.workerId) {
+        const files = selected.map((file) => ({
+          file,
+          attachment: {
+            id: createClientMessageId(),
+            name: file.name,
+            path: "",
+            size: file.size,
+            mediaType: file.type || "application/octet-stream",
+          },
+        }));
+        preparation.attachments = [...(preparation.attachments ?? []), ...files];
+        return files.map(({ attachment }) => attachment);
+      }
       const uploaded: ThreadFileAttachment[] = [];
       for (const file of selected)
         uploaded.push(await api.uploadProjectAttachment(preparationRef.current.projectId, file));
@@ -2246,10 +2301,14 @@ export function ThreadPage({
       setNewSessionHydrated(true);
       return;
     }
+    const workerId = initialNewSessionRef.current.workerId;
+    if (workerId && newSessionHydrated) return;
     let active = true;
     const generation = preparationGenerationRef.current;
     const hydration = (async () => {
-      const submission = pendingNewSessionSubmissions.get(api)?.get(newSessionProject.id);
+      const submission = pendingNewSessionSubmissions
+        .get(api)
+        ?.get(newSessionScopeKey(newSessionProject.id, workerId));
       if (
         submission !== preparationOperationRef.current &&
         submission !== preparationVoiceOperationRef.current
@@ -2258,18 +2317,21 @@ export function ThreadPage({
       }
       if (!active || !preparationGenerationActive(generation)) return;
       await pendingNewSessionDraftSaves.get(
-        newSessionDraftSaveKey(api.settings, newSessionProject.id),
+        newSessionDraftSaveKey(api.settings, newSessionProject.id, workerId),
       );
-      const remote = await api.readProjectDraft(newSessionProject.id);
+      const remote = workerId ? undefined : await api.readProjectDraft(newSessionProject.id);
       if (!active || !preparationGenerationActive(generation)) return;
       if (preparationRef.current.sharedBase !== undefined) {
-        acceptProjectDraft(remote);
+        acceptProjectDraft(remote ?? null);
         return;
       }
-      const local = await loadNewSessionDraft(api.settings, newSessionProject.id);
-      const stored = local?.submission || local?.voiceSubmission ? local : null;
+      const local = await loadNewSessionDraft(api.settings, newSessionProject.id, workerId);
+      const stored =
+        local && (local.submission || local.voiceSubmission || (workerId && !local.threadId))
+          ? local
+          : null;
       if (!active || !preparationGenerationActive(generation)) return;
-      if (!stored && !remote && !initialNewSessionRef.current.admitted) {
+      if (!workerId && !stored && !remote && !initialNewSessionRef.current.admitted) {
         setNewSessionRejected(true);
         setNewSessionHydrated(true);
         return;
@@ -2305,6 +2367,8 @@ export function ThreadPage({
       }
       const storedThreadId =
         stored?.submission || stored?.voiceSubmission ? (stored.threadId ?? null) : null;
+      if (storedThreadId && stored?.threadDraftUpdatedAt !== undefined)
+        savedDraftUpdatedAtRef.current.set(storedThreadId, stored.threadDraftUpdatedAt);
       preparationRef.current = {
         ...current,
         projectId: newSessionProject.id,
@@ -2319,6 +2383,7 @@ export function ThreadPage({
         phase: storedThreadId ? "transferring" : "creating",
         threadId: storedThreadId,
         thread: stored?.thread?.id === storedThreadId ? stored.thread : null,
+        threadDraftUpdatedAt: stored?.threadDraftUpdatedAt,
         revision: Math.max(current.revision, stored?.revision ?? 0),
         submission: current.submission ?? stored?.submission,
         voiceSubmission: current.voiceSubmission ?? stored?.voiceSubmission,
@@ -3079,7 +3144,7 @@ export function ThreadPage({
   async function deletePreparationPersistence(projectId: string): Promise<void> {
     try {
       await preparationDraftSaveChainRef.current.catch(() => undefined);
-      await deleteNewSessionDraft(api.settings, projectId);
+      await deleteNewSessionDraft(api.settings, projectId, preparationRef.current.workerId);
     } catch {
       // The created thread and its local draft are already authoritative.
     }
@@ -3446,7 +3511,7 @@ export function ThreadPage({
         thread.id,
         {
           input: completeInput,
-          ...(application.supportsSteering
+          ...(application.supportsSteering || preparationRef.current.workerId
             ? { draftUpdatedAt: savedDraftUpdatedAtRef.current.get(thread.id) ?? null }
             : {}),
           ...pastedText(trimPastedMessage(completeDraft.input, completeDraft)),
@@ -3466,7 +3531,11 @@ export function ThreadPage({
             : {}),
         },
         commitDelivery,
-        { draft: completeDraft, projectId: activeProject.id },
+        {
+          draft: completeDraft,
+          projectId: activeProject.id,
+          ...(preparationRef.current.workerId ? { workerId: preparationRef.current.workerId } : {}),
+        },
       );
       commitDelivery();
       accepted = true;
@@ -3908,6 +3977,7 @@ export function ThreadPage({
       pendingSettingsRevisionRef.current += 1;
       preparationRef.current = { ...preparationRef.current, settings: next };
       setPendingSettings(next);
+      if (preparationRef.current.workerId) schedulePreparationDraftSave();
       return;
     }
     setSettingsBusy(true);
@@ -4084,7 +4154,17 @@ export function ThreadPage({
     summary ??
     preparationRef.current.thread ??
     pendingThreadSummary(newSessionProject!, pendingSettings);
-  const workerSession = workspaceSummary.workerSession;
+  const preparingWorkerId = preparationRef.current.active
+    ? preparationRef.current.workerId
+    : undefined;
+  const workerSession =
+    workspaceSummary.workerSession ??
+    (preparingWorkerId
+      ? (initialNewSessionRef.current.worker ?? {
+          workerId: preparingWorkerId,
+          name: preparingWorkerId,
+        })
+      : undefined);
   const architectSession = workerSession?.workerId === WORKER_ARCHITECT_ID;
   const workerName = architectSession ? t("Архитектор") : workerSession?.name;
   const waitingForUserInput = Boolean(
