@@ -35,6 +35,7 @@ import {
 import { readGitChanges } from "../../claude-server/src/git-changes";
 import { AppManager } from "./app-management";
 import { GeminiCliManager } from "./cli-management";
+import { isWaitMessageId } from "./command-wait";
 import { isAuthorizedBrainArtifactPath, resolveGeminiSessionArtifacts } from "./artifacts";
 import {
   BrowserExtensionError,
@@ -835,7 +836,11 @@ export async function buildApp(engine: Engine, options: BuildAppOptions = {}) {
     async (req) => {
       const detail = engine.thread(req.params.id).detail;
       const message = detail.queuedMessages.find((m) => m.id === req.params.messageId);
-      if (message?.status === "dispatching" && !message.deliveryError)
+      if (
+        message &&
+        !message.deliveryError &&
+        (message.status === "dispatching" || isWaitMessageId(message.id))
+      )
         throw new AppError("Сообщение уже отправляется.", 409, "conflict");
       detail.queuedMessages = detail.queuedMessages.filter((m) => m.id !== req.params.messageId);
       await engine.saveThread(req.params.id);
@@ -849,7 +854,7 @@ export async function buildApp(engine: Engine, options: BuildAppOptions = {}) {
       const message = engine
         .thread(req.params.id)
         .detail.queuedMessages.find((m) => m.id === req.params.messageId);
-      if (!message || message.status !== "queued")
+      if (!message || message.status !== "queued" || isWaitMessageId(message.id))
         throw new AppError("Сообщение уже отправлено.", 409, "conflict");
       const body = object(req.body);
       const input = text(body.input);
@@ -865,8 +870,8 @@ export async function buildApp(engine: Engine, options: BuildAppOptions = {}) {
       return message;
     },
   );
-  app.post<{ Params: { id: string } }>("/api/v1/threads/:id/interrupt", (req) => {
-    engine.cancel(req.params.id);
+  app.post<{ Params: { id: string } }>("/api/v1/threads/:id/interrupt", async (req) => {
+    await engine.cancel(req.params.id);
     return { interrupted: true };
   });
   app.post<{ Params: { id: string } }>("/api/v1/attention/:id/respond", (req) => {

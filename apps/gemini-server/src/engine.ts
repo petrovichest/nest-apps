@@ -47,6 +47,16 @@ import { AcpClient, RpcError } from "./acp";
 import type { StoredArtifactRecord } from "./artifacts";
 import type { Config } from "./config";
 import {
+  commandWaitHint,
+  createCommandMarkerDirectory,
+  isWaitCommand,
+  isWaitMessageId,
+  readCommandExit,
+  removeCommandMarker,
+  waitMessageId,
+  type CommandWait,
+} from "./command-wait";
+import {
   applyDispatchIntent,
   replayDeliveryJournal,
   retireDeliveryJournal,
@@ -111,6 +121,7 @@ export type StoredThread = {
   nativeId?: string;
   accountId?: string;
   quotaRecovery?: StoredQuotaRecovery;
+  commandWait?: CommandWait;
   receipts: Record<string, { fingerprint: string; message: QueuedMessage }>;
   options?: any[];
   defaults?: Pick<SessionSettings, "model" | "reasoningEffort">;
@@ -279,13 +290,16 @@ export class Engine extends EventEmitter {
   private clients = new Map<string, AccountClientEntry>();
   private clientStarts = new Map<string, Promise<AccountClientEntry>>();
   private loading = new Map<string, Promise<void>>();
-  private admissions = new Map<string, Promise<QueuedMessage>>();
+  private admissions = new Map<string, Promise<unknown>>();
   private readonly unsavedAdmissions = new WeakSet<QueuedMessage>();
   private readonly deliveryBindings = new Set<string>();
   private readonly checkpointThreads = new Map<string, symbol>();
   private stagingCheckpoint?: { captured: boolean; done: Promise<void> };
   private publishing = Promise.resolve();
   private deliveryWriter?: DeliveryWriter;
+  private readonly commandWaits = new Map<string, { wait: CommandWait; saved: Promise<void> }>();
+  private commandWaitTimer?: NodeJS.Timeout;
+  private readonly commandWaitPrompts = new Set<string>();
   private readonly journalPrompts = new Map<string, Set<QueuedMessage>>();
   private readonly deliverySnapshot = new DeliverySnapshot();
   private storageFailure?: Error;
@@ -411,6 +425,9 @@ export class Engine extends EventEmitter {
       const thread = this.data.threads[threadId];
       if (thread?.accountId === accountId) return true;
     }
+    for (const id of this.commandWaits.keys()) {
+      if (this.data.threads[id]?.accountId === accountId) return true;
+    }
     return this.changingAccounts.has(accountId);
   }
 
@@ -467,6 +484,7 @@ export class Engine extends EventEmitter {
       };
     }
     const recoveredJournal = await replayDeliveryJournal(this.config.stateDir, this.data);
+    let lostCommandWait = false;
     for (const thread of Object.values(this.data.threads)) {
       const summary = thread.detail.summary;
       if (summary.currentTurnId) {
@@ -484,6 +502,13 @@ export class Engine extends EventEmitter {
       ) {
         thread.quotaRecovery.state = "cancelled";
       }
+      if (thread.commandWait) {
+        this.discardCommandWait(
+          summary.id,
+          "GeminiNest перезапустился во время ожидания команды. Проверьте её состояние перед продолжением.",
+        );
+        lostCommandWait = true;
+      }
       for (const message of thread.detail.queuedMessages) {
         if (message.status !== "dispatching") continue;
         message.deliveryError = {
@@ -495,10 +520,8 @@ export class Engine extends EventEmitter {
         }
       }
     }
-    if (recoveredJournal) {
-      await this.save();
-      await retireDeliveryJournal(this.config.stateDir);
-    }
+    if (recoveredJournal || lostCommandWait) await this.save();
+    if (recoveredJournal) await retireDeliveryJournal(this.config.stateDir);
     await this.accounts.initialize();
     if (!this.customReadRateLimits) {
       this.rateLimits = this.accounts.currentRateLimits();
@@ -515,7 +538,13 @@ export class Engine extends EventEmitter {
   }
 
   get activeCount() {
-    return this.active.size + this.loading.size + this.admissions.size + this.settingThreads.size;
+    return (
+      this.active.size +
+      this.loading.size +
+      this.admissions.size +
+      this.settingThreads.size +
+      this.commandWaits.size
+    );
   }
 
   canAcceptWork(): boolean {
@@ -601,6 +630,8 @@ export class Engine extends EventEmitter {
     }
     if (typeof patch.pinned === "boolean") summary.pinned = patch.pinned;
     if (typeof patch.archived === "boolean") summary.archived = patch.archived;
+    if (patch.archived && this.discardCommandWait(id, "Ожидание команды отменено при архивации."))
+      this.accountActivityChanged();
     if (patch.projectId !== undefined) {
       if (patch.projectId !== null) this.project(patch.projectId);
       summary.projectId = patch.projectId;
@@ -1271,6 +1302,15 @@ export class Engine extends EventEmitter {
         if (method === "session/update") this.update(params, client);
       });
       client.once("disconnected", () => {
+        for (const id of entry.loaded) {
+          if (
+            !this.closing &&
+            this.discardCommandWait(id, "Antigravity отключился во время ожидания команды.")
+          ) {
+            this.changed(id);
+            void this.saveThread(id).catch(() => this.emit("storageError"));
+          }
+        }
         if (this.clients.get(accountId) === entry) {
           this.clients.delete(accountId);
         }
@@ -1314,10 +1354,141 @@ export class Engine extends EventEmitter {
     return task;
   }
 
+  private registerCommandWait(id: string, tool: any, client: AcpClient) {
+    const thread = this.thread(id);
+    const turnId = thread.detail.summary.currentTurnId;
+    if (
+      tool.name !== "run_command" ||
+      typeof tool.toolCallId !== "string" ||
+      !turnId ||
+      thread.commandWait ||
+      this.outcomes.has(id) ||
+      this.closedOrStopping ||
+      thread.detail.summary.archived ||
+      !thread.accountId ||
+      this.clients.get(thread.accountId)?.client !== client ||
+      !isWaitCommand(this.config.stateDir, turnId, tool.rawInput?.CommandLine)
+    )
+      return;
+
+    const wait: CommandWait = {
+      toolCallId: tool.toolCallId,
+      turnId,
+      label:
+        typeof tool.rawInput.toolSummary === "string"
+          ? tool.rawInput.toolSummary.slice(0, 200)
+          : "run_command",
+      expiresAt: Date.now() + 24 * 60 * 60_000,
+    };
+    try {
+      // ACP reports the call before permission or launch. Reserve the private
+      // directory now so the approved shell can write the result independently.
+      createCommandMarkerDirectory(this.config.stateDir, wait);
+      thread.commandWait = wait;
+      const saved = this.saveThread(id);
+      this.commandWaits.set(id, { wait, saved });
+      void saved.catch(() => {
+        if (thread.commandWait === wait) {
+          this.discardCommandWait(id, "GeminiNest не смог сохранить ожидание команды.");
+          this.changed(id);
+        }
+        this.emit("storageError");
+      });
+      this.scheduleCommandWaits();
+    } catch {
+      const turn = thread.detail.turns.at(-1);
+      turn?.items.push({
+        type: "error",
+        id: randomUUID(),
+        status: "failed",
+        message: "GeminiNest не смог подготовить ожидание команды.",
+      });
+    }
+  }
+
+  private discardCommandWait(id: string, reason?: string): boolean {
+    const thread = this.thread(id);
+    const wait = thread.commandWait;
+    if (!wait) return false;
+    delete thread.commandWait;
+    this.commandWaits.delete(id);
+    void removeCommandMarker(this.config.stateDir, wait);
+    const messageId = waitMessageId(wait);
+    const detail = thread.detail;
+    if (
+      detail.queuedMessages.some(
+        (message) => message.id === messageId && message.status === "queued",
+      )
+    ) {
+      detail.queuedMessages = detail.queuedMessages.filter((message) => message.id !== messageId);
+      delete thread.receipts[messageId];
+      detail.summary.queuedMessageCount = detail.queuedMessages.filter(
+        (message) => message.deliveryMode !== "steer",
+      ).length;
+    }
+    if (reason) {
+      const turn = detail.turns.find((turn) => turn.id === wait.turnId);
+      turn?.items.push({ type: "error", id: randomUUID(), status: "failed", message: reason });
+    }
+    return true;
+  }
+
+  private accountActivityChanged() {
+    if (this.config.rootWorkingAcp) this.releaseIdleRootClients();
+    else this.accounts.accountActivityChanged();
+  }
+
+  private scheduleCommandWaits() {
+    if (this.closing || this.commandWaitTimer || !this.commandWaits.size) return;
+    this.commandWaitTimer = setTimeout(() => {
+      void Promise.allSettled(
+        [...this.commandWaits].map(([id, { wait }]) => this.checkCommandWait(id, wait)),
+      ).then(() => {
+        this.commandWaitTimer = undefined;
+        this.scheduleCommandWaits();
+      });
+    }, 500);
+    this.commandWaitTimer.unref();
+  }
+
+  private async checkCommandWait(id: string, wait: CommandWait) {
+    const thread = this.thread(id);
+    if (this.closedOrStopping || thread.commandWait !== wait) return;
+    try {
+      if (Date.now() >= wait.expiresAt) throw new Error("Command wait expired");
+      if (this.active.has(id) || this.admissions.has(id) || this.settingThreads.has(id)) return;
+      const turn = thread.detail.turns.find((turn) => turn.id === wait.turnId);
+      if (turn?.status !== "completed") throw new Error("Originating turn did not complete");
+      const exitCode = await readCommandExit(this.config.stateDir, wait);
+      if (exitCode === undefined || this.closedOrStopping || thread.commandWait !== wait) return;
+      await this.admission(id, async () => {
+        if (this.closedOrStopping || thread.commandWait !== wait || this.active.has(id)) return;
+        await this.admit(
+          id,
+          {
+            clientMessageId: waitMessageId(wait),
+            input: `[GeminiNest] Background command ${JSON.stringify(wait.label)} exited with status ${exitCode}. Continue the original task based on this result and the saved output. Do not rerun the command automatically.`,
+          },
+          true,
+          { isContinuation: true, commandWait: wait },
+        );
+      });
+    } catch {
+      if (thread.commandWait !== wait || this.closing) return;
+      this.discardCommandWait(
+        id,
+        "GeminiNest не смог дождаться выхода команды или доставить результат. Проверьте её состояние перед продолжением.",
+      );
+      this.changed(id);
+      this.accountActivityChanged();
+      await this.saveThread(id).catch(() => this.emit("storageError"));
+    }
+  }
+
   private resolveTargetAccountId(thread: StoredThread, forcedAccountId?: string): string {
     if (forcedAccountId) return forcedAccountId;
     const threadId = thread.detail.summary.id;
-    if (this.active.has(threadId) && thread.accountId) {
+    if ((this.active.has(threadId) || thread.commandWait) && thread.accountId) {
       return thread.accountId;
     }
     const current = this.accounts.currentAccount();
@@ -1592,14 +1763,13 @@ export class Engine extends EventEmitter {
     return this.admission(id, () => this.admit(id, input, queue, { timing }));
   }
 
-  private admission(id: string, action: () => Promise<QueuedMessage>): Promise<QueuedMessage> {
+  private admission<T>(id: string, action: () => Promise<T>): Promise<T> {
     if (this.storageFailure) return Promise.reject(this.storageFailure);
     if (this.changingConnection || this.settingThreads.has(id) || this.closing)
       return Promise.reject(
         new AppError("Дождитесь завершения изменения настроек.", 409, "conflict"),
       );
-    const previous =
-      this.admissions.get(id) ?? Promise.resolve(undefined as unknown as QueuedMessage);
+    const previous = this.admissions.get(id) ?? Promise.resolve();
     const task = previous.catch(() => undefined).then(action);
     this.admissions.set(id, task);
     void task
@@ -1622,13 +1792,20 @@ export class Engine extends EventEmitter {
     id: string,
     input: QueueMessageRequest,
     queue: boolean,
-    options: { forcedAccountId?: string; isContinuation?: boolean; timing?: SendTiming } = {},
+    options: {
+      forcedAccountId?: string;
+      isContinuation?: boolean;
+      commandWait?: CommandWait;
+      timing?: SendTiming;
+    } = {},
   ) {
     const thread = this.thread(id);
     if (!validPastedText(input, input.input)) throw new AppError("Invalid pasted input");
     const rawText = text(input.input);
     const clientId = input.clientMessageId || randomUUID();
     text(clientId, "clientMessageId", 200);
+    if (!options.commandWait && isWaitMessageId(clientId))
+      throw new AppError("Reserved client message ID");
     if (!rawText.trim() && !input.images?.length && !input.files?.length)
       throw new AppError("Введите сообщение.");
     const hash = fingerprint([
@@ -1687,6 +1864,9 @@ export class Engine extends EventEmitter {
         this.applySettings(thread, entry.client, thread.detail.summary.settings),
       );
     }
+    if (options.commandWait && thread.commandWait !== options.commandWait)
+      throw new Error("Command wait was cancelled");
+    const queueBehindCommandWait = this.commandWaitPrompts.has(id);
     const message: QueuedMessage = receipt?.message ?? {
       id: clientId,
       threadId: id,
@@ -1696,7 +1876,7 @@ export class Engine extends EventEmitter {
       ...pastedText(input),
       createdAt: Date.now(),
       status: "queued",
-      deliveryMode: queue ? "queue" : "steer",
+      deliveryMode: queue || queueBehindCommandWait ? "queue" : "steer",
     };
     let wasDefaultTitle = false;
     let clearedProject: { projectId: string; updatedAt: number; clearedAt: number } | undefined;
@@ -1741,6 +1921,7 @@ export class Engine extends EventEmitter {
     if (journalAdmission) {
       await sendPhase(timing, "queueSave", () =>
         this.commitDelivery(id, () => {
+          if (options.commandWait && thread.commandWait !== options.commandWait) return;
           const entry = admitMessage()!;
           thread.detail.summary.queuedMessageCount = thread.detail.queuedMessages.filter(
             (queued) => queued.deliveryMode !== "steer",
@@ -1784,7 +1965,8 @@ export class Engine extends EventEmitter {
         })
         .catch(() => undefined);
     }
-    if (!queue || !this.active.has(id)) await this.dispatch(id, message, entry, timing);
+    if ((!queue && !queueBehindCommandWait) || !this.active.has(id))
+      await this.dispatch(id, message, entry, timing, options.commandWait);
     return message;
   }
 
@@ -1809,6 +1991,7 @@ export class Engine extends EventEmitter {
     message: QueuedMessage,
     entry: AccountClientEntry,
     timing?: SendTiming,
+    commandWait?: CommandWait,
   ) {
     const thread = this.thread(id);
     const detail = thread.detail;
@@ -1817,8 +2000,10 @@ export class Engine extends EventEmitter {
     let turn: TurnView | undefined;
     let promptText = "";
     let disconnected = false;
+    let newTurn = false;
     const journaled = Boolean(this.deliveryWriter);
     const prepare = () => {
+      if (commandWait && (thread.commandWait !== commandWait || this.closing)) return;
       if (message.status !== "queued" || !detail.queuedMessages.includes(message)) return;
       if (!entry.loaded.has(id)) {
         disconnected = true;
@@ -1827,6 +2012,7 @@ export class Engine extends EventEmitter {
       const current = detail.turns.find(
         (candidate) => candidate.id === detail.summary.currentTurnId,
       );
+      newTurn = !current;
       const startedAt = current?.startedAt ?? Date.now();
       const updatedAt = Date.now();
       const receipt = Object.hasOwn(thread.receipts, message.id)
@@ -1852,6 +2038,7 @@ export class Engine extends EventEmitter {
         this.journalPrompts.set(id, pending);
       }
       this.active.set(id, (this.active.get(id) ?? 0) + 1);
+      if (commandWait) this.commandWaitPrompts.add(id);
       this.activeAccount.set(id, entry.accountId);
       return {
         entry: {
@@ -1884,6 +2071,15 @@ export class Engine extends EventEmitter {
     if (disconnected)
       throw new AppError("Соединение прервано. Повторите отправку из очереди.", 409, "conflict");
     if (!turn) return;
+    if (commandWait && (thread.commandWait !== commandWait || this.closing)) {
+      this.discardCommandWait(id);
+      this.journalPrompts.get(id)?.delete(message);
+      if (!this.journalPrompts.get(id)?.size) this.journalPrompts.delete(id);
+      detail.queuedMessages = detail.queuedMessages.filter((queued) => queued !== message);
+      turn.items = turn.items.filter((item) => item.id !== message.id);
+      this.completePrompt(id, turn.id, "interrupted", "Доставка результата команды отменена.");
+      return;
+    }
     if (journaled && !entry.loaded.has(id)) {
       this.markUnknownPrompts(id);
       await this.save();
@@ -1902,6 +2098,9 @@ export class Engine extends EventEmitter {
           : promptText,
       },
     ];
+    if (newTurn && (!thread.commandWait || commandWait) && !detail.summary.archived) {
+      prompt.push({ type: "text", text: commandWaitHint(this.config.stateDir, turn.id) });
+    }
     for (const image of message.images ?? []) {
       const [, mimeType, data] = /^data:([^;]+);base64,(.*)$/.exec(image)!;
       prompt.push({ type: "image", mimeType, data });
@@ -1919,6 +2118,7 @@ export class Engine extends EventEmitter {
       { sessionId: thread.nativeId, prompt },
       0,
     );
+    if (commandWait) this.discardCommandWait(id);
     timing?.promptWritten();
     detail.queuedMessages = detail.queuedMessages.filter((m) => m.id !== message.id);
     this.changed(id);
@@ -1943,6 +2143,7 @@ export class Engine extends EventEmitter {
         timing?.stop("failed");
         const failure = classifyGeminiTurnFailure(error);
         const shouldRecover =
+          !commandWait &&
           failure !== null &&
           this.accounts.status().autoSwitch &&
           !this.closing &&
@@ -2114,11 +2315,18 @@ export class Engine extends EventEmitter {
   private finish(id: string, status: "completed" | "failed" | "interrupted", error?: string) {
     this.sendObservations.get(id)?.timing.stop(status === "completed" ? "ended" : "failed");
     this.active.delete(id);
+    this.commandWaitPrompts.delete(id);
+    const { detail, commandWait } = this.thread(id);
+    if (
+      !this.closing &&
+      status !== "completed" &&
+      commandWait?.turnId === detail.summary.currentTurnId
+    )
+      this.discardCommandWait(id, "Ожидание команды отменено после прерывания исходного хода.");
     const ownerAccountId = this.activeAccount.get(id);
     this.activeAccount.delete(id);
     this.outcomes.delete(id);
     for (const key of this.tools.keys()) if (key.startsWith(`${id}:`)) this.tools.delete(key);
-    const detail = this.thread(id).detail;
     const turn = detail.turns.find((t) => t.id === detail.summary.currentTurnId);
     if (turn) {
       turn.status = status;
@@ -2142,8 +2350,7 @@ export class Engine extends EventEmitter {
     detail.summary.unseen = true;
     this.clearRequests(id);
     this.changed(id);
-    if (this.config.rootWorkingAcp) this.releaseIdleRootClients();
-    else this.accounts.accountActivityChanged();
+    this.accountActivityChanged();
     if (
       ownerAccountId &&
       !this.accounts.status().accounts.some((a) => a.id === ownerAccountId) &&
@@ -2154,7 +2361,9 @@ export class Engine extends EventEmitter {
     void this.saveThread(id)
       .then(async () => {
         if (status !== "completed" || this.closing) return;
-        const next = detail.queuedMessages.find((m) => m.status === "queued" && !m.deliveryError);
+        const next = detail.queuedMessages.find(
+          (m) => m.status === "queued" && !m.deliveryError && !isWaitMessageId(m.id),
+        );
         if (next && !this.active.has(id)) await this.sendQueued(id, next.id, true);
       })
       .catch(() => this.emit("storageError"));
@@ -2206,6 +2415,8 @@ export class Engine extends EventEmitter {
       const key = `${id}:${update.toolCallId}`;
       const tool = { ...this.tools.get(key), ...update };
       this.tools.set(key, tool);
+      if (tool.name === "run_command" && tool.status === "in_progress")
+        this.registerCommandWait(id, tool, client);
       const content = (tool.content ?? [])
         .map((c: any) =>
           c.type === "content"
@@ -2257,11 +2468,28 @@ export class Engine extends EventEmitter {
       createdAt: Date.now(),
     };
     let attention: AttentionRequest;
+    const wait = this.commandWaits.get(summary.id);
+    const afterWaitSaved = (response: any) =>
+      wait &&
+      wait.wait.toolCallId === base.itemId &&
+      params.options?.some(
+        (option: any) =>
+          (option.kind === "allow_once" || option.kind === "allow_always") &&
+          option.optionId === response.outcome?.optionId,
+      )
+        ? wait.saved.then(
+            () =>
+              thread.commandWait === wait.wait ? response : { outcome: { outcome: "cancelled" } },
+            () => ({ outcome: { outcome: "cancelled" } }),
+          )
+        : response;
     if (method === "session/request_permission") {
       if (this.data.permission === "full-access") {
         const choice = params.options?.find((o: any) => o.kind === "allow_once");
         if (choice)
-          return Promise.resolve({ outcome: { outcome: "selected", optionId: choice.optionId } });
+          return Promise.resolve(
+            afterWaitSaved({ outcome: { outcome: "selected", optionId: choice.optionId } }),
+          );
       }
       attention = {
         ...base,
@@ -2288,7 +2516,12 @@ export class Engine extends EventEmitter {
     } else return Promise.reject(new RpcError(-32601, "Unsupported client method"));
     summary.state = "needsAttention";
     return new Promise((resolve) => {
-      this.requests.set(id, { attention, params, resolve });
+      this.requests.set(id, {
+        attention,
+        params,
+        resolve: (response) =>
+          resolve(attention.kind === "commandApproval" ? afterWaitSaved(response) : response),
+      });
       this.publish({ type: "attention.upserted", attention });
       this.changed(summary.id);
     });
@@ -2315,6 +2548,13 @@ export class Engine extends EventEmitter {
     this.requests.delete(id);
     this.publish({ type: "attention.removed", attentionId: id });
     const threadId = request.attention.threadId!;
+    if (
+      response.kind === "approval" &&
+      (response.decision === "decline" || response.decision === "cancel") &&
+      this.thread(threadId).commandWait?.toolCallId === request.attention.itemId &&
+      this.discardCommandWait(threadId)
+    )
+      void this.saveThread(threadId).catch(() => this.emit("storageError"));
     const summary = this.thread(threadId).detail.summary;
     summary.state = [...this.requests.values()].some((r) => r.attention.threadId === threadId)
       ? "needsAttention"
@@ -2335,7 +2575,7 @@ export class Engine extends EventEmitter {
       }
   }
 
-  cancel(id: string) {
+  async cancel(id: string) {
     const thread = this.thread(id);
     if (
       thread.quotaRecovery &&
@@ -2344,6 +2584,11 @@ export class Engine extends EventEmitter {
       thread.quotaRecovery.state = "cancelled";
       void this.save().catch(() => undefined);
     }
+    const cancelledWait = this.discardCommandWait(id, "Ожидание команды остановлено.");
+    if (cancelledWait) {
+      this.changed(id);
+      this.accountActivityChanged();
+    }
     this.clearRequests(id);
     if (thread.nativeId && this.active.has(id)) {
       this.outcomes.set(id, { status: "interrupted" });
@@ -2351,11 +2596,17 @@ export class Engine extends EventEmitter {
       const entry = ownerId ? this.clients.get(ownerId) : undefined;
       entry?.client.notify("session/cancel", { sessionId: thread.nativeId });
     }
+    if (cancelledWait) await this.saveThread(id);
   }
 
   sendQueued(id: string, messageId: string, onlyWhenIdle = false, timing?: SendTiming) {
     return this.admission(id, async () => {
-      const message = this.thread(id).detail.queuedMessages.find((m) => m.id === messageId);
+      const thread = this.thread(id);
+      const message = thread.detail.queuedMessages.find((m) => m.id === messageId);
+      if (isWaitMessageId(messageId))
+        throw new AppError("Результат команды доставляется автоматически.", 409, "conflict");
+      if (!onlyWhenIdle && this.commandWaitPrompts.has(id))
+        throw new AppError("Дождитесь обработки результата команды.", 409, "conflict");
       if (onlyWhenIdle && (!message || this.active.has(id))) return message!;
       if (!message || message.status !== "queued")
         throw new AppError(
@@ -2380,6 +2631,7 @@ export class Engine extends EventEmitter {
 
   async close() {
     this.closing = true;
+    if (this.commandWaitTimer) clearTimeout(this.commandWaitTimer);
     if (this.rateLimitsTimer) clearInterval(this.rateLimitsTimer);
     this.rateLimitsTimer = undefined;
     if (this.modelsTimer) clearInterval(this.modelsTimer);

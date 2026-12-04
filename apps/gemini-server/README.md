@@ -162,3 +162,46 @@ Tests cover multi-account switching, `google-only` proxy routing and rejection,
 native login/code and refresh-token import, idempotent delivery, steering/FIFO
 ordering, decisions, attachment ownership, native session reload, authenticated
 HTTP, CLI management, root-working-acp guards, and gateway restart.
+
+### Continuing after a local background command
+
+At the start of a turn, GeminiNest provides an optional shell wrapper for a long
+command whose result is needed in a later turn. The agent substitutes the command
+in the wrapper and submits it through Antigravity's regular `run_command` with
+`WaitMsBeforeAsync=500`. The normal approval policy applies. The wrapper runs
+the command once, captures its numeric exit status, and writes it to a private
+GeminiNest directory. Save stdout/stderr separately when the next step needs them.
+
+GeminiNest recognizes the wrapper in the same turn's ACP `run_command` update.
+When the shell writes the exit status and the session is idle, GeminiNest queues
+one continuation in the original native session. Exit status zero and nonzero
+both trigger delivery. The server watches only registered waits and runs no shell
+commands itself. The normal and root-working modes use the same wrapper and queue.
+A registered wait keeps the root ACP process open while the command runs.
+
+The wrapper is opt-in, supports one waiting command per session, and requires
+the command to return control to its shell. Commands launched without the wrapper,
+indefinite processes, and shells killed before writing the marker cannot trigger
+a continuation. The wait expires after 24 hours. Interrupting or archiving
+the session cancels the wait. A background process can remain alive depending on
+the ACP mode and how the command was launched. Restarting the GeminiNest daemon
+drops unresolved waits and shows a diagnostic in the originating turn. GeminiNest
+does not repeat the command or replay an uncertain ACP prompt.
+
+Antigravity 1.5.9 was exercised with synthetic OAuth and model responses in a
+network namespace. For a controlled foreground-to-background transition,
+ACP sent `run_command` updates and a permission request. It returned
+`end_turn` while the shell child was running. The child exited with status 7
+without ACP sending a terminal command update in the observation window. In a
+separate run the built-in one-shot `schedule` also produced no wake-up frame
+after `end_turn`. A new prompt after the exit marker was accepted with the
+same ACP session ID.
+
+Reproduce the server scenario with an ACP subprocess, a controlled shell, and
+the delivery journal enabled.
+
+```sh
+npm run build -w @codexnest/protocol
+npm run build -w @nest-apps/kanban
+npm run test -w @gemininest/server -- src/command-wait.test.ts
+```
