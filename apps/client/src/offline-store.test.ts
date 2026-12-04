@@ -2,6 +2,7 @@ import { Blob as NodeBlob } from "node:buffer";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
+  checkpointWorkerDraftText,
   discardConsumedLocalDraft,
   listPendingVoiceRecordings,
   loadBoardTaskDraft,
@@ -179,6 +180,50 @@ describe("offline store recordings", () => {
         voiceSubmission: loaded?.voiceSubmission,
       }),
     ).toBe(true);
+  });
+
+  it("recovers only newer text for the same unsent worker draft", async () => {
+    installIndexedDb({ refuseBlobs: false });
+    const worker = { ...preparation, workerId: "frontend", clientCreationId: "creation" };
+    const save = (input: string, updatedAt: number) =>
+      saveNewSessionDraft(settings, "project", { ...draft, input }, worker, updatedAt);
+    const load = () => loadNewSessionDraft(settings, "project", worker.workerId);
+    const checkpoint = (input: string, updatedAt: number) =>
+      checkpointWorkerDraftText(settings, "project", worker.workerId, {
+        input,
+        updatedAt,
+        clientCreationId: worker.clientCreationId,
+      });
+    await save("saved prefix", 10);
+    checkpoint("saved prefix NOW", 11);
+    expect(await load()).toMatchObject({ value: { input: "saved prefix NOW" }, updatedAt: 11 });
+    expect(await loadNewSessionDraft(settings, "project")).toBeNull();
+    expect(await loadNewSessionDraft(settings, "project", "backend")).toBeNull();
+    expect(Object.keys(localStorage).join()).not.toContain(settings.token);
+    await save("fresher IndexedDB draft", 12);
+    checkpoint("older tab", 11);
+    expect(await load()).toMatchObject({
+      value: { input: "fresher IndexedDB draft" },
+      updatedAt: 12,
+    });
+    await saveNewSessionDraft(
+      settings,
+      "project",
+      draft,
+      {
+        ...worker,
+        phase: "transferring",
+        threadId: "accepted",
+      },
+      13,
+    );
+    checkpoint("old composer after outbox transfer", 14);
+    await save("old composer after outbox transfer", 14);
+    expect(await load()).toMatchObject({
+      threadId: "accepted",
+      value: { input: "" },
+      updatedAt: 13,
+    });
   });
 
   it("copies a Blob stored by an earlier version out of the database", async () => {

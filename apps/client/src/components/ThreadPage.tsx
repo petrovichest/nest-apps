@@ -91,6 +91,7 @@ import { openDownloadUrl } from "../downloads";
 import { forkOperationsFromSnapshot } from "../forks";
 import { localizeKnownServerText, type Translate, useI18n } from "../i18n";
 import {
+  checkpointWorkerDraftText,
   confirmLocalDraft,
   deleteLocalDraft,
   deleteNewSessionDraft,
@@ -205,6 +206,7 @@ type NewSessionPreparation = {
   active: boolean;
   projectId: string;
   workerId?: string;
+  workerDraftUpdatedAt?: number;
   clientCreationId: string;
   value: UpdateThreadDraftRequest;
   settings: SessionSettings;
@@ -707,6 +709,7 @@ export function ThreadPage({
   const preparationAliveRef = useRef(true);
   const preparationDiscardRef = useRef(false);
   const preparationDraftTouchedRef = useRef(false);
+  const savedWorkerDraftUpdatedAtRef = useRef(0);
   const preparationDraftTimerRef = useRef<number | null>(null);
   const preparationDraftSaveChainRef = useRef<Promise<void>>(Promise.resolve());
   const preparationHydrationRef = useRef<Promise<void> | null>(null);
@@ -1475,22 +1478,37 @@ export function ThreadPage({
       .then(async () => {
         const persistSubmission = async () => {
           if (!snapshot.workerId && !snapshot.submission && !snapshot.voiceSubmission) return true;
-          return saveNewSessionDraft(api.settings, snapshot.projectId, snapshot.value, {
-            ...(snapshot.workerId ? { workerId: snapshot.workerId } : {}),
-            clientCreationId: snapshot.clientCreationId,
-            phase: snapshot.phase,
-            threadId: snapshot.threadId,
-            thread: snapshot.thread,
-            ...(snapshot.threadDraftUpdatedAt !== undefined
-              ? { threadDraftUpdatedAt: snapshot.threadDraftUpdatedAt }
-              : {}),
-            revision: snapshot.revision,
-            settings: snapshot.settings,
-            submission: snapshot.submission,
-            voiceSubmission: snapshot.voiceSubmission,
-            sharedDraftUpdatedAt: snapshot.sharedDraftUpdatedAt,
-            attachments: snapshot.attachments,
-          });
+          const saved = await saveNewSessionDraft(
+            api.settings,
+            snapshot.projectId,
+            snapshot.value,
+            {
+              ...(snapshot.workerId ? { workerId: snapshot.workerId } : {}),
+              clientCreationId: snapshot.clientCreationId,
+              phase: snapshot.phase,
+              threadId: snapshot.threadId,
+              thread: snapshot.thread,
+              ...(snapshot.threadDraftUpdatedAt !== undefined
+                ? { threadDraftUpdatedAt: snapshot.threadDraftUpdatedAt }
+                : {}),
+              revision: snapshot.revision,
+              settings: snapshot.settings,
+              submission: snapshot.submission,
+              voiceSubmission: snapshot.voiceSubmission,
+              sharedDraftUpdatedAt: snapshot.sharedDraftUpdatedAt,
+              attachments: snapshot.attachments,
+            },
+            ...(snapshot.workerDraftUpdatedAt === undefined
+              ? ([] as const)
+              : ([snapshot.workerDraftUpdatedAt] as const)),
+          );
+          if (saved && snapshot.workerDraftUpdatedAt !== undefined) {
+            savedWorkerDraftUpdatedAtRef.current = Math.max(
+              savedWorkerDraftUpdatedAtRef.current,
+              snapshot.workerDraftUpdatedAt,
+            );
+          }
+          return saved;
         };
         let saved = await persistSubmission();
         if (!saved && preparationAliveRef.current) setStorageWarning(true);
@@ -1623,10 +1641,19 @@ export function ThreadPage({
 
   function replacePreparationDraft(value: UpdateThreadDraftRequest, updateState = true): void {
     preparationDraftTouchedRef.current = true;
+    const current = preparationRef.current;
     preparationRef.current = {
-      ...preparationRef.current,
+      ...current,
       value,
-      revision: preparationRef.current.revision + 1,
+      revision: current.revision + 1,
+      ...(current.workerId
+        ? {
+            workerDraftUpdatedAt: Math.max(
+              performance.timeOrigin + performance.now(),
+              (current.workerDraftUpdatedAt ?? 0) + 0.001,
+            ),
+          }
+        : {}),
     };
     const next = { threadId, value };
     if (updateState) commitComposerDraft(next);
@@ -2099,9 +2126,28 @@ export function ThreadPage({
     targetThreadId = activeThreadIdRef.current,
     keepalive = false,
   ): Promise<void> {
-    return preparationRef.current.active
-      ? flushPreparation(keepalive)
-      : flushDraft(targetThreadId, keepalive);
+    const current = preparationRef.current;
+    if (!current.active) return flushDraft(targetThreadId, keepalive);
+    const { workerDraftUpdatedAt } = current;
+    // Reload can terminate the document before the queued IndexedDB write completes.
+    if (
+      keepalive &&
+      current.workerId &&
+      !current.threadId &&
+      !current.submission &&
+      !current.voiceSubmission &&
+      !preparationDiscardRef.current &&
+      workerDraftUpdatedAt !== undefined &&
+      workerDraftUpdatedAt > savedWorkerDraftUpdatedAtRef.current
+    ) {
+      checkpointWorkerDraftText(api.settings, current.projectId, current.workerId, {
+        clientCreationId: current.clientCreationId,
+        updatedAt: workerDraftUpdatedAt,
+        input: current.value.input,
+        ...pastedText(current.value),
+      });
+    }
+    return flushPreparation(keepalive);
   }
   flushComposerDraftRef.current = flushComposerDraft;
 
@@ -2372,6 +2418,9 @@ export function ThreadPage({
       preparationRef.current = {
         ...current,
         projectId: newSessionProject.id,
+        workerDraftUpdatedAt: workerId
+          ? (stored?.updatedAt ?? performance.timeOrigin + performance.now())
+          : undefined,
         clientCreationId:
           stored?.threadId && !stored.submission && !stored.voiceSubmission
             ? current.clientCreationId

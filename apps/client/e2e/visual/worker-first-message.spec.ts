@@ -35,7 +35,12 @@ async function installWorkerFixture(
   page: Page,
   theme: "light" | "dark",
   language: "ru" | "en",
-  { failFirstCreation = false, failFirstEnqueue = false, emptyProjectDraft = false } = {},
+  {
+    failFirstCreation = false,
+    failFirstEnqueue = false,
+    emptyProjectDraft = false,
+    preserveLocalStorage = false,
+  } = {},
 ) {
   const profile: WorkerProfile = {
     id: workerId,
@@ -66,7 +71,7 @@ async function installWorkerFixture(
     throw new Error("The fixture event stream is not connected");
   };
 
-  await installVisualFixture(page, { theme, language, snapshot: seed });
+  await installVisualFixture(page, { theme, language, snapshot: seed, preserveLocalStorage });
   await page.route("http://127.0.0.1:4310/**", (route) => route.abort());
   await page.routeWebSocket("wss://codexnest.visual/api/v1/events", (ws) => {
     ws.onMessage((message) => {
@@ -440,6 +445,61 @@ test("resumes a submitted worker draft after reload with the same creation ID", 
     `${threadPath}/queue`,
   ]);
 });
+
+for (const [language, saved] of [
+  ["ru", false],
+  ["en", true],
+] as const) {
+  test(`restores an unsent worker draft on immediate reload (${saved ? "saved prefix" : "new draft"})`, async ({
+    page,
+  }) => {
+    const ru = language === "ru";
+    const fixture = await installWorkerFixture(page, "light", language, {
+      preserveLocalStorage: true,
+    });
+    const field = page.getByPlaceholder(ru ? "Спросите что угодно" : "Ask anything");
+    const text = ru ? "Новый черновик" : "A new draft";
+    await page.goto("/workers");
+    await workerTile(page, fixture.profile.name).click();
+    await field.fill(text);
+    if (saved) {
+      // Commit the prefix, then reload immediately after the next edit.
+      await expect
+        .poll(() =>
+          page.evaluate(
+            async () =>
+              new Promise<string[]>((resolve, reject) => {
+                const open = indexedDB.open("codexnest-offline");
+                open.onerror = () => reject(open.error);
+                open.onsuccess = () => {
+                  const db = open.result;
+                  const request = db.transaction("drafts").objectStore("drafts").getAll();
+                  request.onerror = () => reject(request.error);
+                  request.onsuccess = () => {
+                    db.close();
+                    resolve(request.result.map((record) => record.value.input));
+                  };
+                };
+              }),
+          ),
+        )
+        .toContain(text);
+      await field.press("End");
+      await page.keyboard.insertText(" NOW");
+    }
+    await page.reload();
+    await expect(page).toHaveURL(workerPath);
+    await expect(field).toHaveValue(saved ? `${text} NOW` : text);
+    await expect(
+      page.locator(".sidebar").getByText(ru ? "Пока нет задач" : "No tasks yet", {
+        exact: true,
+      }),
+    ).toHaveCount(1);
+    expect(fixture.postPaths).toEqual([]);
+    expect(fixture.creations).toEqual([]);
+    expect(fixture.messages).toEqual([]);
+  });
+}
 
 test("keeps a worker attachment local until first send", async ({ page }) => {
   const fixture = await installWorkerFixture(page, "light", "en");

@@ -323,6 +323,55 @@ export async function discardConsumedLocalDraft(
     await deleteValue(DRAFT_STORE, current.key);
 }
 
+type WorkerDraftCheckpoint = PastedText & {
+  clientCreationId: string;
+  updatedAt: number;
+  input: string;
+};
+
+function workerDraftCheckpointKey(
+  settings: ConnectionSettings,
+  projectId: string,
+  workerId: string,
+) {
+  return `${application.storagePrefix}.worker-draft:${scopedKey(
+    connectionCacheKey(settings),
+    newSessionScopeKey(projectId, workerId),
+  )}`;
+}
+
+function readWorkerDraftCheckpoint(key: string): WorkerDraftCheckpoint | null {
+  try {
+    const checkpoint: WorkerDraftCheckpoint | null = JSON.parse(
+      localStorage.getItem(key) ?? "null",
+    );
+    return checkpoint &&
+      typeof checkpoint.input === "string" &&
+      typeof checkpoint.clientCreationId === "string" &&
+      Number.isFinite(checkpoint.updatedAt)
+      ? checkpoint
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+export function checkpointWorkerDraftText(
+  settings: ConnectionSettings,
+  projectId: string,
+  workerId: string,
+  checkpoint: WorkerDraftCheckpoint,
+): void {
+  const key = workerDraftCheckpointKey(settings, projectId, workerId);
+  try {
+    if ((readWorkerDraftCheckpoint(key)?.updatedAt ?? 0) < checkpoint.updatedAt) {
+      localStorage.setItem(key, JSON.stringify(checkpoint));
+    }
+  } catch {
+    // IndexedDB is still the primary store.
+  }
+}
+
 export async function loadNewSessionDraft(
   settings: ConnectionSettings,
   projectId: string,
@@ -332,8 +381,26 @@ export async function loadNewSessionDraft(
     DRAFT_STORE,
     scopedKey(connectionCacheKey(settings), newSessionScopeKey(projectId, workerId)),
   );
+  // A missing preparation can mean the outbox already took ownership.
   if (!draft) return null;
   const { attachments, voiceSubmission: voice, ...base } = draft;
+  const checkpoint =
+    workerId && !draft.submission && !voice && !draft.threadId
+      ? readWorkerDraftCheckpoint(workerDraftCheckpointKey(settings, projectId, workerId))
+      : null;
+  if (
+    checkpoint &&
+    checkpoint.clientCreationId === draft.clientCreationId &&
+    checkpoint.updatedAt > draft.updatedAt
+  ) {
+    base.updatedAt = checkpoint.updatedAt;
+    base.value = {
+      ...base.value,
+      input: checkpoint.input,
+      inlinePastes: checkpoint.inlinePastes,
+      pasteBlocks: checkpoint.pasteBlocks,
+    };
+  }
   return {
     ...base,
     ...(attachments
@@ -409,7 +476,43 @@ export async function saveNewSessionDraft(
           }
         : {}),
     };
-    return await writeValue(DRAFT_STORE, stored);
+    const workerId = preparation.workerId;
+    if (!workerId) return await writeValue(DRAFT_STORE, stored);
+
+    const saved = await writeTransaction([DRAFT_STORE], (transaction) => {
+      const drafts = transaction.objectStore(DRAFT_STORE);
+      if (stored.submission || stored.voiceSubmission || stored.threadId) {
+        drafts.put(stored);
+        return;
+      }
+      const request = drafts.get(stored.key);
+      request.addEventListener("success", () => {
+        const current = request.result as StoredNewSessionDraft | undefined;
+        if (
+          current &&
+          (current.updatedAt > stored.updatedAt ||
+            (current.clientCreationId === stored.clientCreationId && current.threadId))
+        )
+          return;
+        drafts.put(stored);
+      });
+    });
+    if (saved) {
+      const key = workerDraftCheckpointKey(connectionSettings, projectId, workerId);
+      const checkpoint = readWorkerDraftCheckpoint(key);
+      if (
+        checkpoint &&
+        checkpoint.clientCreationId === stored.clientCreationId &&
+        checkpoint.updatedAt <= stored.updatedAt
+      ) {
+        try {
+          localStorage.removeItem(key);
+        } catch {
+          // A leftover checkpoint cannot supersede this IndexedDB revision.
+        }
+      }
+    }
+    return saved;
   } catch {
     return false;
   }
