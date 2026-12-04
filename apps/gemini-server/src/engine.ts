@@ -506,6 +506,7 @@ export class Engine extends EventEmitter {
         this.discardCommandWait(
           summary.id,
           "GeminiNest перезапустился во время ожидания команды. Проверьте её состояние перед продолжением.",
+          "interrupted",
         );
         lostCommandWait = true;
       }
@@ -538,13 +539,11 @@ export class Engine extends EventEmitter {
   }
 
   get activeCount() {
-    return (
-      this.active.size +
-      this.loading.size +
-      this.admissions.size +
-      this.settingThreads.size +
-      this.commandWaits.size
-    );
+    return this.active.size + this.loading.size + this.admissions.size + this.settingThreads.size;
+  }
+
+  get hasPendingCommandWaits() {
+    return this.commandWaits.size !== 0;
   }
 
   canAcceptWork(): boolean {
@@ -630,7 +629,10 @@ export class Engine extends EventEmitter {
     }
     if (typeof patch.pinned === "boolean") summary.pinned = patch.pinned;
     if (typeof patch.archived === "boolean") summary.archived = patch.archived;
-    if (patch.archived && this.discardCommandWait(id, "Ожидание команды отменено при архивации."))
+    if (
+      patch.archived &&
+      this.discardCommandWait(id, "Ожидание команды отменено при архивации.", "interrupted")
+    )
       this.accountActivityChanged();
     if (patch.projectId !== undefined) {
       if (patch.projectId !== null) this.project(patch.projectId);
@@ -643,7 +645,7 @@ export class Engine extends EventEmitter {
   }
 
   assertIdle() {
-    if (this.activeCount || this.requests.size)
+    if (this.activeCount || this.requests.size || this.hasPendingCommandWaits)
       throw new AppError("Сначала дождитесь завершения задач.", 409, "conflict");
   }
 
@@ -658,7 +660,16 @@ export class Engine extends EventEmitter {
     thread.detail.summary.browserStatus =
       this.browserStatusProvider?.(id) ?? (thread.browserEnabled ? "disconnected" : "disabled");
     const workerSession = this.workerSessionProvider?.(id);
-    return workerSession ? { ...thread.detail.summary, workerSession } : thread.detail.summary;
+    const summary = thread.detail.summary;
+    // The composer needs a turn reference to offer Stop. Keep the reference in
+    // the projection so ACP and journal dispatch still start a separate turn.
+    if (summary.state === "running" && !summary.currentTurnId && thread.commandWait)
+      return {
+        ...summary,
+        currentTurnId: thread.commandWait.turnId,
+        ...(workerSession && { workerSession }),
+      };
+    return workerSession ? { ...summary, workerSession } : summary;
   }
 
   project(id: string) {
@@ -1302,17 +1313,23 @@ export class Engine extends EventEmitter {
         if (method === "session/update") this.update(params, client);
       });
       client.once("disconnected", () => {
-        for (const id of entry.loaded) {
-          if (
-            !this.closing &&
-            this.discardCommandWait(id, "Antigravity отключился во время ожидания команды.")
-          ) {
-            this.changed(id);
-            void this.saveThread(id).catch(() => this.emit("storageError"));
-          }
-        }
         if (this.clients.get(accountId) === entry) {
           this.clients.delete(accountId);
+          if (!this.closing) {
+            for (const id of this.commandWaits.keys()) {
+              if (
+                this.thread(id).accountId === accountId &&
+                this.discardCommandWait(
+                  id,
+                  "Antigravity отключился во время ожидания команды.",
+                  "interrupted",
+                )
+              ) {
+                this.changed(id);
+                void this.saveThread(id).catch(() => this.emit("storageError"));
+              }
+            }
+          }
         }
         void connection.close().catch(() => undefined);
         entry.loaded.clear();
@@ -1389,7 +1406,7 @@ export class Engine extends EventEmitter {
       this.commandWaits.set(id, { wait, saved });
       void saved.catch(() => {
         if (thread.commandWait === wait) {
-          this.discardCommandWait(id, "GeminiNest не смог сохранить ожидание команды.");
+          this.discardCommandWait(id, "GeminiNest не смог сохранить ожидание команды.", "failed");
           this.changed(id);
         }
         this.emit("storageError");
@@ -1406,7 +1423,11 @@ export class Engine extends EventEmitter {
     }
   }
 
-  private discardCommandWait(id: string, reason?: string): boolean {
+  private discardCommandWait(
+    id: string,
+    reason?: string,
+    idleState?: "failed" | "interrupted",
+  ): boolean {
     const thread = this.thread(id);
     const wait = thread.commandWait;
     if (!wait) return false;
@@ -1426,9 +1447,20 @@ export class Engine extends EventEmitter {
         (message) => message.deliveryMode !== "steer",
       ).length;
     }
+    if (idleState && !this.active.has(id)) {
+      detail.summary.state = idleState;
+      detail.summary.currentTurnId = null;
+      detail.summary.updatedAt = Date.now();
+      detail.summary.unread = true;
+      detail.summary.unseen = true;
+    }
     if (reason) {
       const turn = detail.turns.find((turn) => turn.id === wait.turnId);
-      turn?.items.push({ type: "error", id: randomUUID(), status: "failed", message: reason });
+      if (turn) {
+        turn.items.push({ type: "error", id: randomUUID(), status: "failed", message: reason });
+        if (turn !== detail.turns.at(-1))
+          this.publish({ type: "turn.replaced", threadId: id, turn });
+      }
     }
     return true;
   }
@@ -1455,8 +1487,8 @@ export class Engine extends EventEmitter {
     const thread = this.thread(id);
     if (this.closedOrStopping || thread.commandWait !== wait) return;
     try {
-      if (Date.now() >= wait.expiresAt) throw new Error("Command wait expired");
       if (this.active.has(id) || this.admissions.has(id) || this.settingThreads.has(id)) return;
+      if (Date.now() >= wait.expiresAt) throw new Error("Command wait expired");
       const turn = thread.detail.turns.find((turn) => turn.id === wait.turnId);
       if (turn?.status !== "completed") throw new Error("Originating turn did not complete");
       const exitCode = await readCommandExit(this.config.stateDir, wait);
@@ -1478,6 +1510,7 @@ export class Engine extends EventEmitter {
       this.discardCommandWait(
         id,
         "GeminiNest не смог дождаться выхода команды или доставить результат. Проверьте её состояние перед продолжением.",
+        "failed",
       );
       this.changed(id);
       this.accountActivityChanged();
@@ -2343,11 +2376,14 @@ export class Engine extends EventEmitter {
       if (error)
         turn.items.push({ type: "error", id: randomUUID(), status: "failed", message: error });
     }
-    detail.summary.state = status;
+    const waiting = Boolean(this.thread(id).commandWait);
+    detail.summary.state = waiting ? "running" : status;
     detail.summary.currentTurnId = null;
     detail.summary.updatedAt = Date.now();
-    detail.summary.unread = true;
-    detail.summary.unseen = true;
+    if (!waiting) {
+      detail.summary.unread = true;
+      detail.summary.unseen = true;
+    }
     this.clearRequests(id);
     this.changed(id);
     this.accountActivityChanged();
@@ -2417,6 +2453,17 @@ export class Engine extends EventEmitter {
       this.tools.set(key, tool);
       if (tool.name === "run_command" && tool.status === "in_progress")
         this.registerCommandWait(id, tool, client);
+      const wait = thread.commandWait;
+      if (
+        wait?.turnId === turn.id &&
+        wait.toolCallId === update.toolCallId &&
+        this.clients.get(thread.accountId ?? "")?.client === client &&
+        (tool.status === "completed" || tool.status === "failed") &&
+        Number.isInteger(update.rawOutput?.exit_code)
+      ) {
+        // A native terminal result in the original turn already reaches Gemini.
+        this.discardCommandWait(id);
+      }
       const content = (tool.content ?? [])
         .map((c: any) =>
           c.type === "content"
@@ -2584,7 +2631,11 @@ export class Engine extends EventEmitter {
       thread.quotaRecovery.state = "cancelled";
       void this.save().catch(() => undefined);
     }
-    const cancelledWait = this.discardCommandWait(id, "Ожидание команды остановлено.");
+    const cancelledWait = this.discardCommandWait(
+      id,
+      "Ожидание команды остановлено.",
+      "interrupted",
+    );
     if (cancelledWait) {
       this.changed(id);
       this.accountActivityChanged();

@@ -108,7 +108,7 @@ export async function registerGeminiKanban(
         return engine.data.threads[id] ? boardThreadState(engine.summary(id)) : null;
       },
       async interrupt(id) {
-        if (engine.data.threads[id]) engine.cancel(id);
+        if (engine.data.threads[id]) await engine.cancel(id);
       },
       async archive(id) {
         if (engine.data.threads[id]) await engine.patchThread(id, { archived: true });

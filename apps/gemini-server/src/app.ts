@@ -547,7 +547,9 @@ export async function buildApp(engine: Engine, options: BuildAppOptions = {}) {
     engine.project(req.params.id);
     if (
       Object.values(engine.data.threads).some(
-        (t) => t.detail.summary.projectId === req.params.id && t.detail.summary.currentTurnId,
+        (t) =>
+          t.detail.summary.projectId === req.params.id &&
+          (t.detail.summary.currentTurnId || t.commandWait),
       )
     )
       throw new AppError("В проекте выполняются задачи.", 409, "conflict");

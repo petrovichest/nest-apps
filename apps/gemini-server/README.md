@@ -175,7 +175,12 @@ GeminiNest directory. Save stdout/stderr separately when the next step needs the
 GeminiNest recognizes the wrapper in the same turn's ACP `run_command` update.
 When the shell writes the exit status and the session is idle, GeminiNest queues
 one continuation in the original native session. Exit status zero and nonzero
-both trigger delivery. The server watches only registered waits and runs no shell
+both trigger delivery. If ACP reports a terminal exit code in the originating
+turn, Gemini already receives that result in the turn and the server clears the
+wait. An update that reports background launch without an exit code keeps the
+wait. While waiting, the originating turn is completed and the session stays
+running and can be stopped from chat or Kanban. The server watches only
+registered waits and runs no shell
 commands itself. The normal and root-working modes use the same wrapper and queue.
 A registered wait keeps the root ACP process open while the command runs.
 

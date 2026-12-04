@@ -369,7 +369,11 @@ export class GeminiCliManager {
 
   async update(): Promise<GeminiCliUpdateStatus> {
     this.assertAvailable();
-    if (this.engine.accounts.loggingIn || this.engine.activeCount > 0) {
+    if (
+      this.engine.accounts.loggingIn ||
+      this.engine.activeCount > 0 ||
+      this.engine.hasPendingCommandWaits
+    ) {
       throw new AppError(
         "conflict",
         "Дождитесь завершения активных задач перед обновлением Antigravity CLI.",

@@ -37,7 +37,12 @@ async function receive(frame) {
       writeFileSync(join(root, "marker-path"), statusPath);
       const exitCode = Number(text.split(" ")[1]);
       const script = `echo started >> runs; for i in $(seq 300); do [ -f release ] && break; sleep 0.05; done; exit ${exitCode}`;
-      approval = { commandLine: wrapper.replace("YOUR_COMMAND", script), id: randomUUID() };
+      const foreground = text.endsWith(" foreground");
+      approval = {
+        commandLine: wrapper.replace("YOUR_COMMAND", foreground ? `exit ${exitCode}` : script),
+        foreground,
+        id: randomUUID(),
+      };
       const toolCall = {
         name: "run_command",
         toolCallId: "shell",
@@ -64,6 +69,11 @@ async function receive(frame) {
         },
       });
     } else if (text.startsWith("[GeminiNest]")) {
+      if (exists("fail-continuation")) {
+        send({ id: active, error: { code: -32603, message: "Fixture delivery error" } });
+        active = undefined;
+        return;
+      }
       writeFileSync(join(root, "next-step"), text);
       while (!exists("release-continuation")) await delay(25);
       finish();
@@ -80,9 +90,42 @@ async function receive(frame) {
       return;
     }
     command = spawn("/bin/sh", ["-c", approval.commandLine], { cwd: root, stdio: "ignore" });
-    command.once("exit", (code) => record({ exitCode: code }));
+    const foreground = approval.foreground;
     approval = undefined;
-    finish();
+    const update = (rawOutput) =>
+      send({
+        method: "session/update",
+        params: {
+          sessionId,
+          update: {
+            sessionUpdate: "tool_call_update",
+            toolCallId: "shell",
+            status: "completed",
+            rawOutput,
+          },
+        },
+      });
+    command.once("exit", (code) => {
+      record({ exitCode: code });
+      if (foreground) {
+        update({ exit_code: code, output: `Command exited with code ${code}.` });
+        send({
+          method: "session/update",
+          params: {
+            sessionId,
+            update: {
+              sessionUpdate: "agent_message_chunk",
+              content: { type: "text", text: "Handled native exit." },
+            },
+          },
+        });
+        finish();
+      }
+    });
+    if (!foreground) {
+      update({ output: "Command started in the background." });
+      finish();
+    }
   }
 }
 

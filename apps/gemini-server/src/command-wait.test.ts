@@ -6,11 +6,14 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 import { expect, it, vi } from "vitest";
+import type { ServerFrame } from "@codexnest/protocol";
+import { KanbanService } from "@nest-apps/kanban";
 import { writeJsonAtomic } from "../../claude-server/src/io";
 import { AcpClient } from "./acp";
 import { buildApp } from "./app";
 import { paths } from "./config";
 import { Engine } from "./engine";
+import { boardThreadState } from "./kanban";
 import { ROOT_ACP_WORKSPACE } from "./root-working-acp";
 
 const fixture = fileURLToPath(new URL("../scripts/fixture-command-wait.mjs", import.meta.url));
@@ -71,15 +74,24 @@ async function setup(rootWorking: boolean) {
       .split("\n")
       .map((line) => JSON.parse(line));
   };
-  async function launch(code: number, decision = "accept") {
-    await post(`threads/${thread.id}/turns`, { input: `launch ${code}` });
+  async function launch(code: number, decision = "accept", foreground = false) {
+    await post(`threads/${thread.id}/turns`, {
+      input: `launch ${code}${foreground ? " foreground" : ""}`,
+    });
     await waitFor(() => expect(engine.snapshot().attention[0]?.kind).toBe("commandApproval"));
     expect(existsSync(join(root, "runs"))).toBe(false);
     const approval = engine.snapshot().attention[0]!;
     await post(`attention/${approval.id}/respond`, { kind: "approval", decision });
-    if (decision !== "accept") return;
+    if (decision !== "accept" || foreground) return;
     await waitFor(() => expect(existsSync(join(root, "runs"))).toBe(true));
-    await waitFor(() => expect(engine.summary(thread.id).state).toBe("completed"));
+    await waitFor(() => expect(engine.detail(thread.id).turns[0]?.status).toBe("completed"));
+    const internal = engine.thread(thread.id).detail.summary;
+    const summary = engine.summary(thread.id);
+    expect(internal.currentTurnId).toBeNull();
+    expect(engine.activeCount).toBe(0);
+    expect(summary.state).toBe("running");
+    expect(summary.currentTurnId).toBe(engine.detail(thread.id).turns[0]?.id);
+    expect(boardThreadState(summary)).toBe("running");
     expect(children[0]?.exitCode).toBeNull();
     expect((await trace()).some((event) => "exitCode" in event)).toBe(false);
   }
@@ -88,6 +100,7 @@ async function setup(rootWorking: boolean) {
     engine,
     thread,
     newEngine,
+    children,
     post,
     release,
     launch,
@@ -108,11 +121,32 @@ it.each([
   "continues an approved background command in the same ACP session ($rootWorking, $exitCode)",
   async ({ rootWorking, exitCode }) => {
     const f = await setup(rootWorking);
+    const publications: string[] = [];
+    f.engine.on("frame", (frame: ServerFrame) => {
+      if (
+        frame.type === "event" &&
+        frame.event.type === "thread.upserted" &&
+        frame.event.thread.id === f.thread.id
+      )
+        publications.push(frame.event.thread.state);
+    });
+    const notifyThread = vi.spyOn(KanbanService.prototype, "notifyThread");
+    const signals = () =>
+      notifyThread.mock.calls
+        .filter(([threadId]) => threadId === f.thread.id)
+        .map(([, state]) => state);
     try {
       const send = (input: string) => f.post(`threads/${f.thread.id}/turns`, { input });
       await f.launch(exitCode);
+      expect(publications.at(-1)).toBe("running");
+      expect(signals().at(-1)).toBe("running");
       const marker = await readFile(join(f.root, "marker-path"), "utf8");
-      if (exitCode) await send("another turn");
+      if (exitCode) {
+        await f.post(`threads/${f.thread.id}/queue`, { input: "another turn" });
+        await waitFor(async () =>
+          expect((await f.trace()).some((event) => event.text === "another turn")).toBe(true),
+        );
+      }
       await f.release("release");
       await waitFor(async () => expect(await f.trace()).toContainEqual({ exitCode }));
       if (exitCode) {
@@ -124,6 +158,8 @@ it.each([
       expect(await readFile(join(f.root, "next-step"), "utf8")).toContain(
         `exited with status ${exitCode}`,
       );
+      expect(publications).not.toContain("completed");
+      expect(signals()).not.toContain("completed");
       await f.release("release-turn");
       await send("queued during continuation");
       await waitFor(() =>
@@ -136,6 +172,8 @@ it.each([
         ),
       );
       await waitFor(() => expect(f.engine.summary(f.thread.id).state).toBe("completed"));
+      expect(boardThreadState(f.engine.summary(f.thread.id))).toBe("completed");
+      expect(signals().at(-1)).toBe("completed");
       await expect(writeFile(marker, `${exitCode}\n`)).rejects.toMatchObject({ code: "ENOENT" });
       const events = await f.trace();
       expect(events[0].cwd).toBe(rootWorking ? ROOT_ACP_WORKSPACE : f.root);
@@ -151,12 +189,13 @@ it.each([
       expect(events.some((event) => event.overlap || event.error)).toBe(false);
       expect(await readFile(join(f.root, "runs"), "utf8")).toBe("started\n");
     } finally {
+      notifyThread.mockRestore();
       await f.close();
     }
   },
 );
 
-it.each(["interrupt", "archive", "restart"])(
+it.each(["interrupt", "archive", "restart", "disconnected"])(
   "discards a pending continuation on %s",
   async (action) => {
     const f = await setup(false);
@@ -175,12 +214,26 @@ it.each(["interrupt", "archive", "restart"])(
             }),
           );
           expect(restored.thread(f.thread.id).commandWait).toBeUndefined();
+          expect(boardThreadState(restored.summary(f.thread.id))).toBe("interrupted");
+          expect(restored.summary(f.thread.id).currentTurnId).toBeNull();
+          expect(turn.status).toBe("completed");
         } finally {
           await restored.close();
         }
       } else {
-        await f.post(`threads/${f.thread.id}/${action}`);
+        if (action === "disconnected") f.children[0]?.kill();
+        else
+          await f.post(`threads/${f.thread.id}/${action}`, {
+            turnId: f.engine.summary(f.thread.id).currentTurnId,
+          });
+        await waitFor(() =>
+          expect(boardThreadState(f.engine.summary(f.thread.id))).toBe("interrupted"),
+        );
         expect(f.engine.thread(f.thread.id).commandWait).toBeUndefined();
+        expect(f.engine.summary(f.thread.id).currentTurnId).toBeNull();
+        expect(f.engine.detail(f.thread.id).turns[0]?.items).toContainEqual(
+          expect.objectContaining({ type: "error" }),
+        );
       }
       await f.release("release");
       await delay(650);
@@ -205,3 +258,50 @@ it("removes the wait when the native shell approval is declined", async () => {
     await f.close();
   }
 });
+
+it.each([0, 7])("keeps the native foreground result %i in the first turn", async (exitCode) => {
+  const f = await setup(false);
+  try {
+    await f.launch(exitCode, "accept", true);
+    await waitFor(() => expect(boardThreadState(f.engine.summary(f.thread.id))).toBe("completed"));
+    expect(f.engine.thread(f.thread.id).commandWait).toBeUndefined();
+    expect(f.engine.detail(f.thread.id).turns[0]?.items).toContainEqual(
+      expect.objectContaining({
+        type: "agentMessage",
+        text: "Handled native exit.",
+      }),
+    );
+    await delay(650);
+    expect((await f.trace()).filter((event) => event.method === "session/prompt")).toHaveLength(1);
+    expect(existsSync(join(f.root, "next-step"))).toBe(false);
+  } finally {
+    await f.close();
+  }
+});
+
+it.each(["marker", "delivery", "timeout"])(
+  "reports failure after a command wait %s error",
+  async (error) => {
+    const f = await setup(false);
+    try {
+      await f.launch(0);
+      if (error === "marker") {
+        const markerPath = await readFile(join(f.root, "marker-path"), "utf8");
+        await writeFile(markerPath, "invalid status\n");
+      } else if (error === "delivery") {
+        await f.release("fail-continuation");
+        await f.release("release");
+      } else {
+        f.engine.thread(f.thread.id).commandWait!.expiresAt = Date.now() - 1;
+      }
+      await waitFor(() => expect(boardThreadState(f.engine.summary(f.thread.id))).toBe("failed"));
+      expect(f.engine.summary(f.thread.id).currentTurnId).toBeNull();
+      expect(f.engine.thread(f.thread.id).commandWait).toBeUndefined();
+      expect(f.engine.detail(f.thread.id).turns.at(-1)?.items).toContainEqual(
+        expect.objectContaining({ type: "error" }),
+      );
+    } finally {
+      await f.close();
+    }
+  },
+);
