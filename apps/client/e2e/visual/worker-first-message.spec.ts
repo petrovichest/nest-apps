@@ -35,7 +35,7 @@ async function installWorkerFixture(
   page: Page,
   theme: "light" | "dark",
   language: "ru" | "en",
-  { failFirstCreation = false, failFirstEnqueue = false } = {},
+  { failFirstCreation = false, failFirstEnqueue = false, emptyProjectDraft = false } = {},
 ) {
   const profile: WorkerProfile = {
     id: workerId,
@@ -104,7 +104,10 @@ async function installWorkerFixture(
     if (request.method() === "GET" && path === `${projectPath}/draft`) projectDraftReads++;
   });
   await page.route(`${api}${projectPath}/draft**`, (route) =>
-    route.fulfill({ headers, json: { ...emptyDraft, input: ordinaryDraft, updatedAt: 1 } }),
+    route.fulfill({
+      headers,
+      json: emptyProjectDraft ? null : { ...emptyDraft, input: ordinaryDraft, updatedAt: 1 },
+    }),
   );
   const creations: {
     clientCreationId: string;
@@ -230,15 +233,54 @@ for (const viewport of [DESKTOP_VIEWPORT, PHONE_VIEWPORT]) {
           page,
         }, info) => {
           const ru = language === "ru";
-          const fixture = await installWorkerFixture(page, theme, language);
+          const fixture = await installWorkerFixture(page, theme, language, {
+            emptyProjectDraft: mobile,
+          });
+          const composer = page.getByPlaceholder(ru ? "Спросите что угодно" : "Ask anything");
+          const composerBox = page.locator(".composer-box");
+          const modelLabel = composerBox.locator(".model-toggle > span");
+          const readMobileComposer = async () => ({
+            box: await composerBox.boundingBox(),
+            toolbar: await composerBox.locator(".composer-toolbar").boundingBox(),
+            model: await modelLabel.evaluate((element) => ({
+              text: element.textContent,
+              width: element.clientWidth,
+              contentWidth: element.scrollWidth,
+              overflow: getComputedStyle(element).textOverflow,
+            })),
+          });
           await page.goto("/workers");
+          const readOrdinaryComposer = async () => {
+            await page
+              .getByRole("button", { name: ru ? "Открыть список задач" : "Open task list" })
+              .tap();
+            await page
+              .getByRole("button", {
+                name: ru
+                  ? "Создать новую сессию в проекте CodexNest"
+                  : "Create a new session in CodexNest",
+              })
+              .tap();
+            await expect(page).toHaveURL(`/new?projectId=${project.id}`);
+            await expect(composer).toHaveValue("");
+            await expect(composer).toBeFocused();
+            await expect(page.locator(".workspace-worker-name")).toHaveCount(0);
+            await waitForVisualReady(page);
+            const geometry = await readMobileComposer();
+            await page.goBack();
+            await expect(page).toHaveURL("/workers");
+            return geometry;
+          };
+          const ordinaryComposer = mobile ? await readOrdinaryComposer() : null;
+          const ordinaryDraftReads = fixture.projectDraftReads();
           const tile = workerTile(page, fixture.profile.name);
           if (mobile) await tile.tap();
           else await tile.press("Enter");
           await expect(page).toHaveURL(workerPath);
 
-          const composer = page.getByPlaceholder(ru ? "Спросите что угодно" : "Ask anything");
           const send = page.getByRole("button", { name: ru ? "Отправить" : "Submit", exact: true });
+          const stop = page.getByRole("button", { name: ru ? "Остановить задачу" : "Stop task" });
+          const header = page.locator(".workspace-header");
           const history = page.locator(".conversation-scroll");
           const preview = `${viewport.width}-${theme}-${language}`;
           await expect(composer).toBeEditable();
@@ -250,10 +292,26 @@ for (const viewport of [DESKTOP_VIEWPORT, PHONE_VIEWPORT]) {
               ru ? "Введите сообщение или добавьте контекст." : "Enter a message or add context.",
             ),
           ).toBeVisible();
-          await expect(page.locator(".workspace-worker-name")).toHaveText(fixture.profile.name);
+          await expect(
+            header.getByRole("heading", {
+              level: 1,
+              name: ru ? "Новая задача" : "New task",
+              exact: true,
+            }),
+          ).toBeVisible();
+          await expect(header.locator(".workspace-worker-name")).toHaveText(fixture.profile.name);
+          await expect(header.locator(".workspace-worker-name")).toBeVisible();
+          await expect(
+            page.locator(".sidebar").getByText(ru ? "Пока нет задач" : "No tasks yet", {
+              exact: true,
+            }),
+          ).toHaveCount(1);
           await expect(page.locator(`.sidebar a[href="${threadPath}"]`)).toHaveCount(0);
+          await expect(history.locator(".turn, .queued-message")).toHaveCount(0);
+          await expect(stop).toHaveCount(0);
           await expect(page.locator("body")).not.toContainText(privateInstructions);
           await waitForVisualReady(page);
+          if (ordinaryComposer) expect(await readMobileComposer()).toEqual(ordinaryComposer);
           await page.screenshot({ path: info.outputPath(`${preview}-empty.png`) });
 
           await page.keyboard.press("Enter");
@@ -280,7 +338,9 @@ for (const viewport of [DESKTOP_VIEWPORT, PHONE_VIEWPORT]) {
             await page.setViewportSize(viewport);
           }
           expect(fixture.postPaths).toEqual([]);
-          expect(fixture.projectDraftReads()).toBe(0);
+          expect(fixture.projectDraftReads()).toBe(ordinaryDraftReads);
+          await expect(history.locator(".turn, .queued-message")).toHaveCount(0);
+          await expect(stop).toHaveCount(0);
           if (mobile) await send.tap();
           else await page.keyboard.press("Enter");
 
@@ -301,6 +361,11 @@ for (const viewport of [DESKTOP_VIEWPORT, PHONE_VIEWPORT]) {
             },
           ]);
           fixture.confirmMessage();
+          await expect(
+            header.getByRole("heading", { level: 1, name: fixture.profile.name, exact: true }),
+          ).toBeVisible();
+          await expect(header.locator(".workspace-worker-name")).toHaveText(fixture.profile.name);
+          await expect(stop).toBeVisible();
           await expect(
             history.locator(".turn[data-turn-id] .userMessage .message-body"),
           ).toHaveText(message);
