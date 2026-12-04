@@ -838,11 +838,9 @@ export async function buildApp(engine: Engine, options: BuildAppOptions = {}) {
     async (req) => {
       const detail = engine.thread(req.params.id).detail;
       const message = detail.queuedMessages.find((m) => m.id === req.params.messageId);
-      if (
-        message &&
-        !message.deliveryError &&
-        (message.status === "dispatching" || isWaitMessageId(message.id))
-      )
+      if (isWaitMessageId(req.params.messageId))
+        throw new AppError("not_found", "Queued message not found", 404);
+      if (message?.status === "dispatching" && !message.deliveryError)
         throw new AppError("Сообщение уже отправляется.", 409, "conflict");
       detail.queuedMessages = detail.queuedMessages.filter((m) => m.id !== req.params.messageId);
       await engine.saveThread(req.params.id);

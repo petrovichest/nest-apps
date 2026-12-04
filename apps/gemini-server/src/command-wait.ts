@@ -1,3 +1,4 @@
+import type { QueuedMessage, TurnView } from "@codexnest/protocol";
 import { constants, mkdirSync } from "node:fs";
 import { open, rmdir, unlink } from "node:fs/promises";
 import { dirname, join } from "node:path";
@@ -9,11 +10,26 @@ export type CommandWait = {
   expiresAt: number;
 };
 
+export const commandWaitDurationMs = 24 * 60 * 60_000;
 const messagePrefix = "gemini-command-exit:";
 export const waitMessageId = (wait: CommandWait) => messagePrefix + wait.turnId;
 export const isWaitMessageId = (id: string) =>
   id.startsWith(messagePrefix) &&
   /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(id.slice(messagePrefix.length));
+
+export const waitOriginTurnId = (id: string) =>
+  isWaitMessageId(id) ? id.slice(messagePrefix.length) : undefined;
+
+export function publicTurn(turn: TurnView): TurnView {
+  const items = turn.items.filter(
+    (item) => item.type !== "userMessage" || !isWaitMessageId(item.id),
+  );
+  return items.length === turn.items.length ? turn : { ...turn, items };
+}
+
+export function publicQueue(messages: QueuedMessage[]): QueuedMessage[] {
+  return messages.filter((message) => !isWaitMessageId(message.id));
+}
 
 function marker(stateDir: string, turnId: string) {
   return join(stateDir, "command-waits", turnId, "exit");

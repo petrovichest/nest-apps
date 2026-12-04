@@ -4,6 +4,8 @@ import { join } from "node:path";
 import { createInterface } from "node:readline";
 import type { ActivityItem, ThreadSearchOccurrence, TurnView } from "@codexnest/protocol";
 
+import { isWaitMessageId } from "./command-wait";
+
 const BEFORE = 60;
 const AFTER = 120;
 
@@ -94,8 +96,13 @@ export async function threadMessageMatch(
 ): Promise<{ snippet: string; turnId?: string } | null> {
   const query = needle.trim();
   if (!query) return null;
+  const internalPrompts: string[] = [];
   for (const turn of turns) {
     for (const item of turn.items) {
+      if (item.type === "userMessage" && isWaitMessageId(item.id)) {
+        internalPrompts.push(item.text);
+        continue;
+      }
       for (const text of itemSearchTexts(item)) {
         const match = matchSnippet(text, query);
         if (match) return { snippet: match.snippet, turnId: turn.id };
@@ -117,6 +124,8 @@ export async function threadMessageMatch(
       }
       for (const field of [parsed.content, parsed.thinking]) {
         if (typeof field !== "string" || !field) continue;
+        // ACP can include the working-directory line and other prompt blocks in the same entry.
+        if (internalPrompts.some((prompt) => field.includes(prompt))) continue;
         const match = matchSnippet(field, query);
         if (match) return { snippet: match.snippet };
       }

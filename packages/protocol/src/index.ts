@@ -589,6 +589,21 @@ export type TurnView = {
   durationMs: number | null;
   progress: TurnProgress;
   items: ActivityItem[];
+  /** Background shell work started by this turn, independent of the ACP turn outcome. */
+  backgroundCommand?: {
+    startedAt: number;
+    state: "waiting" | "exited" | "cancelled" | "failed";
+    exitCode?: number;
+    reason?:
+      | "stopped"
+      | "archived"
+      | "restart"
+      | "disconnected"
+      | "expired"
+      | "invalidMarker"
+      | "deliveryFailed"
+      | "storageFailed";
+  };
   /** False when only summary and live items are present. Missing means legacy full data. */
   itemsLoaded?: boolean;
 };

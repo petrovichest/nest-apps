@@ -68,7 +68,7 @@ async function receive(frame) {
           ],
         },
       });
-    } else if (text.startsWith("[GeminiNest]")) {
+    } else if (text.startsWith("[GeminiNest] Background command ")) {
       if (exists("fail-continuation")) {
         send({ id: active, error: { code: -32603, message: "Fixture delivery error" } });
         active = undefined;
@@ -87,6 +87,12 @@ async function receive(frame) {
     if (result?.outcome?.optionId !== "allow") {
       approval = undefined;
       finish();
+      return;
+    }
+    if (exists("fail-origin")) {
+      approval = undefined;
+      send({ id: active, error: { code: -32603, message: "Fixture originating turn error" } });
+      active = undefined;
       return;
     }
     command = spawn("/bin/sh", ["-c", approval.commandLine], { cwd: root, stdio: "ignore" });

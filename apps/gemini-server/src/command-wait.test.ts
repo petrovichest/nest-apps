@@ -2,7 +2,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 import { expect, it, vi } from "vitest";
@@ -65,7 +65,23 @@ async function setup(rootWorking: boolean) {
       payload,
     });
     expect(response.statusCode, response.body).toBe(200);
+    return response.json();
   };
+  const get = async (path: string) => {
+    const response = await app.inject({
+      method: "GET",
+      url: `/api/v1/${path}`,
+      headers: { authorization: `Bearer ${config.token}` },
+    });
+    expect(response.statusCode, response.body).toBe(200);
+    return response.json();
+  };
+  const frames: ServerFrame[] = [];
+  const socket = await app.injectWS("/api/v1/ui/events");
+  socket.on("message", (message) => frames.push(JSON.parse(message.toString())));
+  socket.send(JSON.stringify({ type: "authenticate", token: config.token }));
+  await waitFor(() => expect(frames[0]?.type).toBe("snapshot"));
+
   const release = (name: string) => writeFile(join(root, name), "");
   const trace = async () => {
     const content = await readFile(join(root, "trace"), "utf8");
@@ -92,6 +108,40 @@ async function setup(rootWorking: boolean) {
     expect(summary.state).toBe("running");
     expect(summary.currentTurnId).toBe(engine.detail(thread.id).turns[0]?.id);
     expect(boardThreadState(summary)).toBe("running");
+    const loaded = await get(`threads/${thread.id}`);
+    const refreshed = await post(`threads/${thread.id}/refresh`);
+    expect(refreshed.detail.turns[0].backgroundCommand).toEqual(loaded.turns[0].backgroundCommand);
+    expect(refreshed.snapshot.threads).toContainEqual(
+      expect.objectContaining({
+        id: thread.id,
+        state: "running",
+        currentTurnId: summary.currentTurnId,
+      }),
+    );
+    expect(loaded.summary).toMatchObject({
+      state: "running",
+      currentTurnId: summary.currentTurnId,
+    });
+    expect(loaded.turns[0]).toMatchObject({
+      status: "completed",
+      backgroundCommand: { state: "waiting", startedAt: expect.any(Number) },
+    });
+    await waitFor(() =>
+      expect(frames).toContainEqual(
+        expect.objectContaining({
+          type: "event",
+          event: expect.objectContaining({
+            type: "turn.replaced",
+            threadId: thread.id,
+            turn: expect.objectContaining({
+              id: loaded.turns[0].id,
+              status: "completed",
+              backgroundCommand: loaded.turns[0].backgroundCommand,
+            }),
+          }),
+        }),
+      ),
+    );
     expect(children[0]?.exitCode).toBeNull();
     expect((await trace()).some((event) => "exitCode" in event)).toBe(false);
   }
@@ -101,12 +151,16 @@ async function setup(rootWorking: boolean) {
     thread,
     newEngine,
     children,
+    config,
+    frames,
+    get,
     post,
     release,
     launch,
     trace,
     async close() {
       await release("release");
+      socket.terminate();
       await app.close();
       await engine.close();
       await rm(root, { recursive: true, force: true });
@@ -152,6 +206,7 @@ it.each([
       if (exitCode) {
         await delay(650);
         expect(existsSync(join(f.root, "next-step"))).toBe(false);
+        await writeFile(marker, `${exitCode}\n`);
         await f.release("release-turn");
       }
       await waitFor(() => expect(existsSync(join(f.root, "next-step"))).toBe(true));
@@ -161,7 +216,7 @@ it.each([
       expect(publications).not.toContain("completed");
       expect(signals()).not.toContain("completed");
       await f.release("release-turn");
-      await send("queued during continuation");
+      await send("[GeminiNest] human input");
       await waitFor(() =>
         expect(f.engine.thread(f.thread.id).detail.queuedMessages).toHaveLength(1),
       );
@@ -174,13 +229,70 @@ it.each([
       await waitFor(() => expect(f.engine.summary(f.thread.id).state).toBe("completed"));
       expect(boardThreadState(f.engine.summary(f.thread.id))).toBe("completed");
       expect(signals().at(-1)).toBe("completed");
+      const detail = await f.get(`threads/${f.thread.id}`);
+      expect(detail.summary.queuedMessageCount).toBe(0);
+      expect(detail.turns[0].backgroundCommand).toEqual({
+        startedAt: expect.any(Number),
+        state: "exited",
+        exitCode,
+      });
+      const firstTurn = await f.get(`threads/${f.thread.id}/turns/${detail.turns[0].id}`);
+      expect(firstTurn.turn.backgroundCommand).toEqual(detail.turns[0].backgroundCommand);
+      const raw = f.engine.thread(f.thread.id);
+      const internalTurn = raw.detail.turns.find((turn) =>
+        turn.items.some(
+          (item) => item.type === "userMessage" && item.id.startsWith("gemini-command-exit:"),
+        ),
+      )!;
+      const nativeInput = internalTurn.items.find((item) => item.type === "userMessage");
+      if (nativeInput?.type !== "userMessage") throw new Error("Missing durable continuation");
+      const items = await f.get(`threads/${f.thread.id}/turns/${internalTurn.id}/items`);
+      expect(items.items).toEqual([]);
+      const nativeLog = join(
+        f.config.nativeDir,
+        "gemininest",
+        "brain",
+        raw.nativeId!,
+        ".system_generated",
+        "logs",
+        "transcript.jsonl",
+      );
+      await mkdir(dirname(nativeLog), { recursive: true });
+      await writeFile(
+        nativeLog,
+        JSON.stringify({
+          content: `Requested project directory: "/fixture"\n\n${nativeInput.text}`,
+        }) +
+          "\n" +
+          JSON.stringify({ content: "native-only visible result" }) +
+          "\n",
+      );
+      expect((await f.get("threads/search?scope=messages&q=Do%20not%20rerun")).data).toEqual([]);
+      expect((await f.get(`threads/${f.thread.id}/search?q=Do%20not%20rerun`)).data).toEqual([]);
+      expect((await f.get("threads/search?scope=messages&q=native-only")).data).toHaveLength(1);
+      expect(JSON.stringify(detail)).not.toContain(nativeInput.text);
+      expect(JSON.stringify(detail)).toContain("[GeminiNest] human input");
+      await waitFor(() =>
+        expect(
+          f.frames.some(
+            (frame) =>
+              frame.type === "event" &&
+              frame.event.type === "turn.replaced" &&
+              frame.event.turn.backgroundCommand?.state === "exited",
+          ),
+        ).toBe(true),
+      );
+      expect(JSON.stringify(f.frames)).not.toContain(nativeInput.text);
+      expect(JSON.stringify(f.frames)).not.toContain(nativeInput.id);
       await expect(writeFile(marker, `${exitCode}\n`)).rejects.toMatchObject({ code: "ENOENT" });
       const events = await f.trace();
       expect(events[0].cwd).toBe(rootWorking ? ROOT_ACP_WORKSPACE : f.root);
       expect(
         events.filter((event) => event.method === "session/prompt").map((event) => event.sessionId),
       ).toEqual(Array(exitCode ? 4 : 3).fill(events[0].sessionId));
-      expect(events.filter((event) => event.text?.startsWith("[GeminiNest]"))).toHaveLength(1);
+      expect(
+        events.filter((event) => event.text?.startsWith("[GeminiNest] Background command ")),
+      ).toHaveLength(1);
       expect(
         Object.keys(f.engine.thread(f.thread.id).receipts).filter((id) =>
           id.startsWith("gemini-command-exit:"),
@@ -207,12 +319,12 @@ it.each(["interrupt", "archive", "restart", "disconnected"])(
         try {
           await restored.initialize();
           const turn = restored.thread(f.thread.id).detail.turns[0]!;
-          expect(turn.items).toContainEqual(
-            expect.objectContaining({
-              type: "error",
-              message: expect.stringContaining("перезапустился"),
-            }),
-          );
+          expect(turn.backgroundCommand).toEqual({
+            startedAt: expect.any(Number),
+            state: "cancelled",
+            reason: "restart",
+          });
+          expect(turn.items.some((item) => item.type === "error")).toBe(false);
           expect(restored.thread(f.thread.id).commandWait).toBeUndefined();
           expect(boardThreadState(restored.summary(f.thread.id))).toBe("interrupted");
           expect(restored.summary(f.thread.id).currentTurnId).toBeNull();
@@ -231,8 +343,16 @@ it.each(["interrupt", "archive", "restart", "disconnected"])(
         );
         expect(f.engine.thread(f.thread.id).commandWait).toBeUndefined();
         expect(f.engine.summary(f.thread.id).currentTurnId).toBeNull();
-        expect(f.engine.detail(f.thread.id).turns[0]?.items).toContainEqual(
-          expect.objectContaining({ type: "error" }),
+        const detail = await f.get(`threads/${f.thread.id}`);
+        expect(detail.turns[0].backgroundCommand).toEqual({
+          startedAt: expect.any(Number),
+          state: "cancelled",
+          reason: { archive: "archived", interrupt: "stopped", disconnected: "disconnected" }[
+            action
+          ],
+        });
+        expect(detail.turns[0].items.some((item: { type: string }) => item.type === "error")).toBe(
+          false,
         );
       }
       await f.release("release");
@@ -254,6 +374,7 @@ it("removes the wait when the native shell approval is declined", async () => {
     await waitFor(() => expect(f.engine.summary(f.thread.id).state).toBe("completed"));
     expect(f.engine.thread(f.thread.id).commandWait).toBeUndefined();
     expect(existsSync(join(f.root, "runs"))).toBe(false);
+    expect(f.engine.detail(f.thread.id).turns[0]?.backgroundCommand).toBeUndefined();
   } finally {
     await f.close();
   }
@@ -265,6 +386,7 @@ it.each([0, 7])("keeps the native foreground result %i in the first turn", async
     await f.launch(exitCode, "accept", true);
     await waitFor(() => expect(boardThreadState(f.engine.summary(f.thread.id))).toBe("completed"));
     expect(f.engine.thread(f.thread.id).commandWait).toBeUndefined();
+    expect(f.engine.detail(f.thread.id).turns[0]?.backgroundCommand).toBeUndefined();
     expect(f.engine.detail(f.thread.id).turns[0]?.items).toContainEqual(
       expect.objectContaining({
         type: "agentMessage",
@@ -297,11 +419,87 @@ it.each(["marker", "delivery", "timeout"])(
       await waitFor(() => expect(boardThreadState(f.engine.summary(f.thread.id))).toBe("failed"));
       expect(f.engine.summary(f.thread.id).currentTurnId).toBeNull();
       expect(f.engine.thread(f.thread.id).commandWait).toBeUndefined();
-      expect(f.engine.detail(f.thread.id).turns.at(-1)?.items).toContainEqual(
-        expect.objectContaining({ type: "error" }),
-      );
+      const detail = await f.get(`threads/${f.thread.id}`);
+      expect(detail.turns[0].backgroundCommand).toEqual({
+        startedAt: expect.any(Number),
+        state: "failed",
+        reason: { marker: "invalidMarker", delivery: "deliveryFailed", timeout: "expired" }[error],
+      });
+      expect(
+        detail.turns
+          .flatMap((turn: { items: Array<{ type: string }> }) => turn.items)
+          .some((item: { type: string }) => item.type === "error"),
+      ).toBe(false);
     } finally {
       await f.close();
     }
   },
 );
+
+it("reconciles an in-flight continuation after a daemon restart", async () => {
+  const f = await setup(false);
+  try {
+    await f.launch(7);
+    await f.release("release");
+    await waitFor(() => expect(existsSync(join(f.root, "next-step"))).toBe(true));
+    await f.engine.close();
+    const restored = f.newEngine();
+    try {
+      await restored.initialize();
+      const detail = restored.detail(f.thread.id);
+      expect(detail.summary.state).toBe("interrupted");
+      expect(detail.turns[0]?.backgroundCommand).toEqual({
+        startedAt: expect.any(Number),
+        state: "cancelled",
+        reason: "restart",
+      });
+      expect(detail.queuedMessages).toEqual([]);
+      expect(JSON.stringify(detail)).not.toContain("Do not rerun");
+    } finally {
+      await restored.close();
+    }
+  } finally {
+    await f.close();
+  }
+});
+
+it("exposes a structured error when the registration directory cannot be created", async () => {
+  const f = await setup(false);
+  try {
+    await writeFile(join(f.config.stateDir, "command-waits"), "");
+    await f.launch(7, "accept", true);
+    await waitFor(async () => {
+      const detail = await f.get(`threads/${f.thread.id}`);
+      expect(detail.summary.state).toBe("completed");
+      expect(detail.turns[0].backgroundCommand).toEqual({
+        startedAt: expect.any(Number),
+        state: "failed",
+        reason: "storageFailed",
+      });
+      expect(detail.turns[0].items.some((item: { type: string }) => item.type === "error")).toBe(
+        false,
+      );
+    });
+  } finally {
+    await f.close();
+  }
+});
+
+it("keeps the originating ACP failure alongside the cancelled wait", async () => {
+  const f = await setup(false);
+  try {
+    await f.release("fail-origin");
+    await f.launch(0, "accept", true);
+    await waitFor(async () => {
+      const detail = await f.get(`threads/${f.thread.id}`);
+      expect(detail.summary.state).toBe("failed");
+      expect(detail.turns[0]).toMatchObject({
+        status: "failed",
+        backgroundCommand: { startedAt: expect.any(Number), state: "cancelled" },
+        items: expect.arrayContaining([expect.objectContaining({ type: "error" })]),
+      });
+    });
+  } finally {
+    await f.close();
+  }
+});
