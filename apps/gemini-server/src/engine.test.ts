@@ -98,16 +98,49 @@ it("opens an unconfigured worker empty and keeps ACP startup context out of mess
   const app = await buildApp(engine);
   cleanups.push(() => app.close());
   const headers = { authorization: `Bearer ${config.token}` };
+  const upload = await app.inject({
+    method: "POST",
+    url: `/api/v1/projects/${project.id}/attachments?name=notes.txt&mediaType=text%2Fplain`,
+    headers: { ...headers, "content-type": "application/octet-stream" },
+    payload: Buffer.from("Project notes"),
+  });
+  expect(upload.statusCode).toBe(200);
+  expect(Object.keys(engine.data.threads)).toHaveLength(1);
+  const draft = {
+    input: "Review this report",
+    images: [],
+    files: [upload.json()],
+    annotations: [],
+    goalMode: false,
+    pasteBlocks: [{ id: "paste", text: "Report contents" }],
+  };
   const open = {
     method: "POST" as const,
-    url: `/api/v1/workers/${worker.id}/sessions?projectId=${project.id}`,
+    url: `/api/v1/projects/${project.id}/threads`,
     headers,
-    payload: { creationId: randomUUID() },
+    payload: { clientCreationId: randomUUID(), workerId: worker.id, draft },
   };
+  const bad = (workerId: unknown) =>
+    app.inject({ ...open, payload: { ...open.payload, workerId } });
+  expect((await bad(true)).statusCode).toBe(400);
+  expect((await bad("unavailable-worker")).statusCode).toBe(404);
+  const otherPath = join(project.path, "other-project");
+  await mkdir(otherPath);
+  const other = await engine.addProject(otherPath);
+  expect(
+    (await app.inject({ ...open, url: `/api/v1/projects/${other.id}/threads` })).statusCode,
+  ).toBe(404);
+  expect(Object.keys(engine.data.threads)).toHaveLength(1);
   const created = await app.inject(open);
   expect(created.statusCode).toBe(200);
-  const { threadId } = created.json();
-  expect(created.json()).toEqual({ threadId });
+  const threadId = created.json().thread.id;
+  expect(created.json()).toMatchObject({
+    thread: { id: threadId, title: worker.name, workerSession: { workerId: worker.id } },
+    draft: { input: draft.input, pasteBlocks: draft.pasteBlocks, files: [{ name: "notes.txt" }] },
+  });
+  const file = created.json().draft.files[0];
+  expect(file.path).not.toBe(upload.json().path);
+  await expect(readFile(file.path, "utf8")).resolves.toBe("Project notes");
   expect((await app.inject({ url: `/api/v1/threads/${threadId}`, headers })).json()).toMatchObject({
     summary: { state: "idle", canAcceptDirectInput: true },
     turns: [],
@@ -122,7 +155,11 @@ it("opens an unconfigured worker empty and keeps ACP startup context out of mess
   cleanups.push(() => restored.close());
   const next = await buildApp(restored);
   cleanups.push(() => next.close());
-  expect((await next.inject(open)).json()).toEqual({ threadId });
+  expect((await next.inject(open)).json()).toMatchObject({
+    thread: { id: threadId, title: worker.name, workerSession: { workerId: worker.id } },
+    draft: { files: [file], pasteBlocks: draft.pasteBlocks },
+  });
+  expect(Object.keys(restored.data.threads)).toHaveLength(2);
   const send = (payload: Record<string, unknown>) =>
     next.inject({
       method: "POST",
@@ -133,7 +170,8 @@ it("opens an unconfigured worker empty and keeps ACP startup context out of mess
   const first = {
     input: "Review this report",
     clientMessageId: "first",
-    pasteBlocks: [{ id: "paste", text: "Report contents" }],
+    pasteBlocks: draft.pasteBlocks,
+    files: [file],
     images: ["data:image/png;base64,AA=="],
   };
   expect((await send(first)).statusCode).toBe(200);

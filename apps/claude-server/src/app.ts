@@ -1,4 +1,4 @@
-import { registerSessionMessaging, SESSION_MCP_PATH } from "@nest-apps/kanban";
+import { KanbanError, registerSessionMessaging, SESSION_MCP_PATH } from "@nest-apps/kanban";
 import { readOpenRouterKey } from "./openrouter-gateway";
 import { writeJsonAtomic } from "./io";
 import type {
@@ -72,6 +72,8 @@ export async function buildApp(
     },
   });
   app.setErrorHandler((error, _request, reply) => {
+    if (error instanceof KanbanError)
+      return reply.code(error.status).send({ error: { code: error.code, message: error.message } });
     const exposed =
       error instanceof VoiceServiceError ||
       error instanceof AttachmentTooLargeError ||

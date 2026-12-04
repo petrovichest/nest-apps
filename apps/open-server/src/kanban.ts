@@ -52,7 +52,7 @@ export async function registerOpenKanban(
         const { thread } = await engine.createThread(
           project?.id ?? "",
           `kanban:${job.id}`,
-          undefined,
+          job.draft && { ...job.draft, updatedAt: Date.now() },
           {
             cwd: job.cwd,
             title: job.title,

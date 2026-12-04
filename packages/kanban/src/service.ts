@@ -20,6 +20,7 @@ import type {
   ThreadSummary,
   UpdateKanbanCardRequest,
   UpdateKanbanStageRequest,
+  UpdateThreadDraftRequest,
   WorkerProfile,
   WorkerSessionSummary,
 } from "@codexnest/protocol";
@@ -81,6 +82,7 @@ export type KanbanLaunch = {
   prompt: string;
   /** Catalogue sessions open empty and provide this context at first dispatch. */
   workerContext?: string;
+  draft?: UpdateThreadDraftRequest;
   images?: string[];
   kind: KanbanRunKind;
   title: string;
@@ -668,7 +670,28 @@ export class KanbanService {
     };
   }
 
-  async startWorker(id: string, path: string | null, creationId: string) {
+  startProjectWorker(
+    workerId: unknown,
+    path: string,
+    clientCreationId: string,
+    draft?: UpdateThreadDraftRequest,
+  ) {
+    const id = text(workerId, "workerId", 200);
+    // Separate project-composer receipts from the legacy UUID-based worker endpoint.
+    // The client can use any creation ID already accepted by its project endpoint.
+    const hash = createHash("sha256")
+      .update(JSON.stringify(["project-worker", this.options.provider, clientCreationId]))
+      .digest("hex");
+    const sessionId = `${hash.slice(0, 8)}-${hash.slice(8, 12)}-4${hash.slice(13, 16)}-8${hash.slice(17, 20)}-${hash.slice(20, 32)}`;
+    return this.startWorker(id, path, sessionId, draft);
+  }
+
+  async startWorker(
+    id: string,
+    path: string | null,
+    creationId: string,
+    draft?: UpdateThreadDraftRequest,
+  ) {
     const projectPath = requireWorkerProject(path);
     if (this.options.adapter.available?.() === false)
       throw new KanbanError("app_server_unavailable", "The session engine is not ready", 503);
@@ -717,6 +740,7 @@ export class KanbanService {
             title: profile.name,
             prompt: "",
             workerContext: context,
+            ...(draft ? { draft } : {}),
             ...(settings ? { settings } : {}),
           },
           this.beforeWorkerThreadPublish(session),

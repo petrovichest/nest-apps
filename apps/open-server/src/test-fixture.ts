@@ -82,7 +82,7 @@ export class NativeFixture {
       const session = {
         id: `ses_${++this.count}`,
         directory: options.directory!,
-        title: "New session",
+        title: options.body?.title || "New session",
         time: { created: now, updated: now },
       };
       this.sessions.set(session.id, session);

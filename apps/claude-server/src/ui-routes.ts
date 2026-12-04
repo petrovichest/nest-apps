@@ -243,7 +243,7 @@ export async function registerUiRoutes(
     },
   });
   await voice.readSettings();
-  await registerClaudeKanban(app, ui, voice);
+  const kanban = await registerClaudeKanban(app, ui, voice);
   const jobs = new UiVoiceJobs(ui, voice);
   await jobs.initialize();
   const syncTranscriptions = new AbortController();
@@ -474,11 +474,17 @@ export async function registerUiRoutes(
   });
   app.post("/api/v1/projects/:id/threads", async (request) => {
     const body = record(request.body);
-    return ui.createThread(
-      params(request).id,
-      string(body.clientCreationId, "clientCreationId", 100),
-      body.draft as UpdateThreadDraftRequest | undefined,
+    const projectId = params(request).id;
+    const creationId = string(body.clientCreationId, "clientCreationId", 100);
+    const draft = body.draft as UpdateThreadDraftRequest | undefined;
+    if (body.workerId === undefined) return ui.createThread(projectId, creationId, draft);
+    const { threadId } = await kanban.startProjectWorker(
+      body.workerId,
+      ui.project(projectId).path,
+      creationId,
+      draft,
     );
+    return { thread: ui.summary(threadId), draft: ui.thread(threadId).draft };
   });
   app.get("/api/v1/projects/:id/draft", async (request) => {
     ui.project(params(request).id);

@@ -3101,15 +3101,41 @@ describe("skills API and explicit invocation", () => {
     });
     bridge.request.mockClear();
     try {
-      const started = await app.inject({
+      const file = await app.inject({
         method: "POST",
-        url: "/api/v1/workers/architect/sessions?projectId=project",
-        headers,
-        payload: { creationId: "6b86e3ae-b101-4fef-8ca2-86f2aa272248" },
+        url: "/api/v1/projects/project/attachments?name=profile.txt&mediaType=text%2Fplain",
+        headers: { ...headers, "content-type": "application/octet-stream" },
+        payload: Buffer.from("Worker profile"),
       });
-      expect(started.statusCode).toBe(200);
-      const { threadId } = started.json<{ threadId: string }>();
-      expect(started.json()).toEqual({ threadId });
+      expect(file.statusCode).toBe(201);
+      expect(bridge.request.mock.calls.some(([method]) => method === "thread/start")).toBe(false);
+      const input = "Help me design a worker";
+      const create = {
+        method: "POST" as const,
+        url: "/api/v1/projects/project/threads",
+        headers,
+        payload: {
+          clientCreationId: "stable-worker-creation",
+          workerId: "architect",
+          draft: { input, images: [], files: [file.json()], annotations: [], goalMode: false },
+        },
+      };
+      const [started, repeated] = await Promise.all([app.inject(create), app.inject(create)]);
+      expect(started.statusCode).toBe(201);
+      expect(repeated.statusCode).toBe(201);
+      const { thread, draft } = started.json();
+      const threadId = thread.id;
+      expect(thread).toMatchObject({
+        title: "Архитектор работников",
+        workerSession: { workerId: "architect" },
+      });
+      expect(draft).toMatchObject({ input, files: [{ name: "profile.txt" }] });
+      expect(draft.files[0].path).not.toBe(file.json().path);
+      await expect(readFile(draft.files[0].path, "utf8")).resolves.toBe("Worker profile");
+      expect(repeated.json()).toMatchObject({ thread: { id: threadId }, draft });
+      expect(
+        bridge.request.mock.calls.filter(([method]) => method === "thread/start"),
+      ).toHaveLength(1);
       const detail = await app.inject({ url: `/api/v1/threads/${threadId}`, headers });
       expect(detail.json()).toMatchObject({
         summary: { state: "idle", currentTurnId: null },
@@ -3123,17 +3149,19 @@ describe("skills API and explicit invocation", () => {
       ]);
 
       bridge.request.mockClear();
-      const input = "Help me design a worker";
       const sent = await app.inject({
         method: "POST",
         url: `/api/v1/threads/${threadId}/turns`,
         headers,
-        payload: { input, clientMessageId: "architect-first-message" },
+        payload: { input, files: draft.files, clientMessageId: "architect-first-message" },
       });
       expect(sent.statusCode).toBe(201);
       expect(bridge.request.mock.calls.map(([method]) => method)).toEqual(["turn/start"]);
       expect(bridge.request.mock.calls[0]?.[1]).toMatchObject({
-        input: [{ type: "text", text: input }],
+        input: [
+          { type: "text", text: expect.stringContaining(input) },
+          { type: "mention", path: draft.files[0].path },
+        ],
         additionalContext: {
           "codexnest.worker.start": {
             kind: "application",
@@ -3141,6 +3169,13 @@ describe("skills API and explicit invocation", () => {
           },
         },
       });
+      const replay = await app.inject(create);
+      expect(replay.json()).toMatchObject({ thread: { id: threadId }, draft: null });
+      expect(bridge.request.mock.calls.map(([method]) => method)).toEqual(["turn/start"]);
+      const history = await app.inject({ url: `/api/v1/threads/${threadId}`, headers });
+      expect(history.json().turns[0]?.items).toMatchObject([
+        { type: "userMessage", text: input, files: [{ name: "profile.txt" }] },
+      ]);
     } finally {
       await app.close();
     }

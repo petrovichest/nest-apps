@@ -1,5 +1,5 @@
 import { SESSION_MCP_NAME } from "@codexnest/protocol";
-import { registerSessionMessaging, SESSION_MCP_PATH } from "@nest-apps/kanban";
+import { KanbanError, registerSessionMessaging, SESSION_MCP_PATH } from "@nest-apps/kanban";
 import { randomUUID, timingSafeEqual } from "node:crypto";
 import { createReadStream } from "node:fs";
 import { mkdir, readdir, realpath, stat } from "node:fs/promises";
@@ -160,9 +160,11 @@ export async function buildApp(engine: Engine, options: BuildAppOptions = {}) {
     ...options.browserTimeouts,
   });
   browser.registerRoutes();
-  await registerGeminiKanban(app, engine, voice);
+  const kanban = await registerGeminiKanban(app, engine, voice);
 
   app.setErrorHandler((error, _req, reply) => {
+    if (error instanceof KanbanError)
+      return reply.code(error.status).send({ error: { code: error.code, message: error.message } });
     if (error instanceof VoiceServiceError) {
       return reply.code(error.statusCode).send({
         error: { code: error.kind, message: error.message },
@@ -576,13 +578,20 @@ export async function buildApp(engine: Engine, options: BuildAppOptions = {}) {
     engine.publish({ type: "projects.reordered", projects: engine.data.projects });
     return engine.data.projects;
   });
-  app.post<{ Params: { id: string } }>("/api/v1/projects/:id/threads", (req) => {
+  app.post<{ Params: { id: string } }>("/api/v1/projects/:id/threads", async (req) => {
     const body = object(req.body);
-    return engine.createThread(
-      req.params.id,
-      text(body.clientCreationId, "clientCreationId", 200),
-      body.draft ? draft(body.draft) : undefined,
+    const projectId = req.params.id;
+    const creationId = text(body.clientCreationId, "clientCreationId", 200);
+    const submittedDraft = body.draft ? draft(body.draft) : undefined;
+    if (body.workerId === undefined)
+      return engine.createThread(projectId, creationId, submittedDraft);
+    const { threadId } = await kanban.startProjectWorker(
+      body.workerId,
+      engine.project(projectId).path,
+      creationId,
+      submittedDraft,
     );
+    return { thread: engine.summary(threadId), draft: engine.detail(threadId).draft ?? null };
   });
   app.get<{ Params: { id: string } }>("/api/v1/projects/:id/draft", (req) => {
     engine.project(req.params.id);

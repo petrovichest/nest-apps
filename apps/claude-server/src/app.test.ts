@@ -1,6 +1,7 @@
+import type { ThreadFileAttachment } from "@codexnest/protocol";
 import { randomUUID } from "node:crypto";
 import { EventEmitter, once } from "node:events";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { buildApp } from "./app.js";
@@ -112,63 +113,109 @@ async function fixture() {
 }
 
 describe("Claude backend HTTP and WebSocket integration", () => {
-  it("opens an empty worker and dispatches its context once after a backend restart", async () => {
-    const { backend, headers, directory, owners, launchCount } = await fixture();
-    const initial = await backend(true);
-    const project = await initial.ui!.createProject(directory);
-    const open = {
-      method: "POST" as const,
-      url: `/api/v1/workers/architect/sessions?projectId=${project.id}`,
-      headers,
-      payload: { creationId: randomUUID() },
-    };
-    const created = await initial.app.inject(open);
-    expect(created.statusCode).toBe(200);
-    const { threadId } = created.json();
-    expect(created.json()).toEqual({ threadId });
-    expect(
-      (await initial.app.inject({ url: `/api/v1/threads/${threadId}`, headers })).json(),
-    ).toMatchObject({
-      summary: { state: "idle", canAcceptDirectInput: true },
-      turns: [],
-      queuedMessages: [],
-    });
-    expect(launchCount()).toBe(0);
-    await initial.app.close();
-    const { app, ui } = await backend(true);
-    expect((await app.inject(open)).json()).toEqual({ threadId });
-    const send = (input: string, clientMessageId: string) =>
-      app.inject({
+  it.each(["claude", "open"] as const)(
+    "creates a worker from the %s project composer",
+    async (provider) => {
+      const { backend, headers, config, directory, owners, launchCount } = await fixture();
+      if (provider === "open")
+        config.openRouter = {
+          keyFile: join(config.configDir, "fixture-key.json"),
+          models: [
+            {
+              id: "openrouter/fixture-model",
+              displayName: "Fixture",
+              description: "",
+              isDefault: true,
+              reasoningEfforts: [],
+              serviceTiers: [],
+              supportsPersonality: false,
+            },
+          ],
+          endpoints: async () => [],
+          runtimeVersion: "2.1.289",
+        };
+      const initial = await backend(true);
+      const project = await initial.ui!.createProject(directory);
+      const file = await initial.app.inject({
         method: "POST",
-        url: `/api/v1/threads/${threadId}/turns`,
-        headers,
-        payload: { input, clientMessageId },
+        url: `/api/v1/projects/${project.id}/attachments?name=notes.txt&mediaType=text%2Fplain`,
+        headers: { ...headers, "content-type": "application/octet-stream" },
+        payload: Buffer.from("Project notes"),
       });
-    const messageId = randomUUID();
-    expect((await send("Design a reviewer", messageId)).statusCode).toBe(202);
-    await vi.waitFor(() => expect(owners.get(threadId)?.transport.sends).toHaveLength(1));
-    const { transport } = owners.get(threadId)!;
-    expect(transport.sends[0]?.text).toBe("Design a reviewer");
-    expect(transport.workerContexts[0]).toContain("Архитектор работников Nest");
-    expect(transport.workerContexts[0]).toContain("agent.mjs");
-    expect((await send("Design a reviewer", messageId)).statusCode).toBe(202);
-    transport.emit("event", { type: "result", subtype: "success" });
-    await vi.waitFor(() => expect(ui!.summary(threadId).currentTurnId).toBeNull());
-    expect((await send("Ask me one question", randomUUID())).statusCode).toBe(202);
-    await vi.waitFor(() =>
-      expect(transport.sends.map(({ text }) => text)).toEqual([
-        "Design a reviewer",
-        "Ask me one question",
-      ]),
-    );
-    expect(transport.workerContexts[1]).toBeUndefined();
-    expect(
-      (await ui!.detail(threadId)).turns
-        .flatMap((turn) => turn.items)
-        .filter((item) => item.type === "userMessage")
-        .map((item) => item.text),
-    ).toEqual(["Design a reviewer", "Ask me one question"]);
-  });
+      expect(file.statusCode).toBe(200);
+      expect(initial.ui!.threadIds).toHaveLength(0);
+      const draft = {
+        input: "Design a reviewer",
+        images: [],
+        files: [file.json()],
+        annotations: [],
+        goalMode: false,
+      };
+      const open = {
+        method: "POST" as const,
+        url: `/api/v1/projects/${project.id}/threads`,
+        headers,
+        payload: { clientCreationId: "stable-worker-creation", workerId: "architect", draft },
+      };
+      const created = await initial.app.inject(open);
+      expect(created.statusCode).toBe(200);
+      const threadId = created.json().thread.id;
+      expect(created.json()).toMatchObject({
+        thread: {
+          id: threadId,
+          title: "Архитектор работников",
+          workerSession: { workerId: "architect" },
+        },
+        draft: { input: draft.input, files: [{ name: "notes.txt" }] },
+      });
+      const copiedFile = created.json().draft.files[0];
+      expect(copiedFile.path).not.toBe(file.json().path);
+      await expect(readFile(copiedFile.path, "utf8")).resolves.toBe("Project notes");
+      expect(
+        (await initial.app.inject({ url: `/api/v1/threads/${threadId}`, headers })).json(),
+      ).toMatchObject({
+        summary: { state: "idle", canAcceptDirectInput: true },
+        turns: [],
+        queuedMessages: [],
+      });
+      expect(launchCount()).toBe(0);
+      await initial.app.close();
+      const { app, ui } = await backend(true);
+      expect((await app.inject(open)).json()).toMatchObject({
+        thread: { id: threadId, workerSession: { workerId: "architect" } },
+        draft: { files: [copiedFile] },
+      });
+      expect(ui!.threadIds).toHaveLength(1);
+      const send = (input: string, clientMessageId: string, files: ThreadFileAttachment[] = []) =>
+        app.inject({
+          method: "POST",
+          url: `/api/v1/threads/${threadId}/turns`,
+          headers,
+          payload: { input, clientMessageId, files },
+        });
+      const messageId = randomUUID();
+      expect((await send("Design a reviewer", messageId, [copiedFile])).statusCode).toBe(202);
+      await vi.waitFor(() => expect(owners.get(threadId)?.transport.sends).toHaveLength(1));
+      const { transport } = owners.get(threadId)!;
+      expect(transport.sends[0]?.text).toContain("Design a reviewer");
+      expect(transport.sends[0]?.text).toContain(copiedFile.path);
+      expect(transport.workerContexts[0]).toContain("Архитектор работников Nest");
+      expect(transport.workerContexts[0]).toContain("agent.mjs");
+      expect((await send("Design a reviewer", messageId, [copiedFile])).statusCode).toBe(202);
+      transport.emit("event", { type: "result", subtype: "success" });
+      await vi.waitFor(() => expect(ui!.summary(threadId).currentTurnId).toBeNull());
+      expect((await send("Ask me one question", randomUUID())).statusCode).toBe(202);
+      await vi.waitFor(() => expect(transport.sends).toHaveLength(2));
+      expect(transport.sends[1]?.text).toBe("Ask me one question");
+      expect(transport.workerContexts[1]).toBeUndefined();
+      expect(
+        (await ui!.detail(threadId)).turns
+          .flatMap((turn) => turn.items)
+          .filter((item) => item.type === "userMessage")
+          .map((item) => item.text),
+      ).toEqual(["Design a reviewer", "Ask me one question"]);
+    },
+  );
 
   it("allows Android CORS preflight without credentials while enforcing origin and token on APIs", async () => {
     const { backend, config } = await fixture();

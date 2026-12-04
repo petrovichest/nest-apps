@@ -1,4 +1,4 @@
-import { registerSessionMessaging } from "@nest-apps/kanban";
+import { KanbanError, registerSessionMessaging } from "@nest-apps/kanban";
 import { timingSafeEqual } from "node:crypto";
 import { access, mkdir, readdir, realpath } from "node:fs/promises";
 import { homedir } from "node:os";
@@ -89,6 +89,8 @@ export async function buildApp(engine: Engine) {
     },
   });
   app.setErrorHandler((error, _request, reply) => {
+    if (error instanceof KanbanError)
+      return reply.code(error.status).send({ error: { code: error.code, message: error.message } });
     if (error instanceof OpenConnectionError || error instanceof VoiceServiceError)
       return reply.code(error.statusCode).send({
         error: {
@@ -191,7 +193,7 @@ export async function buildApp(engine: Engine) {
   });
   await registerWorkflows(app, engine, messaging.send);
   const { voice } = await registerVoiceRoutes(app, engine);
-  await registerOpenKanban(app, engine, voice);
+  const kanban = await registerOpenKanban(app, engine, voice);
   engine.enableCapabilities({
     browserIntegration: true,
     artifacts: true,
@@ -344,13 +346,20 @@ export async function buildApp(engine: Engine) {
     engine.publish({ type: "projects.reordered", projects: engine.data.projects });
     return engine.data.projects;
   });
-  app.post<{ Params: { id: string } }>("/api/v1/projects/:id/threads", (request) => {
+  app.post<{ Params: { id: string } }>("/api/v1/projects/:id/threads", async (request) => {
     const body = object(request.body);
-    return engine.createThread(
-      request.params.id,
-      text(body.clientCreationId, "clientCreationId", 200),
-      body.draft ? draft(body.draft) : undefined,
+    const projectId = request.params.id;
+    const creationId = text(body.clientCreationId, "clientCreationId", 200);
+    const submittedDraft = body.draft ? draft(body.draft) : undefined;
+    if (body.workerId === undefined)
+      return engine.createThread(projectId, creationId, submittedDraft);
+    const { threadId } = await kanban.startProjectWorker(
+      body.workerId,
+      engine.project(projectId).path,
+      creationId,
+      submittedDraft,
     );
+    return { thread: engine.summary(threadId), draft: engine.thread(threadId).draft };
   });
   app.get<{ Params: { id: string } }>("/api/v1/projects/:id/draft", (request) => {
     engine.project(request.params.id);

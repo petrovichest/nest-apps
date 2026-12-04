@@ -19,6 +19,7 @@ import {
   architectSkillBlock,
   firstRequest,
   isSessionThreadId,
+  KanbanError,
   KanbanService,
   lastReply,
   registerKanbanRoutes,
@@ -52,6 +53,7 @@ import type {
   CodexRateLimitsResponse,
   CreateDirectoryRequest,
   CreateProjectRequest,
+  CreateProjectThreadRequest,
   CreateProjectThreadResponse,
   GlobalPermissionSettings,
   InterruptTurnRequest,
@@ -1085,7 +1087,13 @@ export function registerApi(app: FastifyInstance, services: ApiServices): void {
   function getOrCreateProjectThread(
     projectId: string,
     clientCreationId: string,
-    workspace?: { cwd: string; title: string; settings?: SessionSettings; workerContext?: string },
+    workspace?: {
+      cwd: string;
+      title: string;
+      settings?: SessionSettings;
+      workerContext?: string;
+      stageDraft?: boolean;
+    },
     beforePublish?: (threadId: string) => void,
   ): Promise<ThreadSummary> {
     const key = `${projectId}:${clientCreationId}`;
@@ -1137,6 +1145,7 @@ export function registerApi(app: FastifyInstance, services: ApiServices): void {
             params,
             settings,
             ...(workspace?.workerContext ? { initialWorkerContext: workspace.workerContext } : {}),
+            ...(workspace?.stageDraft ? { initialDraftPending: true } : {}),
             threadId: null,
           };
         });
@@ -1186,6 +1195,28 @@ export function registerApi(app: FastifyInstance, services: ApiServices): void {
     });
     projectThreadCreations.set(key, request);
     return request;
+  }
+
+  async function persistProjectThreadDraft(threadId: string, draft: UpdateThreadDraftRequest) {
+    if (store.view().threadMeta[threadId]?.draft) return;
+    const files: ThreadFileAttachment[] = [];
+    try {
+      for (const file of draft.files ?? []) {
+        files.push(
+          await attachments.save(
+            threadId,
+            file.name,
+            file.mediaType,
+            createReadStream(file.path),
+            file.size,
+          ),
+        );
+      }
+      await projection.setDraft(threadId, { ...draft, files });
+    } catch (error) {
+      await Promise.allSettled(files.map(({ id }) => attachments.remove(threadId, id)));
+      throw error;
+    }
   }
 
   async function sendRecoveredFirstMessage(thread: ThreadSummary, messageId: string) {
@@ -4342,7 +4373,12 @@ export function registerApi(app: FastifyInstance, services: ApiServices): void {
         return skill && architectSkillBlock(skill.path, await readFile(skill.path, "utf8"));
       },
       available: () => bridge.state === "ready" && (!lifecycle || lifecycle.acceptsMutations),
-      createdThreadId: (id) => store.view().threadCreations?.[`kanban:${id}`]?.threadId,
+      createdThreadId(id) {
+        const creation = store.view().threadCreations?.[`kanban:${id}`];
+        // A creation interrupted while copying the project draft must retry that copy
+        // before the worker process can attach to its thread.
+        return creation?.initialDraftPending ? undefined : creation?.threadId;
+      },
       async launch(job, beforePublish) {
         const project = store.view().projects.find((item) => item.path === job.projectPath);
         if (job.projectPath && !project) throw new ProjectNotFoundError("Project not found");
@@ -4391,17 +4427,28 @@ export function registerApi(app: FastifyInstance, services: ApiServices): void {
           }
           return { threadId: thread.id };
         }
+        if (job.draft?.files?.length)
+          await attachments.validate(`project:${project!.id}`, job.draft.files);
+        const creationId = `kanban:${job.id}`;
         const thread = await getOrCreateProjectThread(
           project?.id ?? "",
-          `kanban:${job.id}`,
+          creationId,
           {
             cwd: job.cwd,
             title: job.title,
             ...(job.settings ? { settings: job.settings } : {}),
             workerContext: job.workerContext,
+            stageDraft: Boolean(job.draft),
           },
           beforePublish,
         );
+        if (store.view().threadCreations?.[creationId]?.initialDraftPending) {
+          if (!job.draft) throw new ProjectConflictError("Retry with the original project draft");
+          await persistProjectThreadDraft(thread.id, job.draft);
+          await store.update((state) => {
+            delete state.threadCreations![creationId]!.initialDraftPending;
+          });
+        }
         if (!job.workerContext) {
           await queue.enqueue(thread.id, job.prompt, job.images ?? [], `kanban:${job.id}:start`);
           void queue.drain(thread.id).catch((error: unknown) => {
@@ -4702,11 +4749,10 @@ export function registerApi(app: FastifyInstance, services: ApiServices): void {
 
   app.post<{
     Params: { id: string };
-    Body: { clientCreationId?: string; draft?: UpdateThreadDraftRequest };
+    Body: CreateProjectThreadRequest;
   }>("/api/v1/projects/:id/threads", { bodyLimit: CHAT_BODY_LIMIT }, async (request, reply) => {
-    if (!store.view().projects.some((project) => project.id === request.params.id)) {
-      return apiError(reply, 404, "not_found", "Project not found");
-    }
+    const project = store.view().projects.find(({ id }) => id === request.params.id);
+    if (!project) return apiError(reply, 404, "not_found", "Project not found");
     const clientCreationId = request.body?.clientCreationId;
     if (
       typeof clientCreationId !== "string" ||
@@ -4716,25 +4762,24 @@ export function registerApi(app: FastifyInstance, services: ApiServices): void {
       return apiError(reply, 400, "validation_failed", "A stable clientCreationId is required");
     }
     const submittedDraft =
-      request.body?.draft === undefined ? null : validateThreadDraft(request.body.draft);
-    if (submittedDraft)
-      await attachments.validate(`project:${request.params.id}`, submittedDraft.files ?? []);
-    const thread = await getOrCreateProjectThread(request.params.id, clientCreationId);
-    if (submittedDraft && !store.view().threadMeta[thread.id]?.draft) {
-      const files: ThreadFileAttachment[] = [];
-      for (const file of submittedDraft.files ?? []) {
-        files.push(
-          await attachments.save(
-            thread.id,
-            file.name,
-            file.mediaType,
-            createReadStream(file.path),
-            file.size,
-          ),
-        );
-      }
-      await projection.setDraft(thread.id, { ...submittedDraft, files });
+      request.body?.draft === undefined ? undefined : validateThreadDraft(request.body.draft);
+    const workerId = request.body?.workerId;
+    let thread: ThreadSummary | undefined;
+    if (workerId === undefined) {
+      if (submittedDraft)
+        await attachments.validate(`project:${project.id}`, submittedDraft.files ?? []);
+      thread = await getOrCreateProjectThread(project.id, clientCreationId);
+      if (submittedDraft) await persistProjectThreadDraft(thread.id, submittedDraft);
+    } else {
+      const { threadId } = await kanban.startProjectWorker(
+        workerId,
+        project.path,
+        clientCreationId,
+        submittedDraft,
+      );
+      thread = projection.summary(threadId);
     }
+    if (!thread) throw new ProjectNotFoundError("Thread not found");
 
     const draft = cloneView<CreateProjectThreadResponse["draft"]>(
       store.view().threadMeta[thread.id]?.draft ?? null,
@@ -6094,6 +6139,8 @@ export function registerApi(app: FastifyInstance, services: ApiServices): void {
   );
 
   app.setErrorHandler((error: Error, request, reply) => {
+    if (error instanceof KanbanError)
+      return reply.code(error.status).send({ error: { code: error.code, message: error.message } });
     request.log.error(
       {
         err: safeError(error),

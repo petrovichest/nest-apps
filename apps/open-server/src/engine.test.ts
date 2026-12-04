@@ -12,16 +12,44 @@ describe("durable OpenCode facade", () => {
     const app = await buildApp(engine);
     cleanups.push(() => app.close());
     const headers = { authorization: `Bearer ${config.token}` };
+    const upload = await app.inject({
+      method: "POST",
+      url: `/api/v1/projects/${project.id}/attachments?name=notes.txt&mediaType=text%2Fplain`,
+      headers: { ...headers, "content-type": "application/octet-stream" },
+      payload: Buffer.from("Project notes"),
+    });
+    expect(upload.statusCode).toBe(200);
+    expect(native.sessions.size).toBe(1);
     const open = {
       method: "POST" as const,
-      url: `/api/v1/workers/architect/sessions?projectId=${project.id}`,
+      url: `/api/v1/projects/${project.id}/threads`,
       headers,
-      payload: { creationId: randomUUID() },
+      payload: {
+        clientCreationId: randomUUID(),
+        workerId: "architect",
+        draft: {
+          input: "Design a reviewer",
+          files: [upload.json()],
+          images: [],
+          annotations: [],
+          goalMode: false,
+        },
+      },
     };
     const created = await app.inject(open);
     expect(created.statusCode).toBe(200);
-    const { threadId } = created.json();
-    expect(created.json()).toEqual({ threadId });
+    const threadId = created.json().thread.id;
+    expect(created.json()).toMatchObject({
+      thread: {
+        id: threadId,
+        title: "Архитектор работников",
+        workerSession: { workerId: "architect" },
+      },
+      draft: { input: "Design a reviewer", files: [{ name: "notes.txt" }] },
+    });
+    const file = created.json().draft.files[0];
+    expect(file.path).not.toBe(upload.json().path);
+    await expect(readFile(file.path, "utf8")).resolves.toBe("Project notes");
     expect(
       (await app.inject({ url: `/api/v1/threads/${threadId}`, headers })).json(),
     ).toMatchObject({
@@ -30,11 +58,16 @@ describe("durable OpenCode facade", () => {
       queuedMessages: [],
     });
     expect(native.prompts()).toHaveLength(0);
-    expect((await app.inject(open)).json()).toEqual({ threadId });
+    expect((await app.inject(open)).json()).toMatchObject({
+      thread: { id: threadId },
+      draft: { files: [file] },
+    });
+    expect(native.sessions.size).toBe(2);
     native.ambiguous = true;
     const first = {
       input: "Design a reviewer",
       clientMessageId: "first",
+      files: [file],
       pasteBlocks: [{ id: "paste", text: "Review criteria" }],
     };
     const sent = await app.inject({

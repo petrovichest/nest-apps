@@ -640,6 +640,9 @@ export class Engine extends EventEmitter {
         options.beforePublish?.(prior.threadId);
         return { thread: this.summary(prior.threadId), draft: this.thread(prior.threadId).draft };
       }
+      const draftFiles = draft?.files?.length
+        ? await this.attachments.validate(projectId, draft.files)
+        : [];
       this.data.creations[creationId] = { projectId, threadId: null };
       await this.save();
       const session = await this.native.request<NativeSession>("POST", "/session", {
@@ -666,10 +669,9 @@ export class Engine extends EventEmitter {
           role: null,
         };
       }
-      if (draft?.files?.length) {
-        const validated = await this.attachments.validate(projectId, draft.files);
+      if (draft && draftFiles.length) {
         const copied = [];
-        for (const file of validated)
+        for (const file of draftFiles)
           copied.push(
             await this.attachments.save(
               session.id,

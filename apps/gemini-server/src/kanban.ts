@@ -22,7 +22,7 @@ export async function registerGeminiKanban(
   app: FastifyInstance,
   engine: Engine,
   voice?: Pick<GeminiVoiceService, "transcribe">,
-): Promise<void> {
+) {
   const service = new KanbanService({
     onWorkerSessionChanged: (id) => {
       if (Object.hasOwn(engine.data.threads, id))
@@ -65,7 +65,7 @@ export async function registerGeminiKanban(
         const { thread } = await engine.createThread(
           project?.id ?? "",
           job.id,
-          undefined,
+          job.draft && { ...job.draft, updatedAt: Date.now() },
           {
             cwd: job.cwd,
             title: job.title,
@@ -147,4 +147,5 @@ export async function registerGeminiKanban(
     engine.off("frame", observe);
     await service.close();
   });
+  return service;
 }

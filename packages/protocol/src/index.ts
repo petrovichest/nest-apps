@@ -1611,6 +1611,12 @@ export type ForkOperationDetailResponse = ForkOperationResponse & {
   draft: ThreadDraft | null;
 };
 
+export type CreateProjectThreadRequest = {
+  clientCreationId: string;
+  draft?: UpdateThreadDraftRequest;
+  workerId?: string;
+};
+
 export type CreateProjectThreadResponse = {
   thread: ThreadSummary;
   draft?: ThreadDraft | null;

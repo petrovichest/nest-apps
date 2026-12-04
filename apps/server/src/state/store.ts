@@ -390,6 +390,7 @@ export interface CodexNestState {
       params: Record<string, unknown>;
       settings?: SessionSettings;
       initialWorkerContext?: string;
+      initialDraftPending?: true;
       threadId: string | null;
     }
   >;

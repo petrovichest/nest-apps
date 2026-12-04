@@ -26,7 +26,7 @@ export async function registerClaudeKanban(
   app: FastifyInstance,
   ui: UiService,
   voice?: Pick<ClaudeVoiceService, "transcribe">,
-): Promise<void> {
+) {
   const { openRouter, stateDir, configDir } = ui.manager.config;
   const provider = openRouter ? "open" : "claude";
   const service = new KanbanService({
@@ -73,7 +73,7 @@ export async function registerClaudeKanban(
         const { thread } = await ui.createThread(
           project?.id ?? "",
           job.id,
-          undefined,
+          job.draft,
           {
             cwd: job.cwd,
             title: job.title,
@@ -168,4 +168,5 @@ export async function registerClaudeKanban(
     ui.off("frame", observe);
     await service.close();
   });
+  return service;
 }
