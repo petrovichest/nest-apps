@@ -28,6 +28,7 @@ export interface UiThread {
   cwd: string;
   projectId: string | null;
   title: string;
+  customTitle?: true;
   createdAt: number;
   updatedAt: number;
   readAt: number;

@@ -1,6 +1,7 @@
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { copyPastedMessage, type PastedText } from "@codexnest/protocol";
 import type { ReplyVerdict } from "@nest-apps/kanban";
 import { AcpClient } from "./acp";
 import type { NativeConfig } from "./native-process";
@@ -28,6 +29,10 @@ const ANSWER_INSTRUCTIONS = [
   "Do not use tools.",
   'Reply with JSON only: {"waiting":false,"reason":"","published":false}',
 ].join(" ");
+
+export function messageTitleText(input: string, pastes: PastedText): string {
+  return input.trim() || copyPastedMessage(input, pastes).trim();
+}
 
 export function cleanTitle(value: string): string | null {
   let candidate = value.trim();
@@ -167,16 +172,19 @@ export async function runOneShotAcpPrompt(
   }
 }
 
+export function sessionTitlePrompt(text: string): string {
+  return `${TITLE_INSTRUCTIONS}\n\n<task>\n${text.trim().slice(0, 4_000)}\n</task>`;
+}
+
 export function geminiTitleGenerator(
   runPrompt: (options: GeminiPrompt) => Promise<string>,
 ): TitleGenerator {
   return async (prompt: string, model = DEFAULT_HELPER_MODEL) => {
-    const trimmed = prompt.trim().slice(0, 4_000);
-    if (!trimmed) return null;
+    if (!prompt.trim()) return null;
     try {
       const output = await runPrompt({
         model,
-        prompt: `${TITLE_INSTRUCTIONS}\n\n<task>\n${trimmed}\n</task>`,
+        prompt: sessionTitlePrompt(prompt),
         timeoutMs: 20_000,
       });
       return cleanTitle(output);

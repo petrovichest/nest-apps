@@ -28,12 +28,18 @@ import type {
   SessionArtifact,
   UiLanguage,
 } from "@codexnest/protocol";
-import { pastedText, serializePastedMessage, validPastedText } from "@codexnest/protocol";
+import {
+  pastedText,
+  serializePastedMessage,
+  sessionTitleSource,
+  validPastedText,
+} from "@codexnest/protocol";
 import { readJson, writeJsonAtomic } from "../../claude-server/src/io";
 import { SUPPORTED_OPENCODE_VERSION, type Config } from "./config";
 import { OpenCodeClient, type OpenCodeEvent } from "./opencode";
 import { projectTurns, type NativeMessage, type NativePart, type NativeTokens } from "./projection";
 import { AttachmentStore, appendAttachmentContext } from "../../claude-server/src/attachments";
+import { cleanTitle, messageTitleText, sessionTitlePrompt } from "../../gemini-server/src/title";
 import type { StoredVoice, VoiceSettings, VoiceTimingSample } from "./voice";
 import { publishArtifact } from "./artifacts";
 import { expandSkill } from "./skills";
@@ -128,6 +134,8 @@ export type StoredThread = {
   summary: ThreadSummary;
   draft: ThreadDraft | null;
   initialWorkerContext?: string;
+  /** True before admission, then the durable receipt ID until the title is saved. */
+  titleFromFirstMessage?: true | string;
   queue: QueuedMessage[];
   receipts: Record<string, Receipt>;
   /** Native parent session for subagents created outside OpenNest's managed tasks. */
@@ -658,7 +666,10 @@ export class Engine extends EventEmitter {
       stored.permissionVersion = this.data.permissionVersion;
       stored.summary.projectId = project?.id ?? null;
       stored.summary.settings = { ...stored.summary.settings, ...options.settings };
-      if (options.workerContext) stored.initialWorkerContext = options.workerContext;
+      if (options.workerContext) {
+        stored.initialWorkerContext = options.workerContext;
+        if (!options.title) stored.titleFromFirstMessage = true;
+      }
       if (options.parentThreadId) {
         stored.parentThreadId = options.parentThreadId;
         stored.summary.relation = {
@@ -965,12 +976,17 @@ export class Engine extends EventEmitter {
         new Set(messages.flatMap((message) => message.parts.map((part) => part.id))),
       );
     let changed = false;
+    let firstWorkerMessage: QueuedMessage | undefined;
     for (const receipt of Object.values(thread.receipts)) {
       if (
         receipt.status !== "accepted" &&
         messages.some((message) => message.info.id === receipt.nativeMessageId)
       ) {
         receipt.status = "accepted";
+        if (thread.initialWorkerContext && thread.titleFromFirstMessage === true) {
+          thread.titleFromFirstMessage = receipt.message.id;
+          firstWorkerMessage = receipt.message;
+        }
         delete thread.initialWorkerContext;
         delete receipt.message.deliveryError;
         thread.queue = thread.queue.filter((m) => m.id !== receipt.message.id);
@@ -978,6 +994,7 @@ export class Engine extends EventEmitter {
       }
     }
     if (changed) await this.save();
+    if (firstWorkerMessage && !this.syncing) this.scheduleWorkerTitle(id, firstWorkerMessage);
     return this.detail(id);
   }
   private async syncDirectory(directory: string) {
@@ -1061,7 +1078,14 @@ export class Engine extends EventEmitter {
     } finally {
       this.syncing = false;
     }
-    for (const id of Object.keys(this.data.threads)) this.queuePump(id);
+    for (const [id, thread] of Object.entries(this.data.threads)) {
+      const pendingTitle = thread.titleFromFirstMessage;
+      if (typeof pendingTitle === "string") {
+        const receipt = thread.receipts[pendingTitle];
+        if (receipt?.status === "accepted") this.scheduleWorkerTitle(id, receipt.message);
+      }
+      this.queuePump(id);
+    }
   }
   private async watch() {
     while (!this.closed) {
@@ -1499,7 +1523,10 @@ export class Engine extends EventEmitter {
       const value = text(input.input);
       if (
         !validPastedText(input, value) ||
-        (!value.trim() && !input.images?.length && !input.files?.length)
+        (!value.trim() &&
+          !input.pasteBlocks?.length &&
+          !input.images?.length &&
+          !input.files?.length)
       )
         throw new AppError("validation_failed", "Enter a message");
       if ((input.goal || input.planImplementationMode) && !this.workflowHooks.validateSend)
@@ -1704,9 +1731,12 @@ export class Engine extends EventEmitter {
         },
       });
       receipt.status = "accepted";
+      const nameFromMessage = thread.initialWorkerContext && thread.titleFromFirstMessage === true;
+      if (nameFromMessage) thread.titleFromFirstMessage = receipt.message.id;
       delete thread.initialWorkerContext;
       thread.queue = thread.queue.filter((m) => m.id !== messageId);
       await this.save();
+      if (nameFromMessage) this.scheduleWorkerTitle(id, receipt.message);
     } catch (error) {
       receipt.status = nativePromptStarted ? "uncertain" : "prepared";
       if (!nativePromptStarted) receipt.message.status = "queued";
@@ -1772,7 +1802,10 @@ export class Engine extends EventEmitter {
     const input = text(body.input);
     if (
       !validPastedText(body, input) ||
-      (!input.trim() && !receipt.message.images?.length && !receipt.message.files?.length)
+      (!input.trim() &&
+        !body.pasteBlocks?.length &&
+        !receipt.message.images?.length &&
+        !receipt.message.files?.length)
     )
       throw new AppError("validation_failed", "Enter a message");
     receipt.message.text = input;
@@ -1925,16 +1958,53 @@ export class Engine extends EventEmitter {
       return this.summary(id);
     });
   }
+  private scheduleWorkerTitle(id: string, message: QueuedMessage): void {
+    const job = `title:${id}`;
+    if (this.closed || this.helpers.has(job)) return;
+    this.helpers.add(job);
+    // OpenCode's native title agent inherits the first prompt's system instructions.
+    // Use the existing background helper with just the composer's message.
+    const source = sessionTitleSource(message.text, message, message.files);
+    const fallback =
+      messageTitleText(message.text, message).replace(/\s+/g, " ").slice(0, 100) || "Вложения";
+    const generated = source
+      ? this.oneShot(
+          sessionTitlePrompt(source),
+          this.data.taskDefaults.titleModel ?? this.thread(id).summary.settings.model,
+          AbortSignal.any([this.controller.signal, AbortSignal.timeout(20_000)]),
+        )
+          .then(cleanTitle)
+          .catch(() => null)
+      : Promise.resolve(null);
+    void generated
+      .then((title) =>
+        this.serial(async () => {
+          const thread = this.data.threads[id];
+          if (this.closed || thread?.titleFromFirstMessage !== message.id) return;
+          await this.setNativeTitle(thread, title ?? fallback);
+          await this.save();
+          this.changed(id);
+        }),
+      )
+      .catch(() => undefined)
+      .finally(() => this.helpers.delete(job));
+  }
+
+  private async setNativeTitle(thread: StoredThread, title: string) {
+    await this.native.request("PATCH", `/session/${encodeURIComponent(thread.summary.id)}`, {
+      directory: thread.summary.cwd,
+      body: { title },
+    });
+    thread.summary.title = title;
+    delete thread.titleFromFirstMessage;
+  }
+
   async patchThread(id: string, patch: Record<string, any>) {
     return this.serial(async () => {
       const thread = this.thread(id);
       if (patch.name !== undefined || patch.title !== undefined) {
         const title = text(patch.title ?? patch.name, "title", 500);
-        await this.native.request("PATCH", `/session/${encodeURIComponent(id)}`, {
-          directory: thread.summary.cwd,
-          body: { title },
-        });
-        thread.summary.title = title;
+        await this.setNativeTitle(thread, title);
       }
       for (const key of ["pinned", "archived"] as const)
         if (typeof patch[key] === "boolean") thread.summary[key] = patch[key];

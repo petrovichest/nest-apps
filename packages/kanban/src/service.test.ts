@@ -543,6 +543,7 @@ it("delegates from an existing project worker session without a board", async ()
   expect(launch?.workerContext).toContain("начинай работу без карточки");
   expect(launch?.workerContext).not.toContain("worker_delegate");
   expect(launch?.prompt).toBe("");
+  expect(launch?.title).toBeUndefined();
   expect(f.chooseModel).not.toHaveBeenCalled();
   expect(await service.processes.list()).toEqual([]);
   expect(await service.startWorker(lead.id, f.project, source)).toEqual({ threadId });

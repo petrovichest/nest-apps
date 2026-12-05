@@ -42,8 +42,8 @@ describe("durable OpenCode facade", () => {
     expect(created.json()).toMatchObject({
       thread: {
         id: threadId,
-        title: "Архитектор работников",
-        workerSession: { workerId: "architect" },
+        title: "New session",
+        workerSession: { workerId: "architect", name: "Архитектор работников" },
       },
       draft: { input: "Design a reviewer", files: [{ name: "notes.txt" }] },
     });
@@ -63,6 +63,10 @@ describe("durable OpenCode facade", () => {
       draft: { files: [file] },
     });
     expect(native.sessions.size).toBe(2);
+    const createCall = native.calls.findLast(
+      ({ method, path }) => method === "POST" && path === "/session",
+    );
+    expect(createCall?.body.title).toBe("New session");
     native.ambiguous = true;
     const first = {
       input: "Design a reviewer",
@@ -89,10 +93,25 @@ describe("durable OpenCode facade", () => {
 
     native.ambiguous = false;
     const restored = new Engine(config, { native: native.client() });
+    const generateTitle = vi
+      .spyOn(restored, "oneShot")
+      .mockResolvedValue('{"title":"Reviewer design"}');
     cleanups.push(() => restored.close());
     await restored.initialize({ watch: false });
     await restored.reconcile();
+    const restarted = await buildApp(restored);
+    cleanups.push(() => restarted.close());
     await restored.send(threadId, first);
+    const summary = { title: "Reviewer design", workerSession: { name: "Архитектор работников" } };
+    await vi.waitFor(async () =>
+      expect((await restarted.inject(open)).json().thread).toMatchObject(summary),
+    );
+    expect(generateTitle).toHaveBeenCalledTimes(1);
+    const titlePrompt = generateTitle.mock.calls[0]![0];
+    expect(titlePrompt).toContain(`<task>\n${first.input}`);
+    expect(titlePrompt).toContain("Review criteria");
+    expect(titlePrompt).not.toContain("Архитектор работников");
+    expect(titlePrompt).not.toContain("agent.mjs");
     expect(native.prompts()).toHaveLength(1);
     expect(restored.detail(threadId).turns[0]?.items[0]).toMatchObject({
       text: first.input,
@@ -102,6 +121,40 @@ describe("durable OpenCode facade", () => {
     expect(native.prompts()).toHaveLength(2);
     expect(native.prompts()[1]!.body.system ?? "").not.toContain("agent.mjs");
   });
+
+  it.each([false, true])(
+    "keeps the first paste fallback or concurrent rename (renamed=%s)",
+    async (rename) => {
+      const { engine, project, native } = await setup();
+      const result = Promise.withResolvers<string>();
+      const helper = vi.spyOn(engine, "oneShot").mockReturnValue(result.promise);
+      const { thread } = await engine.createThread(project.id, "worker", undefined, {
+        workerContext: "internal startup instructions",
+      });
+      const pasted = "Analyze the wallet history. ".repeat(10).trim();
+      const message = {
+        input: "",
+        clientMessageId: "pasted-first",
+        pasteBlocks: [{ id: "paste", text: pasted }],
+      };
+      await engine.send(thread.id, message);
+      await engine.send(thread.id, message);
+      expect(native.prompts()).toHaveLength(1);
+      expect(helper).toHaveBeenCalledTimes(1);
+      expect(helper.mock.calls[0]![0]).toContain(pasted);
+      if (rename) await engine.patchThread(thread.id, { name: "New session" });
+      result.reject(new Error("Model unavailable"));
+      await vi.waitFor(() =>
+        expect(
+          native.calls.filter(
+            ({ path, method, body }) =>
+              method === "PATCH" && path === `/session/${thread.id}` && body.title,
+          ),
+        ).toHaveLength(1),
+      );
+      expect(engine.summary(thread.id).title).toBe(rename ? "New session" : pasted.slice(0, 100));
+    },
+  );
 
   it("imports the complete native session inventory beyond the native default first hundred", async () => {
     const { engine, native, project, config } = await setup();

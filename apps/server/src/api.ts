@@ -1089,7 +1089,7 @@ export function registerApi(app: FastifyInstance, services: ApiServices): void {
     clientCreationId: string,
     workspace?: {
       cwd: string;
-      title: string;
+      title?: string;
       settings?: SessionSettings;
       workerContext?: string;
       stageDraft?: boolean;
@@ -1153,7 +1153,7 @@ export function registerApi(app: FastifyInstance, services: ApiServices): void {
       const prepared = store.view().threadCreations![clientCreationId]!;
       const response = await bridge.request<unknown>("thread/start", prepared.params);
       const started = parseThreadStart(response);
-      if (workspace) started.thread.name = workspace.title;
+      if (workspace?.title) started.thread.name = workspace.title;
       if (bridge.deliveryVersion === 1)
         requireDeliveryReceipt(response, clientCreationId, started.thread.id);
       beforePublish?.(started.thread.id);
@@ -1174,7 +1174,7 @@ export function registerApi(app: FastifyInstance, services: ApiServices): void {
       });
       projection.upsertThread(started.thread);
       if (bridge.deliveryVersion !== 1) await projection.markUnmaterialized(started.thread.id);
-      if (workspace) {
+      if (workspace?.title) {
         await bridge.request("thread/name/set", {
           threadId: started.thread.id,
           name: workspace.title,
@@ -1245,7 +1245,12 @@ export function registerApi(app: FastifyInstance, services: ApiServices): void {
     const thread = await getOrCreateProjectThread(
       source.projectId,
       `recover-first:${source.id}`,
-      workerContext ? { cwd: source.cwd, title: source.title } : undefined,
+      workerContext
+        ? {
+            cwd: source.cwd,
+            title: projection.hasExplicitName(source.id) ? source.title : undefined,
+          }
+        : undefined,
     );
     const target = await updateThreadSettings(thread.id, {
       ...source.settings,

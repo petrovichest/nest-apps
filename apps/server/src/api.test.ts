@@ -3087,7 +3087,11 @@ describe("skills API and explicit invocation", () => {
   });
 
   it("opens the Architect empty and supplies its grilling instructions on the first user turn", async () => {
-    const { app, bridge, headers, projectPath } = await createSkillsHarness({ realProject: true });
+    const generate = vi.fn(async () => "Reviewer design");
+    const { app, bridge, headers, projectPath } = await createSkillsHarness({
+      realProject: true,
+      threadTitles: { generate },
+    });
     const skillPath = join(projectPath, ".agents", "skills", "grilling", "SKILL.md");
     await mkdir(dirname(skillPath), { recursive: true });
     await writeFile(skillPath, "Ask for the worker's responsibilities.");
@@ -3126,8 +3130,8 @@ describe("skills API and explicit invocation", () => {
       const { thread, draft } = started.json();
       const threadId = thread.id;
       expect(thread).toMatchObject({
-        title: "Архитектор работников",
-        workerSession: { workerId: "architect" },
+        title: "Без названия",
+        workerSession: { workerId: "architect", name: "Архитектор работников" },
       });
       expect(draft).toMatchObject({ input, files: [{ name: "profile.txt" }] });
       expect(draft.files[0].path).not.toBe(file.json().path);
@@ -3144,6 +3148,10 @@ describe("skills API and explicit invocation", () => {
       });
       expect(detail.json().summary.canAcceptDirectInput).not.toBe(false);
       expect(bridge.request.mock.calls.some(([method]) => method === "turn/start")).toBe(false);
+      expect(bridge.request.mock.calls.some(([method]) => method === "thread/name/set")).toBe(
+        false,
+      );
+      expect(generate).not.toHaveBeenCalled();
       expect(bridge.request.mock.calls.filter(([method]) => method === "skills/list")).toEqual([
         ["skills/list", { cwds: [projectPath], forceReload: false }],
       ]);
@@ -3153,10 +3161,15 @@ describe("skills API and explicit invocation", () => {
         method: "POST",
         url: `/api/v1/threads/${threadId}/turns`,
         headers,
-        payload: { input, files: draft.files, clientMessageId: "architect-first-message" },
+        payload: {
+          input,
+          files: draft.files,
+          clientMessageId: "architect-first-message",
+          pasteBlocks: [{ id: "paste", text: "Pasted criteria" }],
+        },
       });
       expect(sent.statusCode).toBe(201);
-      expect(bridge.request.mock.calls.map(([method]) => method)).toEqual(["turn/start"]);
+      expect(bridge.request.mock.calls[0]?.[0]).toBe("turn/start");
       expect(bridge.request.mock.calls[0]?.[1]).toMatchObject({
         input: [
           { type: "text", text: expect.stringContaining(input) },
@@ -3171,8 +3184,25 @@ describe("skills API and explicit invocation", () => {
       });
       const replay = await app.inject(create);
       expect(replay.json()).toMatchObject({ thread: { id: threadId }, draft: null });
-      expect(bridge.request.mock.calls.map(([method]) => method)).toEqual(["turn/start"]);
+      await vi.waitFor(() =>
+        expect(bridge.request).toHaveBeenCalledWith("thread/name/set", {
+          threadId,
+          name: "Reviewer design",
+        }),
+      );
+      expect(generate).toHaveBeenCalledExactlyOnceWith(
+        `${input}\n\nAttached files: profile.txt\n\nPasted text 1:\nPasted criteria`,
+        expect.objectContaining({ cwd: projectPath }),
+      );
+      bridge.emit("notification", {
+        method: "thread/name/updated",
+        params: { threadId, threadName: "Reviewer design" },
+      } satisfies ServerNotification);
       const history = await app.inject({ url: `/api/v1/threads/${threadId}`, headers });
+      expect(history.json().summary).toMatchObject({
+        title: "Reviewer design",
+        workerSession: { name: "Архитектор работников" },
+      });
       expect(history.json().turns[0]?.items).toMatchObject([
         { type: "userMessage", text: input, files: [{ name: "profile.txt" }] },
       ]);
@@ -11706,7 +11736,10 @@ class SettingsBridge extends EventEmitter {
   }
 }
 
-async function createSkillsHarness({ realProject = false } = {}) {
+async function createSkillsHarness({
+  realProject = false,
+  threadTitles,
+}: { realProject?: boolean; threadTitles?: Pick<ThreadTitleGenerator, "generate"> } = {}) {
   const directory = await mkdtemp(join(tmpdir(), "codexnest-skills-api-test-"));
   directories.push(directory);
   const projectPath = realProject ? directory : "/work";
@@ -11737,6 +11770,7 @@ async function createSkillsHarness({ realProject = false } = {}) {
       store,
       projection,
       attention,
+      threadTitles,
     },
   );
   return {

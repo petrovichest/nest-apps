@@ -870,7 +870,12 @@ export async function buildApp(engine: Engine, options: BuildAppOptions = {}) {
       const body = object(req.body);
       const input = text(body.input);
       if (!validPastedText(body, input)) throw new AppError("Invalid pasted input");
-      if (!input.trim() && !message.files?.length && !message.images?.length)
+      if (
+        !input.trim() &&
+        !body.pasteBlocks?.length &&
+        !message.files?.length &&
+        !message.images?.length
+      )
         throw new AppError("Введите сообщение.");
       message.text = input;
       delete message.pasteBlocks;

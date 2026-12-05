@@ -135,7 +135,11 @@ it("opens an unconfigured worker empty and keeps ACP startup context out of mess
   expect(created.statusCode).toBe(200);
   const threadId = created.json().thread.id;
   expect(created.json()).toMatchObject({
-    thread: { id: threadId, title: worker.name, workerSession: { workerId: worker.id } },
+    thread: {
+      id: threadId,
+      title: "Новая сессия",
+      workerSession: { workerId: worker.id, name: worker.name },
+    },
     draft: { input: draft.input, pasteBlocks: draft.pasteBlocks, files: [{ name: "notes.txt" }] },
   });
   const file = created.json().draft.files[0];
@@ -150,13 +154,18 @@ it("opens an unconfigured worker empty and keeps ACP startup context out of mess
   await app.close();
   await engine.close();
 
-  const restored = new Engine(config, () => fake as unknown as AcpClient);
+  const generateTitle = vi.fn(async () => "Report review");
+  const restored = new Engine(config, () => fake as unknown as AcpClient, { generateTitle });
   await restored.initialize();
   cleanups.push(() => restored.close());
   const next = await buildApp(restored);
   cleanups.push(() => next.close());
   expect((await next.inject(open)).json()).toMatchObject({
-    thread: { id: threadId, title: worker.name, workerSession: { workerId: worker.id } },
+    thread: {
+      id: threadId,
+      title: "Новая сессия",
+      workerSession: { workerId: worker.id, name: worker.name },
+    },
     draft: { files: [file], pasteBlocks: draft.pasteBlocks },
   });
   expect(Object.keys(restored.data.threads)).toHaveLength(2);
@@ -178,10 +187,18 @@ it("opens an unconfigured worker empty and keeps ACP startup context out of mess
   expect((await send(first)).statusCode).toBe(200);
   const prompts = () => fake.calls.filter(({ method }) => method === "session/prompt");
   expect(prompts()).toHaveLength(1);
+  fake.update({ sessionUpdate: "session_info_update", title: worker.instructions });
   const prompt = prompts()[0]!.params.prompt;
   expect(prompt[0].text).toContain(worker.instructions);
   expect(prompt[0].text).toContain("agent.mjs");
   expect(prompt[0].text).toContain("Report contents");
+  expect(generateTitle).toHaveBeenCalledExactlyOnceWith(first.input, undefined);
+  await vi.waitFor(() =>
+    expect(restored.summary(threadId)).toMatchObject({
+      title: "Report review",
+      workerSession: { name: worker.name },
+    }),
+  );
   expect(prompt).toContainEqual({ type: "image", mimeType: "image/png", data: "AA==" });
   expect(restored.detail(threadId).turns[0]?.items[0]).toMatchObject({
     text: first.input,
@@ -213,6 +230,24 @@ it("opens an unconfigured worker empty and keeps ACP startup context out of mess
   );
   expect(prompts()).toHaveLength(2);
   expect(prompts()[1]!.params.prompt[0].text).toBe("Now check line two");
+});
+
+it("keeps the long paste-only fallback when the title generator fails", async () => {
+  const generateTitle = vi.fn(async () => {
+    throw new Error("Unavailable");
+  });
+  const { engine, fake, thread } = await setup({ generateTitle });
+  const pasted = "Analyze the wallet history. ".repeat(12).trim();
+  const payload = {
+    input: "",
+    clientMessageId: "paste-only",
+    pasteBlocks: [{ id: "pasted", text: pasted }],
+  };
+  await engine.send(thread.id, payload);
+  await engine.send(thread.id, payload);
+  expect(fake.calls.filter(({ method }) => method === "session/prompt")).toHaveLength(1);
+  expect(generateTitle).toHaveBeenCalledExactlyOnceWith(pasted, undefined);
+  expect(engine.summary(thread.id).title).toBe(pasted.slice(0, 100));
 });
 
 describe("Gemini send timing", () => {
@@ -726,6 +761,23 @@ describe("Gemini delivery journal recovery", () => {
       journalPath,
     };
   }
+
+  it("recovers a paste-only fallback title without rerunning the generator", async () => {
+    const f = await fixture();
+    const pasted = "Analyze the wallet history. ".repeat(12).trim();
+    const enqueue = {
+      ...f.enqueue,
+      message: { ...f.enqueue.message, text: "", pasteBlocks: [{ id: "pasted", text: pasted }] },
+    };
+    await writeFile(f.journalPath, Buffer.concat([f.header, frame(enqueue)]));
+    const generateTitle = vi.fn();
+    const restored = f.newEngine({ generateTitle });
+    await restored.initialize();
+    cleanups.push(() => restored.close());
+    expect(restored.summary(f.thread.id).title).toBe(pasted.slice(0, 100));
+    expect(generateTitle).not.toHaveBeenCalled();
+    expect(f.fake.calls).toEqual([]);
+  });
 
   it("folds the durable prefix before startup, preserving history, binding and newer drafts without a prompt", async () => {
     const f = await fixture();

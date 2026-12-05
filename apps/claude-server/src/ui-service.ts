@@ -124,7 +124,7 @@ function blankThread(
 /** Adapts independent Claude owners to the existing Nest UI contract. */
 type ThreadWorkspace = {
   cwd: string;
-  title: string;
+  title?: string;
   model?: string;
   workerContext?: string;
   settings?: SessionSettings;
@@ -1568,6 +1568,7 @@ export class UiService extends EventEmitter {
           project?.id ?? null,
           workspace?.title,
         );
+        if (workspace?.title) thread.customTitle = true;
         const model = workspace?.model ?? data.taskDefaults.model;
         const defaultEffort = data.taskDefaults.reasoningEffort;
         const defaultModel = this.modelOptions().find((item) => item.id === (model ?? "default"));
@@ -1810,7 +1811,7 @@ export class UiService extends EventEmitter {
           ...(steering ? { mode: "steer" as const } : {}),
           ...(imageFiles.length ? { imageFiles } : {}),
         };
-        if (current.title === "Новая сессия") {
+        if (!current.customTitle && current.title === "Новая сессия") {
           const shown = text.trim() ? text : copyPastedMessage(text, body);
           current.title = shown.replace(/\s+/g, " ").trim().slice(0, 100) || "Вложения";
           provisionalTitle = current.title;
@@ -1959,7 +1960,7 @@ export class UiService extends EventEmitter {
       let changed = false;
       await this.store.update((data) => {
         const thread = data.threads[id];
-        if (thread && thread.title === provisional) {
+        if (thread && !thread.customTitle && thread.title === provisional) {
           thread.title = title;
           changed = true;
         }

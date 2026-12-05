@@ -85,7 +85,8 @@ export type KanbanLaunch = {
   draft?: UpdateThreadDraftRequest;
   images?: string[];
   kind: KanbanRunKind;
-  title: string;
+  /** Explicit title for a task or delegated request. Direct chats use the provider default. */
+  title?: string;
   /** Settings chosen with the task in this application; absent means new-session defaults. */
   settings?: SessionSettings;
 };
@@ -737,7 +738,6 @@ export class KanbanService {
             kind: "execute",
             projectPath,
             cwd: projectPath,
-            title: profile.name,
             prompt: "",
             workerContext: context,
             ...(draft ? { draft } : {}),

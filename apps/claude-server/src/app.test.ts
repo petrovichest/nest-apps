@@ -92,10 +92,13 @@ async function fixture() {
     for (const { runner } of owners.values()) await runner.close();
     await rm(directory, { recursive: true, force: true });
   });
-  async function backend(withUi = false) {
+  async function backend(
+    withUi = false,
+    generateTitle?: ConstructorParameters<typeof UiService>[1],
+  ) {
     const manager = new SessionManager(config, launcher);
     await manager.initialize();
-    const ui = withUi ? new UiService(manager) : undefined;
+    const ui = withUi ? new UiService(manager, generateTitle) : undefined;
     await ui?.initialize({ probeModels: false });
     const app = await buildApp(manager, ui);
     apps.push(app);
@@ -163,8 +166,8 @@ describe("Claude backend HTTP and WebSocket integration", () => {
       expect(created.json()).toMatchObject({
         thread: {
           id: threadId,
-          title: "Архитектор работников",
-          workerSession: { workerId: "architect" },
+          title: "Новая сессия",
+          workerSession: { workerId: "architect", name: "Архитектор работников" },
         },
         draft: { input: draft.input, files: [{ name: "notes.txt" }] },
       });
@@ -180,7 +183,9 @@ describe("Claude backend HTTP and WebSocket integration", () => {
       });
       expect(launchCount()).toBe(0);
       await initial.app.close();
-      const { app, ui } = await backend(true);
+      const generatedTitle = "Reviewer design";
+      const generateTitle = vi.fn(async () => generatedTitle);
+      const { app, ui } = await backend(true, generateTitle);
       expect((await app.inject(open)).json()).toMatchObject({
         thread: { id: threadId, workerSession: { workerId: "architect" } },
         draft: { files: [copiedFile] },
@@ -191,11 +196,28 @@ describe("Claude backend HTTP and WebSocket integration", () => {
           method: "POST",
           url: `/api/v1/threads/${threadId}/turns`,
           headers,
-          payload: { input, clientMessageId, files },
+          payload: {
+            input,
+            clientMessageId,
+            files,
+            ...(files.length ? { pasteBlocks: [{ id: "paste", text: "Pasted criteria" }] } : {}),
+          },
         });
       const messageId = randomUUID();
       expect((await send("Design a reviewer", messageId, [copiedFile])).statusCode).toBe(202);
       await vi.waitFor(() => expect(owners.get(threadId)?.transport.sends).toHaveLength(1));
+      expect(generateTitle).toHaveBeenCalledExactlyOnceWith(
+        "Design a reviewer\n\nAttached files: notes.txt\n\nPasted text 1:\nPasted criteria",
+        undefined,
+        [],
+        undefined,
+      );
+      await vi.waitFor(() =>
+        expect(ui!.summary(threadId)).toMatchObject({
+          title: generatedTitle,
+          workerSession: { name: "Архитектор работников" },
+        }),
+      );
       const { transport } = owners.get(threadId)!;
       expect(transport.sends[0]?.text).toContain("Design a reviewer");
       expect(transport.sends[0]?.text).toContain(copiedFile.path);
@@ -216,6 +238,34 @@ describe("Claude backend HTTP and WebSocket integration", () => {
       ).toEqual(["Design a reviewer", "Ask me one question"]);
     },
   );
+
+  it("keeps an explicit worker-chat name even when it matches the new-session placeholder", async () => {
+    const { backend, headers, directory } = await fixture();
+    const generateTitle = vi.fn(async () => "Generated title");
+    const { app, ui } = await backend(true, generateTitle);
+    const project = await ui!.createProject(directory);
+    const created = await app.inject({
+      method: "POST",
+      url: `/api/v1/projects/${project.id}/threads`,
+      headers,
+      payload: { clientCreationId: "manual-name", workerId: "architect" },
+    });
+    expect(created.statusCode).toBe(200);
+    const url = `/api/v1/threads/${created.json().thread.id}`;
+    const name = "Новая сессия";
+    expect(
+      (await app.inject({ method: "PATCH", url, headers, payload: { name } })).statusCode,
+    ).toBe(200);
+    const sent = await app.inject({
+      method: "POST",
+      url: `${url}/turns`,
+      headers,
+      payload: { input: "Review the report", clientMessageId: randomUUID() },
+    });
+    expect(sent.statusCode).toBe(202);
+    expect(generateTitle).not.toHaveBeenCalled();
+    expect((await app.inject({ url, headers })).json().summary).toMatchObject({ title: name });
+  });
 
   it("allows Android CORS preflight without credentials while enforcing origin and token on APIs", async () => {
     const { backend, config } = await fixture();

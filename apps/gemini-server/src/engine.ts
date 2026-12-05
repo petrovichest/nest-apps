@@ -83,6 +83,7 @@ import { ROOT_ACP_WORKSPACE, spawnRootWorkingAcp } from "./root-working-acp";
 import {
   geminiReplyCheck,
   geminiTitleGenerator,
+  messageTitleText,
   runOneShotAcpPrompt,
   type ReplyCheck,
   type TitleGenerator,
@@ -2000,7 +2001,12 @@ export class Engine extends EventEmitter {
     text(clientId, "clientMessageId", 200);
     if (!options.commandWait && isWaitMessageId(clientId))
       throw new AppError("Reserved client message ID");
-    if (!rawText.trim() && !input.images?.length && !input.files?.length)
+    if (
+      !rawText.trim() &&
+      !input.pasteBlocks?.length &&
+      !input.images?.length &&
+      !input.files?.length
+    )
       throw new AppError("Введите сообщение.");
     const hash = fingerprint([
       rawText,
@@ -2072,7 +2078,7 @@ export class Engine extends EventEmitter {
       status: "queued",
       deliveryMode: queue || queueBehindCommandWait ? "queue" : "steer",
     };
-    let wasDefaultTitle = false;
+    let titleText: string | undefined;
     let clearedProject: { projectId: string; updatedAt: number; clearedAt: number } | undefined;
     const admitMessage = () => {
       if (receipt) return;
@@ -2095,11 +2101,14 @@ export class Engine extends EventEmitter {
           clearedAt: cleared.updatedAt,
         };
       }
-      wasDefaultTitle =
+      if (
         !options.commandWait &&
         thread.detail.summary.title === "Новая сессия" &&
-        !thread.customTitle;
-      if (wasDefaultTitle) thread.detail.summary.title = rawText.trim().slice(0, 100) || "Вложения";
+        !thread.customTitle
+      ) {
+        titleText = messageTitleText(message.text, message);
+        thread.detail.summary.title = titleText.slice(0, 100) || "Вложения";
+      }
       return {
         kind: "enqueue" as const,
         message: message as Extract<DeliveryEntry, { kind: "enqueue" }>["message"],
@@ -2140,13 +2149,13 @@ export class Engine extends EventEmitter {
       });
     }
     this.changed(id);
-    if (wasDefaultTitle && rawText.trim() && this.generateTitle && !options.isContinuation) {
+    if (titleText && this.generateTitle && !options.isContinuation) {
       const fallbackTitle = thread.detail.summary.title;
       const model =
         this.data.taskDefaults.titleModel ??
         thread.detail.summary.settings.model ??
         this.data.taskDefaults.model;
-      void this.generateTitle(rawText, model)
+      void this.generateTitle(titleText, model)
         .then(async (generated) => {
           const current = this.data.threads[id];
           if (
@@ -2646,7 +2655,14 @@ export class Engine extends EventEmitter {
       );
     }
     if (update.sessionUpdate === "config_option_update") this.configure(thread, update);
-    if (update.sessionUpdate === "session_info_update" && update.title && !thread.customTitle) {
+    // ACP sees worker startup instructions as part of the prompt. Worker titles
+    // come from the original composer message at admission.
+    if (
+      update.sessionUpdate === "session_info_update" &&
+      update.title &&
+      !thread.customTitle &&
+      !this.workerSessionProvider?.(id)
+    ) {
       thread.detail.summary.title = String(update.title).slice(0, 200);
       if (this.deliveryWriter) this.checkpointThreads.set(id, Symbol());
     }

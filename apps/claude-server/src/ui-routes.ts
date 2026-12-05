@@ -601,7 +601,10 @@ export async function registerUiRoutes(
     }
     await ui.store.update((data) => {
       const thread = data.threads[id]!;
-      if (body.name !== undefined) thread.title = string(body.name, "name", 200);
+      if (body.name !== undefined) {
+        thread.title = string(body.name, "name", 200);
+        thread.customTitle = true;
+      }
       if (body.pinned !== undefined) {
         if (typeof body.pinned !== "boolean")
           throw new AppError("invalid_request", "Invalid pin value");

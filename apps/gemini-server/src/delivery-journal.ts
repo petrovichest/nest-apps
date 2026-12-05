@@ -10,6 +10,7 @@ import {
   type TurnView,
 } from "@codexnest/protocol";
 import { isWaitMessageId } from "./command-wait";
+import { messageTitleText } from "./title";
 import type { State, StoredThread } from "./engine";
 
 export const journalName = "delivery.journal";
@@ -209,7 +210,7 @@ function applyRecord(state: State, entry: DeliveryRecord) {
       !thread.customTitle &&
       detail.summary.title === "Новая сессия"
     )
-      detail.summary.title = message.text.trim().slice(0, 100) || "Вложения";
+      detail.summary.title = messageTitleText(message.text, message).slice(0, 100) || "Вложения";
   } else {
     const message = detail.queuedMessages.find((queued) => queued.id === entry.messageId);
     const receipt = Object.hasOwn(receipts, entry.messageId) && receipts[entry.messageId];
