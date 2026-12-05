@@ -1580,7 +1580,13 @@ export function ThreadPage({
       window.clearTimeout(preparationDraftTimerRef.current);
       preparationDraftTimerRef.current = null;
     }
-    if (!preparationRef.current.active || !newSessionAdmitted || preparationDiscardRef.current) {
+    // An effect cleanup can run before the worker draft has loaded its saved creation ID.
+    if (
+      !preparationRef.current.active ||
+      !newSessionAdmitted ||
+      preparationDiscardRef.current ||
+      (preparationRef.current.workerId && !newSessionHydrated)
+    ) {
       return preparationDraftSaveChainRef.current;
     }
     return enqueuePreparationSave(snapshotPreparation(), keepalive).then(() => undefined);
