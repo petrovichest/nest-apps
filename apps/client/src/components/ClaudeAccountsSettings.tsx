@@ -872,7 +872,31 @@ function AccountWizard({
   }, [provider, step]);
 
   useLayoutEffect(() => {
-    tokenErrorRef.current?.scrollIntoView?.({
+    const notice = tokenErrorRef.current;
+    if (!notice) return;
+
+    const dialog = notice.closest('[role="dialog"]');
+    const focused = notice.ownerDocument.activeElement;
+    if (
+      dialog &&
+      focused &&
+      focused !== dialog &&
+      dialog.contains(focused) &&
+      !focused.matches(":disabled")
+    ) {
+      // When the error and focused control cannot fit together, keep the control in view.
+      const errorBounds = notice.getBoundingClientRect();
+      const focusBounds = focused.getBoundingClientRect();
+      const { scrollMarginTop, scrollMarginBottom } = getComputedStyle(notice);
+      const top = Math.min(focusBounds.top, errorBounds.top - parseFloat(scrollMarginTop));
+      const bottom = Math.max(
+        focusBounds.bottom,
+        errorBounds.bottom + parseFloat(scrollMarginBottom),
+      );
+      if (bottom - top > dialog.clientHeight) return;
+    }
+
+    notice.scrollIntoView?.({
       block: "nearest",
       inline: "nearest",
       behavior: "instant",
