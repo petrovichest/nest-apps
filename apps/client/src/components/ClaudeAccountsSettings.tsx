@@ -848,12 +848,17 @@ function AccountWizard({
   const [login, setLogin] = useState<AnyLoginStatus | null>(null);
   const [code, setCode] = useState("");
   const [refreshToken, setRefreshToken] = useState("");
-  const [tokenDetails, setTokenDetails] = useState<{ text: string; open: boolean } | null>(null);
+  const [tokenDetails, setTokenDetails] = useState<{
+    text: string;
+    open: boolean;
+    restoreSubmitFocus: boolean;
+  } | null>(null);
   const [copied, setCopied] = useState(false);
   const headingId = useId();
   const detailsHeadingId = useId();
   const detailsButtonRef = useRef<HTMLButtonElement>(null);
   const detailsCloseRef = useRef<HTMLButtonElement>(null);
+  const tokenSubmitRef = useRef<HTMLButtonElement>(null);
   const tokenErrorRef = useRef<HTMLDivElement>(null);
   const aliveRef = useRef(true);
   const generationRef = useRef(0);
@@ -873,7 +878,18 @@ function AccountWizard({
 
   useLayoutEffect(() => {
     const notice = tokenErrorRef.current;
-    if (!notice) return;
+    if (!notice || busy) return;
+
+    const ownerDocument = notice.ownerDocument;
+    const submit = tokenSubmitRef.current;
+    if (
+      tokenDetails?.restoreSubmitFocus &&
+      ownerDocument.activeElement === ownerDocument.body &&
+      submit &&
+      !submit.disabled
+    ) {
+      submit.focus({ preventScroll: true });
+    }
 
     const scrollOptions: ScrollIntoViewOptions = {
       block: "nearest",
@@ -881,7 +897,7 @@ function AccountWizard({
       behavior: "instant",
     };
     const dialog = notice.closest('[role="dialog"]');
-    const focused = notice.ownerDocument.activeElement;
+    const focused = ownerDocument.activeElement;
     if (
       dialog &&
       focused &&
@@ -910,7 +926,7 @@ function AccountWizard({
     }
 
     notice.scrollIntoView?.(scrollOptions);
-  }, [tokenDetails?.text]);
+  }, [busy, tokenDetails?.text, tokenDetails?.restoreSubmitFocus]);
 
   const parsed = useMemo(() => {
     if (!enabled || !rawProxy.trim()) return { candidates: [], error: false };
@@ -1146,9 +1162,11 @@ function AccountWizard({
     }
   }
 
-  async function submitRefreshToken(event: FormEvent) {
+  async function submitRefreshToken(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (provider !== "Gemini" || !refreshToken.trim() || busy) return;
+    const form = event.currentTarget;
+    const restoreSubmitFocus = form.contains(form.ownerDocument.activeElement);
     setBusy(true);
     setError(null);
     setTokenDetails(null);
@@ -1168,7 +1186,7 @@ function AccountWizard({
     } catch (caught) {
       if (aliveRef.current && generation === generationRef.current) {
         if (caught instanceof ApiClientError && caught.details) {
-          setTokenDetails({ text: caught.details, open: false });
+          setTokenDetails({ text: caught.details, open: false, restoreSubmitFocus });
         }
         setError(
           knownError(
@@ -1527,6 +1545,7 @@ function AccountWizard({
                 onChange={(event) => setRefreshToken(event.target.value)}
               />
               <button
+                ref={tokenSubmitRef}
                 type="submit"
                 className="claude-account-primary"
                 disabled={busy || !refreshToken.trim()}
