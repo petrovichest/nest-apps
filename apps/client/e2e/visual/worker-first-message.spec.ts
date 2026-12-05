@@ -25,6 +25,13 @@ const threadId = "worker-first-message";
 const threadPath = `/threads/${threadId}`;
 const privateInstructions = "WORKER_PRIVATE_INSTRUCTIONS";
 const ordinaryDraft = "Draft for the ordinary plus button";
+// Deliberately invalid address samples with characters outside the Base58 alphabet.
+const walletContext = [
+  "DEMO_SOLANA_WALLET_0000000000000000000000000000000000000000",
+  "DEMO_SOLANA_WALLET_1111111111111111111111111111111111111111",
+  "DEMO_SOLANA_WALLET_2222222222222222222222222222222222222222",
+  "DEMO_SOLANA_WALLET_3333333333333333333333333333333333333333",
+].join("\n");
 const headers = {
   "access-control-allow-origin": "*",
   "access-control-allow-headers": "Authorization, Content-Type",
@@ -44,8 +51,8 @@ async function installWorkerFixture(
 ) {
   const profile: WorkerProfile = {
     id: workerId,
-    name: language === "ru" ? "Фронтенд" : "Frontend",
-    role: language === "ru" ? "Фронтенд-инженер" : "Frontend engineer",
+    name: language === "ru" ? "Тимлид исследований Solana" : "Solana research team lead",
+    role: language === "ru" ? "Исследования Solana" : "Solana research",
     instructions: privateInstructions,
     projectKey: "codex-nest",
     settings: {},
@@ -182,12 +189,18 @@ async function installWorkerFixture(
     });
   });
 
-  function confirmMessage() {
+  function confirmMessage(requestTitle?: string) {
     if (!detail || !messages[0]?.clientMessageId) throw new Error("First message was not accepted");
     const body = messages[0];
     const now = Date.now();
     const turnId = "first-worker-turn";
-    detail.summary = { ...summary, state: "running", currentTurnId: turnId };
+    detail.summary = {
+      ...summary,
+      title: requestTitle ?? body.input,
+      state: "running",
+      currentTurnId: turnId,
+      updatedAt: now,
+    };
     detail.draft = null;
     const turn: ThreadDetail["turns"][number] = {
       id: turnId,
@@ -210,6 +223,7 @@ async function installWorkerFixture(
           text: body.input,
           images: body.images ?? [],
           files: body.files,
+          pasteBlocks: body.pasteBlocks,
           phase: null,
           status: "completed",
           timestamp: now,
@@ -254,6 +268,9 @@ for (const viewport of [DESKTOP_VIEWPORT, PHONE_VIEWPORT]) {
           const composer = page.getByPlaceholder(ru ? "Спросите что угодно" : "Ask anything");
           const composerBox = page.locator(".composer-box");
           const modelLabel = composerBox.locator(".model-toggle > span");
+          const openTasks = page.getByRole("button", {
+            name: ru ? "Открыть список задач" : "Open task list",
+          });
           const readMobileComposer = async () => ({
             box: await composerBox.boundingBox(),
             toolbar: await composerBox.locator(".composer-toolbar").boundingBox(),
@@ -266,9 +283,7 @@ for (const viewport of [DESKTOP_VIEWPORT, PHONE_VIEWPORT]) {
           });
           await page.goto("/workers");
           const readOrdinaryComposer = async () => {
-            await page
-              .getByRole("button", { name: ru ? "Открыть список задач" : "Open task list" })
-              .tap();
+            await openTasks.tap();
             await page
               .getByRole("button", {
                 name: ru
@@ -337,12 +352,23 @@ for (const viewport of [DESKTOP_VIEWPORT, PHONE_VIEWPORT]) {
             await page.keyboard.press("Shift+Tab");
             await expect(composer).toBeFocused();
           }
+          const requestTitle = ru
+            ? "Разбор кошелька Solana за октябрь и ноябрь"
+            : "Solana wallet review for October and November";
           const message = ru
-            ? "Проверь, как открывается черновик чата работника."
-            : "Check how the worker chat draft opens.";
+            ? "Разбери операции кошелька Solana за октябрь и ноябрь. Сгруппируй переводы по месяцам."
+            : "Review Solana wallet activity for October and November. Group transfers by month.";
           if (mobile) await composer.tap();
           await page.keyboard.insertText(message);
+          await composer.evaluate((element, text) => {
+            const data = new DataTransfer();
+            data.setData("text/plain", text);
+            element.dispatchEvent(
+              new ClipboardEvent("paste", { clipboardData: data, bubbles: true, cancelable: true }),
+            );
+          }, walletContext);
           await expect(composer).toHaveValue(message);
+          await expect(page.locator(".composer .paste-card")).toHaveCount(1);
           await expect(send).toBeEnabled();
           if (mobile) {
             for (const width of [320, 360, 390, 412]) {
@@ -361,34 +387,83 @@ for (const viewport of [DESKTOP_VIEWPORT, PHONE_VIEWPORT]) {
 
           await expect(page).toHaveURL(threadPath);
           await expect.poll(() => fixture.messages.length).toBe(1);
+          const pasteBlocks = [{ id: expect.any(String), text: walletContext }];
           expect(fixture.creations).toEqual([
             {
               workerId,
               clientCreationId: expect.any(String),
-              draft: { input: message, images: [], annotations: [], goalMode: false },
+              draft: { input: message, images: [], annotations: [], goalMode: false, pasteBlocks },
             },
           ]);
           expect(fixture.messages).toEqual([
             {
               input: message,
               clientMessageId: expect.any(String),
+              pasteBlocks,
             },
           ]);
-          fixture.confirmMessage();
-          await expect(
-            header.getByRole("heading", { level: 1, name: fixture.profile.name, exact: true }),
-          ).toBeVisible();
-          await expect(header.locator(".workspace-worker-name")).toHaveText(fixture.profile.name);
-          await expect(stop).toBeVisible();
-          await expect(
-            history.locator(".turn[data-turn-id] .userMessage .message-body"),
-          ).toHaveText(message);
-          await expect(history.locator(".message")).toHaveCount(1);
-          await expect(history.locator(".queued-message")).toHaveCount(0);
-          await expect(page.locator("body")).not.toContainText(privateInstructions);
+
+          const heading = header.getByRole("heading", { level: 1 });
+          const workerBadge = header.locator(".workspace-worker-name");
+          const sidebar = page.locator(".sidebar");
+          const threadLink = sidebar.getByRole("link", { name: requestTitle });
+          const userMessage = history.locator(".turn[data-turn-id] .userMessage");
+          const assertThread = async () => {
+            await expect(heading).toHaveText(requestTitle);
+            await expect(heading).toBeVisible();
+            await expect(workerBadge).toHaveText(fixture.profile.name);
+            await expect(workerBadge).toBeVisible();
+            await expect(header.getByText(fixture.profile.name, { exact: true })).toHaveCount(1);
+            await expect(stop).toBeVisible();
+            await expect(userMessage.locator(".message-body")).toHaveText(message);
+            await expect(userMessage.locator(".paste-card")).toHaveCount(1);
+            await expect(history.locator(".message")).toHaveCount(1);
+            await expect(history.locator(".queued-message")).toHaveCount(0);
+            await expect(page.locator("body")).not.toContainText(privateInstructions);
+          };
+          const captureThread = async (stage: "sent" | "reload") => {
+            await assertThread();
+            await waitForVisualReady(page);
+            expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(
+              viewport.width,
+            );
+            if (mobile) {
+              await page.screenshot({ path: info.outputPath(`${preview}-${stage}.png`) });
+              await openTasks.tap();
+            }
+            await expect(threadLink).toBeInViewport();
+            await expect(threadLink).toHaveAttribute("href", threadPath);
+            await expect(threadLink.locator(".thread-link-title-text")).toHaveText(requestTitle);
+            await expect(threadLink).toHaveAttribute(
+              "aria-description",
+              ru ? "Сессия работника" : "Worker session",
+            );
+            await expect(sidebar.locator(`a[href="${threadPath}"]`)).toHaveCount(1);
+            await page.screenshot({
+              path: info.outputPath(`${preview}-${stage}${mobile ? "-sidebar" : ""}.png`),
+            });
+            if (mobile) {
+              await threadLink.tap();
+              await expect(threadLink).not.toBeInViewport();
+            }
+          };
+
+          // The server publishes its own request title on the existing summary.
+          fixture.confirmMessage(requestTitle);
+          await captureThread("sent");
+          await page.reload();
+          await expect(page).toHaveURL(threadPath);
+          await captureThread("reload");
+          if (mobile) {
+            for (const width of [320, 820, 821]) {
+              await page.setViewportSize({ width, height: viewport.height });
+              const titleBox = (await header.locator(".workspace-title").boundingBox())!;
+              const actionsBox = (await header.locator(".workspace-actions").boundingBox())!;
+              expect(titleBox.x + titleBox.width).toBeLessThanOrEqual(actionsBox.x);
+              expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(width);
+            }
+          }
           expect(fixture.postPaths).toEqual([`${projectPath}/threads`, `${threadPath}/queue`]);
-          await waitForVisualReady(page);
-          await page.screenshot({ path: info.outputPath(`${preview}-sent.png`) });
         });
       }
     }
@@ -415,6 +490,8 @@ test("keeps unsent worker drafts separate across Back, reload and the ordinary p
   await page.getByRole("button", { name: "Создать новую сессию в проекте CodexNest" }).click();
   await expect(page).toHaveURL(`/new?projectId=${project.id}`);
   await expect(field).toHaveValue(ordinaryDraft);
+  await expect(page.getByRole("heading", { level: 1, name: "Новая задача" })).toBeVisible();
+  await expect(page.locator(".workspace-worker-name")).toHaveCount(0);
   await page.goBack();
   await workerTile(page, fixture.profile.name).click();
   await expect(field).toHaveValue("Черновик для фронтенда");
