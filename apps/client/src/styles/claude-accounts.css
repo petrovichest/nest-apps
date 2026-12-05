@@ -767,11 +767,16 @@
   padding: var(--space-3);
   border-radius: var(--chat-radius-card);
   background: var(--color-recessed);
-  font: var(--weight-regular) var(--text-ui) / var(--leading-copy) var(--font-mono);
+  font: var(--weight-regular) var(--text-code) / var(--leading-copy) var(--font-mono);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   overflow: auto;
   overscroll-behavior: contain;
+}
+
+.gemini-token-details > pre:focus-visible {
+  outline: 2px solid var(--color-lapis);
+  outline-offset: 2px;
 }
 
 @media (max-width: 600px) {
