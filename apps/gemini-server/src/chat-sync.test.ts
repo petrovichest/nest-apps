@@ -994,4 +994,357 @@ describe("Scenario 2: post-end_turn background agent messages and warm-client de
       savedTurns[2].items.filter((i: any) => i.type === "agentMessage").map((i: any) => i.text),
     ).toEqual(["Logs look clean.", " Metrics look good too."]);
   });
+
+  it("advances replay cursor monotonically when a damaged thread already contains duplicate toolCallIds across multiple turns", async () => {
+    const { engine, clients, currentClient, thread } = await setupHarness({
+      advertiseResume: false,
+    });
+
+    // Establish nativeId on Turn 1.
+    await engine.send(thread.id, { input: "Turn 1", clientMessageId: "dup-1" });
+    currentClient().update({
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: "Turn 1 reply" },
+    });
+    currentClient().pending.shift()!.resolve({ stopReason: "end_turn" });
+    await vi.waitFor(() => expect(engine.summary(thread.id).state).toBe("completed"));
+
+    // Simulate an already-affected thread in state.json where call_dup was previously
+    // leaked into Turn 3 after originally appearing in Turn 2.
+    const stored = engine.thread(thread.id);
+    const makeTurn = (id: string, items: any[]) => ({
+      id,
+      status: "completed" as const,
+      startedAt: Date.now(),
+      completedAt: Date.now(),
+      durationMs: 10,
+      progress: {
+        startedAt: null,
+        explanation: null,
+        steps: [],
+        filesChanged: 0,
+        additions: 0,
+        deletions: 0,
+      },
+      items,
+    });
+    stored.detail.turns.push(
+      makeTurn("turn-2", [
+        {
+          type: "tool",
+          id: "call_dup",
+          status: "completed",
+          title: "run_command",
+          detail: "payload",
+        },
+        {
+          type: "reasoning",
+          id: "r-t2",
+          status: "completed",
+          text: "Intermediate reasoning from Turn 2.",
+          images: [],
+          timestamp: Date.now(),
+          phase: null,
+        },
+        {
+          type: "agentMessage",
+          id: "m-t2",
+          status: "completed",
+          text: "Turn 2 reply",
+          images: [],
+          timestamp: Date.now(),
+          phase: "final_answer",
+        },
+      ]),
+      makeTurn("turn-3", [
+        {
+          type: "tool",
+          id: "call_dup",
+          status: "completed",
+          title: "run_command",
+          detail: "payload",
+        },
+        {
+          type: "agentMessage",
+          id: "m-t3",
+          status: "completed",
+          text: "Turn 3 reply",
+          images: [],
+          timestamp: Date.now(),
+          phase: "final_answer",
+        },
+      ]),
+    );
+
+    // Cold reload: session/load replays Turn 1 + Turn 2's call_dup (tool_call + tool_call_update)
+    // and then cuts off BEFORE Turn 2's intermediate reasoning/reply!
+    currentClient().close();
+    const origFactory = (engine as any).clientFactory;
+    const cold = new ReplayFakeAcp(false);
+    cold.onLoad = (client) => {
+      client.update({
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: "Turn 1 reply" },
+      });
+      client.update({
+        sessionUpdate: "tool_call",
+        toolCallId: "call_dup",
+        name: "run_command",
+        title: "run_command",
+        status: "in_progress",
+      });
+      client.update({
+        sessionUpdate: "tool_call_update",
+        toolCallId: "call_dup",
+        status: "completed",
+        content: [{ type: "content", content: { text: "payload" } }],
+      });
+    };
+    (engine as any).clientFactory = () => {
+      clients.push(cold);
+      return cold as unknown as AcpClient;
+    };
+    await engine.send(thread.id, { input: "Turn 4", clientMessageId: "dup-4" });
+    (engine as any).clientFactory = origFactory;
+
+    // At session/prompt start, agy dumps Turn 2's remaining items + Turn 3's items.
+    cold.update({
+      sessionUpdate: "agent_thought_chunk",
+      content: { type: "text", text: "Intermediate reasoning from Turn 2." },
+    });
+    cold.update({
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: "Turn 2 reply" },
+    });
+    cold.update({
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: "Turn 3 reply" },
+    });
+    // Then Turn 4's real answer arrives.
+    cold.update({
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: "Turn 4 fresh reply" },
+    });
+    cold.pending.shift()!.resolve({ stopReason: "end_turn" });
+    await vi.waitFor(() => expect(engine.summary(thread.id).state).toBe("completed"));
+
+    expect(
+      engine
+        .detail(thread.id)
+        .turns.at(-1)!
+        .items.map((i) => ({
+          type: i.type,
+          text: "text" in i ? i.text : i.id,
+        })),
+    ).toEqual([
+      { type: "userMessage", text: "Turn 4" },
+      { type: "agentMessage", text: "Turn 4 fresh reply" },
+    ]);
+  });
+
+  it("carries mid-entry partial text replay across the session/load -> session/prompt boundary", async () => {
+    const { engine, clients, currentClient, thread } = await setupHarness({
+      advertiseResume: false,
+    });
+
+    // Turn 1 has a merged agentMessage ("Part 1Part 2") followed by a reasoning + second message.
+    await engine.send(thread.id, { input: "Turn 1", clientMessageId: "split-1" });
+    currentClient().update({
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: "Part 1" },
+    });
+    currentClient().update({
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: "Part 2" },
+    });
+    currentClient().update({
+      sessionUpdate: "agent_thought_chunk",
+      content: { type: "text", text: "Follow-up thought after merged text." },
+    });
+    currentClient().update({
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: "After merged message." },
+    });
+    currentClient().pending.shift()!.resolve({ stopReason: "end_turn" });
+    await vi.waitFor(() => expect(engine.summary(thread.id).state).toBe("completed"));
+
+    // Cold reload: session/load replays only "Part 1" of "Part 1Part 2", then cuts off!
+    currentClient().close();
+    const origFactory = (engine as any).clientFactory;
+    const cold = new ReplayFakeAcp(false);
+    cold.onLoad = (client) => {
+      client.update({
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: "Part 1" },
+      });
+    };
+    (engine as any).clientFactory = () => {
+      clients.push(cold);
+      return cold as unknown as AcpClient;
+    };
+    await engine.send(thread.id, { input: "Turn 2", clientMessageId: "split-2" });
+    (engine as any).clientFactory = origFactory;
+
+    // session/prompt immediately emits the remaining suffix "Part 2" + subsequent history tail!
+    cold.update({
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: "Part 2" },
+    });
+    cold.update({
+      sessionUpdate: "agent_thought_chunk",
+      content: { type: "text", text: "Follow-up thought after merged text." },
+    });
+    cold.update({
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: "After merged message." },
+    });
+    // Followed by Turn 2's genuine reply.
+    cold.update({
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: "Fresh Turn 2." },
+    });
+    cold.pending.shift()!.resolve({ stopReason: "end_turn" });
+    await vi.waitFor(() => expect(engine.summary(thread.id).state).toBe("completed"));
+
+    expect(
+      engine.detail(thread.id).turns[1]!.items.map((i) => ({
+        type: i.type,
+        text: "text" in i ? i.text : i.id,
+      })),
+    ).toEqual([
+      { type: "userMessage", text: "Turn 2" },
+      { type: "agentMessage", text: "Fresh Turn 2." },
+    ]);
+  });
+
+  it("clears a stale pending text prefix buffer when a confirmed prior tool replay arrives mid-tail", async () => {
+    const { engine, clients, currentClient, thread } = await setupHarness({
+      advertiseResume: false,
+    });
+
+    await engine.send(thread.id, { input: "Turn 1", clientMessageId: "buf-1" });
+    currentClient().update({
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: "Prefix A plus the rest of the first message." },
+    });
+    currentClient().update({
+      sessionUpdate: "tool_call",
+      toolCallId: "call_mid",
+      name: "read_file",
+      title: "read_file",
+      status: "completed",
+      content: [{ type: "content", content: { text: "file content" } }],
+    });
+    currentClient().update({
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: "Tail message after tool." },
+    });
+    currentClient().pending.shift()!.resolve({ stopReason: "end_turn" });
+    await vi.waitFor(() => expect(engine.summary(thread.id).state).toBe("completed"));
+
+    currentClient().close();
+    const origFactory = (engine as any).clientFactory;
+    const cold = new ReplayFakeAcp(false);
+    cold.onLoad = (client) => {
+      client.emit("truncatedReplay", "native-session");
+    };
+    (engine as any).clientFactory = () => {
+      clients.push(cold);
+      return cold as unknown as AcpClient;
+    };
+    await engine.send(thread.id, { input: "Turn 2", clientMessageId: "buf-2" });
+    (engine as any).clientFactory = origFactory;
+
+    // Partial historical prefix buffered at index 0, then prior tool at index 1 confirms replay!
+    cold.update({
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: "Prefix A" },
+    });
+    cold.update({
+      sessionUpdate: "tool_call",
+      toolCallId: "call_mid",
+      name: "read_file",
+      title: "read_file",
+      status: "completed",
+      content: [{ type: "content", content: { text: "file content" } }],
+    });
+    // Subsequent historical tail message must still be dropped (not fail on stale pendingBuffer).
+    cold.update({
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: "Tail message after tool." },
+    });
+    // Real Turn 2 answer arrives cleanly.
+    cold.update({
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: "Real answer." },
+    });
+    cold.pending.shift()!.resolve({ stopReason: "end_turn" });
+    await vi.waitFor(() => expect(engine.summary(thread.id).state).toBe("completed"));
+
+    expect(
+      engine.detail(thread.id).turns[1]!.items.map((i) => ({
+        type: i.type,
+        text: "text" in i ? i.text : i.id,
+      })),
+    ).toEqual([
+      { type: "userMessage", text: "Turn 2" },
+      { type: "agentMessage", text: "Real answer." },
+    ]);
+  });
+
+  it("merges streamed multi-chunk idle updates into one SyncedReplayItem so a single-chunk warm flush is deduplicated", async () => {
+    const { engine, currentClient, thread } = await setupHarness({ advertiseResume: false });
+
+    await engine.send(thread.id, { input: "Start async", clientMessageId: "idle-merge-1" });
+    currentClient().update({
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: "Working..." },
+    });
+    currentClient().pending.shift()!.resolve({ stopReason: "end_turn" });
+    await vi.waitFor(() => expect(engine.summary(thread.id).state).toBe("completed"));
+
+    // Idle updates arrive streamed across multiple chunks (including repeated tokens).
+    currentClient().update({
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: "Async " },
+    });
+    currentClient().update({
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: "result " },
+    });
+    currentClient().update({
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: "is ready." },
+    });
+
+    expect(
+      engine
+        .detail(thread.id)
+        .turns[1]!.items.filter((i) => i.type === "agentMessage")
+        .map((i) => (i as any).text),
+    ).toEqual(["Async result is ready."]);
+
+    // Warm next turn receives the entire post-end_turn text in ONE single chunk -> must be deduplicated!
+    await engine.send(thread.id, { input: "Got it?", clientMessageId: "idle-merge-2" });
+    currentClient().update({
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: "Async result is ready." },
+    });
+    currentClient().update({
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: "All set!" },
+    });
+    currentClient().pending.shift()!.resolve({ stopReason: "end_turn" });
+    await vi.waitFor(() => expect(engine.summary(thread.id).state).toBe("completed"));
+
+    expect(
+      engine.detail(thread.id).turns[2]!.items.map((i) => ({
+        type: i.type,
+        text: "text" in i ? i.text : i.id,
+      })),
+    ).toEqual([
+      { type: "userMessage", text: "Got it?" },
+      { type: "agentMessage", text: "All set!" },
+    ]);
+  });
 });

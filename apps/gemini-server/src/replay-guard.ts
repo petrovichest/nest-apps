@@ -24,9 +24,15 @@ export type HistoryEntry =
     };
 
 export type SyncedReplayItem =
-  | { kind: "reasoning"; text: string }
-  | { kind: "agentMessage"; text: string }
-  | { kind: "tool"; toolCallId?: string; name?: string; rawInputJson?: string };
+  | { kind: "reasoning"; text: string; fromTranscript?: boolean }
+  | { kind: "agentMessage"; text: string; fromTranscript?: boolean }
+  | {
+      kind: "tool";
+      toolCallId?: string;
+      name?: string;
+      rawInputJson?: string;
+      fromTranscript?: boolean;
+    };
 
 export type ReplayDecision =
   | { action: "drop_replay" }
@@ -110,9 +116,11 @@ function stableJson(value: unknown): string | undefined {
 function buildHistorySnapshot(turns: TurnView[]): {
   entries: HistoryEntry[];
   priorTools: Map<string, PriorToolEntry>;
+  priorToolIndices: Map<string, number[]>;
 } {
   const entries: HistoryEntry[] = [];
   const priorTools = new Map<string, PriorToolEntry>();
+  const priorToolIndices = new Map<string, number[]>();
   for (let turnIndex = 0; turnIndex < turns.length; turnIndex++) {
     const items = turns[turnIndex]!.items;
     for (let itemIndex = 0; itemIndex < items.length; itemIndex++) {
@@ -128,7 +136,11 @@ function buildHistorySnapshot(turns: TurnView[]): {
           detail: item.detail,
         };
         const historyIndex = entries.push(entry) - 1;
+        // Keep the latest occurrence for update_prior_tool targeting.
         priorTools.set(item.id, { ...entry, historyIndex });
+        const indices = priorToolIndices.get(item.id);
+        if (indices) indices.push(historyIndex);
+        else priorToolIndices.set(item.id, [historyIndex]);
       } else if (item.type === "reasoning" && item.text) {
         entries.push({ kind: "reasoning", turnIndex, itemIndex, text: item.text });
       } else if (item.type === "agentMessage" && item.text) {
@@ -136,7 +148,7 @@ function buildHistorySnapshot(turns: TurnView[]): {
       }
     }
   }
-  return { entries, priorTools };
+  return { entries, priorTools, priorToolIndices };
 }
 
 /**
@@ -148,6 +160,7 @@ function buildHistorySnapshot(turns: TurnView[]): {
 export class SessionReplayGuard {
   private historyEntries: HistoryEntry[] = [];
   private priorTools = new Map<string, PriorToolEntry>();
+  private priorToolIndices = new Map<string, number[]>();
 
   // State gathered during session/load or session/resume before the next turn.
   private pendingLoadMethod: "session/load" | "session/resume" | null = null;
@@ -155,6 +168,7 @@ export class SessionReplayGuard {
   private sawTruncation = false;
   private replayedCursor = 0;
   private replayPartial: { entryIndex: number; offset: number } | null = null;
+  private lastReplayToolId: string | null = null;
 
   // Post-end_turn items already synced into thread.detail.turns while idle.
   private syncedItems: SyncedReplayItem[] = [];
@@ -166,6 +180,7 @@ export class SessionReplayGuard {
   private activeCandidates: ActiveCandidate[] = [];
   private cursor = 0;
   private pendingBuffer: PendingPrefixBuffer | null = null;
+  private lastActiveReplayToolId: string | null = null;
   private accumulatedReplayTools = new Map<string, any>();
   private droppedSyncedToolIds = new Set<string>();
 
@@ -173,11 +188,13 @@ export class SessionReplayGuard {
     const snapshot = buildHistorySnapshot(priorTurns);
     this.historyEntries = snapshot.entries;
     this.priorTools = snapshot.priorTools;
+    this.priorToolIndices = snapshot.priorToolIndices;
     this.pendingLoadMethod = method;
     this.sawReplay = false;
     this.sawTruncation = false;
     this.replayedCursor = 0;
     this.replayPartial = null;
+    this.lastReplayToolId = null;
     this.syncedItems = [];
     this.disarm();
     this.accumulatedReplayTools.clear();
@@ -210,6 +227,20 @@ export class SessionReplayGuard {
     for (const item of items) this.syncedItems.push(item);
   }
 
+  recordSyncedPostTurnText(
+    kind: "reasoning" | "agentMessage",
+    text: string,
+    mergeWithLast = false,
+  ) {
+    if (!text) return;
+    const last = this.syncedItems.at(-1);
+    if (mergeWithLast && last && last.kind === kind && !last.fromTranscript) {
+      last.text += text;
+      return;
+    }
+    this.syncedItems.push({ kind, text });
+  }
+
   clearSyncedPostTurnItems() {
     this.syncedItems = [];
     this.droppedSyncedToolIds.clear();
@@ -220,32 +251,63 @@ export class SessionReplayGuard {
     const snapshot = buildHistorySnapshot(priorTurns);
     this.historyEntries = snapshot.entries;
     this.priorTools = snapshot.priorTools;
+    this.priorToolIndices = snapshot.priorToolIndices;
     this.accumulatedReplayTools.clear();
     this.droppedSyncedToolIds.clear();
     this.pendingBuffer = null;
+    this.lastActiveReplayToolId = null;
 
     const loadMethod = this.pendingLoadMethod;
     const sawReplay = this.sawReplay;
     const sawTruncation = this.sawTruncation;
     const replayedCursor = this.replayedCursor;
+    const replayPartial = this.replayPartial;
 
     this.pendingLoadMethod = null;
     this.sawReplay = false;
     this.sawTruncation = false;
     this.replayedCursor = 0;
     this.replayPartial = null;
+    this.lastReplayToolId = null;
 
     if (loadMethod === "session/load" && this.historyEntries.length > 0) {
+      const partialEntry = replayPartial
+        ? this.historyEntries[replayPartial.entryIndex]
+        : undefined;
+      const validPartial =
+        replayPartial &&
+        partialEntry &&
+        (partialEntry.kind === "agentMessage" || partialEntry.kind === "reasoning") &&
+        replayPartial.offset > 0 &&
+        replayPartial.offset < partialEntry.text.length
+          ? {
+              entryIndex: replayPartial.entryIndex,
+              offset: replayPartial.offset,
+              entry: partialEntry,
+            }
+          : null;
       const hasUnreplayedTail =
-        sawTruncation || (sawReplay && replayedCursor < this.historyEntries.length);
+        sawTruncation ||
+        Boolean(validPartial) ||
+        (sawReplay && replayedCursor < this.historyEntries.length);
       if (hasUnreplayedTail) {
         this.active = true;
         this.syncedOnly = false;
         this.replayConfirmed = sawTruncation;
-        this.activeCandidates = this.historyEntries.slice(replayedCursor);
+        if (validPartial) {
+          this.activeCandidates = [
+            {
+              kind: validPartial.entry.kind,
+              text: validPartial.entry.text.slice(validPartial.offset),
+            },
+            ...this.historyEntries.slice(validPartial.entryIndex + 1),
+          ];
+        } else {
+          this.activeCandidates = this.historyEntries.slice(replayedCursor);
+        }
         this.cursor = 0;
-        // Preserve sawReplay signal via replayConfirmed for exact cursor[0] matching
-        // while keeping short-answer safety for later entries.
+        // Preserve sawReplay signal for exact cursor[0] matching while keeping
+        // short-answer safety for later entries.
         this.sawReplayForTurn = sawReplay;
         return;
       }
@@ -315,6 +377,7 @@ export class SessionReplayGuard {
     this.activeCandidates = [];
     this.cursor = 0;
     this.pendingBuffer = null;
+    this.lastActiveReplayToolId = null;
     this.sawReplayForTurn = false;
   }
 
@@ -323,10 +386,17 @@ export class SessionReplayGuard {
     if (kind === "tool_call" || kind === "tool_call_update") {
       const id = update.toolCallId;
       if (typeof id !== "string") return false;
-      const prior = this.priorTools.get(id);
-      if (!prior) return false;
+      const indices = this.priorToolIndices.get(id);
+      if (!indices?.length) return false;
       this.replayPartial = null;
-      this.replayedCursor = Math.max(this.replayedCursor, prior.historyIndex + 1);
+      if (kind === "tool_call_update" && this.lastReplayToolId === id) {
+        return true;
+      }
+      const nextIndex = indices.find((index) => index >= this.replayedCursor);
+      if (nextIndex !== undefined) {
+        this.replayedCursor = nextIndex + 1;
+      }
+      this.lastReplayToolId = id;
       return true;
     }
     if (
@@ -335,6 +405,7 @@ export class SessionReplayGuard {
       typeof update.content.text === "string" &&
       update.content.text.length > 0
     ) {
+      this.lastReplayToolId = null;
       const type = kind === "agent_message_chunk" ? "agentMessage" : "reasoning";
       const text: string = update.content.text;
       if (this.replayPartial) {
@@ -393,6 +464,7 @@ export class SessionReplayGuard {
             candidate.rawInputJson === incomingRawJson);
         if (idMatch || shapeMatch) {
           this.droppedSyncedToolIds.add(toolCallId);
+          this.pendingBuffer = null;
           this.cursor = i + 1;
           if (this.cursor >= this.activeCandidates.length) this.disarm();
           return { action: "drop_replay" };
@@ -429,13 +501,20 @@ export class SessionReplayGuard {
         this.advanceReplayCursor(update);
       } else if (inActiveTurn && this.active && !this.syncedOnly) {
         this.replayConfirmed = true;
-        const matchedIdx = this.activeCandidates.findIndex(
-          (candidate, index) =>
-            index >= this.cursor &&
-            candidate.kind === "tool" &&
-            candidate.toolCallId === toolCallId,
-        );
-        if (matchedIdx >= 0) this.cursor = matchedIdx + 1;
+        // Confirmed prior-tool replay invalidates any partial text prefix held from an earlier step.
+        this.pendingBuffer = null;
+        if (!(
+          update.sessionUpdate === "tool_call_update" && this.lastActiveReplayToolId === toolCallId
+        )) {
+          const matchedIdx = this.activeCandidates.findIndex(
+            (candidate, index) =>
+              index >= this.cursor &&
+              candidate.kind === "tool" &&
+              candidate.toolCallId === toolCallId,
+          );
+          if (matchedIdx >= 0) this.cursor = matchedIdx + 1;
+          this.lastActiveReplayToolId = toolCallId;
+        }
       }
       return { action: "drop_replay" };
     }
@@ -467,13 +546,14 @@ export class SessionReplayGuard {
       }
       // Drop idle updates that duplicate items already synced from transcript.
       const dupIdx = this.syncedItems.findIndex(
-        (item) => item.kind === type && item.text === chunk,
+        (item) => item.fromTranscript && item.kind === type && item.text === chunk,
       );
       if (dupIdx >= 0) return { action: "drop_replay" };
       return { action: "accept" };
     }
 
     if (!this.active) return { action: "accept" };
+    this.lastActiveReplayToolId = null;
 
     // Continue an active strict-prefix buffer if present.
     if (this.pendingBuffer) {

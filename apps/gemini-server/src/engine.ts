@@ -2860,7 +2860,7 @@ export class Engine extends EventEmitter {
     const id = thread.detail.summary.id;
     const guard = this.replayGuard(id);
     const turn = this.ensureBackgroundTurn(thread);
-    const synced: SyncedReplayItem[] = [];
+    let updated = false;
     if (
       (update.sessionUpdate === "agent_message_chunk" ||
         update.sessionUpdate === "agent_thought_chunk") &&
@@ -2869,8 +2869,10 @@ export class Engine extends EventEmitter {
       update.content.text.length > 0
     ) {
       const type = update.sessionUpdate === "agent_message_chunk" ? "agentMessage" : "reasoning";
+      const mergedIntoLast = turn.items.at(-1)?.type === type;
       this.appendTextToTurn(turn, type, update.content.text, true);
-      synced.push({ kind: type, text: update.content.text });
+      guard.recordSyncedPostTurnText(type, update.content.text, mergedIntoLast);
+      updated = true;
     } else if (
       (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") &&
       typeof update.toolCallId === "string" &&
@@ -2881,12 +2883,15 @@ export class Engine extends EventEmitter {
       this.tools.set(key, tool);
       const item = toToolActivityItem(tool);
       const index = turn.items.findIndex((candidate) => candidate.id === item.id);
-      if (index < 0) turn.items.push(item);
-      else turn.items[index] = item;
-      synced.push({ kind: "tool", toolCallId: update.toolCallId });
+      if (index < 0) {
+        turn.items.push(item);
+        guard.recordSyncedPostTurnItems([{ kind: "tool", toolCallId: update.toolCallId }]);
+      } else {
+        turn.items[index] = item;
+      }
+      updated = true;
     }
-    if (synced.length) {
-      guard.recordSyncedPostTurnItems(synced);
+    if (updated) {
       this.finalizeBackgroundTurnSummary(thread, turn);
       this.schedule(id);
     }
@@ -3070,7 +3075,7 @@ export class Engine extends EventEmitter {
           timestamp: step.createdAtMs,
           phase: null,
         });
-        syncedForReplay.push({ kind: "reasoning", text: step.thinking });
+        syncedForReplay.push({ kind: "reasoning", text: step.thinking, fromTranscript: true });
       }
       for (const tc of step.toolCalls) {
         turn.items.push({
@@ -3084,6 +3089,7 @@ export class Engine extends EventEmitter {
           kind: "tool",
           name: tc.name,
           rawInputJson: tc.rawInputJson,
+          fromTranscript: true,
         });
       }
       if (step.content) {
@@ -3096,7 +3102,7 @@ export class Engine extends EventEmitter {
           timestamp: step.createdAtMs,
           phase: "final_answer",
         });
-        syncedForReplay.push({ kind: "agentMessage", text: step.content });
+        syncedForReplay.push({ kind: "agentMessage", text: step.content, fromTranscript: true });
       }
     }
     if (!syncedForReplay.length) return;
