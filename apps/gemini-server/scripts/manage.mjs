@@ -19,10 +19,15 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import {
   clearHandoff,
+  measureOrigin,
   readPromotedHandoff,
+  recordPrepared,
+  recordPromoted,
   releaseCommit,
   releaseLink,
   requireManagementLock,
+  syncPath,
+  verifyOrigin,
 } from "./update-handoff.mjs";
 
 const exec = promisify(execFile);
@@ -285,9 +290,22 @@ async function deliveryProof(current) {
     directory: configRoot,
     root,
     target: { path: current, commit: await releaseCommit(current) },
-    approvedOrigin: deliveryReaderCommit,
+    bridgeCommit: deliveryReaderCommit,
     node: process.execPath,
   });
+}
+
+async function measureUpdateOrigin(old, target, manifest) {
+  if (
+    !manifest ||
+    old === target ||
+    managerPath !== join(old, "apps/gemini-server/scripts/manage.mjs")
+  )
+    return;
+  if (!healthyRelease(await api("health").catch(() => null), old, "ready")) return;
+  await releaseLink(root, "current", old);
+  await verifyRelease(old);
+  return measureOrigin(old, process.execPath);
 }
 
 async function updateRelease(target, manifest) {
@@ -297,20 +315,26 @@ async function updateRelease(target, manifest) {
     throw new Error("Built release does not match its manifest");
   const old = await currentReleasePath();
   const services = ["gemininest-daemon.service", "gemininest.service"];
+  const origin = await measureUpdateOrigin(old, target, manifest);
   const restart = await api("internal/restart/prepare", { supportedRunnerProtocols: [1] }).catch(
     () => undefined,
   );
-  if (restart?.canRestart === false) throw new Error("GeminiNest rejected the release switch");
+  if (restart?.canRestart === false || (origin && restart?.canRestart !== true))
+    throw new Error("GeminiNest rejected the release switch");
 
   // The writer is stopped before inspecting the journal. A concurrent admission
   // cannot create a generation between that inspection and the release switch.
   await exec("systemctl", ["--user", "stop", ...services]);
   let switched = false;
+  let handoff;
   try {
     const journal = await hasDeliveryJournal();
     if (journal) {
-      const proof = targetCommit === deliveryReaderCommit ? await deliveryProof(old) : null;
-      if (proof?.origin.path !== target) await requireLegacyState();
+      const proof = await deliveryProof(old);
+      if (proof?.origin.path !== target || proof.origin.commit !== targetCommit)
+        await requireLegacyState();
+    } else if (origin) {
+      handoff = await recordPrepared(configRoot, origin, { path: target, commit: targetCommit });
     }
     switched = true;
     await setRelease(target, true);
@@ -321,10 +345,28 @@ async function updateRelease(target, manifest) {
     await setRelease(target, false);
     await api("internal/restart/resume", {});
     await waitHealthy(target, "ready", true);
+    if (handoff) {
+      await requireLegacyState();
+      await verifyOrigin(handoff.origin, process.execPath);
+      if ((await releaseCommit(target)) !== handoff.target.commit)
+        throw new Error("GeminiNest target commit changed during promotion");
+    }
     const previousLink = join(root, `.previous-${randomUUID()}`);
     await symlink(old, previousLink);
     await rename(previousLink, join(root, "previous"));
-    await clearHandoff(configRoot);
+    if (handoff) {
+      await syncPath(envPath);
+      await syncPath(configRoot);
+      await syncPath(root);
+      await recordPromoted(
+        configRoot,
+        handoff,
+        await releaseLink(root, "current", target),
+        await releaseLink(root, "previous", old),
+      );
+    } else {
+      await clearHandoff(configRoot);
+    }
   } catch (error) {
     if (!switched) {
       // Leave the release selection intact. The same owner's startup recovery
@@ -334,7 +376,9 @@ async function updateRelease(target, manifest) {
       throw error;
     }
     await exec("systemctl", ["--user", "stop", ...services]);
+    if (handoff) await clearHandoff(configRoot);
     await requireLegacyState();
+    if (origin) await verifyOrigin(origin, process.execPath);
     await setRelease(old, false);
     await writeService(old);
     await exec("systemctl", ["--user", "start", ...services]);

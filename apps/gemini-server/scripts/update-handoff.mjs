@@ -97,7 +97,7 @@ function sign(secret, record) {
 async function readRecord(directory, secret) {
   const { record, mac } = JSON.parse(await readPrivate(directory, proofName, 8192));
   if (
-    record?.format !== 1 ||
+    (record?.format !== 1 && record?.format !== 2) ||
     typeof mac !== "string" ||
     !macPattern.test(mac) ||
     !timingSafeEqual(Buffer.from(mac, "hex"), sign(secret, record))
@@ -118,7 +118,7 @@ export async function clearHandoff(directory) {
 
 export async function recordPrepared(directory, origin, target) {
   await requireManagementLock(directory);
-  const record = { format: 1, phase: "prepared", attempt: randomUUID(), origin, target };
+  const record = { format: 2, phase: "prepared", attempt: randomUUID(), origin, target };
   const secret = await key(directory, true);
   await replaceFile(
     directory,
@@ -241,16 +241,17 @@ export async function verifyOrigin(expected, node) {
     throw new Error("GeminiNest rollback artifact changed since preparation");
 }
 
-// For W: call under the same management lock, with an explicit allowlisted bridge
-// SHA and the path and full SHA of the candidate that is actually running.
-export async function readPromotedHandoff({ directory, root, target, approvedOrigin, node }) {
+// Format 1 is trusted only from the pinned bridge. Format 2 attests that an
+// installed manager measured its own ready release before a manifest update.
+export async function readPromotedHandoff({ directory, root, target, bridgeCommit, node }) {
   try {
     await requireManagementLock(directory);
-    if (!sha.test(approvedOrigin) || !sha.test(target.commit)) return null;
+    if (!sha.test(target.commit)) return null;
     const record = await readRecord(directory, await key(directory));
     if (
       record.phase !== "promoted" ||
-      record.origin?.commit !== approvedOrigin ||
+      !sha.test(record.origin?.commit) ||
+      (record.format === 1 && record.origin.commit !== bridgeCommit) ||
       !isDeepStrictEqual(record.target, target) ||
       (await releaseCommit(target.path)) !== target.commit ||
       !isDeepStrictEqual(await releaseLink(root, "current", target.path), record.current) ||

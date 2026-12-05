@@ -161,8 +161,9 @@ the rollback artifact and waiting for the origin to recover. The journal guard
 still applies to release switches and failed-promotion rollback. An interruption
 that leaves `prepared` grants no authorization.
 
-W must pin the **published full SHA of the accepted R′** as its approved origin
-and supply its own running path and full Git SHA to `readPromotedHandoff`.
+For format 1, W pins the **published full SHA of the accepted R′** as its
+approved origin and supplies its own running path and full Git SHA to
+`readPromotedHandoff`.
 The reader requires the same management lock, validates the MAC, phase, SHAs,
 paths and links, and remeasures the rollback artifact. The target daemon must
 start in legacy mode and must never wait on this lock to report readiness.
@@ -199,7 +200,31 @@ the valid prefix. Large or unrepresentable records use ordinary snapshots, and
 a checkpoint retires a generation above 64 MiB.
 
 The W manager stops the old owner before checking for an unfolded journal.
-With a journal, the only release it can select is the measured R′ path from
-the valid handoff. It waits for the R′ reader to retire the journal before
-unpausing the installation. Without a journal, ordinary release switches can
-continue. Normal W shutdown checkpoints and retires its generation.
+With a journal, the only release it can select is the measured rollback
+release from the valid handoff. It waits for the reader to retire the journal
+before unpausing the installation. Normal W shutdown checkpoints and retires
+its generation.
+
+## Subsequent managed updates
+
+The updated manager issues format 2 for normal manifest-driven switches from
+its own exactly ready release. It measures that release before requesting
+restart and writes `prepared` after stopping it and confirming the journal is
+absent. An update that must recover a journal through the existing verified
+rollback release does not issue new proof. As in format 1, promotion requires
+exact candidate readiness, remeasurement of the rollback artifact, and durable
+release selection under `manage.lock`. Automatic fallback checks the measured
+origin before starting it. Format 2 uses the same MAC, path, SHA, link identity
+and artifact checks. It attests the installed manager's own reader-capable
+release, so the approved rollback release advances with each healthy update.
+Format 1 remains accepted only for the pinned R′.
+
+A manager from the original W series, including `55ba26b`, does not issue a
+handoff. Its first button-driven update to a release with the updated manager
+therefore stays on legacy writes. The next button-driven update to a distinct
+release containing the same handoff support starts from the now-installed
+manager, issues format 2 and activates the journal after promotion. The
+rolling manifest must offer these two releases in sequence to the affected
+installation. A skip straight from `55ba26b` to the second release has the
+same legacy bootstrap behavior. Setup and manual release switching cannot
+bootstrap proof.
