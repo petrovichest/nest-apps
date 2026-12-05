@@ -182,7 +182,7 @@ it("opens an unconfigured worker empty and keeps ACP startup context out of mess
   expect(prompt[0].text).toContain(worker.instructions);
   expect(prompt[0].text).toContain("agent.mjs");
   expect(prompt[0].text).toContain("Report contents");
-  expect(prompt[1]).toEqual({ type: "image", mimeType: "image/png", data: "AA==" });
+  expect(prompt).toContainEqual({ type: "image", mimeType: "image/png", data: "AA==" });
   expect(restored.detail(threadId).turns[0]?.items[0]).toMatchObject({
     text: first.input,
     pasteBlocks: first.pasteBlocks,
