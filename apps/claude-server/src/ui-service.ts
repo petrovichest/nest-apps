@@ -14,6 +14,7 @@ import {
   trimPastedMessage,
   validPastedText,
 } from "@codexnest/protocol";
+import type { WorkerCompletionObserver } from "@nest-apps/kanban";
 import type {
   AppSnapshot,
   AttentionRequest,
@@ -397,17 +398,25 @@ export class UiService extends EventEmitter {
     if (!this.closed) void this.refreshRateLimits().catch(() => undefined);
   }
   private browserStatus?: (threadId: string) => BrowserThreadStatus;
-  private workerSessionProvider?: (id: string) => ThreadSummary["workerSession"];
+  private onWorkerCompletion?: WorkerCompletionObserver;
+  private workerSummaryProvider?: (
+    id: string,
+  ) => Pick<ThreadSummary, "workerSession" | "workerCompletionNotification">;
   private workerTurnMemory?: (id: string, cwd: string) => Promise<string | undefined>;
 
-  setWorkerSessionProvider(
-    provider: (id: string) => ThreadSummary["workerSession"],
+  setWorkerSummaryProvider(
+    provider: (id: string) => Pick<ThreadSummary, "workerSession" | "workerCompletionNotification">,
+    onCompletion: WorkerCompletionObserver,
     turnMemory?: NonNullable<UiService["workerTurnMemory"]>,
   ): void {
-    this.workerSessionProvider = provider;
+    this.workerSummaryProvider = provider;
+    this.onWorkerCompletion = onCompletion;
     this.workerTurnMemory = turnMemory;
     this.manager.setWorkerMemorySessions((id) =>
-      Boolean(this.store.data.threads[id]?.initialWorkerContext || (turnMemory && provider(id))),
+      Boolean(
+        this.store.data.threads[id]?.initialWorkerContext ||
+        (turnMemory && provider(id).workerSession),
+      ),
     );
   }
 
@@ -493,10 +502,9 @@ export class UiService extends EventEmitter {
                         : last
                           ? "completed"
                           : "idle";
-    const workerSession = this.workerSessionProvider?.(id);
     const summary: ThreadSummary = {
       id,
-      ...(workerSession ? { workerSession } : {}),
+      ...this.workerSummaryProvider?.(id),
       projectId: thread.projectId,
       title: thread.title,
       preview: thread.queue.at(-1)?.text ?? "",
@@ -1039,6 +1047,15 @@ export class UiService extends EventEmitter {
               await this.store.update((data) => {
                 data.models = owner.supportedModels!;
               });
+            // A short turn can finish before the first subscription reaches the owner.
+            if (
+              owner.currentEvents.some(
+                (event) => event.type === "result" && isMainNativeEvent(event),
+              )
+            ) {
+              const completion = this.observeWorkerCompletion(id, view, owner);
+              if (completion) await completion;
+            }
             this.publish({ type: "models.changed", models: this.modelOptions() });
             for (const turn of view.turns())
               this.publish({ type: "turn.replaced", threadId: id, turn });
@@ -1128,6 +1145,8 @@ export class UiService extends EventEmitter {
         await this.observeQuotaFailure(id, owner);
         if (owner.state === "interrupted") owner.awaitingResult = false;
         await this.touch(id);
+        const completion = this.observeWorkerCompletion(id, view, owner);
+        if (completion) await completion;
         this.publish({ type: "thread.upserted", thread: this.summary(id) });
         this.schedule(id);
       }
@@ -1178,6 +1197,21 @@ export class UiService extends EventEmitter {
     )
       this.manager.accounts?.accountActivityChanged();
   }
+  private observeWorkerCompletion(id: string, view: NativeView, owner: RunnerSnapshot) {
+    if (this.workerSummaryProvider?.(id).workerCompletionNotification === undefined) return;
+    const turn = view.turns().at(-1);
+    if (!turn || turn.completedAt === null || turn.status === "inProgress") return;
+    return this.onWorkerCompletion?.(id, {
+      id: turn.id,
+      completedAt: turn.completedAt,
+      completed:
+        turn.status === "completed" &&
+        !this.thread(id).awaitingPlanResponse &&
+        !owner.pendingRequests.length,
+      inputIds: turn.items.filter((item) => item.type === "userMessage").map(({ id }) => id),
+    });
+  }
+
   private async touch(id: string): Promise<void> {
     await this.store.update((data) => {
       const thread = data.threads[id]!;
@@ -2077,7 +2111,7 @@ export class UiService extends EventEmitter {
     }
     if (owner?.state === "interrupted" && owner.awaitingResult) return;
     const idle = owner && ["idle", "interrupted", "failed", "closed"].includes(owner.state);
-    const worker = this.workerTurnMemory && this.workerSessionProvider?.(id);
+    const worker = this.workerTurnMemory && this.workerSummaryProvider?.(id).workerSession;
     const needsWorkerContext = Boolean(worker || this.thread(id).initialWorkerContext);
     const requestedModel = this.manager.config.openRouter
       ? (this.thread(id).settings.model ??

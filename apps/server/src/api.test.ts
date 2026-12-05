@@ -3290,7 +3290,12 @@ describe("worker result delivery", () => {
           });
           return response.json<WorkerProcess[]>()[0]!.sessions;
         };
-        const nextTerminal = async (reply: string, queuedMessageCount: number) => {
+        type Notification = ThreadSummary["workerCompletionNotification"];
+        const nextTerminal = async (
+          reply: string,
+          queuedMessageCount: number,
+          expected: Notification | "new",
+        ) => {
           const index = live.frames.length;
           const turnId = finishTurn(threadId, reply);
           const matches = (thread: ThreadSummary) =>
@@ -3301,7 +3306,10 @@ describe("worker result delivery", () => {
             thread.workerSession?.sessionId === source.sessionId &&
             !thread.workerSession.delegated &&
             !thread.workerSession.parentThreadId &&
-            thread.queuedMessageCount === queuedMessageCount;
+            thread.queuedMessageCount === queuedMessageCount &&
+            (expected === "new"
+              ? thread.workerCompletionNotification?.id === turnId
+              : JSON.stringify(thread.workerCompletionNotification) === JSON.stringify(expected));
           await vi.waitFor(() =>
             expect(
               live.frames
@@ -3316,11 +3324,10 @@ describe("worker result delivery", () => {
           );
           const reconnected = await connect();
           const snapshot = reconnected.frames[0]!;
-          expect(snapshot.type === "snapshot" && snapshot.snapshot.threads.some(matches)).toBe(
-            true,
-          );
+          const thread = snapshot.type === "snapshot" && snapshot.snapshot.threads.find(matches);
+          expect(thread).toBeTruthy();
           reconnected.socket.terminate();
-          return turnId;
+          return { turnId, marker: thread ? thread.workerCompletionNotification : undefined };
         };
         const sent = await app.inject({
           method: "POST",
@@ -3371,7 +3378,7 @@ describe("worker result delivery", () => {
           );
         };
 
-        await nextTerminal("Waiting for both reviews", 0);
+        await nextTerminal("Waiting for both reviews", 0, null);
         await vi.waitFor(async () =>
           expect((await process())[0]).toMatchObject({
             status: "waiting",
@@ -3380,7 +3387,7 @@ describe("worker result delivery", () => {
         );
         await completeChild(first);
         await waitForDelivery(first.messageId);
-        await nextTerminal("First review incorporated, waiting for the last one", 0);
+        await nextTerminal("First review incorporated, waiting for the last one", 0, null);
         await vi.waitFor(async () =>
           expect((await process())[0]).toMatchObject({
             status: "waiting",
@@ -3407,10 +3414,13 @@ describe("worker result delivery", () => {
             ),
           );
         }
-        const finalTurn = await nextTerminal(
+        const { turnId: finalTurn, marker } = await nextTerminal(
           "Both reviews incorporated. The task is complete.",
           backgroundBeforeFinal ? 1 : 0,
+          "new",
         );
+        expect(marker).toEqual({ id: finalTurn, completedAt: expect.any(Number) });
+        expect(marker!.completedAt).toBeGreaterThan(1_000_000_000_000);
         await vi.waitFor(async () =>
           expect((await process())[0]).toMatchObject({
             status: "completed",
@@ -3429,12 +3439,16 @@ describe("worker result delivery", () => {
           });
           expect(queued.statusCode).toBe(202);
         }
-        const backgroundTurn = await nextTerminal("Background review noted", queueManual ? 1 : 0);
+        const { turnId: backgroundTurn } = await nextTerminal(
+          "Background review noted",
+          queueManual ? 1 : 0,
+          marker,
+        );
 
+        const markedTurns = [finalTurn];
         const persisted = await new StateStore(store.path).load();
         expect(persisted.messageReceipts?.[last.messageId]?.turnId).toBe(finalTurn);
         expect(persisted.messageReceipts?.[background.messageId]?.turnId).toBe(backgroundTurn);
-        // The reconnect exposes the latest turn. The final user result survives only in history.
         expect(persisted.threadMeta[threadId]?.lastResult?.turnId).toBe(backgroundTurn);
         if (queueManual) {
           expect(persisted.messageQueues?.[threadId]).toContainEqual(
@@ -3442,9 +3456,19 @@ describe("worker result delivery", () => {
           );
           manualGate.resolve();
           await waitForDelivery("manual-request");
-          const manualTurn = await nextTerminal("Separate change checked", 0);
-          expect(manualTurn).not.toBe(backgroundTurn);
+          const { turnId: manualTurn } = await nextTerminal("Separate change checked", 0, "new");
+          markedTurns.push(manualTurn);
         }
+        const emitted = new Set(
+          live.frames.flatMap((frame) => {
+            if (frame.type !== "event" || frame.event.type !== "thread.upserted") return [];
+            const { thread } = frame.event;
+            return thread.id === threadId && thread.workerCompletionNotification
+              ? [thread.workerCompletionNotification.id]
+              : [];
+          }),
+        );
+        expect([...emitted]).toEqual(markedTurns);
       } finally {
         backgroundGate.resolve();
         manualGate.resolve();

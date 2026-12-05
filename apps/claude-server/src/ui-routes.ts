@@ -675,6 +675,7 @@ export async function registerUiRoutes(
   app.delete("/api/v1/threads/:id/queue/:messageId", async (request, reply) => {
     const p = params(request);
     await ui.deleteQueued(p.id, p.messageId!);
+    await kanban.cancelWorkerCompletionResult(p.id, p.messageId!);
     return reply.code(204).send();
   });
   app.post("/api/v1/threads/:id/queue/:messageId/send", async (request) => {

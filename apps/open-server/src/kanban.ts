@@ -8,6 +8,7 @@ import {
   KanbanService,
   lastReply,
   registerKanbanRoutes,
+  kanbanResumeMessageId,
 } from "@nest-apps/kanban";
 import { parseReplyOutcome } from "../../gemini-server/src/title";
 import type { Engine } from "./engine";
@@ -80,11 +81,13 @@ export async function registerOpenKanban(
           {
             input: job.prompt,
             ...(job.images?.length ? { images: job.images } : {}),
-            clientMessageId: `kanban:${job.id}:resume`,
+            clientMessageId: kanbanResumeMessageId(job.id),
           },
           job.workerResult,
         );
       },
+      workerResultInputId: (id, clientId) =>
+        engine.data.threads[id]?.receipts[clientId]?.nativeMessageId,
       threadSummary: (id) => (engine.data.threads[id] ? engine.summary(id) : undefined),
       threadState(id) {
         return engine.data.threads[id] ? engine.summary(id).state : null;
@@ -119,7 +122,10 @@ export async function registerOpenKanban(
       },
     },
   });
-  engine.setWorkerSessionProvider((id) => service.workerSession(id));
+  engine.setWorkerSummaryProvider(
+    (id) => service.workerSummary(id),
+    (id, turn) => service.notifyWorkerCompletion(id, turn),
+  );
   registerKanbanRoutes(app, service, (id) => engine.project(id).path, "open");
   const observe = (frame: ServerFrame) => {
     if (frame.type !== "event") return;

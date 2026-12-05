@@ -168,6 +168,7 @@ describe("Claude backend HTTP and WebSocket integration", () => {
           id: threadId,
           title: "Новая сессия",
           workerSession: { workerId: "architect", name: "Архитектор работников" },
+          workerCompletionNotification: null,
         },
         draft: { input: draft.input, files: [{ name: "notes.txt" }] },
       });
@@ -225,7 +226,13 @@ describe("Claude backend HTTP and WebSocket integration", () => {
       expect(transport.workerContexts[0]).toContain("agent.mjs");
       expect((await send("Design a reviewer", messageId, [copiedFile])).statusCode).toBe(202);
       transport.emit("event", { type: "result", subtype: "success" });
-      await vi.waitFor(() => expect(ui!.summary(threadId).currentTurnId).toBeNull());
+      await vi.waitFor(() =>
+        expect(ui!.summary(threadId).workerCompletionNotification).toEqual({
+          id: messageId,
+          completedAt: expect.any(Number),
+        }),
+      );
+      const completion = ui!.summary(threadId).workerCompletionNotification;
       expect((await send("Ask me one question", randomUUID())).statusCode).toBe(202);
       await vi.waitFor(() => expect(transport.sends).toHaveLength(2));
       expect(transport.sends[1]?.text).toBe("Ask me one question");
@@ -236,6 +243,9 @@ describe("Claude backend HTTP and WebSocket integration", () => {
           .filter((item) => item.type === "userMessage")
           .map((item) => item.text),
       ).toEqual(["Design a reviewer", "Ask me one question"]);
+      await app.close();
+      const restarted = await backend(true);
+      expect(restarted.ui!.summary(threadId).workerCompletionNotification).toEqual(completion);
     },
   );
 

@@ -7,6 +7,7 @@ import {
   modelServiceTier,
   pastedText,
 } from "@codexnest/protocol";
+import type { WorkerCompletionObserver } from "@nest-apps/kanban";
 import { createHash, randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { access } from "node:fs/promises";
@@ -129,7 +130,10 @@ const LOADED_RECOVERY_BATCH_SIZE = 4;
 
 export class AppProjection extends EventEmitter {
   private readonly threads = new Map<string, CachedThread>();
-  private workerSessionProvider?: (threadId: string) => ThreadSummary["workerSession"];
+  private onWorkerCompletion?: WorkerCompletionObserver;
+  private workerSummaryProvider?: (
+    threadId: string,
+  ) => Pick<ThreadSummary, "workerSession" | "workerCompletionNotification">;
   /** Latest context fill per thread; Codex reports it only while a thread is loaded. */
   private readonly contextUsage = new Map<string, NonNullable<ThreadSummary["contextUsage"]>>();
   private readonly unmaterializedThreads = new Set<string>();
@@ -591,8 +595,14 @@ export class AppProjection extends EventEmitter {
     this.publish({ type: "forkOperation.removed", operationId });
   }
 
-  setWorkerSessionProvider(provider: (threadId: string) => ThreadSummary["workerSession"]): void {
-    this.workerSessionProvider = provider;
+  setWorkerSummaryProvider(
+    provider: (
+      threadId: string,
+    ) => Pick<ThreadSummary, "workerSession" | "workerCompletionNotification">,
+    onCompletion: WorkerCompletionObserver,
+  ): void {
+    this.workerSummaryProvider = provider;
+    this.onWorkerCompletion = onCompletion;
   }
 
   setBrowserStatusProvider(provider: (threadId: string) => BrowserThreadStatus): void {
@@ -3349,10 +3359,27 @@ export class AppProjection extends EventEmitter {
         await this.historyCache.invalidateThread(threadId);
       }
       this.clearTurnActivities(threadId, turn.id);
-      this.replaceTurnState(threadId, turn.id, {
-        publish: true,
-        source: turn,
-      });
+      this.replaceTurnState(threadId, turn.id, { source: turn });
+      const projected = this.turnStates.get(turnKey(threadId, turn.id));
+      if (
+        projected &&
+        lastResult?.turnId !== turn.id &&
+        this.workerSummaryProvider?.(threadId).workerCompletionNotification !== undefined
+      ) {
+        const workerCompletion = this.onWorkerCompletion?.(threadId, {
+          id: turn.id,
+          completedAt: completedAt ?? updatedAt,
+          completed:
+            outcome === "completed" &&
+            !this.store.view().threadMeta[threadId]?.awaitingPlanResponse &&
+            this.threadState(cached, outcome, this.store.view()) !== "needsAttention",
+          inputIds: projected.items
+            .filter((item) => item.type === "userMessage")
+            .map(({ id }) => id),
+        });
+        if (workerCompletion) await workerCompletion;
+      }
+      this.publishTurnReplacement(threadId, turn.id);
       this.publishThread(threadId);
       return { historyChanged: retainedTextChanged };
     }
@@ -4003,7 +4030,6 @@ export class AppProjection extends EventEmitter {
     const updatedAt = cached.thread.updatedAt * 1_000;
     const threadState = this.threadState(cached, meta.lastOutcome, state);
     const unread = updatedAt > meta.lastReadUpdatedAt && isTerminal(threadState);
-    const workerSession = this.workerSessionProvider?.(cached.thread.id);
     const resultAt =
       meta.lastResult === undefined ? updatedAt : (meta.lastResult?.completedAt ?? 0);
     return {
@@ -4050,7 +4076,7 @@ export class AppProjection extends EventEmitter {
       browserStatus: this.browserStatusProvider(cached.thread.id),
       settings: sessionSettings(meta.settings),
       relation: threadRelation(cached.thread, meta),
-      ...(workerSession ? { workerSession } : {}),
+      ...this.workerSummaryProvider?.(cached.thread.id),
       ...(meta.teamOrchestration ? { teamLead: true } : {}),
       canAcceptDirectInput: cached.thread.canAcceptDirectInput ?? null,
       codexSettings: {

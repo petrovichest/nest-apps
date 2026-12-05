@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -143,10 +144,23 @@ it("keeps a real ACP subprocess and its approval alive across gateway WebSocket 
     return { gateway, socket, snapshot: await snapshot };
   };
   const project = await engine.addProject(root);
-  const { thread } = await engine.createThread(project.id, "one");
+  const created = await app.inject({
+    method: "POST",
+    url: `/api/v1/workers/architect/sessions?projectId=${project.id}`,
+    headers: { authorization: `Bearer ${config.token}` },
+    payload: { creationId: randomUUID() },
+  });
+  expect(created.statusCode).toBe(200);
+  const { threadId } = created.json<{ threadId: string }>();
   const first = await open();
   expect(first.snapshot.provider).toBe("gemini");
-  await engine.send(thread.id, { input: "approval please", clientMessageId: "one" });
+  expect(first.snapshot.threads).toContainEqual(
+    expect.objectContaining({
+      id: threadId,
+      workerCompletionNotification: null,
+    }),
+  );
+  await engine.send(threadId, { input: "approval please", clientMessageId: "one" });
   await vi.waitFor(() => expect(engine.snapshot().attention).toHaveLength(1));
   const approval = engine.snapshot().attention[0]!;
   await first.gateway.close();
@@ -156,10 +170,17 @@ it("keeps a real ACP subprocess and its approval alive across gateway WebSocket 
   expect(second.snapshot.geminiAccounts.version.revision).toBeGreaterThan(
     first.snapshot.geminiAccounts.version.revision,
   );
-  expect(engine.detail(thread.id).summary.state).toBe("needsAttention");
+  expect(engine.detail(threadId).summary.state).toBe("needsAttention");
   engine.respond(approval.id, { kind: "approval", decision: "accept" });
-  await vi.waitFor(() => expect(engine.detail(thread.id).summary.state).toBe("completed"));
-  expect(engine.detail(thread.id).turns[0]!.items).toEqual(
+  await vi.waitFor(() => expect(engine.detail(threadId).summary.state).toBe("completed"));
+  const turn = engine.detail(threadId).turns[0]!;
+  await vi.waitFor(() =>
+    expect(engine.summary(threadId).workerCompletionNotification).toEqual({
+      id: turn.id,
+      completedAt: turn.completedAt,
+    }),
+  );
+  expect(turn.items).toEqual(
     expect.arrayContaining([
       expect.objectContaining({ type: "agentMessage", text: "Gemini fixture completed." }),
     ]),

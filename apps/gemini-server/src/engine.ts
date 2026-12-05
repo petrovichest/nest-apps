@@ -29,6 +29,7 @@ import type {
   UiLanguage,
   UserInputDraft,
 } from "@codexnest/protocol";
+import type { WorkerCompletionObserver } from "@nest-apps/kanban";
 import { pastedText, serializePastedMessage, validPastedText } from "@codexnest/protocol";
 import { readJson, writeSerializedJsonAtomic } from "../../claude-server/src/io";
 import { AttachmentStore } from "../../claude-server/src/attachments";
@@ -624,10 +625,17 @@ export class Engine extends EventEmitter {
     this.accepting = true;
   }
 
-  private workerSessionProvider?: (id: string) => ThreadSummary["workerSession"];
+  private onWorkerCompletion?: WorkerCompletionObserver;
+  private workerSummaryProvider?: (
+    id: string,
+  ) => Pick<ThreadSummary, "workerSession" | "workerCompletionNotification">;
 
-  setWorkerSessionProvider(provider: (id: string) => ThreadSummary["workerSession"]): void {
-    this.workerSessionProvider = provider;
+  setWorkerSummaryProvider(
+    provider: (id: string) => Pick<ThreadSummary, "workerSession" | "workerCompletionNotification">,
+    onCompletion: WorkerCompletionObserver,
+  ): void {
+    this.workerSummaryProvider = provider;
+    this.onWorkerCompletion = onCompletion;
   }
 
   setBrowserStatusProvider(provider: (threadId: string) => BrowserThreadStatus) {
@@ -704,20 +712,20 @@ export class Engine extends EventEmitter {
     const thread = this.thread(id);
     thread.detail.summary.browserStatus =
       this.browserStatusProvider?.(id) ?? (thread.browserEnabled ? "disconnected" : "disabled");
-    const workerSession = this.workerSessionProvider?.(id);
     const summary = thread.detail.summary;
     summary.queuedMessageCount = thread.detail.queuedMessages.filter(
       (message) => message.deliveryMode !== "steer" && !isWaitMessageId(message.id),
     ).length;
+    const worker = this.workerSummaryProvider?.(id);
     // The composer needs a turn reference to offer Stop. Keep the reference in
     // the projection so ACP and journal dispatch still start a separate turn.
     if (summary.state === "running" && !summary.currentTurnId && thread.commandWait)
       return {
         ...summary,
         currentTurnId: thread.commandWait.turnId,
-        ...(workerSession && { workerSession }),
+        ...worker,
       };
-    return workerSession ? { ...summary, workerSession } : summary;
+    return worker?.workerSession ? { ...summary, ...worker } : summary;
   }
 
   project(id: string) {
@@ -2630,7 +2638,18 @@ export class Engine extends EventEmitter {
     ) {
       void this.resetAccountClient(ownerAccountId).catch(() => undefined);
     }
-    void this.saveThread(id)
+    const completion =
+      turn?.completedAt != null &&
+      this.workerSummaryProvider?.(id).workerCompletionNotification !== undefined
+        ? this.onWorkerCompletion?.(id, {
+            id: turn.id,
+            completedAt: turn.completedAt,
+            completed: !waiting && status === "completed",
+            inputIds: turn.items.filter((item) => item.type === "userMessage").map(({ id }) => id),
+          })
+        : undefined;
+    const saved = completion ? completion.then(() => this.saveThread(id)) : this.saveThread(id);
+    void saved
       .then(async () => {
         if (status !== "completed" || this.closing) return;
         const next = detail.queuedMessages.find(
@@ -2661,7 +2680,7 @@ export class Engine extends EventEmitter {
       update.sessionUpdate === "session_info_update" &&
       update.title &&
       !thread.customTitle &&
-      !this.workerSessionProvider?.(id)
+      !this.workerSummaryProvider?.(id).workerSession
     ) {
       thread.detail.summary.title = String(update.title).slice(0, 200);
       if (this.deliveryWriter) this.checkpointThreads.set(id, Symbol());

@@ -855,6 +855,7 @@ export async function buildApp(engine: Engine, options: BuildAppOptions = {}) {
         throw new AppError("Сообщение уже отправляется.", 409, "conflict");
       detail.queuedMessages = detail.queuedMessages.filter((m) => m.id !== req.params.messageId);
       await engine.saveThread(req.params.id);
+      if (message) await kanban.cancelWorkerCompletionResult(req.params.id, req.params.messageId);
       engine.changed(req.params.id);
       return { deleted: true };
     },

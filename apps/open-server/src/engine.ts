@@ -34,6 +34,7 @@ import {
   sessionTitleSource,
   validPastedText,
 } from "@codexnest/protocol";
+import type { WorkerCompletionObserver } from "@nest-apps/kanban";
 import { readJson, writeJsonAtomic } from "../../claude-server/src/io";
 import { SUPPORTED_OPENCODE_VERSION, type Config } from "./config";
 import { OpenCodeClient, type OpenCodeEvent } from "./opencode";
@@ -311,10 +312,17 @@ export class Engine extends EventEmitter {
   canAcceptWork() {
     return this.ready && this.accepting && !this.syncing && !this.closed;
   }
-  private workerSessionProvider?: (id: string) => ThreadSummary["workerSession"];
+  private onWorkerCompletion?: WorkerCompletionObserver;
+  private workerSummaryProvider?: (
+    id: string,
+  ) => Pick<ThreadSummary, "workerSession" | "workerCompletionNotification">;
 
-  setWorkerSessionProvider(provider: (id: string) => ThreadSummary["workerSession"]): void {
-    this.workerSessionProvider = provider;
+  setWorkerSummaryProvider(
+    provider: (id: string) => Pick<ThreadSummary, "workerSession" | "workerCompletionNotification">,
+    onCompletion: WorkerCompletionObserver,
+  ): void {
+    this.workerSummaryProvider = provider;
+    this.onWorkerCompletion = onCompletion;
   }
 
   setBrowserStatusProvider(provider: (id: string) => BrowserThreadStatus) {
@@ -466,10 +474,9 @@ export class Engine extends EventEmitter {
   summary(id: string): ThreadSummary {
     const thread = this.thread(id);
     const attention = [...this.requests.values()].some((request) => request.threadId === id);
-    const workerSession = this.workerSessionProvider?.(id);
     const summary: ThreadSummary = {
       ...thread.summary,
-      ...(workerSession ? { workerSession } : {}),
+      ...this.workerSummaryProvider?.(id),
       browserStatus: this.browserStatus?.(id) ?? "disabled",
       state: attention
         ? "needsAttention"
@@ -1479,26 +1486,10 @@ export class Engine extends EventEmitter {
         thread.summary.currentTurnId =
           projectTurns(messages, true).at(-1)?.id ?? thread.summary.currentTurnId;
       } else {
-        this.busy.delete(id);
-        thread.summary.currentTurnId = null;
-        thread.outcome ??= "completed";
-        thread.summary.updatedAt = Date.now();
-        thread.summary.unread = true;
-        thread.summary.unseen = true;
-        await this.save();
-        this.refreshAtIdle(id);
-        this.queuePump(id);
+        await this.finishNativeTurn(id, thread);
       }
     } else if (event.type === "session.idle") {
-      this.busy.delete(id);
-      thread.summary.currentTurnId = null;
-      thread.outcome ??= "completed";
-      thread.summary.updatedAt = Date.now();
-      thread.summary.unread = true;
-      thread.summary.unseen = true;
-      await this.save();
-      this.refreshAtIdle(id);
-      this.queuePump(id);
+      await this.finishNativeTurn(id, thread);
     } else if (event.type === "session.error") {
       thread.outcome = "failed";
       this.busy.delete(id);
@@ -1515,6 +1506,22 @@ export class Engine extends EventEmitter {
       .at(-1)?.text;
     if (preview) thread.summary.preview = preview.slice(0, 250);
     this.flush(id);
+  }
+  private async finishNativeTurn(id: string, thread: StoredThread) {
+    const turnId = thread.summary.currentTurnId;
+    this.busy.delete(id);
+    thread.summary.currentTurnId = null;
+    thread.outcome ??= "completed";
+    thread.summary.updatedAt = Date.now();
+    thread.summary.unread = true;
+    thread.summary.unseen = true;
+    const workerTurn =
+      turnId && this.workerSummaryProvider?.(id).workerCompletionNotification !== undefined
+        ? { id: turnId, outcome: thread.outcome }
+        : undefined;
+    await this.save();
+    this.refreshAtIdle(id, workerTurn);
+    this.queuePump(id);
   }
   async send(id: string, input: QueueMessageRequest, queued = false): Promise<QueuedMessage> {
     return this.serial(async () => {
@@ -1849,11 +1856,18 @@ export class Engine extends EventEmitter {
       this.publish({ type: "connection.changed", connection: this.connection() });
     });
   }
-  private refreshAtIdle(id: string) {
-    if (this.terminalRefreshes.has(id) || this.closed) return;
+  private refreshAtIdle(id: string, workerTurn?: { id: string; outcome: StoredThread["outcome"] }) {
+    if (this.closed) return;
+    const observed = this.terminalRefreshes.get(id);
+    if (observed) {
+      if (workerTurn)
+        void observed.then(() => this.finishWorkerTurn(id, workerTurn)).catch(() => undefined);
+      return;
+    }
     const pending = Promise.resolve()
       .then(async () => {
         await this.refreshThread(id);
+        if (workerTurn) await this.finishWorkerTurn(id, workerTurn);
         this.snapshotParts.delete(id);
         this.flush(id);
         if (this.nativeDispatch.has(id)) this.idleAfterDispatch.add(id);
@@ -1867,6 +1881,29 @@ export class Engine extends EventEmitter {
         this.terminalRefreshes.delete(id);
       });
     this.terminalRefreshes.set(id, pending);
+  }
+  private finishWorkerTurn(id: string, turn: { id: string; outcome: StoredThread["outcome"] }) {
+    // Match the completed assistant message to the admitted user input. An idle
+    // event can be repeated while the next queued prompt is already starting.
+    const messages = this.live.get(id) ?? [];
+    let reply: NativeMessage["info"] | undefined;
+    for (let index = messages.length - 1; index >= 0; index--) {
+      const { info } = messages[index]!;
+      if (info.role === "assistant" && info.parentID === turn.id) {
+        reply = info;
+        break;
+      }
+    }
+    if (!reply?.time?.completed || reply.finish === "tool-calls") return;
+    return this.onWorkerCompletion?.(id, {
+      id: turn.id,
+      completedAt: reply.time.completed,
+      completed:
+        turn.outcome === "completed" &&
+        !reply.error &&
+        ![...this.requests.values()].some((request) => request.threadId === id),
+      inputIds: [turn.id],
+    });
   }
   async interrupt(id: string) {
     this.requireReady();
