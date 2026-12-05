@@ -23,6 +23,11 @@ export function nativeArgs(config: Pick<Config, "nativeDir">) {
   ];
 }
 
+export function clientSupportsSessionResume(initializeResult: any): boolean {
+  const caps = initializeResult?.agentCapabilities;
+  return Boolean(caps?.sessionCapabilities?.resume || caps?.session_capabilities?.resume);
+}
+
 /** ACP v1 NDJSON. Protocol messages never appear in application logs. */
 export class AcpClient extends EventEmitter {
   private child?: ChildProcessWithoutNullStreams;
@@ -87,6 +92,10 @@ export class AcpClient extends EventEmitter {
     return this.initializeResult;
   }
 
+  supportsSessionResume(): boolean {
+    return clientSupportsSessionResume(this.initializeResult);
+  }
+
   request<T = any>(method: string, params: unknown, timeoutMs = 30_000): Promise<T> {
     if (!this.child || this.child.exitCode !== null)
       return Promise.reject(new Error("Antigravity CLI is not running"));
@@ -138,6 +147,8 @@ export class AcpClient extends EventEmitter {
             typeof response.result === "object" &&
             !Object.hasOwn(response, "method")
           ) {
+            const sessionId = /"sessionId":"([^"]+)"/.exec(line.slice(0, start))?.[1];
+            this.emit("truncatedReplay", sessionId);
             return response;
           }
         }

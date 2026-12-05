@@ -5,7 +5,6 @@ import { realpath, stat } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import type {
-  ActivityItem,
   AppCapabilities,
   AppSnapshot,
   AttentionRequest,
@@ -44,7 +43,7 @@ import {
   type AccountNativeConnection,
   type GeminiAccountsOptions,
 } from "./accounts";
-import { AcpClient, RpcError } from "./acp";
+import { AcpClient, clientSupportsSessionResume, RpcError } from "./acp";
 import type { StoredArtifactRecord } from "./artifacts";
 import type { Config } from "./config";
 import {
@@ -70,6 +69,7 @@ import {
 import { DeliverySnapshot, DeliveryWriter, type DeliveryEntry } from "./delivery-writer";
 import { readGeminiModels } from "./models";
 import { readGeminiUsage } from "./rate-limits";
+import { SessionReplayGuard, toToolActivityItem, type SyncedReplayItem } from "./replay-guard";
 import { sendPhase, type SendTiming } from "./send-timing";
 import {
   confirmInvocation,
@@ -90,10 +90,21 @@ import {
   type TitleGenerator,
   type GeminiPrompt,
 } from "./title";
+import {
+  computeTurnWatermark,
+  extractPostTurnSteps,
+  hasBackgroundToolActivity,
+  readTranscriptSteps,
+  statNativeTranscript,
+  type TranscriptPlannerStep,
+} from "./transcript-sync";
 import type { StoredVoice, VoiceSettings, VoiceTimingSample } from "./voice";
 
 const RATE_LIMITS_POLL_MS = 300_000;
 const MODELS_POLL_MS = 30 * 60_000;
+const TRANSCRIPT_POLL_MS = 1_500;
+const TRANSCRIPT_WATCH_DEFAULT_MS = 15 * 60_000;
+const TRANSCRIPT_WATCH_BACKGROUND_MS = 60 * 60_000;
 
 export const capabilities: AppCapabilities = {
   codexManagement: false,
@@ -152,6 +163,8 @@ export type StoredThread = {
   browserBinding?: BrowserBindingState;
   artifacts?: StoredArtifactRecord[];
   customTitle?: boolean;
+  /** Highest native transcript step_index already reflected in detail.turns. */
+  transcriptStepIndex?: number;
   /** Null after delivery. The raw ACP transcript may still contain this private context. */
   initialWorkerContext?: string | null;
 };
@@ -275,6 +288,7 @@ export interface EngineOptions {
   accounts?: Omit<GeminiAccountsOptions, "instanceId">;
   writeState?: typeof writeSerializedJsonAtomic;
   readSystemdService?: typeof readSystemdService;
+  transcriptPollMs?: number;
 }
 
 type CommandWaitOutcome = Omit<NonNullable<TurnView["backgroundCommand"]>, "startedAt">;
@@ -353,6 +367,14 @@ export class Engine extends EventEmitter {
   private closing = false;
   private outcomes = new Map<string, { status: "failed" | "interrupted"; error?: string }>();
   private replaying = new Set<string>();
+  private readonly replayGuards = new Map<string, SessionReplayGuard>();
+  private readonly backgroundTurnIds = new Map<string, string>();
+  private readonly transcriptWatches = new Map<
+    string,
+    { originTurnId: string; expiresAt: number; lastStatKey?: string; checking?: Promise<void> }
+  >();
+  private transcriptWatchTimer?: NodeJS.Timeout;
+  private readonly transcriptPollMs: number;
   private recoveries = new Map<string, Promise<void>>();
   private writing = Promise.resolve();
   private pendingWrite?: Promise<void>;
@@ -383,6 +405,7 @@ export class Engine extends EventEmitter {
     this.writeState = options.writeState ?? writeSerializedJsonAtomic;
     this.customWriteState = Boolean(options.writeState);
     this.readSystemdService = options.readSystemdService ?? readSystemdService;
+    this.transcriptPollMs = options.transcriptPollMs ?? TRANSCRIPT_POLL_MS;
     const isTestFake = config.agyBin === "/bin/true";
     this.customReadRateLimits = options.readRateLimits;
     this.pollRateLimitsEnabled = options.pollRateLimits ?? !isTestFake;
@@ -685,6 +708,10 @@ export class Engine extends EventEmitter {
     }
     if (typeof patch.pinned === "boolean") summary.pinned = patch.pinned;
     if (typeof patch.archived === "boolean") summary.archived = patch.archived;
+    if (patch.archived) {
+      this.transcriptWatches.delete(id);
+      this.backgroundTurnIds.delete(id);
+    }
     if (patch.archived && this.discardCommandWait(id, { state: "cancelled", reason: "archived" }))
       this.accountActivityChanged();
     if (patch.projectId !== undefined) {
@@ -1249,6 +1276,7 @@ export class Engine extends EventEmitter {
     const entry = this.clients.get(accountId);
     if (!entry) return;
     this.clients.delete(accountId);
+    for (const threadId of entry.loaded) this.transcriptWatches.delete(threadId);
     entry.loaded.clear();
     entry.client.close();
     await entry.connection.close().catch(() => undefined);
@@ -1381,6 +1409,16 @@ export class Engine extends EventEmitter {
       client.on("notification", (method: string, params: any) => {
         if (method === "session/update") this.update(params, client);
       });
+      client.on("truncatedReplay", (sessionId?: string) => {
+        for (const thread of Object.values(this.data.threads)) {
+          if (
+            thread.nativeId &&
+            (sessionId ? thread.nativeId === sessionId : this.replaying.has(thread.nativeId))
+          ) {
+            this.replayGuard(thread.detail.summary.id).markTruncatedReplay();
+          }
+        }
+      });
       client.once("disconnected", () => {
         if (this.clients.get(accountId) === entry) {
           this.clients.delete(accountId);
@@ -1397,6 +1435,7 @@ export class Engine extends EventEmitter {
           }
         }
         void connection.close().catch(() => undefined);
+        for (const threadId of entry.loaded) this.transcriptWatches.delete(threadId);
         entry.loaded.clear();
         for (const [threadId, owner] of [...this.activeAccount.entries()]) {
           if (owner !== accountId) continue;
@@ -1753,17 +1792,48 @@ export class Engine extends EventEmitter {
       let result: any;
       if (timing) timing.session = thread.nativeId ? "load" : "new";
       if (thread.nativeId) {
-        this.replaying.add(thread.nativeId);
-        try {
-          result = await sendPhase(timing, "sessionLoad", () =>
-            entry.client.request(
-              "session/load",
-              { ...workspace, sessionId: thread.nativeId },
-              90_000,
-            ),
-          );
-        } finally {
-          this.replaying.delete(thread.nativeId);
+        // Sync any post-end_turn messages written to the native transcript before
+        // resuming/reloading so session/resume (SkipHistory) never hides them.
+        if (
+          !this.active.has(id) &&
+          !thread.commandWait &&
+          thread.transcriptStepIndex !== undefined
+        ) {
+          await this.syncThreadTranscript(id);
+        }
+        const guard = this.replayGuard(id);
+        const canResume =
+          !this.config.rootWorkingAcp && clientSupportsSessionResume(entry.client.initializeResult);
+        let resumed = false;
+        if (canResume) {
+          try {
+            result = await sendPhase(timing, "sessionLoad", () =>
+              entry.client.request(
+                "session/resume",
+                { ...workspace, sessionId: thread.nativeId },
+                90_000,
+              ),
+            );
+            guard.beginLoad(thread.detail.turns, "session/resume");
+            resumed = true;
+          } catch (error) {
+            if (!(error instanceof RpcError && error.code === -32601)) throw error;
+          }
+        }
+        if (!resumed) {
+          guard.beginLoad(thread.detail.turns, "session/load");
+          this.replaying.add(thread.nativeId);
+          try {
+            result = await sendPhase(timing, "sessionLoad", () =>
+              entry.client.request(
+                "session/load",
+                { ...workspace, sessionId: thread.nativeId },
+                90_000,
+              ),
+            );
+          } finally {
+            this.replaying.delete(thread.nativeId);
+          }
         }
       } else {
         result = await sendPhase(timing, "sessionLoad", () =>
@@ -2265,6 +2335,11 @@ export class Engine extends EventEmitter {
       this.active.set(id, (this.active.get(id) ?? 0) + 1);
       if (commandWait) this.commandWaitPrompts.set(id, commandWait);
       this.activeAccount.set(id, entry.accountId);
+      this.transcriptWatches.delete(id);
+      this.backgroundTurnIds.delete(id);
+      if (newTurn) {
+        this.replayGuard(id).beginTurn(detail.turns.slice(0, -1));
+      }
       return {
         entry: {
           kind: "dispatch" as const,
@@ -2603,9 +2678,21 @@ export class Engine extends EventEmitter {
     const ownerAccountId = this.activeAccount.get(id);
     this.activeAccount.delete(id);
     this.outcomes.delete(id);
-    for (const key of this.tools.keys()) if (key.startsWith(`${id}:`)) this.tools.delete(key);
+    const threadTools: any[] = [];
+    for (const [key, value] of this.tools.entries()) {
+      if (key.startsWith(`${id}:`)) {
+        threadTools.push(value);
+        this.tools.delete(key);
+      }
+    }
     const turn = detail.turns.find((t) => t.id === detail.summary.currentTurnId);
+    const hadInProgressTool = Boolean(
+      turn?.items.some((item) => item.type === "tool" && item.status === "inProgress"),
+    );
     if (turn) {
+      for (const flushed of this.replayGuard(id).flushPending()) {
+        this.appendTextToTurn(turn, flushed.type, flushed.text);
+      }
       turn.status = status;
       turn.completedAt = Date.now();
       turn.durationMs = turn.startedAt ? turn.completedAt - turn.startedAt : null;
@@ -2631,6 +2718,20 @@ export class Engine extends EventEmitter {
     this.clearRequests(id);
     this.changed(id);
     this.accountActivityChanged();
+    if (
+      status === "completed" &&
+      endedNormally &&
+      !this.closing &&
+      turn &&
+      thread.nativeId &&
+      !thread.commandWait &&
+      !detail.summary.archived
+    ) {
+      const watchTtlMs = hasBackgroundToolActivity(turn, threadTools, hadInProgressTool)
+        ? TRANSCRIPT_WATCH_BACKGROUND_MS
+        : TRANSCRIPT_WATCH_DEFAULT_MS;
+      void this.startTranscriptWatch(id, turn.id, watchTtlMs);
+    }
     if (
       ownerAccountId &&
       !this.accounts.status().accounts.some((a) => a.id === ownerAccountId) &&
@@ -2660,18 +2761,369 @@ export class Engine extends EventEmitter {
       .catch(() => this.emit("storageError"));
   }
 
+  private replayGuard(id: string): SessionReplayGuard {
+    let guard = this.replayGuards.get(id);
+    if (!guard) {
+      guard = new SessionReplayGuard();
+      this.replayGuards.set(id, guard);
+    }
+    return guard;
+  }
+
+  private appendTextToTurn(
+    turn: TurnView,
+    type: "agentMessage" | "reasoning",
+    chunk: string,
+    completed = false,
+  ) {
+    let item = turn.items.at(-1);
+    if (item?.type !== type) {
+      item = {
+        id: randomUUID(),
+        type,
+        status: completed ? "completed" : "inProgress",
+        text: "",
+        images: [],
+        timestamp: Date.now(),
+        phase: type === "agentMessage" ? (completed ? "final_answer" : "commentary") : null,
+      };
+      turn.items.push(item);
+    }
+    if (item.type === "agentMessage" || item.type === "reasoning") {
+      item.text += chunk;
+    }
+  }
+
+  private ensureBackgroundTurn(thread: StoredThread, timestamp = Date.now()): TurnView {
+    const id = thread.detail.summary.id;
+    const existingId = this.backgroundTurnIds.get(id);
+    if (existingId) {
+      const index = thread.detail.turns.findIndex((candidate) => candidate.id === existingId);
+      if (index >= 0) {
+        const current = thread.detail.turns[index]!;
+        // DeliverySnapshot caches finished turns by object identity.
+        const cloned: TurnView = {
+          ...current,
+          items: current.items.map((item) => ({ ...item })),
+          completedAt: timestamp,
+          durationMs: current.startedAt ? Math.max(0, timestamp - current.startedAt) : null,
+        };
+        thread.detail.turns[index] = cloned;
+        return cloned;
+      }
+    }
+    const turn: TurnView = {
+      id: randomUUID(),
+      status: "completed",
+      startedAt: timestamp,
+      completedAt: timestamp,
+      durationMs: 0,
+      progress: {
+        startedAt: null,
+        explanation: null,
+        steps: [],
+        filesChanged: 0,
+        additions: 0,
+        deletions: 0,
+      },
+      items: [],
+    };
+    thread.detail.turns.push(turn);
+    this.backgroundTurnIds.set(id, turn.id);
+    return turn;
+  }
+
+  private finalizeBackgroundTurnSummary(thread: StoredThread, turn: TurnView) {
+    let lastAgentIndex = -1;
+    for (let i = 0; i < turn.items.length; i++) {
+      if (turn.items[i]!.type === "agentMessage") lastAgentIndex = i;
+    }
+    for (let i = 0; i < turn.items.length; i++) {
+      const item = turn.items[i]!;
+      if (item.type === "agentMessage") {
+        item.phase = i === lastAgentIndex ? "final_answer" : "commentary";
+      }
+    }
+    if (lastAgentIndex >= 0) {
+      const last = turn.items[lastAgentIndex]!;
+      if (last.type === "agentMessage") {
+        thread.detail.summary.preview = last.text.slice(0, 240);
+      }
+    }
+    thread.detail.summary.updatedAt = Date.now();
+    thread.detail.summary.unread = true;
+    thread.detail.summary.unseen = true;
+  }
+
+  private applyIdleUpdate(thread: StoredThread, update: any) {
+    if (!thread.detail.turns.length || thread.detail.summary.archived) return;
+    const id = thread.detail.summary.id;
+    const guard = this.replayGuard(id);
+    const turn = this.ensureBackgroundTurn(thread);
+    const synced: SyncedReplayItem[] = [];
+    if (
+      (update.sessionUpdate === "agent_message_chunk" ||
+        update.sessionUpdate === "agent_thought_chunk") &&
+      update.content?.type === "text" &&
+      typeof update.content.text === "string" &&
+      update.content.text.length > 0
+    ) {
+      const type = update.sessionUpdate === "agent_message_chunk" ? "agentMessage" : "reasoning";
+      this.appendTextToTurn(turn, type, update.content.text, true);
+      synced.push({ kind: type, text: update.content.text });
+    } else if (
+      (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") &&
+      typeof update.toolCallId === "string" &&
+      update.toolCallId
+    ) {
+      const key = `${id}:bg:${update.toolCallId}`;
+      const tool = { ...this.tools.get(key), ...update };
+      this.tools.set(key, tool);
+      const item = toToolActivityItem(tool);
+      const index = turn.items.findIndex((candidate) => candidate.id === item.id);
+      if (index < 0) turn.items.push(item);
+      else turn.items[index] = item;
+      synced.push({ kind: "tool", toolCallId: update.toolCallId });
+    }
+    if (synced.length) {
+      guard.recordSyncedPostTurnItems(synced);
+      this.finalizeBackgroundTurnSummary(thread, turn);
+      this.schedule(id);
+    }
+  }
+
+  private isThreadClientConnected(id: string): boolean {
+    const thread = this.data.threads[id];
+    if (!thread?.accountId) return false;
+    return Boolean(this.clients.get(thread.accountId)?.loaded.has(id));
+  }
+
+  private async startTranscriptWatch(id: string, originTurnId: string, ttlMs: number) {
+    const thread = this.data.threads[id];
+    if (
+      this.closing ||
+      !thread?.nativeId ||
+      this.active.has(id) ||
+      thread.commandWait ||
+      thread.detail.summary.archived ||
+      !this.isThreadClientConnected(id)
+    ) {
+      return;
+    }
+    const info = await statNativeTranscript(this.config.nativeDir, thread.nativeId);
+    if (
+      this.closing ||
+      this.active.has(id) ||
+      thread.commandWait ||
+      thread.detail.summary.archived ||
+      thread.detail.turns.at(-1)?.id !== originTurnId ||
+      !this.isThreadClientConnected(id)
+    ) {
+      return;
+    }
+    let lastStatKey: string | undefined;
+    if (info) {
+      const steps = await readTranscriptSteps(info.path);
+      if (
+        this.closing ||
+        this.active.has(id) ||
+        thread.commandWait ||
+        thread.detail.turns.at(-1)?.id !== originTurnId
+      ) {
+        return;
+      }
+      const originTurn = thread.detail.turns.find((candidate) => candidate.id === originTurnId);
+      if (originTurn) {
+        const watermark = computeTurnWatermark(steps, originTurn, thread.transcriptStepIndex);
+        if (watermark !== undefined && watermark !== thread.transcriptStepIndex) {
+          thread.transcriptStepIndex = watermark;
+          void this.saveThread(id).catch(() => this.emit("storageError"));
+        }
+        // Immediately sync if a fast background completion already landed after end_turn.
+        if (thread.transcriptStepIndex !== undefined) {
+          const { nextWatermark, plannerSteps } = extractPostTurnSteps(
+            steps,
+            thread.transcriptStepIndex,
+            originTurn,
+          );
+          if (plannerSteps.length > 0) {
+            thread.transcriptStepIndex = nextWatermark;
+            await this.applyTranscriptSteps(id, plannerSteps);
+          } else if (nextWatermark !== thread.transcriptStepIndex) {
+            thread.transcriptStepIndex = nextWatermark;
+          }
+        }
+      }
+      lastStatKey = `${info.mtimeMs}:${info.size}`;
+    }
+    this.transcriptWatches.set(id, {
+      originTurnId,
+      expiresAt: Date.now() + ttlMs,
+      lastStatKey,
+    });
+    this.scheduleTranscriptWatches();
+  }
+
+  private scheduleTranscriptWatches() {
+    if (this.closing || this.transcriptWatchTimer || !this.transcriptWatches.size) return;
+    this.transcriptWatchTimer = setTimeout(() => {
+      this.transcriptWatchTimer = undefined;
+      void this.pollTranscriptWatches().finally(() => {
+        if (!this.closing && this.transcriptWatches.size) this.scheduleTranscriptWatches();
+      });
+    }, this.transcriptPollMs);
+    this.transcriptWatchTimer.unref?.();
+  }
+
+  private async pollTranscriptWatches() {
+    const now = Date.now();
+    const tasks: Array<Promise<void>> = [];
+    for (const [id, watch] of [...this.transcriptWatches.entries()]) {
+      const thread = this.data.threads[id];
+      if (
+        this.closing ||
+        !thread?.nativeId ||
+        now >= watch.expiresAt ||
+        this.active.has(id) ||
+        thread.commandWait ||
+        thread.detail.summary.archived ||
+        !this.isThreadClientConnected(id)
+      ) {
+        this.transcriptWatches.delete(id);
+        continue;
+      }
+      if (watch.checking) continue;
+      const check = (async () => {
+        const info = await statNativeTranscript(this.config.nativeDir, thread.nativeId);
+        if (!info || this.closing || this.active.has(id) || thread.commandWait) return;
+        const statKey = `${info.mtimeMs}:${info.size}`;
+        if (statKey === watch.lastStatKey) return;
+        watch.lastStatKey = statKey;
+        await this.syncThreadTranscript(id, watch.originTurnId);
+      })()
+        .catch(() => undefined)
+        .finally(() => {
+          if (this.transcriptWatches.get(id) === watch) watch.checking = undefined;
+        });
+      watch.checking = check;
+      tasks.push(check);
+    }
+    if (tasks.length) await Promise.allSettled(tasks);
+  }
+
+  private async syncThreadTranscript(id: string, originTurnId?: string) {
+    const thread = this.data.threads[id];
+    if (
+      this.closing ||
+      !thread?.nativeId ||
+      this.active.has(id) ||
+      thread.commandWait ||
+      thread.detail.summary.archived
+    ) {
+      return;
+    }
+    const info = await statNativeTranscript(this.config.nativeDir, thread.nativeId);
+    if (!info) return;
+    const steps = await readTranscriptSteps(info.path);
+    if (!steps.length || this.closing || this.active.has(id) || thread.commandWait) return;
+    const originTurn = originTurnId
+      ? thread.detail.turns.find((candidate) => candidate.id === originTurnId)
+      : thread.detail.turns.at(-1);
+    if (thread.transcriptStepIndex === undefined) {
+      if (!originTurn) return;
+      const watermark = computeTurnWatermark(steps, originTurn);
+      if (watermark === undefined) return;
+      thread.transcriptStepIndex = watermark;
+    }
+    const { nextWatermark, plannerSteps } = extractPostTurnSteps(
+      steps,
+      thread.transcriptStepIndex,
+      originTurn,
+    );
+    if (nextWatermark !== thread.transcriptStepIndex) {
+      thread.transcriptStepIndex = nextWatermark;
+    }
+    if (plannerSteps.length > 0) {
+      await this.applyTranscriptSteps(id, plannerSteps);
+    }
+  }
+
+  private async applyTranscriptSteps(id: string, plannerSteps: TranscriptPlannerStep[]) {
+    const thread = this.data.threads[id];
+    if (!thread || this.closing || this.active.has(id)) return;
+    const firstTs = plannerSteps[0]?.createdAtMs ?? Date.now();
+    const lastTs = plannerSteps.at(-1)?.createdAtMs ?? firstTs;
+    const turn = this.ensureBackgroundTurn(thread, lastTs);
+    if (!turn.items.length) {
+      turn.startedAt = firstTs;
+      turn.durationMs = Math.max(0, lastTs - firstTs);
+    }
+    const syncedForReplay: SyncedReplayItem[] = [];
+    for (const step of plannerSteps) {
+      if (step.thinking) {
+        turn.items.push({
+          id: randomUUID(),
+          type: "reasoning",
+          status: "completed",
+          text: step.thinking,
+          images: [],
+          timestamp: step.createdAtMs,
+          phase: null,
+        });
+        syncedForReplay.push({ kind: "reasoning", text: step.thinking });
+      }
+      for (const tc of step.toolCalls) {
+        turn.items.push({
+          id: randomUUID(),
+          type: "tool",
+          status: "completed",
+          title: tc.name,
+          detail: tc.rawInputJson ?? "",
+        });
+        syncedForReplay.push({
+          kind: "tool",
+          name: tc.name,
+          rawInputJson: tc.rawInputJson,
+        });
+      }
+      if (step.content) {
+        turn.items.push({
+          id: randomUUID(),
+          type: "agentMessage",
+          status: "completed",
+          text: step.content,
+          images: [],
+          timestamp: step.createdAtMs,
+          phase: "final_answer",
+        });
+        syncedForReplay.push({ kind: "agentMessage", text: step.content });
+      }
+    }
+    if (!syncedForReplay.length) return;
+    this.replayGuard(id).recordSyncedPostTurnItems(syncedForReplay);
+    this.finalizeBackgroundTurnSummary(thread, turn);
+    this.changed(id);
+    await this.saveThread(id).catch(() => this.emit("storageError"));
+  }
+
   private update(params: any, client: AcpClient) {
     const thread = Object.values(this.data.threads).find((t) => t.nativeId === params.sessionId);
-    if (!thread || this.replaying.has(params.sessionId)) return;
+    if (!thread) return;
     const update = params.update;
     const id = thread.detail.summary.id;
+    const guard = this.replayGuard(id);
+    if (this.replaying.has(params.sessionId)) {
+      guard.observeReplay(update);
+      return;
+    }
     const observation = this.sendObservations.get(id);
-    if (observation?.client === client) {
-      observation.timing.update(
-        update.sessionUpdate === "agent_message_chunk" ||
-          update.sessionUpdate === "agent_thought_chunk" ||
-          update.sessionUpdate === "tool_call",
-      );
+    const isActivityUpdate =
+      update.sessionUpdate === "agent_message_chunk" ||
+      update.sessionUpdate === "agent_thought_chunk" ||
+      update.sessionUpdate === "tool_call" ||
+      update.sessionUpdate === "tool_call_update";
+    if (!isActivityUpdate && observation?.client === client) {
+      observation.timing.update(false);
     }
     if (update.sessionUpdate === "config_option_update") this.configure(thread, update);
     // ACP sees worker startup instructions as part of the prompt. Worker titles
@@ -2686,28 +3138,52 @@ export class Engine extends EventEmitter {
       if (this.deliveryWriter) this.checkpointThreads.set(id, Symbol());
     }
     const turn = thread.detail.turns.find((t) => t.id === thread.detail.summary.currentTurnId);
-    if (!turn) {
+    if (isActivityUpdate) {
+      const decision = guard.handleUpdate(update, Boolean(turn));
+      if (decision.action === "drop_replay" || decision.action === "buffer_replay") {
+        return;
+      }
+      if (decision.action === "update_prior_tool") {
+        const priorTurn = thread.detail.turns[decision.turnIndex];
+        if (priorTurn && priorTurn.items[decision.itemIndex]) {
+          // Clone finished TurnView so DeliverySnapshot cache is invalidated.
+          const updatedItems = [...priorTurn.items];
+          updatedItems[decision.itemIndex] = decision.item;
+          const updatedTurn: TurnView = { ...priorTurn, items: updatedItems };
+          thread.detail.turns[decision.turnIndex] = updatedTurn;
+          this.publish({
+            type: "turn.replaced",
+            threadId: id,
+            turn: publicTurn(updatedTurn),
+          });
+          void this.saveThread(id).catch(() => this.emit("storageError"));
+        }
+        return;
+      }
+      if (!turn) {
+        this.applyIdleUpdate(thread, update);
+        return;
+      }
+      if (observation?.client === client) {
+        observation.timing.update(
+          update.sessionUpdate === "agent_message_chunk" ||
+            update.sessionUpdate === "agent_thought_chunk" ||
+            update.sessionUpdate === "tool_call",
+        );
+      }
+      if (decision.flush?.length) {
+        for (const flushed of decision.flush) {
+          this.appendTextToTurn(turn, flushed.type, flushed.text);
+        }
+      }
+    } else if (!turn) {
       this.schedule(id);
       return;
     }
     if (["agent_message_chunk", "agent_thought_chunk"].includes(update.sessionUpdate)) {
       const type = update.sessionUpdate === "agent_message_chunk" ? "agentMessage" : "reasoning";
       if (update.content?.type === "text") {
-        let item = turn.items.at(-1);
-        if (item?.type !== type) {
-          item = {
-            id: randomUUID(),
-            type,
-            status: "inProgress",
-            text: "",
-            images: [],
-            timestamp: Date.now(),
-            phase: type === "agentMessage" ? "commentary" : null,
-          };
-          turn.items.push(item);
-        }
-        if (item.type === "agentMessage" || item.type === "reasoning")
-          item.text += update.content.text;
+        this.appendTextToTurn(turn, type, update.content.text);
       }
     } else if (["tool_call", "tool_call_update"].includes(update.sessionUpdate)) {
       const key = `${id}:${update.toolCallId}`;
@@ -2749,27 +3225,7 @@ export class Engine extends EventEmitter {
         // The original turn already gets the native failure or numeric exit status.
         this.discardCommandWait(id);
       }
-      const content = (tool.content ?? [])
-        .map((c: any) =>
-          c.type === "content"
-            ? (c.content?.text ?? "")
-            : c.type === "diff"
-              ? `${c.path}\n${c.newText ?? ""}`
-              : "",
-        )
-        .join("\n");
-      const item: ActivityItem = {
-        type: "tool",
-        id: tool.toolCallId,
-        status:
-          tool.status === "completed"
-            ? "completed"
-            : tool.status === "failed"
-              ? "failed"
-              : "inProgress",
-        title: tool.title || tool.kind || "Инструмент",
-        detail: content || (tool.rawInput ? JSON.stringify(tool.rawInput, null, 2) : ""),
-      };
+      const item = toToolActivityItem(tool);
       const index = turn.items.findIndex((i) => i.id === item.id);
       if (index < 0) turn.items.push(item);
       else turn.items[index] = item;
@@ -2964,6 +3420,9 @@ export class Engine extends EventEmitter {
   async close() {
     this.closing = true;
     if (this.commandWaitTimer) clearTimeout(this.commandWaitTimer);
+    if (this.transcriptWatchTimer) clearTimeout(this.transcriptWatchTimer);
+    this.transcriptWatchTimer = undefined;
+    this.transcriptWatches.clear();
     if (this.rateLimitsTimer) clearInterval(this.rateLimitsTimer);
     this.rateLimitsTimer = undefined;
     if (this.modelsTimer) clearInterval(this.modelsTimer);
