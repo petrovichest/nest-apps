@@ -1,10 +1,12 @@
-import { spawn, type ChildProcess } from "node:child_process";
+import { execFile, spawn, type ChildProcess } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
+import { promisify } from "node:util";
 import { expect, it, vi } from "vitest";
 import type { ServerFrame } from "@codexnest/protocol";
 import { KanbanService } from "@nest-apps/kanban";
@@ -12,14 +14,14 @@ import { writeJsonAtomic } from "../../claude-server/src/io";
 import { AcpClient } from "./acp";
 import { buildApp } from "./app";
 import { paths } from "./config";
-import { Engine } from "./engine";
+import { Engine, type EngineOptions } from "./engine";
 import { boardThreadState } from "./kanban";
 import { ROOT_ACP_WORKSPACE } from "./root-working-acp";
 
 const fixture = fileURLToPath(new URL("../scripts/fixture-command-wait.mjs", import.meta.url));
 const waitFor = (assertion: () => unknown) => vi.waitFor(assertion, { timeout: 4_000 });
 
-async function setup(rootWorking: boolean) {
+async function setup(rootWorking: boolean, options: EngineOptions = {}) {
   const root = await mkdtemp(join(tmpdir(), "gemini-command-wait-"));
   const config = {
     ...paths({
@@ -48,6 +50,7 @@ async function setup(rootWorking: boolean) {
           children.push(child);
           return child;
         }),
+      options,
     );
   const engine = newEngine();
   await engine.initialize();
@@ -623,3 +626,275 @@ it("does not begin waiting when ACP ends the originating prompt with max_tokens"
     await f.close();
   }
 });
+
+const invoke = promisify(execFile);
+const running = "ActiveState=active\nSubState=running\nResult=success\n";
+const serviceName = "fixture-s2-run.service";
+const invocation = "11223344556677889900aabbccddeeff";
+const serviceState = (extra: Record<string, string> = {}) =>
+  new Map(
+    Object.entries({
+      Id: serviceName,
+      LoadState: "loaded",
+      ActiveState: "active",
+      SubState: "running",
+      InvocationID: invocation,
+      Transient: "yes",
+      Restart: "no",
+      ExecMainStartTimestampMonotonic: "1",
+      ...extra,
+    }),
+  );
+
+async function observeService(
+  f: Awaited<ReturnType<typeof setup>>,
+  name: string,
+  {
+    manager = "system",
+    output,
+    command,
+  }: { manager?: string; output?: string; command?: string } = {},
+) {
+  await writeFile(
+    join(f.root, "service-check.json"),
+    JSON.stringify({
+      name,
+      output,
+      command:
+        command ??
+        `systemctl ${manager === "user" ? "--user " : ""}show ${name} -p ActiveState -p SubState -p Result -p MemoryCurrent -p MemoryPeak --no-pager\ntail -n 10 "${f.root}/stage.log"`,
+    }),
+  );
+  await f.post(`threads/${f.thread.id}/turns`, { input: "check service" });
+  await waitFor(() => expect(f.engine.snapshot().attention[0]?.kind).toBe("commandApproval"));
+  const approval = f.engine.snapshot().attention[0]!;
+  expect(f.engine.detail(f.thread.id).turns.at(-1)?.backgroundCommand).toBeUndefined();
+  await f.post(`attention/${approval.id}/respond`, { kind: "approval", decision: "accept" });
+  await waitFor(() => expect(f.engine.detail(f.thread.id).turns.at(-1)?.status).toBe("completed"));
+}
+
+it.each(["exit", "unloaded", "replaced", "stop", "restart"])(
+  "tracks a systemd service by invocation through %s",
+  async (scenario) => {
+    let state = serviceState();
+    const readSystemdService = vi.fn<NonNullable<EngineOptions["readSystemdService"]>>(
+      async () => state,
+    );
+    const f = await setup(false, { readSystemdService });
+    try {
+      await observeService(f, serviceName, { output: running });
+      expect(readSystemdService).toHaveBeenCalledTimes(1); // Duplicate terminal ACP frames.
+      expect(readSystemdService.mock.calls[0]?.[0]).toMatchObject({
+        manager: "system",
+        name: serviceName,
+      });
+      expect(f.engine.detail(f.thread.id).summary.state).toBe("running");
+      expect(f.engine.detail(f.thread.id).turns[0]?.backgroundCommand?.state).toBe("waiting");
+
+      if (scenario === "restart") {
+        await f.engine.close();
+        const restored = f.newEngine();
+        try {
+          await restored.initialize();
+          expect(restored.detail(f.thread.id).turns[0]?.backgroundCommand).toMatchObject({
+            state: "cancelled",
+            reason: "restart",
+          });
+        } finally {
+          await restored.close();
+        }
+        expect((await f.trace()).filter((event) => event.method === "session/prompt")).toHaveLength(
+          1,
+        );
+        return;
+      }
+      if (scenario === "stop") {
+        await f.post(`threads/${f.thread.id}/interrupt`);
+        state = serviceState({ LoadState: "not-found", InvocationID: "", ActiveState: "inactive" });
+        await delay(650);
+        expect(f.engine.detail(f.thread.id).turns[0]?.backgroundCommand).toMatchObject({
+          state: "cancelled",
+          reason: "stopped",
+        });
+        expect(existsSync(join(f.root, "next-step"))).toBe(false);
+        expect(readSystemdService).toHaveBeenCalledTimes(1);
+        return;
+      }
+      await writeFile(join(f.root, "result-artifact"), "stage S2b complete");
+      if (scenario === "exit") {
+        await f.post(`threads/${f.thread.id}/turns`, { input: "independent user input" });
+        await waitFor(async () =>
+          expect((await f.trace()).some((event) => event.text === "independent user input")).toBe(
+            true,
+          ),
+        );
+      }
+      state =
+        scenario === "unloaded"
+          ? serviceState({ LoadState: "not-found", InvocationID: "", ActiveState: "inactive" })
+          : serviceState({
+              InvocationID: scenario === "replaced" ? "cafebabe".repeat(4) : invocation,
+              ActiveState: "failed",
+              SubState: "failed",
+              ExecMainCode: "1",
+              ExecMainStatus: "7",
+              ExecMainExitTimestampMonotonic: "2",
+            });
+      if (scenario === "exit") {
+        await waitFor(() => expect(readSystemdService.mock.calls.length).toBeGreaterThan(1));
+        expect(existsSync(join(f.root, "next-step"))).toBe(false);
+        await f.release("release-turn");
+      }
+      await waitFor(() => expect(existsSync(join(f.root, "consumed"))).toBe(true));
+      expect(await readFile(join(f.root, "consumed"), "utf8")).toBe("stage S2b complete");
+      const prompt = await readFile(join(f.root, "next-step"), "utf8");
+      expect(prompt).toContain(invocation);
+      expect(prompt).toContain(
+        scenario === "exit" ? "exited with status 7" : "exit code is unknown",
+      );
+      if (scenario === "replaced") expect(prompt).not.toContain("status 7");
+      const events = await f.trace();
+      expect(events.filter((event) => event.text === prompt)).toHaveLength(1);
+      expect(events.some((event) => event.overlap)).toBe(false);
+      const promptSessions = events
+        .filter((event) => event.method === "session/prompt")
+        .map((event) => event.sessionId);
+      expect(new Set(promptSessions).size).toBe(1);
+      const detail = await f.get(`threads/${f.thread.id}`);
+      expect(JSON.stringify(detail)).not.toContain(prompt);
+      expect(detail.turns[0].backgroundCommand).toEqual({
+        startedAt: expect.any(Number),
+        state: "exited",
+        ...(scenario === "exit" && { exitCode: 7 }),
+      });
+    } finally {
+      await f.close();
+    }
+  },
+  10_000,
+);
+
+it.each([
+  { title: "ordinary service", state: { Transient: "no" }, reads: 1 },
+  { title: "auto-restarting service", state: { Restart: "always" }, reads: 1 },
+  {
+    title: "forged stdout",
+    state: { ActiveState: "inactive", SubState: "dead", LoadState: "not-found" },
+    reads: 1,
+  },
+  {
+    title: "new incarnation during verification",
+    state: { ExecMainStartTimestampMonotonic: Number.MAX_SAFE_INTEGER.toString() },
+    reads: 1,
+  },
+  {
+    title: "different invocation claimed by ACP",
+    output: running + "InvocationID=" + "cafebabe".repeat(4),
+    reads: 1,
+  },
+  { title: "inactive native observation", output: "ActiveState=inactive\nSubState=dead", reads: 0 },
+  {
+    title: "arbitrary shell output",
+    command: `printf running; systemctl show ${serviceName} -p ActiveState -p SubState`,
+    reads: 0,
+  },
+])("ignores $title", async ({ state, output = running, command, reads }) => {
+  const readSystemdService = vi.fn(async () => serviceState(state));
+  const f = await setup(false, { readSystemdService });
+  try {
+    await observeService(f, serviceName, { output, command });
+    expect(f.engine.detail(f.thread.id).summary.state).toBe("completed");
+    expect(f.engine.detail(f.thread.id).turns[0]?.backgroundCommand).toBeUndefined();
+    expect(readSystemdService).toHaveBeenCalledTimes(reads);
+  } finally {
+    await f.close();
+  }
+});
+
+it.each(["system", "user"])(
+  "binds root ACP to the supported %s manager",
+  async (manager) => {
+    const readSystemdService = vi.fn<NonNullable<EngineOptions["readSystemdService"]>>(async () =>
+      serviceState(),
+    );
+    const f = await setup(true, { readSystemdService });
+    try {
+      await observeService(f, serviceName, { output: running, manager });
+      if (manager === "user") {
+        expect(f.engine.detail(f.thread.id).summary.state).toBe("completed");
+        expect(readSystemdService).not.toHaveBeenCalled();
+        return;
+      }
+      const first = f.engine.thread(f.thread.id).commandWait;
+      expect(first?.service).toEqual({ manager, name: serviceName, invocationId: invocation });
+      await observeService(f, serviceName, { output: running, manager });
+      expect(f.engine.thread(f.thread.id).commandWait).toBe(first);
+      expect(readSystemdService.mock.calls.filter(([unit]) => "beforeUs" in unit)).toHaveLength(1);
+      await f.post(`threads/${f.thread.id}/interrupt`);
+    } finally {
+      await f.close();
+    }
+  },
+  8_000,
+);
+
+it.skipIf(process.env.GEMININEST_TEST_USER_SYSTEMD !== "1").each([
+  { code: 0, collect: false, result: 0 },
+  { code: 7, collect: false, result: 7 },
+  { code: 0, collect: true, result: undefined },
+])(
+  "wakes on a real external user transient service ($code, collect=$collect)",
+  async ({ code, collect, result }) => {
+    const f = await setup(false);
+    const name = `gemininest-e2e-${randomUUID()}.service`;
+    const control = (...args: string[]) => invoke("/usr/bin/systemctl", ["--user", ...args]);
+    try {
+      await writeFile(join(f.root, "stage.log"), "Stage S2b active\n");
+      await invoke("/usr/bin/python3", [
+        "-c",
+        "import subprocess,sys; subprocess.run(sys.argv[1:], check=True)",
+        "/usr/bin/systemd-run",
+        "--user",
+        "--quiet",
+        `--unit=${name}`,
+        "--property=RuntimeMaxSec=30s",
+        ...(collect ? ["--collect"] : code === 0 ? ["--property=RemainAfterExit=yes"] : []),
+        "/bin/sh",
+        "-c",
+        'while [ ! -f "$1/release-service" ]; do sleep 0.05; done; printf "%s" "result from the service" > "$1/result-artifact"; exit "$2"',
+        "fixture",
+        f.root,
+        String(code),
+      ]);
+      await waitFor(async () =>
+        expect((await control("show", "-p", "SubState", name)).stdout).toContain(
+          "SubState=running",
+        ),
+      );
+      await observeService(f, name, { manager: "user" });
+      expect(f.engine.detail(f.thread.id).turns[0]?.backgroundCommand?.state).toBe("waiting");
+      await f.release("release-service");
+      if (collect)
+        await waitFor(async () =>
+          expect((await control("show", "-p", "LoadState", name)).stdout).toContain(
+            "LoadState=not-found",
+          ),
+        );
+      await waitFor(() => expect(existsSync(join(f.root, "consumed"))).toBe(true));
+      expect(await readFile(join(f.root, "consumed"), "utf8")).toBe("result from the service");
+      expect(f.engine.detail(f.thread.id).turns[0]?.backgroundCommand).toEqual({
+        startedAt: expect.any(Number),
+        state: "exited",
+        ...(result !== undefined && { exitCode: result }),
+      });
+      const prompts = (await f.trace()).filter((event) => event.method === "session/prompt");
+      expect(prompts).toHaveLength(2);
+      expect(prompts[1].sessionId).toBe(prompts[0].sessionId);
+    } finally {
+      await control("stop", name).catch(() => undefined);
+      await control("reset-failed", name).catch(() => undefined);
+      await f.close();
+    }
+  },
+  12_000,
+);

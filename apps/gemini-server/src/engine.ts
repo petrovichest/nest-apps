@@ -70,6 +70,15 @@ import { DeliverySnapshot, DeliveryWriter, type DeliveryEntry } from "./delivery
 import { readGeminiModels } from "./models";
 import { readGeminiUsage } from "./rate-limits";
 import { sendPhase, type SendTiming } from "./send-timing";
+import {
+  confirmInvocation,
+  readSystemdService,
+  reportedRunning,
+  serviceExit,
+  serviceObservation,
+  type CommandExit,
+  type ServiceObservation,
+} from "./systemd-command-wait";
 import { ROOT_ACP_WORKSPACE, spawnRootWorkingAcp } from "./root-working-acp";
 import {
   geminiReplyCheck,
@@ -263,9 +272,18 @@ export interface EngineOptions {
   pollModels?: boolean;
   accounts?: Omit<GeminiAccountsOptions, "instanceId">;
   writeState?: typeof writeSerializedJsonAtomic;
+  readSystemdService?: typeof readSystemdService;
 }
 
 type CommandWaitOutcome = Omit<NonNullable<TurnView["backgroundCommand"]>, "startedAt">;
+
+type ServiceCheck = { turnId: string; done: Promise<void> };
+type CommandWaitRuntime = {
+  wait: CommandWait;
+  saved: Promise<void>;
+  nextReadAt?: number;
+  exit?: CommandExit;
+};
 
 type AccountClientEntry = {
   accountId: string;
@@ -313,7 +331,9 @@ export class Engine extends EventEmitter {
   private stagingCheckpoint?: { captured: boolean; done: Promise<void> };
   private publishing = Promise.resolve();
   private deliveryWriter?: DeliveryWriter;
-  private readonly commandWaits = new Map<string, { wait: CommandWait; saved: Promise<void> }>();
+  private readonly commandWaits = new Map<string, CommandWaitRuntime>();
+  private readonly serviceChecks = new Map<string, ServiceCheck>();
+  private readonly readSystemdService: typeof readSystemdService;
   private commandWaitTimer?: NodeJS.Timeout;
   private readonly commandWaitPrompts = new Map<string, CommandWait>();
   private readonly journalPrompts = new Map<string, Set<QueuedMessage>>();
@@ -360,6 +380,7 @@ export class Engine extends EventEmitter {
     this.accepting = !config.startPaused;
     this.writeState = options.writeState ?? writeSerializedJsonAtomic;
     this.customWriteState = Boolean(options.writeState);
+    this.readSystemdService = options.readSystemdService ?? readSystemdService;
     const isTestFake = config.agyBin === "/bin/true";
     this.customReadRateLimits = options.readRateLimits;
     this.pollRateLimitsEnabled = options.pollRateLimits ?? !isTestFake;
@@ -1443,16 +1464,7 @@ export class Engine extends EventEmitter {
       // ACP reports the call before permission or launch. Reserve the private
       // directory now so the approved shell can write the result independently.
       createCommandMarkerDirectory(this.config.stateDir, wait);
-      thread.commandWait = wait;
-      const saved = this.saveThread(id);
-      this.commandWaits.set(id, { wait, saved });
-      void saved.catch(() => {
-        if (thread.commandWait === wait) {
-          this.discardCommandWait(id, { state: "failed", reason: "storageFailed" });
-          this.changed(id);
-        }
-        this.emit("storageError");
-      });
+      this.reserveCommandWait(thread, wait);
     } catch {
       this.setBackgroundCommand(
         thread,
@@ -1461,6 +1473,61 @@ export class Engine extends EventEmitter {
         Date.now(),
       );
     }
+  }
+
+  private reserveCommandWait(thread: StoredThread, wait: CommandWait) {
+    const id = thread.detail.summary.id;
+    thread.commandWait = wait;
+    const saved = this.saveThread(id);
+    this.commandWaits.set(id, { wait, saved });
+    void saved.catch(() => {
+      if (thread.commandWait === wait) {
+        this.discardCommandWait(id, { state: "failed", reason: "storageFailed" });
+        this.changed(id);
+      }
+      this.emit("storageError");
+    });
+  }
+
+  private verifyServiceWait(
+    thread: StoredThread,
+    turnId: string,
+    toolCallId: string,
+    observation: ServiceObservation,
+    reported: { invocationId?: string },
+    client: AcpClient,
+  ) {
+    const id = thread.detail.summary.id;
+    if (
+      thread.commandWait ||
+      this.serviceChecks.has(id) ||
+      this.closedOrStopping ||
+      thread.detail.summary.archived ||
+      (this.config.rootWorkingAcp && observation.manager === "user") ||
+      this.clients.get(thread.accountId ?? "")?.client !== client
+    )
+      return;
+    const done = (async () => {
+      const state = await this.readSystemdService(observation);
+      const service = confirmInvocation(observation, reported, state);
+      if (
+        !service ||
+        this.closedOrStopping ||
+        thread.commandWait ||
+        thread.detail.summary.archived ||
+        this.outcomes.has(id) ||
+        !this.active.has(id) ||
+        thread.detail.summary.currentTurnId !== turnId ||
+        this.clients.get(thread.accountId ?? "")?.client !== client
+      )
+        return;
+      this.reserveCommandWait(thread, { toolCallId, turnId, label: service.name, service });
+    })()
+      .catch(() => undefined)
+      .finally(() => {
+        if (this.serviceChecks.get(id)?.done === done) this.serviceChecks.delete(id);
+      });
+    this.serviceChecks.set(id, { turnId, done });
   }
 
   private setBackgroundCommand(
@@ -1505,7 +1572,7 @@ export class Engine extends EventEmitter {
     }
     delete thread.commandWait;
     this.commandWaits.delete(id);
-    void removeCommandMarker(this.config.stateDir, wait);
+    if (!wait.service) void removeCommandMarker(this.config.stateDir, wait);
     const messageId = waitMessageId(wait);
     const detail = thread.detail;
     if (
@@ -1543,7 +1610,7 @@ export class Engine extends EventEmitter {
     if (![...this.commandWaits.values()].some(({ wait }) => wait.expiresAt !== undefined)) return;
     this.commandWaitTimer = setTimeout(() => {
       void Promise.allSettled(
-        [...this.commandWaits].map(([id, { wait }]) => this.checkCommandWait(id, wait)),
+        [...this.commandWaits].map(([id, runtime]) => this.checkCommandWait(id, runtime)),
       ).then(() => {
         this.commandWaitTimer = undefined;
         this.scheduleCommandWaits();
@@ -1552,30 +1619,49 @@ export class Engine extends EventEmitter {
     this.commandWaitTimer.unref();
   }
 
-  private async checkCommandWait(id: string, wait: CommandWait) {
+  private async checkCommandWait(id: string, runtime: CommandWaitRuntime) {
+    const { wait } = runtime;
     const thread = this.thread(id);
     if (this.closedOrStopping || thread.commandWait !== wait || wait.expiresAt === undefined)
       return;
     let reason: CommandWaitOutcome["reason"] = "deliveryFailed";
+    const busy = () =>
+      this.active.has(id) || this.admissions.has(id) || this.settingThreads.has(id);
     try {
-      if (this.active.has(id) || this.admissions.has(id) || this.settingThreads.has(id)) return;
+      if (!wait.service && busy()) return;
       if (Date.now() >= wait.expiresAt) {
         reason = "expired";
         throw new Error("Command wait expired");
       }
+      if (wait.service && !runtime.exit && (runtime.nextReadAt ?? 0) <= Date.now()) {
+        runtime.nextReadAt = Date.now() + 2_000;
+        const state = await this.readSystemdService(wait.service).catch(() => undefined);
+        if (state) runtime.exit = serviceExit(wait.service, state);
+      }
+      if (busy()) return;
       const turn = thread.detail.turns.find((turn) => turn.id === wait.turnId);
       if (turn?.status !== "completed") throw new Error("Originating turn did not complete");
-      reason = "invalidMarker";
-      const exitCode = await readCommandExit(this.config.stateDir, wait);
+      let exit = runtime.exit;
+      if (!wait.service) {
+        reason = "invalidMarker";
+        const exitCode = await readCommandExit(this.config.stateDir, wait);
+        if (exitCode !== undefined) {
+          exit = {
+            description: `Background command ${JSON.stringify(wait.label)} exited with status ${exitCode}.`,
+            exitCode,
+          };
+        }
+      }
       reason = "deliveryFailed";
-      if (exitCode === undefined || this.closedOrStopping || thread.commandWait !== wait) return;
+      if (!exit || this.closedOrStopping || thread.commandWait !== wait) return;
+      const { description, exitCode } = exit;
       await this.admission(id, async () => {
         if (this.closedOrStopping || thread.commandWait !== wait || this.active.has(id)) return;
         await this.admit(
           id,
           {
             clientMessageId: waitMessageId(wait),
-            input: `[GeminiNest] Background command ${JSON.stringify(wait.label)} exited with status ${exitCode}. Continue the original task based on this result and the saved output. Do not rerun the command automatically.`,
+            input: `[GeminiNest] ${description} Continue the original task using the saved output or result artifact. Do not rerun the command automatically.`,
           },
           true,
           { isContinuation: true, commandWait: { wait, exitCode } },
@@ -1903,7 +1989,7 @@ export class Engine extends EventEmitter {
     options: {
       forcedAccountId?: string;
       isContinuation?: boolean;
-      commandWait?: { wait: CommandWait; exitCode: number };
+      commandWait?: { wait: CommandWait; exitCode?: number };
       timing?: SendTiming;
     } = {},
   ) {
@@ -2102,7 +2188,7 @@ export class Engine extends EventEmitter {
     message: QueuedMessage,
     entry: AccountClientEntry,
     timing?: SendTiming,
-    continuation?: { wait: CommandWait; exitCode: number },
+    continuation?: { wait: CommandWait; exitCode?: number },
   ) {
     const commandWait = continuation?.wait;
     const thread = this.thread(id);
@@ -2251,7 +2337,10 @@ export class Engine extends EventEmitter {
       0,
     );
     if (continuation)
-      this.discardCommandWait(id, { state: "exited", exitCode: continuation.exitCode });
+      this.discardCommandWait(id, {
+        state: "exited",
+        ...(continuation.exitCode !== undefined && { exitCode: continuation.exitCode }),
+      });
     timing?.promptWritten();
     detail.queuedMessages = detail.queuedMessages.filter((m) => m.id !== message.id);
     this.changed(id);
@@ -2262,8 +2351,10 @@ export class Engine extends EventEmitter {
       if (pending?.delete(message) && pending.size === 0) this.journalPrompts.delete(id);
     };
     void request.then(
-      (result) => {
+      async (result) => {
         settleDelivery();
+        const check = this.serviceChecks.get(id);
+        if (result.stopReason === "end_turn" && check?.turnId === turnId) await check.done;
         if (workerContext) thread.initialWorkerContext = null;
         timing?.stop("ended");
         this.completePrompt(
@@ -2585,13 +2676,36 @@ export class Engine extends EventEmitter {
       }
     } else if (["tool_call", "tool_call_update"].includes(update.sessionUpdate)) {
       const key = `${id}:${update.toolCallId}`;
-      const tool = { ...this.tools.get(key), ...update };
+      const previous = this.tools.get(key);
+      const tool = { ...previous, ...update };
+      const observed =
+        previous?.observedService ??
+        (update.sessionUpdate === "tool_call" &&
+        tool.name === "run_command" &&
+        typeof tool.toolCallId === "string" &&
+        tool.toolCallId
+          ? serviceObservation(tool.rawInput?.CommandLine)
+          : undefined);
+      tool.observedService = observed;
       this.tools.set(key, tool);
+      if (
+        observed &&
+        update.sessionUpdate === "tool_call_update" &&
+        tool.status === "completed" &&
+        !previous?.checkedService
+      ) {
+        const reported = reportedRunning(update.rawOutput);
+        if (reported) {
+          tool.checkedService = true;
+          this.verifyServiceWait(thread, turn.id, tool.toolCallId, observed, reported, client);
+        }
+      }
       if (tool.name === "run_command" && tool.status === "in_progress")
         this.registerCommandWait(id, tool, client);
       const wait = thread.commandWait;
       if (
         wait?.turnId === turn.id &&
+        !wait.service &&
         wait.toolCallId === update.toolCallId &&
         this.clients.get(thread.accountId ?? "")?.client === client &&
         (tool.status === "failed" ||

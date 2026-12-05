@@ -1,7 +1,7 @@
 // ACP subprocess fixture. The shell child waits for a test-controlled release file.
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { appendFileSync, existsSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
@@ -9,7 +9,7 @@ import { setTimeout as delay } from "node:timers/promises";
 const root = process.argv[2];
 const send = (frame) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...frame }) + "\n");
 const record = (event) => appendFileSync(join(root, "trace"), JSON.stringify(event) + "\n");
-let sessionId, active, approval, command;
+let sessionId, active, approval, command, serviceCheck;
 
 function finish(stopReason = "end_turn") {
   send({ id: active, result: { stopReason } });
@@ -30,7 +30,32 @@ async function receive(frame) {
     active = id;
     const text = params.prompt[0].text.split("\n\n").at(-1);
     record({ method, sessionId, text });
-    if (text.startsWith("launch ")) {
+    if (text === "check service") {
+      serviceCheck = JSON.parse(readFileSync(join(root, "service-check.json"), "utf8"));
+      const toolCall = {
+        name: "run_command",
+        toolCallId: randomUUID(),
+        status: "in_progress",
+        kind: "execute",
+        title: serviceCheck.command,
+        rawInput: { CommandLine: serviceCheck.command, WaitMsBeforeAsync: 500 },
+      };
+      serviceCheck.tool = toolCall;
+      send({
+        method: "session/update",
+        params: { sessionId, update: { ...toolCall, sessionUpdate: "tool_call" } },
+      });
+      approval = { id: randomUUID(), service: true };
+      send({
+        method: "session/request_permission",
+        id: approval.id,
+        params: {
+          sessionId,
+          toolCall,
+          options: [{ optionId: "allow", kind: "allow_once", name: "Allow" }],
+        },
+      });
+    } else if (text.startsWith("launch ")) {
       const wrapper = params.prompt[1].text.split("\n").at(-1);
       const statusPath = /> '([^']+)'/.exec(wrapper)?.[1];
       if (!statusPath) throw new Error("Missing marker in command wait hint");
@@ -72,6 +97,10 @@ async function receive(frame) {
           ],
         },
       });
+    } else if (text.startsWith("[GeminiNest] Transient systemd service ")) {
+      writeFileSync(join(root, "next-step"), text);
+      writeFileSync(join(root, "consumed"), readFileSync(join(root, "result-artifact"), "utf8"));
+      finish();
     } else if (text.startsWith("[GeminiNest] Background command ")) {
       if (exists("fail-continuation")) {
         send({ id: active, error: { code: -32603, message: "Fixture delivery error" } });
@@ -93,8 +122,50 @@ async function receive(frame) {
       finish();
       return;
     }
-    await startCommand();
+    if (approval.service) {
+      approval = undefined;
+      finishServiceCheck();
+    } else await startCommand();
   }
+}
+
+function finishServiceCheck() {
+  const { tool, name, output: fixtureOutput } = serviceCheck;
+  const output =
+    fixtureOutput ??
+    execFileSync(
+      "/usr/bin/systemctl",
+      ["--user", "show", name, "-p", "ActiveState", "-p", "SubState", "-p", "Result", "--no-pager"],
+      {
+        encoding: "utf8",
+        env: { ...process.env, XDG_RUNTIME_DIR: `/run/user/${process.getuid()}` },
+      },
+    ) + execFileSync("/usr/bin/tail", ["-n", "10", join(root, "stage.log")], { encoding: "utf8" });
+  for (let i = 0; i < 2; i++) {
+    send({
+      method: "session/update",
+      params: {
+        sessionId,
+        update: {
+          ...tool,
+          sessionUpdate: "tool_call_update",
+          status: "completed",
+          rawOutput: { exit_code: 0, output: `Command exited with code 0.\n\n${output}` },
+        },
+      },
+    });
+  }
+  send({
+    method: "session/update",
+    params: {
+      sessionId,
+      update: {
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: "I will check again in five minutes." },
+      },
+    },
+  });
+  finish();
 }
 
 async function startCommand() {

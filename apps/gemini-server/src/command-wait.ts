@@ -2,11 +2,13 @@ import type { QueuedMessage, TurnView } from "@codexnest/protocol";
 import { constants, mkdirSync } from "node:fs";
 import { open, rmdir, unlink } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import type { ServiceInvocation } from "./systemd-command-wait";
 
 export type CommandWait = {
   toolCallId: string;
   turnId: string;
   label: string;
+  service?: ServiceInvocation;
   /** Undefined while only the command result directory is reserved. */
   expiresAt?: number;
 };

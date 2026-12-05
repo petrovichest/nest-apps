@@ -211,6 +211,34 @@ separate run the built-in one-shot `schedule` also produced no wake-up frame
 after `end_turn`. A new prompt after the exit marker was accepted with the
 same ACP session ID.
 
+#### External transient systemd services
+
+GeminiNest can also continue after a service started outside ACP. The first
+line of a successful ACP `run_command` must be an unquoted
+`systemctl [--system|--user] show NAME.service -p ActiveState -p SubState`.
+Additional property selectors and `--no-pager` may follow the unit name. Later
+lines can read logs. The ACP output must contain exactly one
+`ActiveState=active` and one `SubState=running`. Approval for the command
+uses the existing Antigravity flow.
+
+GeminiNest independently reads those properties plus the unit's identity with
+`/usr/bin/systemctl show`. Only loaded transient units with `Restart=no` and
+a running main process qualify. The process must predate the first ACP tool
+frame, and any invocation ID printed by the command must match systemd's.
+The wait starts after a successful ACP `end_turn`. Each later read uses the
+same manager, unit name, and invocation ID. The daemon only reads properties.
+It can query system services in either ACP mode, and the daemon owner's user
+manager in normal ACP mode.
+
+A terminal result supplies the original process exit status when systemd
+still has it. If the unit unloads, a same-name invocation replaces it, or an
+exit status is unavailable, Gemini receives the observed outcome with an
+unknown code and should read the existing artifact. A failed manager query
+is retried within the existing wait window. Stop cancels the wait independently
+of the service. A daemon restart records the cancelled wait in the original
+turn. A service that already finished before registration cannot trigger a
+continuation.
+
 Reproduce the server scenario with an ACP subprocess, a controlled shell, and
 the delivery journal enabled.
 
@@ -219,3 +247,8 @@ npm run build -w @codexnest/protocol
 npm run build -w @nest-apps/kanban
 npm run test -w @gemininest/server -- src/command-wait.test.ts
 ```
+
+To include the real systemd-user cases, run the same test with
+`GEMININEST_TEST_USER_SYSTEMD=1`. The test starts uniquely named transient
+services via Python calling `systemd-run --user` without `--wait`, then
+stops and cleans up only those fixture units.
