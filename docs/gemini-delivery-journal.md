@@ -223,8 +223,18 @@ A manager from the original W series, including `55ba26b`, does not issue a
 handoff. Its first button-driven update to a release with the updated manager
 therefore stays on legacy writes. The next button-driven update to a distinct
 release containing the same handoff support starts from the now-installed
-manager, issues format 2 and activates the journal after promotion. The
-rolling manifest must offer these two releases in sequence to the affected
-installation. A skip straight from `55ba26b` to the second release has the
-same legacy bootstrap behavior. Setup and manual release switching cannot
-bootstrap proof.
+manager, issues format 2 and activates the journal after promotion.
+
+- If the installation took `55ba26b → eafb95e`, the next update
+  `eafb95e → 442281d` can activate the journal. The handoff names `eafb95e`
+  as the origin and `442281d` as the target.
+- If the installation took `55ba26b → 442281d` directly, keep `442281d` in
+  rolling until the installation confirms it is running that build and is
+  ready. Then offer the next release with handoff support and use the update
+  button again. Its promoted handoff names `442281d` as the origin and the
+  next release SHA as the target.
+
+In both paths, confirm activation by checking for the promoted format 2
+handoff followed by a new journal generation. Any direct update from
+`55ba26b` to a later release still starts in legacy mode. Setup and manual
+release switching cannot bootstrap proof.
