@@ -62,7 +62,7 @@ async function installWorkerFixture(
   const summary: ThreadSummary = {
     ...mainThread,
     id: threadId,
-    title: profile.name,
+    title: "Без названия",
     state: "idle",
     pinned: false,
     preview: "",
@@ -408,6 +408,7 @@ for (const viewport of [DESKTOP_VIEWPORT, PHONE_VIEWPORT]) {
           const sidebar = page.locator(".sidebar");
           const threadLink = sidebar.getByRole("link", { name: requestTitle });
           const userMessage = history.locator(".turn[data-turn-id] .userMessage");
+          await expect(heading).not.toHaveText(fixture.profile.name);
           const assertThread = async () => {
             await expect(heading).toHaveText(requestTitle);
             await expect(heading).toBeVisible();
