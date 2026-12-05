@@ -11,10 +11,13 @@ import org.json.JSONObject;
 
 final class NotificationEventTracker {
 
+    private static final String WORKER_COMPLETION = "workerCompletionNotification";
+
     private final Map<String, String> threadStates = new HashMap<>();
     private final Map<String, String> threadTitles = new HashMap<>();
     private final Set<String> notifiableThreadIds = new HashSet<>();
     private final Map<String, String> attentionThreads = new HashMap<>();
+    private Map<String, String> workerCompletionIds = new HashMap<>();
     private long lastObservedAt;
     private long lastSequence = -1;
     private String defaultThreadTitle;
@@ -74,6 +77,8 @@ final class NotificationEventTracker {
         long cutoff = lastObservedAt;
         boolean firstConnection = cutoff == 0;
         Map<String, String> previousThreadStates = new HashMap<>(threadStates);
+        Map<String, String> previousCompletionIds = workerCompletionIds;
+        workerCompletionIds = new HashMap<>();
         long newest = cutoff;
         threadStates.clear();
         threadTitles.clear();
@@ -90,20 +95,35 @@ final class NotificationEventTracker {
                 if (thread == null) continue;
                 String id = thread.optString("id");
                 String state = notificationState(thread);
+                String previous = previousThreadStates.get(id);
                 String title = thread.optString("title", defaultThreadTitle);
                 long updatedAt = thread.optLong("updatedAt", 0);
                 threadStates.put(id, state);
                 threadTitles.put(id, title);
                 if (isNotifiableThread(thread)) notifiableThreadIds.add(id);
                 newest = Math.max(newest, updatedAt);
+                Long completedAt = observeWorkerCompletion(thread, id, previousCompletionIds.get(id));
+                if (completedAt != null) {
+                    newest = Math.max(newest, completedAt);
+                    // A newer active turn makes the projected summary unread=false.
+                    String projectedState = thread.optString("state");
+                    boolean terminal = "completed".equals(projectedState) ||
+                        "failed".equals(projectedState) || "interrupted".equals(projectedState);
+                    if (
+                        !firstConnection &&
+                        completedAt > cutoff &&
+                        (thread.optBoolean("unread", false) || !terminal)
+                    ) {
+                        addCompletionNotification(notifications, id, title);
+                    }
+                }
                 if (
                     !firstConnection &&
                     notifiableThreadIds.contains(id) &&
                     (updatedAt > cutoff ||
-                        ("needsAttention".equals(state) && previousThreadStates.containsKey(id))) &&
+                        ("needsAttention".equals(state) && previous != null)) &&
                     (thread.optBoolean("unread", false) || "needsAttention".equals(state)) &&
-                    (!"needsAttention".equals(state) ||
-                        !"needsAttention".equals(previousThreadStates.get(id)))
+                    (!"needsAttention".equals(state) || !"needsAttention".equals(previous))
                 ) {
                     missedThreads.add(thread);
                 }
@@ -164,11 +184,17 @@ final class NotificationEventTracker {
                 addStateNotification(notifications, thread);
             }
             lastObservedAt = Math.max(lastObservedAt, thread.optLong("updatedAt", 0));
+            Long completedAt = observeWorkerCompletion(thread, id, workerCompletionIds.get(id));
+            if (completedAt != null) {
+                addCompletionNotification(notifications, id, title);
+                lastObservedAt = Math.max(lastObservedAt, completedAt);
+            }
         } else if ("thread.removed".equals(type)) {
             String id = event.optString("threadId");
             threadStates.remove(id);
             threadTitles.remove(id);
             notifiableThreadIds.remove(id);
+            workerCompletionIds.remove(id);
         } else if ("attention.upserted".equals(type)) {
             JSONObject request = event.getJSONObject("attention");
             String id = request.optString("id");
@@ -195,6 +221,25 @@ final class NotificationEventTracker {
         }
     }
 
+    private Long observeWorkerCompletion(JSONObject thread, String id, String previousId) {
+        if (!notifiableThreadIds.contains(id)) return null;
+        JSONObject completion = thread.optJSONObject(WORKER_COMPLETION);
+        if (completion == null) return null;
+        String completionId = completion.optString("id");
+        workerCompletionIds.put(id, completionId);
+        return completionId.equals(previousId) ? null : completion.optLong("completedAt", 0);
+    }
+
+    private void addCompletionNotification(
+        List<CodexNotification> notifications,
+        String threadId,
+        String title
+    ) {
+        notifications.add(
+            new CodexNotification(CodexNotification.Kind.COMPLETED, threadId, displayTitle(title))
+        );
+    }
+
     private void addStateNotification(
         List<CodexNotification> notifications,
         JSONObject thread
@@ -204,13 +249,9 @@ final class NotificationEventTracker {
         String title = thread.optString("title", defaultThreadTitle);
         if (!notifiableThreadIds.contains(threadId)) return;
         if ("completed".equals(state)) {
-            notifications.add(
-                new CodexNotification(
-                    CodexNotification.Kind.COMPLETED,
-                    threadId,
-                    displayTitle(title)
-                )
-            );
+            if (!thread.has(WORKER_COMPLETION)) {
+                addCompletionNotification(notifications, threadId, title);
+            }
         } else if ("failed".equals(state)) {
             notifications.add(
                 new CodexNotification(CodexNotification.Kind.FAILED, threadId, displayTitle(title))

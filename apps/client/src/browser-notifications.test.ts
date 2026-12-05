@@ -119,6 +119,120 @@ describe("BrowserNotificationTracker", () => {
     });
   });
 
+  it("notifies each explicit live completion once, even with queued or active work", () => {
+    const tracker = new BrowserNotificationTracker();
+    const running = workerNotificationThread("running", 10, null);
+    tracker.acceptSnapshot(snapshot([running]));
+
+    tracker.acceptEvent({
+      type: "thread.upserted",
+      thread: workerNotificationThread("completed", 20, null),
+    });
+    expect(notifications).toHaveLength(0);
+
+    const completion = { id: "final", completedAt: 30 };
+    const final = {
+      ...workerNotificationThread("completed", 30, completion),
+      queuedMessageCount: 1,
+    };
+    tracker.acceptEvent({ type: "thread.upserted", thread: final });
+    const quiet = workerNotificationThread("completed", 50, completion);
+    tracker.acceptEvent({ type: "thread.upserted", thread: quiet });
+    tracker.acceptSnapshot(snapshot([quiet]));
+    tracker.acceptEvent({ type: "thread.upserted", thread: { ...quiet, updatedAt: 60 } });
+    expect(notifications.map(({ options }) => options?.tag)).toEqual(["completed:thread"]);
+
+    tracker.acceptEvent({
+      type: "thread.upserted",
+      thread: workerNotificationThread("running", 70, { id: "second-final", completedAt: 70 }),
+    });
+    expect(notifications).toHaveLength(2);
+  });
+
+  it.each([
+    { completedAt: 30, unread: true, expected: 1 },
+    { completedAt: 20, unread: true, expected: 0 },
+    { completedAt: 30, unread: false, expected: 0 },
+  ])(
+    "catches up the explicit completion using its own time and unread state: %j",
+    ({ completedAt, unread, expected }) => {
+      const tracker = new BrowserNotificationTracker();
+      tracker.acceptSnapshot(snapshot([workerNotificationThread("running", 10, null)]));
+      const intermediate = workerNotificationThread("completed", 20, null);
+      tracker.acceptSnapshot(snapshot([intermediate]));
+      expect(notifications).toHaveLength(0);
+
+      const quiet = {
+        ...workerNotificationThread("completed", 50, { id: "final", completedAt }),
+        unread,
+        queuedMessageCount: 1,
+      };
+      tracker.acceptSnapshot(snapshot([quiet]));
+      tracker.acceptSnapshot(snapshot([{ ...quiet, updatedAt: 60 }]));
+      expect(notifications).toHaveLength(expected);
+    },
+  );
+
+  it.each(["running", "queued"] as const)(
+    "notifies a fresh worker completion once even when the next %s turn is unread=false",
+    (state) => {
+      const beforeCompletion = workerNotificationThread("completed", 20, null);
+      const nextTurn = {
+        ...workerNotificationThread(state, 40, { id: "final", completedAt: 30 }),
+        unread: false,
+        queuedMessageCount: 1,
+      };
+      const reconnect = new BrowserNotificationTracker();
+      reconnect.acceptSnapshot(snapshot([beforeCompletion]));
+      reconnect.acceptSnapshot(snapshot([nextTurn]));
+      expect(notifications).toHaveLength(1);
+      reconnect.acceptSnapshot(snapshot([{ ...nextTurn, updatedAt: 50 }]));
+      reconnect.acceptEvent({ type: "thread.upserted", thread: nextTurn });
+      expect(notifications.map(({ options }) => options?.tag)).toEqual(["completed:thread"]);
+
+      const live = new BrowserNotificationTracker();
+      live.acceptSnapshot(snapshot([beforeCompletion]));
+      live.acceptEvent({ type: "thread.upserted", thread: nextTurn });
+      live.acceptSnapshot(snapshot([nextTurn]));
+      expect(notifications.map(({ options }) => options?.tag)).toEqual([
+        "completed:thread",
+        "completed:thread",
+      ]);
+    },
+  );
+
+  it("remembers explicit completions from the first connection without notifying", () => {
+    const tracker = new BrowserNotificationTracker();
+    const completed = workerNotificationThread("completed", 20, {
+      id: "already-completed",
+      completedAt: 20,
+    });
+    tracker.acceptSnapshot(snapshot([completed]));
+    tracker.acceptEvent({ type: "thread.upserted", thread: { ...completed, updatedAt: 30 } });
+    expect(notifications).toHaveLength(0);
+  });
+
+  it.each(["live", "reconnect"])(
+    "still notifies failed and attention states for a worker via %s",
+    (delivery) => {
+      const tracker = new BrowserNotificationTracker();
+      tracker.acceptSnapshot(snapshot([workerNotificationThread("running", 10, null)]));
+
+      const failed = workerNotificationThread("failed", 20, null);
+      const attention = attentionRequest(21);
+      if (delivery === "live") {
+        tracker.acceptEvent({ type: "thread.upserted", thread: failed });
+        tracker.acceptEvent({ type: "attention.upserted", attention });
+      } else {
+        tracker.acceptSnapshot(snapshot([failed], [attention]));
+      }
+      expect(notifications.map(({ options }) => options?.tag)).toEqual([
+        "failed:thread",
+        "attention:attention-21",
+      ]);
+    },
+  );
+
   it("notifies each attention request once and links to its thread", () => {
     const tracker = new BrowserNotificationTracker();
     tracker.acceptSnapshot(snapshot([thread("running", 10)]));
@@ -227,6 +341,14 @@ describe("BrowserNotificationTracker", () => {
           thread: { ...worker, state, currentTurnId: null, updatedAt: updatedAt + offset + 1 },
         });
       }
+      const completedAt = updatedAt + 4;
+      const explicitCompletion = {
+        ...worker,
+        state: "running" as const,
+        updatedAt: completedAt,
+        workerCompletionNotification: { id: "final", completedAt },
+      };
+      tracker.acceptEvent({ type: "thread.upserted", thread: explicitCompletion });
     }
 
     expect(notifications.map(({ title, options }) => [title, options?.body, options?.tag])).toEqual(
@@ -235,6 +357,7 @@ describe("BrowserNotificationTracker", () => {
         ["Задача завершена", "Прямой запуск", "completed:direct-worker"],
         ["Задача завершилась с ошибкой", "Прямой запуск", "failed:direct-worker"],
         ["Codex ждёт решения", "Прямой запуск", "needs-attention:direct-worker"],
+        ["Задача завершена", "Прямой запуск", "completed:direct-worker"],
       ],
     );
   });
@@ -264,6 +387,23 @@ describe("BrowserNotificationTracker", () => {
     );
 
     expect(notifications.map(({ options }) => options)).toEqual([{ body: "Прямой запуск", tag }]);
+  });
+
+  it("applies delegated and parent ID filters to explicit reconnect completions", () => {
+    const tracker = new BrowserNotificationTracker();
+    const workers = workerThreads();
+    tracker.acceptSnapshot(snapshot(workers));
+    tracker.acceptSnapshot(
+      snapshot(
+        workers.map((worker) => ({
+          ...worker,
+          updatedAt: 20,
+          unread: true,
+          workerCompletionNotification: { id: "final", completedAt: 20 },
+        })),
+      ),
+    );
+    expect(notifications.map(({ options }) => options?.tag)).toEqual(["completed:direct-worker"]);
   });
 
   it("does not display system notifications while the page is visible", () => {
@@ -391,6 +531,19 @@ function thread(state: ThreadSummary["state"], updatedAt: number): ThreadSummary
     queuedMessageCount: 0,
     browserStatus: "disabled",
     settings: { collaborationMode: "default" },
+  };
+}
+
+function workerNotificationThread(
+  state: ThreadSummary["state"],
+  updatedAt: number,
+  workerCompletionNotification: ThreadSummary["workerCompletionNotification"],
+) {
+  return {
+    ...thread(state, updatedAt),
+    unread: state === "completed" || state === "failed" || state === "interrupted",
+    workerSession: { name: "Тимлид" },
+    workerCompletionNotification,
   };
 }
 

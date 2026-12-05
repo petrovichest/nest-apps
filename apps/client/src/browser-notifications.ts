@@ -19,9 +19,10 @@ export async function requestBrowserNotificationPermission(): Promise<BrowserNot
 }
 
 export class BrowserNotificationTracker {
-  private readonly threadStates = new Map<string, string>();
+  private readonly threadStates = new Map<string, ThreadSummary["state"]>();
   private readonly threadTitles = new Map<string, string>();
   private readonly notifiableThreadIds = new Set<string>();
+  private workerCompletionIds = new Map<string, string>();
   private readonly attentionThreads = new Map<string, string | null>();
   private serviceWorkerRegistration: Promise<ServiceWorkerRegistration> | null = null;
   private lastObservedAt = 0;
@@ -38,6 +39,8 @@ export class BrowserNotificationTracker {
     const cutoff = this.lastObservedAt;
     const firstConnection = cutoff === 0;
     const previousThreadStates = new Map(this.threadStates);
+    const previousCompletionIds = this.workerCompletionIds;
+    this.workerCompletionIds = new Map();
     let newest = cutoff;
     this.threadStates.clear();
     this.threadTitles.clear();
@@ -47,18 +50,33 @@ export class BrowserNotificationTracker {
     const missedAttention = new Map<string, AppSnapshot["attention"][number]>();
 
     for (const thread of snapshot.threads) {
-      this.threadStates.set(thread.id, notificationState(thread));
+      const state = notificationState(thread);
+      const previous = previousThreadStates.get(thread.id);
+      this.threadStates.set(thread.id, state);
       this.threadTitles.set(thread.id, thread.title);
       if (isNotifiableThread(thread)) this.notifiableThreadIds.add(thread.id);
       newest = Math.max(newest, thread.updatedAt);
+      const completedAt = this.observeWorkerCompletion(
+        thread,
+        previousCompletionIds.get(thread.id),
+      );
+      if (completedAt !== undefined) {
+        newest = Math.max(newest, completedAt);
+        // The server only marks terminal summaries unread, even if a newer turn hides this completion.
+        const terminal =
+          thread.state === "completed" ||
+          thread.state === "failed" ||
+          thread.state === "interrupted";
+        if (!firstConnection && completedAt > cutoff && (thread.unread || !terminal)) {
+          this.showCompletion(thread);
+        }
+      }
       if (
         !firstConnection &&
         this.notifiableThreadIds.has(thread.id) &&
-        (thread.updatedAt > cutoff ||
-          (thread.state === "needsAttention" && previousThreadStates.has(thread.id))) &&
-        (thread.unread || thread.state === "needsAttention") &&
-        (thread.state !== "needsAttention" ||
-          previousThreadStates.get(thread.id) !== "needsAttention")
+        (thread.updatedAt > cutoff || (state === "needsAttention" && previous !== undefined)) &&
+        (thread.unread || state === "needsAttention") &&
+        (state !== "needsAttention" || previous !== "needsAttention")
       ) {
         missedThreads.push(thread);
       }
@@ -107,11 +125,17 @@ export class BrowserNotificationTracker {
       if (previous !== state) {
         this.showThreadState(event.thread);
       }
-      this.lastObservedAt = Math.max(this.lastObservedAt, event.thread.updatedAt);
+      const completedAt = this.observeWorkerCompletion(
+        event.thread,
+        this.workerCompletionIds.get(event.thread.id),
+      );
+      if (completedAt !== undefined) this.showCompletion(event.thread);
+      this.lastObservedAt = Math.max(this.lastObservedAt, event.thread.updatedAt, completedAt ?? 0);
     } else if (event.type === "thread.removed") {
       this.threadStates.delete(event.threadId);
       this.threadTitles.delete(event.threadId);
       this.notifiableThreadIds.delete(event.threadId);
+      this.workerCompletionIds.delete(event.threadId);
     } else if (event.type === "attention.upserted") {
       if (!this.attentionThreads.has(event.attention.id)) {
         this.attentionThreads.set(event.attention.id, event.attention.threadId);
@@ -134,17 +158,31 @@ export class BrowserNotificationTracker {
     }
   }
 
+  private observeWorkerCompletion(
+    thread: ThreadSummary,
+    previousId: string | undefined,
+  ): number | undefined {
+    const completion = thread.workerCompletionNotification;
+    if (!this.notifiableThreadIds.has(thread.id) || !completion) return;
+    this.workerCompletionIds.set(thread.id, completion.id);
+    if (completion.id !== previousId) return completion.completedAt;
+  }
+
+  private showCompletion(thread: ThreadSummary): void {
+    this.show(
+      translate(this.language, "Задача завершена"),
+      this.displayThreadTitle(thread.title),
+      `completed:${thread.id}`,
+      thread.id,
+    );
+  }
+
   private showThreadState(thread: ThreadSummary): void {
     const { id: threadId, title: threadTitle } = thread;
     const state = notificationState(thread);
     if (!this.notifiableThreadIds.has(threadId)) return;
     if (state === "completed") {
-      this.show(
-        translate(this.language, "Задача завершена"),
-        this.displayThreadTitle(threadTitle),
-        `completed:${threadId}`,
-        threadId,
-      );
+      if (thread.workerCompletionNotification === undefined) this.showCompletion(thread);
     } else if (state === "failed") {
       this.show(
         translate(this.language, "Задача завершилась с ошибкой"),
