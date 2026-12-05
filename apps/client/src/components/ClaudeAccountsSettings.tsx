@@ -875,6 +875,11 @@ function AccountWizard({
     const notice = tokenErrorRef.current;
     if (!notice) return;
 
+    const scrollOptions: ScrollIntoViewOptions = {
+      block: "nearest",
+      inline: "nearest",
+      behavior: "instant",
+    };
     const dialog = notice.closest('[role="dialog"]');
     const focused = notice.ownerDocument.activeElement;
     if (
@@ -884,23 +889,27 @@ function AccountWizard({
       dialog.contains(focused) &&
       !focused.matches(":disabled")
     ) {
-      // When the error and focused control cannot fit together, keep the control in view.
-      const errorBounds = notice.getBoundingClientRect();
       const focusBounds = focused.getBoundingClientRect();
-      const { scrollMarginTop, scrollMarginBottom } = getComputedStyle(notice);
-      const top = Math.min(focusBounds.top, errorBounds.top - parseFloat(scrollMarginTop));
-      const bottom = Math.max(
-        focusBounds.bottom,
-        errorBounds.bottom + parseFloat(scrollMarginBottom),
-      );
-      if (bottom - top > dialog.clientHeight) return;
+      const errorBounds = notice.getBoundingClientRect();
+      const visibleTop = dialog.getBoundingClientRect().top + dialog.clientTop;
+      const visibleBottom = visibleTop + dialog.clientHeight;
+      const { outlineWidth, outlineOffset } = getComputedStyle(focused);
+      const outline = Math.max(0, parseFloat(outlineWidth) + parseFloat(outlineOffset));
+      const top = Math.min(focusBounds.top - outline, errorBounds.top);
+      const bottom = Math.max(focusBounds.bottom + outline, errorBounds.bottom);
+
+      // Reveal both as a group when possible. Otherwise preserve the focused control.
+      if (bottom - top <= dialog.clientHeight) {
+        if (top < visibleTop) dialog.scrollTop = Math.floor(dialog.scrollTop + top - visibleTop);
+        else if (bottom > visibleBottom)
+          dialog.scrollTop = Math.ceil(dialog.scrollTop + bottom - visibleBottom);
+      } else if (focusBounds.top < visibleTop || focusBounds.bottom > visibleBottom) {
+        focused.scrollIntoView?.(scrollOptions);
+      }
+      return;
     }
 
-    notice.scrollIntoView?.({
-      block: "nearest",
-      inline: "nearest",
-      behavior: "instant",
-    });
+    notice.scrollIntoView?.(scrollOptions);
   }, [tokenDetails?.text]);
 
   const parsed = useMemo(() => {
