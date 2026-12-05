@@ -22,7 +22,7 @@ export class BrowserNotificationTracker {
   private readonly threadStates = new Map<string, ThreadSummary["state"]>();
   private readonly threadTitles = new Map<string, string>();
   private readonly notifiableThreadIds = new Set<string>();
-  private workerCompletionIds = new Map<string, string>();
+  private workerCompletionIds = new Map<string, string | null>();
   private readonly attentionThreads = new Map<string, string | null>();
   private serviceWorkerRegistration: Promise<ServiceWorkerRegistration> | null = null;
   private lastObservedAt = 0;
@@ -56,10 +56,8 @@ export class BrowserNotificationTracker {
       this.threadTitles.set(thread.id, thread.title);
       if (isNotifiableThread(thread)) this.notifiableThreadIds.add(thread.id);
       newest = Math.max(newest, thread.updatedAt);
-      const completedAt = this.observeWorkerCompletion(
-        thread,
-        previousCompletionIds.get(thread.id),
-      );
+      const previousCompletionId = previousCompletionIds.get(thread.id);
+      const completedAt = this.observeWorkerCompletion(thread, previousCompletionId);
       if (completedAt !== undefined) {
         newest = Math.max(newest, completedAt);
         // The server only marks terminal summaries unread, even if a newer turn hides this completion.
@@ -67,7 +65,12 @@ export class BrowserNotificationTracker {
           thread.state === "completed" ||
           thread.state === "failed" ||
           thread.state === "interrupted";
-        if (!firstConnection && completedAt > cutoff && (thread.unread || !terminal)) {
+        // On a known root the changed ID establishes freshness, even at the same timestamp.
+        if (
+          !firstConnection &&
+          (previousCompletionId !== undefined || completedAt > cutoff) &&
+          (thread.unread || !terminal)
+        ) {
           this.showCompletion(thread);
         }
       }
@@ -160,12 +163,12 @@ export class BrowserNotificationTracker {
 
   private observeWorkerCompletion(
     thread: ThreadSummary,
-    previousId: string | undefined,
+    previousId: string | null | undefined,
   ): number | undefined {
     const completion = thread.workerCompletionNotification;
-    if (!this.notifiableThreadIds.has(thread.id) || !completion) return;
-    this.workerCompletionIds.set(thread.id, completion.id);
-    if (completion.id !== previousId) return completion.completedAt;
+    if (completion === undefined || !this.notifiableThreadIds.has(thread.id)) return;
+    this.workerCompletionIds.set(thread.id, completion?.id ?? null);
+    if (completion && completion.id !== previousId) return completion.completedAt;
   }
 
   private showCompletion(thread: ThreadSummary): void {

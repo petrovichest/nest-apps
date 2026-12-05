@@ -109,9 +109,10 @@ final class NotificationEventTracker {
                     String projectedState = thread.optString("state");
                     boolean terminal = "completed".equals(projectedState) ||
                         "failed".equals(projectedState) || "interrupted".equals(projectedState);
+                    // On a known root the changed ID establishes freshness, even at the same timestamp.
                     if (
                         !firstConnection &&
-                        completedAt > cutoff &&
+                        (previousCompletionIds.containsKey(id) || completedAt > cutoff) &&
                         (thread.optBoolean("unread", false) || !terminal)
                     ) {
                         addCompletionNotification(notifications, id, title);
@@ -222,12 +223,12 @@ final class NotificationEventTracker {
     }
 
     private Long observeWorkerCompletion(JSONObject thread, String id, String previousId) {
-        if (!notifiableThreadIds.contains(id)) return null;
+        if (!thread.has(WORKER_COMPLETION) || !notifiableThreadIds.contains(id)) return null;
         JSONObject completion = thread.optJSONObject(WORKER_COMPLETION);
-        if (completion == null) return null;
-        String completionId = completion.optString("id");
+        String completionId = completion == null ? null : completion.optString("id");
         workerCompletionIds.put(id, completionId);
-        return completionId.equals(previousId) ? null : completion.optLong("completedAt", 0);
+        return completion != null && !completionId.equals(previousId)
+            ? completion.optLong("completedAt", 0) : null;
     }
 
     private void addCompletionNotification(

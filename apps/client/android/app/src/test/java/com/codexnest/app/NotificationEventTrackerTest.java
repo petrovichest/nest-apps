@@ -84,12 +84,10 @@ public class NotificationEventTrackerTest {
     }
 
     @Test
-    public void reconnectUsesExplicitCompletionTimeAndUnreadEvenAfterAQuietTurn() throws Exception {
-        String intermediate = notificationThread("completed", 200, NO_WORKER_COMPLETION);
+    public void reconnectUsesCompletionTimeAndUnreadForAnUnknownMarker() throws Exception {
         for (long completedAt : new long[]{200, 300}) {
             for (boolean unread : new boolean[]{false, true}) {
-                NotificationEventTracker tracker = new NotificationEventTracker(100);
-                assertEquals(0, tracker.accept(snapshotFrame(intermediate)).size());
+                NotificationEventTracker tracker = new NotificationEventTracker(200);
 
                 JSONObject quiet = new JSONObject(
                     notificationThread("completed", 500, workerCompletion("final", completedAt))
@@ -104,6 +102,46 @@ public class NotificationEventTrackerTest {
                 quiet.put("updatedAt", 600);
                 assertEquals(0, tracker.accept(snapshotFrame(quiet.toString())).size());
             }
+        }
+    }
+
+    @Test
+    public void reconnectCatchesUpDistinctWorkerCompletionIdsInTheSameSecond() throws Exception {
+        String waiting = notificationThread("completed", 2_000, NO_WORKER_COMPLETION);
+        String active = new JSONObject(notificationThread("running", 2_000, workerCompletion("final", 2_000)))
+            .put("currentTurnId", "background-turn").put("queuedMessageCount", 1).put("unread", false)
+            .toString();
+        String finalSnapshot = snapshotFrame(active);
+        String unrelated = new JSONObject(notificationThread("running", 3_000, ""))
+            .put("id", "unrelated").put("unread", false).toString();
+
+        for (boolean observedLive : new boolean[]{false, true}) {
+            NotificationEventTracker tracker = new NotificationEventTracker(0);
+            if (observedLive) {
+                tracker.accept(snapshotFrame(notificationThread("running", 1_000, "")));
+                assertEquals(0, tracker.accept(eventFrame(2, waiting)).size());
+                assertEquals(0, tracker.accept(eventFrame(3, unrelated)).size());
+            } else {
+                assertEquals(0, tracker.accept(snapshotFrame(waiting)).size());
+            }
+
+            List<CodexNotification> caughtUp = tracker.accept(finalSnapshot);
+            assertEquals(1, caughtUp.size());
+            assertEquals(CodexNotification.Kind.COMPLETED, caughtUp.get(0).kind);
+            assertEquals("one", caughtUp.get(0).threadId);
+            assertEquals(0, tracker.accept(finalSnapshot).size());
+            assertEquals(0, tracker.accept(eventFrame(4, active)).size());
+
+            String next = snapshotFrame(new JSONObject(
+                notificationThread("queued", 2_000, workerCompletion("second-final", 2_000))
+            ).put("unread", false).toString());
+            assertEquals(1, tracker.accept(next).size());
+            assertEquals(0, tracker.accept(next).size());
+
+            String alreadyRead = snapshotFrame(new JSONObject(
+                notificationThread("completed", 2_000, workerCompletion("read", 2_000))
+            ).put("unread", false).toString());
+            assertEquals(0, tracker.accept(alreadyRead).size());
         }
     }
 

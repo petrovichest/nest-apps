@@ -154,12 +154,10 @@ describe("BrowserNotificationTracker", () => {
     { completedAt: 20, unread: true, expected: 0 },
     { completedAt: 30, unread: false, expected: 0 },
   ])(
-    "catches up the explicit completion using its own time and unread state: %j",
+    "uses the timestamp cutoff and unread state for a previously unknown marker: %j",
     ({ completedAt, unread, expected }) => {
       const tracker = new BrowserNotificationTracker();
-      tracker.acceptSnapshot(snapshot([workerNotificationThread("running", 10, null)]));
-      const intermediate = workerNotificationThread("completed", 20, null);
-      tracker.acceptSnapshot(snapshot([intermediate]));
+      tracker.acceptSnapshot(snapshot([thread("running", 20)]));
       expect(notifications).toHaveLength(0);
 
       const quiet = {
@@ -170,6 +168,48 @@ describe("BrowserNotificationTracker", () => {
       tracker.acceptSnapshot(snapshot([quiet]));
       tracker.acceptSnapshot(snapshot([{ ...quiet, updatedAt: 60 }]));
       expect(notifications).toHaveLength(expected);
+    },
+  );
+
+  it.each(["snapshot", "live"] as const)(
+    "catches up distinct completion IDs in the same second after observing null by %s",
+    (source) => {
+      const tracker = new BrowserNotificationTracker();
+      const waiting = workerNotificationThread("completed", 2_000, null);
+      const unrelated = { ...thread("running", 3_000), id: "unrelated" };
+      if (source === "snapshot") {
+        tracker.acceptSnapshot(snapshot([waiting]));
+      } else {
+        tracker.acceptSnapshot(snapshot([thread("running", 1_000)]));
+        tracker.acceptEvent({ type: "thread.upserted", thread: waiting });
+        tracker.acceptEvent({ type: "thread.upserted", thread: unrelated });
+      }
+      expect(notifications).toHaveLength(0);
+
+      const nextTurn = {
+        ...workerNotificationThread("running", 2_000, { id: "final", completedAt: 2_000 }),
+        queuedMessageCount: 1,
+      };
+      tracker.acceptSnapshot(snapshot([nextTurn]));
+      expect(notifications.map(({ options }) => options?.tag)).toEqual(["completed:thread"]);
+      tracker.acceptSnapshot(snapshot([nextTurn]));
+      tracker.acceptEvent({ type: "thread.upserted", thread: nextTurn });
+      expect(notifications).toHaveLength(1);
+
+      const secondCompletion = workerNotificationThread("queued", 2_000, {
+        id: "second-final",
+        completedAt: 2_000,
+      });
+      tracker.acceptSnapshot(snapshot([secondCompletion]));
+      tracker.acceptSnapshot(snapshot([secondCompletion]));
+      expect(notifications).toHaveLength(2);
+
+      const alreadyRead = {
+        ...workerNotificationThread("completed", 2_000, { id: "read", completedAt: 2_000 }),
+        unread: false,
+      };
+      tracker.acceptSnapshot(snapshot([alreadyRead]));
+      expect(notifications).toHaveLength(2);
     },
   );
 
