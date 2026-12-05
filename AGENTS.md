@@ -23,6 +23,12 @@
 - Verify the exact commit on a working branch, then fast-forward `main` after
   `verify` passes. Preserve branch protection and the updater's readiness and
   rollback checks. PRs and independent approvals are optional.
+- The agent responsible for a task must integrate the work from every branch created
+  for that task, including delegated branches, into `main` through this verification
+  flow. Once `origin/main` contains the verified work, delete those task branches
+  locally and on `origin` if pushed. Check each branch for remaining work before
+  deleting it. Leave unrelated branches alone. If integration or cleanup is blocked,
+  keep the affected branch and report its name and the blocker.
 - Run native lifecycle tests in an isolated installation with its own HOME, state,
   credentials, ports, service manager, and native daemon. Keep user installations
   and credentials out of the fixture.
