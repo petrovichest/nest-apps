@@ -429,6 +429,7 @@ async function createHarness(options: { disconnectWaitMs?: number } = {}) {
     descriptor: async () => undefined,
     close: async () => {},
     setSessionMessagingMcp: () => {},
+    setWorkerMemorySessions: () => {},
     setBrowserLaunch: (provider: NonNullable<SessionLaunch>) => {
       launchConfig = provider;
     },
