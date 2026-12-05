@@ -489,6 +489,8 @@ export async function buildApp(engine: Engine) {
         throw new AppError("conflict", "Message is being dispatched", 409);
       thread.queue = thread.queue.filter((m) => m.id !== request.params.messageId);
       await engine.save();
+      if (message)
+        await kanban.cancelWorkerCompletionResult(request.params.id, request.params.messageId);
       engine.publish({
         type: "queue.changed",
         threadId: request.params.id,

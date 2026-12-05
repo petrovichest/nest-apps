@@ -334,6 +334,8 @@ export type ThreadSummary = {
   settings: SessionSettings;
   relation: ThreadRelation;
   workerSession?: WorkerSessionSummary;
+  /** Latest user-task completion for a Kanban worker root. Null opts in before the first one. */
+  workerCompletionNotification?: { id: string; completedAt: number } | null;
   /** The session leads a CodexNest managed team. */
   teamLead?: true;
   canAcceptDirectInput?: boolean | null;

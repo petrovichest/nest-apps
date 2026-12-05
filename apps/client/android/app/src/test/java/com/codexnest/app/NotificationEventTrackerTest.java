@@ -4,11 +4,13 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotEquals;
 
 import java.util.List;
+import org.json.JSONObject;
 import org.junit.Test;
 
 public class NotificationEventTrackerTest {
 
     private static final String DIRECT_WORKER = "\"workerSession\":{\"name\":\"Reviewer\"}";
+    private static final String NO_WORKER_COMPLETION = "\"workerCompletionNotification\":null";
     private static final List<String> WORKER_METADATA = List.of(
         DIRECT_WORKER,
         "\"workerSession\":{\"name\":\"Reviewer\",\"delegated\":true}",
@@ -53,6 +55,167 @@ public class NotificationEventTrackerTest {
         List<CodexNotification> done = tracker.accept(eventFrame(3, notificationThread("completed", 300, "")));
         assertEquals(1, done.size());
         assertEquals(CodexNotification.Kind.COMPLETED, done.get(0).kind);
+    }
+
+    @Test
+    public void explicitLiveCompletionNotifiesOnceWithQueuedOrActiveWork() throws Exception {
+        NotificationEventTracker tracker = new NotificationEventTracker(0);
+        tracker.accept(snapshotFrame(notificationThread("running", 100, NO_WORKER_COMPLETION)));
+        assertEquals(0, tracker.accept(
+            eventFrame(2, notificationThread("completed", 200, NO_WORKER_COMPLETION))
+        ).size());
+
+        String completion = workerCompletion("final", 300);
+        String queued = notificationThread("completed", 300, completion + ",\"queuedMessageCount\":1");
+        List<CodexNotification> done = tracker.accept(eventFrame(3, queued));
+        assertEquals(1, done.size());
+        assertEquals(CodexNotification.Kind.COMPLETED, done.get(0).kind);
+        assertEquals("one", done.get(0).threadId);
+
+        String quiet = notificationThread("completed", 500, completion);
+        assertEquals(0, tracker.accept(eventFrame(4, quiet)).size());
+        assertEquals(0, tracker.accept(snapshotFrame(quiet)).size());
+        assertEquals(0, tracker.accept(eventFrame(5, notificationThread("completed", 600, completion))).size());
+
+        String second = notificationThread("running", 700, workerCompletion("second-final", 700));
+        List<CodexNotification> secondDone = tracker.accept(eventFrame(6, second));
+        assertEquals(1, secondDone.size());
+        assertEquals(CodexNotification.Kind.COMPLETED, secondDone.get(0).kind);
+    }
+
+    @Test
+    public void reconnectUsesCompletionTimeAndUnreadForAnUnknownMarker() throws Exception {
+        for (long completedAt : new long[]{200, 300}) {
+            for (boolean unread : new boolean[]{false, true}) {
+                NotificationEventTracker tracker = new NotificationEventTracker(200);
+
+                JSONObject quiet = new JSONObject(
+                    notificationThread("completed", 500, workerCompletion("final", completedAt))
+                ).put("unread", unread).put("queuedMessageCount", 1);
+                List<CodexNotification> done = tracker.accept(snapshotFrame(quiet.toString()));
+                if (completedAt > 200 && unread) {
+                    assertEquals(1, done.size());
+                    assertEquals(CodexNotification.Kind.COMPLETED, done.get(0).kind);
+                } else {
+                    assertEquals(0, done.size());
+                }
+                quiet.put("updatedAt", 600);
+                assertEquals(0, tracker.accept(snapshotFrame(quiet.toString())).size());
+            }
+        }
+    }
+
+    @Test
+    public void reconnectCatchesUpDistinctWorkerCompletionIdsInTheSameSecond() throws Exception {
+        String waiting = notificationThread("completed", 2_000, NO_WORKER_COMPLETION);
+        String active = new JSONObject(notificationThread("running", 2_000, workerCompletion("final", 2_000)))
+            .put("currentTurnId", "background-turn").put("queuedMessageCount", 1).put("unread", false)
+            .toString();
+        String finalSnapshot = snapshotFrame(active);
+        String unrelated = new JSONObject(notificationThread("running", 3_000, ""))
+            .put("id", "unrelated").put("unread", false).toString();
+
+        for (boolean observedLive : new boolean[]{false, true}) {
+            NotificationEventTracker tracker = new NotificationEventTracker(0);
+            if (observedLive) {
+                tracker.accept(snapshotFrame(notificationThread("running", 1_000, "")));
+                assertEquals(0, tracker.accept(eventFrame(2, waiting)).size());
+                assertEquals(0, tracker.accept(eventFrame(3, unrelated)).size());
+            } else {
+                assertEquals(0, tracker.accept(snapshotFrame(waiting)).size());
+            }
+
+            List<CodexNotification> caughtUp = tracker.accept(finalSnapshot);
+            assertEquals(1, caughtUp.size());
+            assertEquals(CodexNotification.Kind.COMPLETED, caughtUp.get(0).kind);
+            assertEquals("one", caughtUp.get(0).threadId);
+            assertEquals(0, tracker.accept(finalSnapshot).size());
+            assertEquals(0, tracker.accept(eventFrame(4, active)).size());
+
+            String next = snapshotFrame(new JSONObject(
+                notificationThread("queued", 2_000, workerCompletion("second-final", 2_000))
+            ).put("unread", false).toString());
+            assertEquals(1, tracker.accept(next).size());
+            assertEquals(0, tracker.accept(next).size());
+
+            String alreadyRead = snapshotFrame(new JSONObject(
+                notificationThread("completed", 2_000, workerCompletion("read", 2_000))
+            ).put("unread", false).toString());
+            assertEquals(0, tracker.accept(alreadyRead).size());
+        }
+    }
+
+    @Test
+    public void activeWorkerCompletionNotifiesOnceWithUnreadFalse() throws Exception {
+        String beforeCompletion = snapshotFrame(notificationThread("completed", 200, NO_WORKER_COMPLETION));
+        for (String state : List.of("running", "queued")) {
+            JSONObject nextTurn = new JSONObject(
+                notificationThread(state, 400, workerCompletion("final", 300))
+            ).put("unread", false).put("queuedMessageCount", 1);
+            if ("running".equals(state)) nextTurn.put("currentTurnId", "background-turn");
+            String active = nextTurn.toString();
+
+            NotificationEventTracker reconnect = new NotificationEventTracker(0);
+            reconnect.accept(beforeCompletion);
+            List<CodexNotification> missed = reconnect.accept(snapshotFrame(active));
+            assertEquals(1, missed.size());
+            assertEquals(CodexNotification.Kind.COMPLETED, missed.get(0).kind);
+            assertEquals(0, reconnect.accept(snapshotFrame(nextTurn.put("updatedAt", 500).toString())).size());
+            assertEquals(0, reconnect.accept(eventFrame(2, active)).size());
+
+            NotificationEventTracker live = new NotificationEventTracker(0);
+            live.accept(beforeCompletion);
+            List<CodexNotification> done = live.accept(eventFrame(2, active));
+            assertEquals(1, done.size());
+            assertEquals(CodexNotification.Kind.COMPLETED, done.get(0).kind);
+            assertEquals(0, live.accept(snapshotFrame(active)).size());
+        }
+    }
+
+    @Test
+    public void newTrackerRemembersCompletionFromInitialSnapshotAndCatchesUpWithStoredCutoff()
+        throws Exception {
+        String completed = notificationThread("completed", 500, workerCompletion("final", 300));
+        NotificationEventTracker first = new NotificationEventTracker(0);
+        assertEquals(0, first.accept(snapshotFrame(completed)).size());
+        assertEquals(0, first.accept(eventFrame(2, completed)).size());
+
+        NotificationEventTracker restored = new NotificationEventTracker(200);
+        List<CodexNotification> done = restored.accept(snapshotFrame(completed));
+        assertEquals(1, done.size());
+        assertEquals(CodexNotification.Kind.COMPLETED, done.get(0).kind);
+        assertEquals(0, new NotificationEventTracker(restored.lastObservedAt())
+            .accept(snapshotFrame(completed)).size());
+    }
+
+    @Test
+    public void failedAndAttentionStillNotifyForWorkersLiveAndOnReconnect() throws Exception {
+        String running = notificationThread("running", 100, NO_WORKER_COMPLETION);
+        String failed = notificationThread("failed", 200, NO_WORKER_COMPLETION);
+        String attention = "{\"id\":\"attention-1\",\"threadId\":\"one\",\"createdAt\":210}";
+
+        NotificationEventTracker live = new NotificationEventTracker(0);
+        live.accept(snapshotFrame(running));
+        List<CodexNotification> liveFailed = live.accept(eventFrame(2, failed));
+        assertEquals(1, liveFailed.size());
+        assertEquals(CodexNotification.Kind.FAILED, liveFailed.get(0).kind);
+        List<CodexNotification> liveAttention = live.accept(
+            "{\"type\":\"event\",\"sequence\":3,\"event\":{\"type\":\"attention.upserted\",\"attention\":"
+                + attention + "}}"
+        );
+        assertEquals(1, liveAttention.size());
+        assertEquals(CodexNotification.Kind.ATTENTION, liveAttention.get(0).kind);
+
+        NotificationEventTracker reconnect = new NotificationEventTracker(0);
+        reconnect.accept(snapshotFrame(running));
+        List<CodexNotification> missed = reconnect.accept(snapshotFrame(failed, attention));
+        assertEquals(2, missed.size());
+        assertEquals(CodexNotification.Kind.FAILED, missed.get(0).kind);
+        assertEquals(CodexNotification.Kind.ATTENTION, missed.get(1).kind);
+    }
+
+    private static String workerCompletion(String id, long completedAt) {
+        return "\"workerCompletionNotification\":{\"id\":\"" + id + "\",\"completedAt\":" + completedAt + "}";
     }
 
     private static String notificationThread(String state, long updatedAt, String extra) {
@@ -312,7 +475,10 @@ public class NotificationEventTrackerTest {
             assertWorkerNotification(worker, CodexNotification.Kind.ATTENTION, tracker.accept(
                 eventFrame(6, notificationThread("needsAttention", 500, worker))
             ));
-            assertEquals(500, tracker.lastObservedAt());
+            assertWorkerNotification(worker, CodexNotification.Kind.COMPLETED, tracker.accept(
+                eventFrame(7, notificationThread("running", 600, worker + "," + workerCompletion("final", 600)))
+            ));
+            assertEquals(600, tracker.lastObservedAt());
         }
     }
 
@@ -342,6 +508,11 @@ public class NotificationEventTrackerTest {
                 )
             ));
             assertEquals(210, restored.lastObservedAt());
+            assertWorkerNotification(worker, CodexNotification.Kind.COMPLETED,
+                new NotificationEventTracker(100).accept(
+                    snapshotFrame(notificationThread("running", 200, worker + "," + workerCompletion("final", 200)))
+                )
+            );
         }
     }
 

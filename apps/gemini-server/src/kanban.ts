@@ -7,6 +7,7 @@ import {
   lastReply,
   readArchitectSkill,
   registerKanbanRoutes,
+  kanbanResumeMessageId,
 } from "@nest-apps/kanban";
 import type { Engine } from "./engine";
 import { listGeminiSkills } from "./skills";
@@ -94,7 +95,7 @@ export async function registerGeminiKanban(
         return { threadId: thread.id, sessionUrl: `/threads/${encodeURIComponent(thread.id)}` };
       },
       async resume(job) {
-        const clientMessageId = `kanban:${job.id}:resume`;
+        const clientMessageId = kanbanResumeMessageId(job.id);
         // An old result may already have been admitted in the legacy delivery mode.
         const previous = engine.data.threads[job.threadId]?.receipts[clientMessageId];
         await engine.send(
@@ -130,7 +131,10 @@ export async function registerGeminiKanban(
       },
     },
   });
-  engine.setWorkerSessionProvider((id) => service.workerSession(id));
+  engine.setWorkerSummaryProvider(
+    (id) => service.workerSummary(id),
+    (id, turn) => service.notifyWorkerCompletion(id, turn),
+  );
   registerKanbanRoutes(app, service, (id) => engine.project(id).path, "gemini");
   const observe = (frame: ServerFrame) => {
     if (frame.type !== "event") return;

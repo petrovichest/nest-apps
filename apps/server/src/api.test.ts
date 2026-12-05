@@ -1,6 +1,6 @@
 import { EventEmitter } from "node:events";
 import { execFile } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   access,
   appendFile,
@@ -29,6 +29,7 @@ import {
   BROWSER_EXTENSION_WEBSOCKET_PATH,
   BROWSER_TOOL_NAMES,
   type ServerEvent,
+  type ServerFrame,
   type ThreadSummary,
   type WorkerProcess,
 } from "@codexnest/protocol";
@@ -3213,6 +3214,269 @@ describe("skills API and explicit invocation", () => {
 });
 
 describe("worker result delivery", () => {
+  it.each([
+    {
+      scenario: "background result queued before the final turn ends",
+      backgroundBeforeFinal: true,
+    },
+    { scenario: "background result arrives after the final turn", backgroundBeforeFinal: false },
+    { scenario: "manual message queued during the background turn", queueManual: true },
+  ])(
+    "streams worker completions with $scenario",
+    async ({ backgroundBeforeFinal, queueManual }) => {
+      const projectPath = await createApiTestRepository();
+      const { app, bridge, headers, projection, store } = await createTeamHarness({ projectPath });
+      const kanbanDir = join(dirname(store.path), "kanban");
+      const workers = new WorkerStore(join(kanbanDir, "workers"));
+      const projectKey = await workers.projectKey(projectPath);
+      const settings = { codex: { collaborationMode: "default" as const, model: "gpt-a" } };
+      const lead = await workers.create(
+        { name: "Lead", role: "Coordinate", instructions: "", settings, coordinates: true },
+        projectKey,
+      );
+      const reviewer = await workers.create(
+        { name: "Reviewer", role: "Review", instructions: "", settings },
+        projectKey,
+      );
+      const sockets: WebSocket[] = [];
+      const connect = async () => {
+        const socket = await app.injectWS("/api/v1/events", {
+          headers: { origin: "http://localhost" },
+        });
+        sockets.push(socket);
+        const frames: ServerFrame[] = [];
+        socket.on("message", (data) => frames.push(JSON.parse(data.toString()) as ServerFrame));
+        socket.send(JSON.stringify({ type: "authenticate", token: "correct" }));
+        await vi.waitFor(() => expect(frames[0]?.type).toBe("snapshot"));
+        return { socket, frames };
+      };
+      const agent = async (id: string, command: string, payload: object) => {
+        const { stdout } = await execFileAsync(process.execPath, [
+          join(kanbanDir, "agent.mjs"),
+          join(kanbanDir, "capabilities", `worker-codex-${id}.json`),
+          command,
+          JSON.stringify(payload),
+        ]);
+        return JSON.parse(stdout);
+      };
+      const finishTurn = (threadId: string, reply: string) => {
+        const turns = bridge.threadTurns.get(threadId)!;
+        const turn: Turn = { ...turns.at(-1)!, status: "completed" };
+        turn.items = [...turn.items, agentMessage(`answer-${turn.id}`, reply)];
+        turns[turns.length - 1] = turn;
+        bridge.emit("notification", {
+          method: "turn/completed",
+          params: { threadId, turn },
+        } satisfies ServerNotification);
+        return turn.id;
+      };
+      const backgroundGate = Promise.withResolvers<void>();
+      const manualGate = Promise.withResolvers<void>();
+      try {
+        const opened = await app.inject({
+          method: "POST",
+          url: `/api/v1/workers/${lead.id}/sessions?projectId=project`,
+          headers,
+          payload: { creationId: randomUUID() },
+        });
+        expect(opened.statusCode).toBe(200);
+        const { threadId } = opened.json<{ threadId: string }>();
+        const source = projection.summary(threadId)!.workerSession!;
+        const live = await connect();
+        const process = async () => {
+          const response = await app.inject({
+            url: `/api/v1/workers/processes?processId=${source.processId}`,
+            headers,
+          });
+          return response.json<WorkerProcess[]>()[0]!.sessions;
+        };
+        type Notification = ThreadSummary["workerCompletionNotification"];
+        const nextTerminal = async (
+          reply: string,
+          queuedMessageCount: number,
+          expected: Notification | "new",
+        ) => {
+          const index = live.frames.length;
+          const turnId = finishTurn(threadId, reply);
+          const matches = (thread: ThreadSummary) =>
+            thread.id === threadId &&
+            thread.state === "completed" &&
+            !thread.currentTurnId &&
+            thread.unread &&
+            thread.workerSession?.sessionId === source.sessionId &&
+            !thread.workerSession.delegated &&
+            !thread.workerSession.parentThreadId &&
+            thread.queuedMessageCount === queuedMessageCount &&
+            (expected === "new"
+              ? thread.workerCompletionNotification?.id === turnId
+              : JSON.stringify(thread.workerCompletionNotification) === JSON.stringify(expected));
+          await vi.waitFor(() =>
+            expect(
+              live.frames
+                .slice(index)
+                .some(
+                  (frame) =>
+                    frame.type === "event" &&
+                    frame.event.type === "thread.upserted" &&
+                    matches(frame.event.thread),
+                ),
+            ).toBe(true),
+          );
+          const reconnected = await connect();
+          const snapshot = reconnected.frames[0]!;
+          const thread = snapshot.type === "snapshot" && snapshot.snapshot.threads.find(matches);
+          expect(thread).toBeTruthy();
+          reconnected.socket.terminate();
+          return { turnId, marker: thread ? thread.workerCompletionNotification : undefined };
+        };
+        const sent = await app.inject({
+          method: "POST",
+          url: `/api/v1/threads/${threadId}/turns`,
+          headers,
+          payload: { input: "Combine two reviews", clientMessageId: "original-request" },
+        });
+        expect(sent.statusCode).toBe(201);
+        const delegate = async (childThread: string, wait: boolean) => {
+          bridge.nextCreatedThreadId = childThread;
+          const { id } = (await agent(source.sessionId, "worker_delegate", {
+            workerId: reviewer.id,
+            wait,
+            title: childThread,
+            description: "Check the change",
+            expectedResult: "A verdict",
+          })) as { id: string };
+          await vi.waitFor(async () =>
+            expect(await process()).toContainEqual(
+              expect.objectContaining({
+                id,
+                threadId: childThread,
+                parentId: source.sessionId,
+              }),
+            ),
+          );
+          await vi.waitFor(() =>
+            expect(projection.summary(childThread)?.currentTurnId).toBeTruthy(),
+          );
+          return { id, childThread, messageId: `kanban:${id}:resume` };
+        };
+        const first = await delegate("first-review", true);
+        const last = await delegate("last-review", true);
+        const background = await delegate("background-review", false);
+        const completeChild = async (child: typeof first) => {
+          expect(await agent(child.id, "worker_finish", { result: child.childThread })).toEqual({
+            accepted: true,
+          });
+          finishTurn(child.childThread, "Review sent");
+        };
+        const waitForDelivery = async (messageId: string) => {
+          await vi.waitFor(() =>
+            expect(store.view().messageReceipts?.[messageId]).toMatchObject({
+              threadId,
+              status: "delivered",
+              turnId: expect.any(String),
+            }),
+          );
+        };
+
+        await nextTerminal("Waiting for both reviews", 0, null);
+        await vi.waitFor(async () =>
+          expect((await process())[0]).toMatchObject({
+            status: "waiting",
+            waitingFor: [first.id, last.id],
+          }),
+        );
+        await completeChild(first);
+        await waitForDelivery(first.messageId);
+        await nextTerminal("First review incorporated, waiting for the last one", 0, null);
+        await vi.waitFor(async () =>
+          expect((await process())[0]).toMatchObject({
+            status: "waiting",
+            waitingFor: [last.id],
+          }),
+        );
+        await completeChild(last);
+        await waitForDelivery(last.messageId);
+
+        // Hold the next native turn so a reconnect sees the completed turn with its queue intact.
+        const original = bridge.request.getMockImplementation()!;
+        bridge.request.mockImplementation(async (method, params = {}) => {
+          if (method === "turn/start" && params.clientUserMessageId === background.messageId)
+            await backgroundGate.promise;
+          if (method === "turn/start" && params.clientUserMessageId === "manual-request")
+            await manualGate.promise;
+          return original(method, params);
+        });
+        if (backgroundBeforeFinal) {
+          await completeChild(background);
+          await vi.waitFor(() =>
+            expect(store.view().messageQueues?.[threadId]).toContainEqual(
+              expect.objectContaining({ id: background.messageId }),
+            ),
+          );
+        }
+        const { turnId: finalTurn, marker } = await nextTerminal(
+          "Both reviews incorporated. The task is complete.",
+          backgroundBeforeFinal ? 1 : 0,
+          "new",
+        );
+        expect(marker).toEqual({ id: finalTurn, completedAt: expect.any(Number) });
+        expect(marker!.completedAt).toBeGreaterThan(1_000_000_000_000);
+        await vi.waitFor(async () =>
+          expect((await process())[0]).toMatchObject({
+            status: "completed",
+            waitingFor: [],
+          }),
+        );
+        if (!backgroundBeforeFinal) await completeChild(background);
+        backgroundGate.resolve();
+        await waitForDelivery(background.messageId);
+        if (queueManual) {
+          const queued = await app.inject({
+            method: "POST",
+            url: `/api/v1/threads/${threadId}/queue`,
+            headers,
+            payload: { input: "Check a separate change", clientMessageId: "manual-request" },
+          });
+          expect(queued.statusCode).toBe(202);
+        }
+        const { turnId: backgroundTurn } = await nextTerminal(
+          "Background review noted",
+          queueManual ? 1 : 0,
+          marker,
+        );
+
+        const markedTurns = [finalTurn];
+        const persisted = await new StateStore(store.path).load();
+        expect(persisted.messageReceipts?.[last.messageId]?.turnId).toBe(finalTurn);
+        expect(persisted.messageReceipts?.[background.messageId]?.turnId).toBe(backgroundTurn);
+        expect(persisted.threadMeta[threadId]?.lastResult?.turnId).toBe(backgroundTurn);
+        if (queueManual) {
+          expect(persisted.messageQueues?.[threadId]).toContainEqual(
+            expect.objectContaining({ id: "manual-request" }),
+          );
+          manualGate.resolve();
+          await waitForDelivery("manual-request");
+          const { turnId: manualTurn } = await nextTerminal("Separate change checked", 0, "new");
+          markedTurns.push(manualTurn);
+        }
+        const emitted = new Set(
+          live.frames.flatMap((frame) => {
+            if (frame.type !== "event" || frame.event.type !== "thread.upserted") return [];
+            const { thread } = frame.event;
+            return thread.id === threadId && thread.workerCompletionNotification
+              ? [thread.workerCompletionNotification.id]
+              : [];
+          }),
+        );
+        expect([...emitted]).toEqual(markedTurns);
+      } finally {
+        backgroundGate.resolve();
+        manualGate.resolve();
+        sockets.forEach((socket) => socket.terminate());
+        await app.close();
+      }
+    },
+  );
   it("resumes an idle lead with an incomplete working checklist when a worker finishes", async () => {
     const { app, bridge, projection, store } = await createTeamHarness();
     const result = "Review passed";

@@ -28,6 +28,7 @@ import {
   SESSION_MESSAGE_ID_PREFIX,
   WORKER_MEMORY_GUIDANCE,
   WORKER_TASK_GUIDANCE,
+  kanbanResumeMessageId,
 } from "@nest-apps/kanban";
 import { constants, createReadStream, type Stats } from "node:fs";
 import { access, lstat, mkdir, readFile, realpath, stat } from "node:fs/promises";
@@ -4464,9 +4465,15 @@ export function registerApi(app: FastifyInstance, services: ApiServices): void {
       },
       async resume(job) {
         if (!projection.summary(job.threadId)) throw new ProjectNotFoundError("Session not found");
-        await queue.enqueue(job.threadId, job.prompt, job.images ?? [], `kanban:${job.id}:resume`, {
-          automatic: job.workerResult,
-        });
+        await queue.enqueue(
+          job.threadId,
+          job.prompt,
+          job.images ?? [],
+          kanbanResumeMessageId(job.id),
+          {
+            automatic: job.workerResult,
+          },
+        );
       },
       threadSummary(threadId) {
         const summary = projection.summary(threadId);
@@ -4538,7 +4545,10 @@ export function registerApi(app: FastifyInstance, services: ApiServices): void {
       },
     },
   });
-  projection.setWorkerSessionProvider((id) => kanban.workerSession(id));
+  projection.setWorkerSummaryProvider(
+    (id) => kanban.workerSummary(id),
+    (id, turn) => kanban.notifyWorkerCompletion(id, turn),
+  );
   wakeKanban = () => kanban.wake();
   bridge.on("state", wakeKanban);
   registerKanbanRoutes(
@@ -5903,6 +5913,7 @@ export function registerApi(app: FastifyInstance, services: ApiServices): void {
         .list(request.params.id)
         .find((message) => message.id === request.params.messageId);
       await queue.cancel(request.params.id, request.params.messageId);
+      await kanban.cancelWorkerCompletionResult(request.params.id, request.params.messageId);
       await Promise.all(
         (removed?.files ?? []).map((file) =>
           attachments.remove(request.params.id, file.id).catch(() => undefined),

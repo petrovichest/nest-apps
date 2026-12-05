@@ -7,9 +7,10 @@ import {
   lastReply,
   readArchitectSkill,
   registerKanbanRoutes,
+  kanbanResumeMessageId,
 } from "@nest-apps/kanban";
 import { listClaudeSkills } from "./skills";
-import type { UiService } from "./ui-service";
+import { commandId, type UiService } from "./ui-service";
 import type { ClaudeVoiceService } from "./voice";
 
 /**
@@ -108,10 +109,11 @@ export async function registerClaudeKanban(
         await ui.enqueue(job.threadId, {
           input: job.prompt,
           ...(job.images?.length ? { images: job.images } : {}),
-          clientMessageId: `kanban:${job.id}:resume`,
+          clientMessageId: kanbanResumeMessageId(job.id),
           ...(job.workerResult ? { draftUpdatedAt: null } : {}),
         });
       },
+      workerResultInputId: (_id, clientId) => commandId(clientId),
       threadSummary: (id) => (ui.store.data.threads[id] ? ui.summary(id) : undefined),
       async threadState(id) {
         return ui.store.data.threads[id] ? boardThreadState(ui.summary(id)) : null;
@@ -144,8 +146,9 @@ export async function registerClaudeKanban(
       },
     },
   });
-  ui.setWorkerSessionProvider(
-    (id) => service.workerSession(id),
+  ui.setWorkerSummaryProvider(
+    (id) => service.workerSummary(id),
+    (id, turn) => service.notifyWorkerCompletion(id, turn),
     openRouter ? (id, cwd) => service.workerTurnMemory(id, cwd) : undefined,
   );
   registerKanbanRoutes(app, service, (id) => ui.project(id).path, provider);

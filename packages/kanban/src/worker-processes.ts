@@ -1,6 +1,6 @@
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
-import type { WorkerProcess, WorkerProcessSession } from "@codexnest/protocol";
+import type { ThreadSummary, WorkerProcess, WorkerProcessSession } from "@codexnest/protocol";
 import { atomicJson, KanbanError, KanbanStore } from "./store.js";
 
 type WorkerFollowUp = { id: string; message: string; wait: boolean };
@@ -17,6 +17,15 @@ export type WorkerSession = Omit<WorkerProcessSession, "waitingFor" | "signal"> 
   started?: boolean;
   startsEmpty?: true;
   awaitingWorkers?: boolean;
+  /** Root only. Keep the latest observed and notifiable turns across native owner restarts. */
+  completionNotification?: {
+    observed: NonNullable<ThreadSummary["workerCompletionNotification"]>;
+    latest: NonNullable<ThreadSummary["workerCompletionNotification"]> | null;
+  };
+  /** Result input IDs and whether the root is waiting for each, until their turns finish. */
+  completionResults?: Record<string, boolean>;
+  /** The result was registered before enqueue. Avoid registering it again on admission replay. */
+  completionResultId?: string;
   delivering?: boolean;
   /** False when a finished turn awaits admission to the sender's queue, true after admission. */
   delivered?: boolean;

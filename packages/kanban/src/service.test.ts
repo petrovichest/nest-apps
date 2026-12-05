@@ -20,6 +20,7 @@ import { registerKanbanRoutes } from "./routes.js";
 import type { WorkerSession } from "./worker-processes.js";
 import {
   KanbanService,
+  kanbanResumeMessageId,
   readArchitectSkill,
   type KanbanLaunch,
   type KanbanProviderAdapter,
@@ -681,6 +682,78 @@ it("delegates from an existing project worker session without a board", async ()
   });
   expect(f.launches.codex).toEqual([source, childId, secondId]);
   expect(await service.store.list()).toEqual([]);
+});
+
+it("keeps an awaited completion across a restart, queued results and replay", async () => {
+  const f = await fixture();
+  const service = f.services.codex;
+  const key = await service.workers.projectKey(f.project);
+  const worker = (name: string) =>
+    service.workers.create({ name, role: name, instructions: "", settings: {} }, key);
+  const lead = await worker("Lead");
+  const reviewer = await worker("Reviewer");
+  const source = randomUUID();
+  const { threadId } = await service.startWorker(lead.id, f.project, source);
+  const children = [randomUUID(), randomUUID()];
+  await service.notifyThread(threadId, "running");
+  for (const child of children) {
+    expect(
+      await f.workerTool(
+        "codex",
+        source,
+        "worker_ask",
+        {
+          workerId: reviewer.id,
+          title: "Review",
+          description: "Read the change",
+          expectedResult: "A verdict",
+        },
+        child,
+      ),
+    ).toMatchObject({ ok: true });
+    const state = await until(
+      () => service.processes.read(),
+      (sessions) => !!sessions[child]?.threadId,
+    );
+    expect(service.workerSummary(state[child]!.threadId!)).not.toHaveProperty(
+      "workerCompletionNotification",
+    );
+    expect(
+      await f.workerTool("codex", child, "worker_finish", { result: "Reviewed" }),
+    ).toMatchObject({ ok: true });
+    await service.notifyThread(state[child]!.threadId!, "completed");
+  }
+  await until(
+    () => service.processes.read(),
+    (sessions) => children.every((child) => sessions[child]?.delivered === true),
+  );
+  expect((await service.processes.list(source))[0]?.sessions[0]?.waitingFor).toEqual([]);
+  const completed = (id: string, completedAt: number, inputId = id) => ({
+    id,
+    completedAt,
+    inputIds: [inputId],
+    completed: true,
+  });
+  await service.notifyWorkerCompletion(threadId, completed("initial", 100));
+  expect(service.workerSummary(threadId).workerCompletionNotification).toBeNull();
+  await service.close();
+  await service.initialize();
+  await service.notifyWorkerCompletion(
+    threadId,
+    completed("first", 200, kanbanResumeMessageId(children[0]!)),
+  );
+  expect(service.workerSummary(threadId).workerCompletionNotification).toBeNull();
+
+  const last = completed("last", 300, kanbanResumeMessageId(children[1]!));
+  await service.notifyWorkerCompletion(threadId, last);
+  await service.close();
+  await service.initialize();
+  await service.notifyWorkerCompletion(threadId, { ...last, completedAt: 500 });
+  await service.notifyWorkerCompletion(threadId, completed("late replay", 250));
+  expect(service.workerSummary(threadId).workerCompletionNotification).toEqual({
+    id: "last",
+    completedAt: 300,
+  });
 });
 
 it.each(["after a retry", "after restarting"])(

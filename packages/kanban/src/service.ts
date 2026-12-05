@@ -98,6 +98,18 @@ type WorkerThreadSummary = Pick<
     /** Owners can distinguish a plan approval from other attention signals. */
     awaitingPlanApproval?: boolean;
   };
+export type WorkerCompletionTurn = NonNullable<ThreadSummary["workerCompletionNotification"]> & {
+  inputIds: readonly string[];
+  completed: boolean;
+};
+
+export type WorkerCompletionObserver = (
+  threadId: string,
+  turn: WorkerCompletionTurn,
+) => Promise<void> | undefined;
+
+export const kanbanResumeMessageId = (id: string) => `kanban:${id}:resume`;
+
 type ThreadObservation = { state: string };
 type ThreadSignal = {
   threadId: string;
@@ -127,6 +139,8 @@ export type KanbanProviderAdapter = {
     images?: string[];
     workerResult?: true;
   }): Promise<void>;
+  /** Map an admitted message to its user input ID in a completed native turn. */
+  workerResultInputId?(threadId: string, clientId: string): string | undefined;
   archive?(threadId: string): Promise<void>;
   /** Stops a replaced task session or a classifier that exceeded its deadline. */
   interrupt?(threadId: string): Promise<void>;
@@ -159,6 +173,8 @@ const active = (run: KanbanRun) =>
   ["queued", "preparing", "running", "waiting"].includes(run.status);
 const pendingWorkerResult = (session: WorkerSession) =>
   !unfinished(session) && !session.delivered && (session.delivered === false || session.wait);
+const workerResultJobId = (child: WorkerSession) =>
+  child.followUp ? `${child.followUp.id}:result` : child.id;
 const nextFollowUp = (session: WorkerSession, sender: WorkerSession) =>
   !unfinished(session) && (!pendingWorkerResult(session) || sender.status === "failed")
     ? session.followUps?.[0]
@@ -446,6 +462,7 @@ export class KanbanService {
     Pick<WorkerSession, "id" | "workerId" | "projectKey" | "projectPath"> & {
       attached: boolean;
       summary: WorkerSessionSummary;
+      completion?: ThreadSummary["workerCompletionNotification"];
     }
   >();
   private workerMemoryFailures = new Map<string, number>();
@@ -1205,6 +1222,101 @@ export class KanbanService {
     return this.workerThreads.get(threadId)?.summary;
   }
 
+  workerSummary(
+    threadId: string,
+  ): Pick<ThreadSummary, "workerSession" | "workerCompletionNotification"> {
+    const worker = this.workerThreads.get(threadId);
+    if (!worker) return {};
+    return {
+      workerSession: worker.summary,
+      ...(worker.completion !== undefined
+        ? { workerCompletionNotification: worker.completion }
+        : {}),
+    };
+  }
+
+  /** An owner reports the input actually applied to a terminal turn, even with more work queued. */
+  notifyWorkerCompletion(threadId: string, turn: WorkerCompletionTurn): Promise<void> | undefined {
+    const worker = this.workerThreads.get(threadId);
+    if (this.closed || !worker || worker.summary.delegated || !turn.inputIds.length) return;
+    const pending = this.processes
+      .update((sessions) => {
+        const own = sessions[worker.id];
+        if (!own || (own.threadId && own.threadId !== threadId)) return;
+        const previous = own.completionNotification;
+        if (
+          previous &&
+          (turn.id === previous.observed.id ||
+            turn.id === previous.latest?.id ||
+            turn.completedAt < previous.observed.completedAt)
+        )
+          return;
+
+        const results = own.completionResults ?? {};
+        const matches = { ...results };
+        // A result queued before upgrading has a delivery receipt and a child, but no registration.
+        for (const child of Object.values(sessions)) {
+          if (
+            child.parentId === own.id &&
+            !child.completionResultId &&
+            (child.delivered || child.delivering)
+          )
+            matches[kanbanResumeMessageId(workerResultJobId(child))] = Boolean(child.wait);
+        }
+        const workerInputs = new Set<string>();
+        let expected = false;
+        for (const [clientId, wait] of Object.entries(matches)) {
+          const toInputId = this.options.adapter.workerResultInputId;
+          const inputId = toInputId ? toInputId(threadId, clientId) : clientId;
+          if (!inputId || !turn.inputIds.includes(inputId)) continue;
+          workerInputs.add(inputId);
+          expected ||= wait;
+          delete results[clientId];
+        }
+        const userInput = turn.inputIds.some((id) => !workerInputs.has(id));
+        const waiting =
+          Object.values(results).includes(true) || waitingFor(sessions, own.id).length > 0;
+        const observed = { id: turn.id, completedAt: turn.completedAt };
+        const latest =
+          turn.completed && !waiting && (userInput || expected)
+            ? observed
+            : (previous?.latest ?? null);
+        own.completionNotification = { observed, latest };
+        return latest;
+      })
+      .then((latest) => {
+        const current = this.workerThreads.get(threadId);
+        if (
+          latest === undefined ||
+          current?.id !== worker.id ||
+          current.completion?.id === latest?.id
+        )
+          return;
+        current.completion = latest;
+        this.options.onWorkerSessionChanged?.(threadId);
+      })
+      .catch((error: unknown) => this.options.onError?.(error))
+      .finally(() => this.pending.delete(pending));
+    this.pending.add(pending);
+    return pending;
+  }
+
+  async cancelWorkerCompletionResult(threadId: string, messageId: string): Promise<void> {
+    const worker = this.workerThreads.get(threadId);
+    if (this.closed || !worker?.attached || worker.summary.delegated) return;
+    await this.processes.update((sessions) => {
+      const own = sessions[worker.id];
+      if (own?.threadId !== threadId || !own.completionResults) return;
+      for (const clientId of Object.keys(own.completionResults)) {
+        if (
+          messageId === clientId ||
+          messageId === this.options.adapter.workerResultInputId?.(threadId, clientId)
+        )
+          delete own.completionResults[clientId];
+      }
+    });
+  }
+
   async workerTurnMemory(threadId: string, cwd: string): Promise<string | undefined> {
     const worker = this.workerThreads.get(threadId);
     if (!worker?.attached || !worker.projectKey || !worker.projectPath) return undefined;
@@ -1245,6 +1357,7 @@ export class KanbanService {
       projectKey: session.projectKey,
       projectPath: session.projectPath,
       attached,
+      ...(!delegated ? { completion: session.completionNotification?.latest ?? null } : {}),
       summary: {
         name: session.workerName,
         workerId: session.workerId,
@@ -1259,9 +1372,7 @@ export class KanbanService {
   }
 
   private beforeWorkerThreadPublish(session?: WorkerSession, parent?: WorkerSession) {
-    // OpenNest configures a worker's native context channel before its first dispatch.
-    if (!session || (!session.startsEmpty && !session.parentId && this.options.provider !== "open"))
-      return undefined;
+    if (!session) return undefined;
     return (threadId: string) => {
       // The creation event carries provenance. Attach durably after admission so a crash
       // before sending still retries with the original creation ID.
@@ -1547,14 +1658,19 @@ export class KanbanService {
             !pendingWorkerResult(child)
           )
             return;
+          const jobId = workerResultJobId(child);
+          if (!sender.parentId && child.completionResultId !== jobId) {
+            (sender.completionResults ??= {})[kanbanResumeMessageId(jobId)] = Boolean(child.wait);
+            child.completionResultId = jobId;
+          }
           child.delivering = true;
-          return { child, threadId: sender.threadId };
+          return { child, threadId: sender.threadId, jobId };
         });
         if (!job) return;
-        const { child, threadId } = job;
+        const { child, threadId, jobId } = job;
         try {
           await this.options.adapter.resume({
-            id: child.followUp ? `${child.followUp.id}:result` : child.id,
+            id: jobId,
             threadId,
             workerResult: true,
             prompt:

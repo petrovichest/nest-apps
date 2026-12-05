@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { createServer } from "node:http";
 import { mkdir, readFile, stat, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -48,6 +49,48 @@ describe("common OpenNest features", () => {
     expect((await send(child.id, recipient.id, "rejected-sender")).statusCode).toBe(409);
     expect((await send(thread.id, child.id, "rejected-recipient")).statusCode).toBe(409);
   });
+  it("publishes a worker completion from the native result and keeps its timestamp on idle replay", async () => {
+    const { app, engine, native, project, headers, thread } = await api();
+    expect(engine.summary(thread.id)).not.toHaveProperty("workerCompletionNotification");
+    const created = await app.inject({
+      method: "POST",
+      url: `/api/v1/workers/architect/sessions?projectId=${project.id}`,
+      headers,
+      payload: { creationId: randomUUID() },
+    });
+    expect(created.statusCode, created.body).toBe(200);
+    const { threadId } = created.json<{ threadId: string }>();
+    expect(engine.summary(threadId).workerCompletionNotification).toBeNull();
+    await engine.send(threadId, { input: "Review the change", clientMessageId: "requested" });
+    const turnId = native.prompts().at(-1)!.body.messageID;
+    const completedAt = Date.now();
+    native.messages.get(threadId)!.push({
+      info: {
+        id: "msg_result",
+        sessionID: threadId,
+        role: "assistant",
+        parentID: turnId,
+        time: { completed: completedAt },
+        finish: "stop",
+      },
+      parts: [{ id: "part_result", type: "text", text: "Reviewed" }],
+    });
+    await engine.onNativeEvent({ type: "session.idle", properties: { sessionID: threadId } });
+    await vi.waitFor(() =>
+      expect(engine.summary(threadId).workerCompletionNotification).toEqual({
+        id: turnId,
+        completedAt,
+      }),
+    );
+    await engine.onNativeEvent({
+      type: "session.status",
+      properties: { sessionID: threadId, status: { type: "idle" } },
+    });
+    expect(
+      engine.snapshot().threads.find(({ id }) => id === threadId)?.workerCompletionNotification,
+    ).toEqual({ id: turnId, completedAt });
+  });
+
   it("accepts namespaced OpenRouter refinement model ids", async () => {
     const { app, headers } = await api();
     const response = await app.inject({
