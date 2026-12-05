@@ -10,6 +10,43 @@ describe("ApiClient", () => {
     vi.unstubAllGlobals();
   });
 
+  it("keeps diagnostic text only for a valid Gemini token error response", async () => {
+    const details = "Model discovery failed\n  CLI exited";
+    const error = { code: "invalid_request", message: "Could not sign in", details };
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(Response.json({ error }, { status: 400 }))
+      .mockResolvedValueOnce(Response.json({ error }, { status: 400 }))
+      .mockResolvedValueOnce(Response.json({ error }, { status: 500 }))
+      .mockResolvedValueOnce(Response.json({ error: { ...error, details: {} } }, { status: 400 }))
+      .mockResolvedValueOnce(Response.json({ error: null }, { status: 400 }))
+      .mockResolvedValueOnce(new Response("unexpected response", { status: 400 }));
+    vi.stubGlobal("fetch", fetchMock);
+    const api = new ApiClient({ baseUrl: "https://gemininest.example", token: "fixture" });
+    const body = { refreshToken: "fixture-value" };
+
+    await expect(api.importGeminiAccountRefreshToken(body)).rejects.toMatchObject(error);
+    await expect(api.startGeminiAccountLogin({})).rejects.toMatchObject({ details: undefined });
+    await expect(api.importGeminiAccountRefreshToken(body)).rejects.toMatchObject({
+      details: undefined,
+      status: 500,
+    });
+    await expect(api.importGeminiAccountRefreshToken(body)).rejects.toMatchObject({
+      ...error,
+      details: undefined,
+    });
+    for (const malformed of [null, "unexpected response"]) {
+      await expect(
+        api.importGeminiAccountRefreshToken(body),
+        String(malformed),
+      ).rejects.toMatchObject({
+        code: "http_error",
+        message: "HTTP 400",
+        details: undefined,
+      });
+    }
+  });
+
   it("uses authenticated Claude account management endpoints and encodes account/login identifiers", async () => {
     const fetchMock = vi
       .fn()

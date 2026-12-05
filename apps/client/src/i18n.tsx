@@ -323,6 +323,8 @@ const ENGLISH: Record<string, string> = {
   "Вставьте код или URL из браузера": "Paste the code or URL from your browser",
   "Не удалось войти через выбранное подключение. Проверьте токен и прокси.":
     "Could not sign in through the selected connection. Check the token and proxy.",
+  Подробности: "Details",
+  "Подробности ошибки": "Error details",
   "Вход не завершён. Проверьте прокси и повторите вход с новой ссылкой Google.":
     "Sign-in did not complete. Check the proxy and try again with a new Google link.",
   "Этот аккаунт Google уже добавлен. Войдите в его карточку.":

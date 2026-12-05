@@ -27,7 +27,7 @@ import {
   type GeminiAccountsStatus,
 } from "@codexnest/protocol";
 
-import type { ApiClient } from "../api";
+import { ApiClientError, type ApiClient } from "../api";
 import { copyText } from "../clipboard";
 import { useConnection } from "../connection";
 import { localizeKnownServerText, useI18n, type Translate } from "../i18n";
@@ -848,8 +848,13 @@ function AccountWizard({
   const [login, setLogin] = useState<AnyLoginStatus | null>(null);
   const [code, setCode] = useState("");
   const [refreshToken, setRefreshToken] = useState("");
+  const [tokenDetails, setTokenDetails] = useState<{ text: string; open: boolean } | null>(null);
   const [copied, setCopied] = useState(false);
   const headingId = useId();
+  const detailsHeadingId = useId();
+  const detailsButtonRef = useRef<HTMLButtonElement>(null);
+  const detailsCloseRef = useRef<HTMLButtonElement>(null);
+  const tokenErrorRef = useRef<HTMLDivElement>(null);
   const aliveRef = useRef(true);
   const generationRef = useRef(0);
   const loginRef = useRef<AnyLoginStatus | null>(null);
@@ -865,6 +870,14 @@ function AccountWizard({
     }
     previousStepRef.current = step;
   }, [provider, step]);
+
+  useLayoutEffect(() => {
+    tokenErrorRef.current?.scrollIntoView?.({
+      block: "nearest",
+      inline: "nearest",
+      behavior: "instant",
+    });
+  }, [tokenDetails?.text]);
 
   const parsed = useMemo(() => {
     if (!enabled || !rawProxy.trim()) return { candidates: [], error: false };
@@ -1105,6 +1118,8 @@ function AccountWizard({
     if (provider !== "Gemini" || !refreshToken.trim() || busy) return;
     setBusy(true);
     setError(null);
+    setTokenDetails(null);
+    const generation = generationRef.current;
     const tokenValue = refreshToken.trim();
     const request = beginStatusRequest();
     try {
@@ -1113,12 +1128,15 @@ function AccountWizard({
           ? { refreshToken: tokenValue, accountId: account.id }
           : { refreshToken: tokenValue, proxy, ...(account ? { accountId: account.id } : {}) };
       const next = await api.importGeminiAccountRefreshToken(body);
-      if (aliveRef.current) {
+      if (aliveRef.current && generation === generationRef.current) {
         setRefreshToken("");
         onSaved(next, request);
       }
     } catch (caught) {
-      if (aliveRef.current) {
+      if (aliveRef.current && generation === generationRef.current) {
+        if (caught instanceof ApiClientError && caught.details) {
+          setTokenDetails({ text: caught.details, open: false });
+        }
         setError(
           knownError(
             caught,
@@ -1128,7 +1146,7 @@ function AccountWizard({
         );
       }
     } finally {
-      if (aliveRef.current) setBusy(false);
+      if (aliveRef.current && generation === generationRef.current) setBusy(false);
     }
   }
 
@@ -1429,6 +1447,7 @@ function AccountWizard({
                       if (loginMethod === "google") return;
                       setLoginMethod("google");
                       setRefreshToken("");
+                      setTokenDetails(null);
                       setError(null);
                       void startLogin();
                     }}
@@ -1646,10 +1665,52 @@ function AccountWizard({
               )}
             </>
           )}
-          {error && (
-            <p className="settings-notice danger" role="alert">
-              {error}
-            </p>
+          {error &&
+            (tokenDetails ? (
+              <div className="settings-notice danger gemini-token-error" ref={tokenErrorRef}>
+                <p role="alert">{error}</p>
+                <button
+                  ref={detailsButtonRef}
+                  type="button"
+                  aria-haspopup="dialog"
+                  onClick={() => setTokenDetails({ ...tokenDetails, open: true })}
+                >
+                  {t("Подробности")}
+                </button>
+              </div>
+            ) : (
+              <p className="settings-notice danger" role="alert">
+                {error}
+              </p>
+            ))}
+          {tokenDetails?.open && (
+            <Dialog
+              className="gemini-token-details"
+              titleId={detailsHeadingId}
+              closeOnBackdrop
+              closeOnEscape
+              initialFocusRef={detailsCloseRef}
+              returnFocusRef={detailsButtonRef}
+              onClose={() => setTokenDetails({ ...tokenDetails, open: false })}
+            >
+              <div className="dialog-header">
+                <div className="dialog-heading">
+                  <h2 id={detailsHeadingId}>{t("Подробности ошибки")}</h2>
+                </div>
+              </div>
+              <pre role="region" aria-labelledby={detailsHeadingId} tabIndex={0}>
+                {tokenDetails.text}
+              </pre>
+              <div className="dialog-actions">
+                <button
+                  ref={detailsCloseRef}
+                  type="button"
+                  onClick={() => setTokenDetails({ ...tokenDetails, open: false })}
+                >
+                  {t("Закрыть")}
+                </button>
+              </div>
+            </Dialog>
           )}
           <p className="claude-account-hint claude-login-note">
             <CheckIcon />
@@ -1664,6 +1725,7 @@ function AccountWizard({
                   setLogin(null);
                   setLoginMethod("google");
                   setRefreshToken("");
+                  setTokenDetails(null);
                   setBusy(false);
                   setError(null);
                   setStep("connection");

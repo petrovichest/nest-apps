@@ -1,7 +1,6 @@
 import { application } from "./application";
 import { pastedText } from "@codexnest/protocol";
 import type {
-  ApiError,
   AppUpdateStatus,
   AttentionResponse,
   UpdateUserInputDraftRequest,
@@ -497,7 +496,7 @@ export class ApiClient {
   }
 
   importGeminiAccountRefreshToken(body: ImportGeminiTokenRequest): Promise<GeminiAccountsStatus> {
-    return this.request("/api/v1/settings/gemini/accounts/logins/token", {
+    return this.request(geminiTokenLoginPath, {
       method: "POST",
       body,
       timeoutMs: 50_000,
@@ -1263,11 +1262,23 @@ export class ApiClient {
         );
       }
       if (!response.ok) {
-        const payload = (await response.json().catch(() => null)) as ApiError | null;
+        const payload = (await response.json().catch(() => null)) as {
+          error?: { code?: unknown; message?: unknown; details?: unknown };
+        } | null;
+        const { code, message, details } = payload?.error ?? {};
         throw new ApiClientError(
-          payload?.error.code ?? "http_error",
-          payload?.error.message ?? `HTTP ${response.status}`,
+          typeof code === "string" ? code : "http_error",
+          typeof message === "string" ? message : `HTTP ${response.status}`,
           response.status,
+          path === geminiTokenLoginPath &&
+            options.method === "POST" &&
+            response.status === 400 &&
+            code === "invalid_request" &&
+            typeof message === "string" &&
+            typeof details === "string" &&
+            details.trim()
+            ? details
+            : undefined,
         );
       }
       if (response.status === 204) return undefined as T;
@@ -1290,11 +1301,14 @@ function workerPath(id: string, projectId?: string, child = ""): string {
   return `/api/v1/workers/${encodeURIComponent(id)}${child}${query}`;
 }
 
+const geminiTokenLoginPath = "/api/v1/settings/gemini/accounts/logins/token";
+
 export class ApiClientError extends Error {
   constructor(
     public readonly code: string,
     message: string,
     public readonly status?: number,
+    public readonly details?: string,
   ) {
     super(message);
     this.name = "ApiClientError";
