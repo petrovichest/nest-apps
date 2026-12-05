@@ -190,7 +190,7 @@ export async function buildApp(engine: Engine, options: BuildAppOptions = {}) {
     }
     if (error instanceof GeminiAccountError) {
       return reply.code(error.statusCode).send({
-        error: { code: error.code, message: error.message },
+        error: { code: error.code, message: error.message, details: error.details },
       });
     }
     if (error instanceof AttachmentValidationError) {

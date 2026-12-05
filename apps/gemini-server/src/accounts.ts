@@ -19,7 +19,7 @@ import type {
 import { readJson, writeJsonAtomic } from "../../claude-server/src/io";
 import { nativeArgs } from "./acp";
 import type { Config } from "./config";
-import { readGeminiModels } from "./models";
+import { GeminiModelsDiagnosticError, readGeminiModels } from "./models";
 import {
   nativeConnection,
   nativeCredentialPath,
@@ -157,6 +157,7 @@ export class GeminiAccountError extends Error {
         : code === "unavailable"
           ? 503
           : 400,
+    public readonly details?: string,
   ) {
     super(message);
   }
@@ -1711,11 +1712,16 @@ export class GeminiAccounts extends EventEmitter {
           routeMode: "all",
         });
         try {
-          await readGeminiModels(conn.native, conn.env);
-        } catch {
+          await readGeminiModels(conn.native, conn.env, undefined, undefined, {
+            refreshToken,
+            proxy,
+          });
+        } catch (error) {
           throw new GeminiAccountError(
             "invalid_request",
             "Не удалось войти через выбранное подключение. Проверьте токен и прокси.",
+            400,
+            error instanceof GeminiModelsDiagnosticError ? error.details : undefined,
           );
         }
         const session = await readJson<StoredOAuthFile>(credFile);

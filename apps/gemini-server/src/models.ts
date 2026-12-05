@@ -1,8 +1,37 @@
 import type { ModelOption } from "@codexnest/protocol";
 import type { Config } from "./config";
+import { sanitizeModelDiagnostic, type TokenLoginSecrets } from "./model-diagnostics";
 import { spawnNative, type NativeConfig } from "./native-process";
 
 const MAX_MODELS_STDOUT_BYTES = 256 * 1024;
+const MAX_DIAGNOSTIC_BYTES_PER_STREAM = 32 * 1024;
+const TRUNCATED_DIAGNOSTIC = "[Вывод CLI усечён]";
+
+export class GeminiModelsDiagnosticError extends Error {
+  constructor(public readonly details: string) {
+    super("Gemini token login model check failed");
+  }
+}
+
+function diagnosticStream() {
+  const buffer = Buffer.alloc(MAX_DIAGNOSTIC_BYTES_PER_STREAM);
+  let length = 0;
+  let truncated = false;
+  return {
+    append(chunk: Buffer) {
+      const copied = chunk.copy(buffer, length);
+      length += copied;
+      truncated ||= copied < chunk.length;
+    },
+    read(secrets: TokenLoginSecrets) {
+      const text = sanitizeModelDiagnostic(buffer.toString("utf8", 0, length), secrets);
+      if (!truncated && Buffer.byteLength(text) <= MAX_DIAGNOSTIC_BYTES_PER_STREAM) return text;
+      // Do not expose a partial final line that may end inside a credential.
+      const prefix = Buffer.from(text).toString("utf8", 0, MAX_DIAGNOSTIC_BYTES_PER_STREAM);
+      return prefix.slice(0, prefix.lastIndexOf("\n") + 1) + TRUNCATED_DIAGNOSTIC;
+    },
+  };
+}
 const EFFORT_ORDER = ["minimal", "low", "medium", "high", "xhigh", "max"] as const;
 const EFFORT_SUFFIX_PATTERN = /^(.+)-(minimal|low|medium|high|xhigh|max)$/i;
 const EFFORT_LABEL_SUFFIX_PATTERN = /\s*\((minimal|low|medium|high|xhigh|max)\)\s*$/i;
@@ -143,15 +172,52 @@ export async function readGeminiModels(
   env: NodeJS.ProcessEnv,
   preferredDefaultModelId?: string | null,
   timeoutMs = 20_000,
+  loginSecrets?: TokenLoginSecrets,
 ): Promise<ModelOption[]> {
   return new Promise<ModelOption[]>((resolve, reject) => {
-    const child = spawnNative(config, modelsArgs(config), {
-      ...env,
-      AGY_CLI_DISABLE_AUTO_UPDATE: "true",
-    });
+    const diagnostic = loginSecrets
+      ? { stdout: diagnosticStream(), stderr: diagnosticStream() }
+      : null;
+    const fail = (error: unknown, summary: string) => {
+      if (!diagnostic || !loginSecrets) {
+        reject(error);
+        return;
+      }
+      let details = summary;
+      try {
+        const streams = [
+          diagnostic.stdout.read(loginSecrets),
+          diagnostic.stderr.read(loginSecrets),
+        ];
+        const output = streams.reduce(
+          (result, stream) =>
+            result + (result && stream && !result.endsWith("\n") ? "\n" : "") + stream,
+          "",
+        );
+        if (output.trim()) {
+          details = streams.every((stream) => !stream || stream === TRUNCATED_DIAGNOSTIC)
+            ? summary + "\n" + output
+            : output;
+        }
+      } catch {
+        // Fail closed if the CLI output could not be sanitized.
+      }
+      reject(new GeminiModelsDiagnosticError(details));
+    };
+    let child: ReturnType<typeof spawnNative>;
+    try {
+      child = spawnNative(config, modelsArgs(config), {
+        ...env,
+        AGY_CLI_DISABLE_AUTO_UPDATE: "true",
+      });
+    } catch (error) {
+      fail(error, "Не удалось запустить Antigravity CLI.");
+      return;
+    }
     child.stdin.on("error", () => undefined);
     child.stdin.end();
-    child.stderr.resume();
+    if (diagnostic) child.stderr.on("data", diagnostic.stderr.append);
+    else child.stderr.resume();
     let stdout = "";
     let settled = false;
     const finish = (fn: () => void) => {
@@ -162,25 +228,41 @@ export async function readGeminiModels(
     };
     const timer = setTimeout(() => {
       child.kill();
-      finish(() => reject(new Error("Timed out reading Gemini models")));
+      finish(() =>
+        fail(
+          new Error("Timed out reading Gemini models"),
+          "Истекло время ожидания списка моделей Antigravity CLI.",
+        ),
+      );
     }, timeoutMs);
     child.stdout.on("data", (chunk: Buffer) => {
+      diagnostic?.stdout.append(chunk);
       if (stdout.length < MAX_MODELS_STDOUT_BYTES) {
         stdout += chunk.toString("utf8");
       }
     });
     child.once("error", (error) => {
-      finish(() => reject(error));
+      finish(() => fail(error, "Не удалось запустить Antigravity CLI."));
     });
-    child.once("close", (code) => {
+    child.once("close", (code, signal) => {
       finish(() => {
         if (code !== 0) {
-          reject(new Error(`Antigravity models exited with code ${code ?? "unknown"}`));
+          fail(
+            new Error(`Antigravity models exited with code ${code ?? "unknown"}`),
+            code === null
+              ? signal
+                ? `Antigravity CLI завершился по сигналу ${signal}.`
+                : "Antigravity CLI завершился без кода выхода."
+              : `Antigravity CLI завершился с кодом ${code}.`,
+          );
           return;
         }
         const models = parseGeminiModelsOutput(stdout, preferredDefaultModelId);
         if (!models.length) {
-          reject(new Error("Antigravity CLI returned an empty model list"));
+          fail(
+            new Error("Antigravity CLI returned an empty model list"),
+            "Antigravity CLI вернул пустой список моделей.",
+          );
           return;
         }
         resolve(models);

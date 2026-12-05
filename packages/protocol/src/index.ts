@@ -260,6 +260,7 @@ export type ApiError = {
   error: {
     code: ApiErrorCode;
     message: string;
+    details?: string;
   };
 };
 

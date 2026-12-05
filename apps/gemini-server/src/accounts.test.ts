@@ -1,4 +1,5 @@
 import { EventEmitter, once } from "node:events";
+import { existsSync } from "node:fs";
 import { mkdtemp, readFile, readlink, rm, stat, writeFile } from "node:fs/promises";
 import { createServer, request as httpRequest } from "node:http";
 import { connect as tcpConnect, createServer as createTcpServer } from "node:net";
@@ -654,6 +655,171 @@ describe("GeminiAccounts multi-account lifecycle, warmup, and auto-switch", () =
       previousRevision = version!.revision;
     }
   });
+
+  it.skipIf(!existsSync("/usr/bin/bwrap"))(
+    "keeps the token-login error shape and returns bounded, redacted native diagnostics",
+    async () => {
+      const { root, config } = await makeConfig("gemininest-token-diagnostic-");
+      config.agyBin = join(root, "antigravity");
+      const outcomePath = join(root, "outcome.json");
+      const literal = JSON.stringify(outcomePath);
+      await writeFile(
+        config.agyBin,
+        `#!${process.execPath}
+const { readFileSync, writeFileSync } = require("node:fs");
+const { join } = require("node:path");
+const args = process.argv.slice(2);
+if (args[0] === "--version") {
+  console.log("1.5.9");
+  process.exit(0);
+}
+if (!args.includes("models")) process.exit(2);
+const nativeDir = args[args.indexOf("--gemini_dir") + 1];
+const tokenPath = join(nativeDir, "gemininest", "antigravity-oauth-token");
+const credential = JSON.parse(readFileSync(tokenPath, "utf8"));
+const outcome = JSON.parse(readFileSync(${literal}, "utf8"));
+if (outcome.ok) {
+  credential.email = "fixture@example.test";
+  credential.token.access_token = "fixture-signed-in";
+  writeFileSync(tokenPath, JSON.stringify(credential));
+  console.log("gemini-fixture  Fixture Model");
+} else {
+  const refresh = credential.token.refresh_token;
+  const formats = outcome.printRefresh
+    ? "Echo " + refresh + "\\nEncoded " + encodeURIComponent(refresh)
+      + "\\nescaped \\\\u" + refresh.charCodeAt(0).toString(16).padStart(4, "0") + refresh.slice(1)
+      + "\\nBase64 " + Buffer.from(refresh).toString("base64url") + "\\n"
+    : "";
+  process.stdout.write(formats + (outcome.stdout ?? ""));
+  process.stderr.write(outcome.stderr ?? "");
+  process.exitCode = 7;
+}
+`,
+        { mode: 0o755 },
+      );
+      vi.stubEnv("HOME", root);
+      cleanups.push(async () => vi.unstubAllEnvs());
+      const engine = new Engine(config, undefined, {
+        pollRateLimits: false,
+        pollModels: false,
+        accounts: { poll: false },
+      });
+      await engine.initialize();
+      cleanups.push(() => engine.close());
+      const app = await buildApp(engine);
+      cleanups.push(() => app.close());
+
+      const refreshToken = "synthetic-refresh-A+/@";
+      const proxyUser = "fixture-proxy-user";
+      const proxyPass = "fixture-proxy+p@ss";
+      const proxyUrl = "http://" + proxyUser + ":" + encodeURIComponent(proxyPass) + "@127.0.0.1:9";
+      const proxy = { enabled: true, protocol: "http", value: proxyUrl };
+      const direct = { enabled: false, protocol: "http", value: "" };
+      const login = (input = { refreshToken, proxy }) =>
+        app.inject({
+          method: "POST",
+          url: "/api/v1/settings/gemini/accounts/logins/token",
+          headers: { authorization: "Bearer " + config.token },
+          payload: input,
+        });
+      const expectedError = {
+        code: "invalid_request",
+        message: "Не удалось войти через выбранное подключение. Проверьте токен и прокси.",
+      };
+      const secrets = [
+        refreshToken,
+        encodeURIComponent(refreshToken),
+        "\\u0073" + refreshToken.slice(1),
+        Buffer.from(refreshToken).toString("base64url"),
+        proxyUser,
+        proxyPass,
+        encodeURIComponent(proxyPass),
+        Buffer.from(proxyUser + ":" + proxyPass).toString("base64"),
+        "unrelated-userinfo",
+        "synthetic-access-credential",
+        "synthetic-id-credential",
+        "synthetic-rotated-refresh",
+        "synthetic-oauth-secret",
+        "synthetic-query-prefix",
+        "synthetic-query-suffix",
+        "synthetic-bearer",
+        "ya29.fixture-access",
+        "1//fixture-google-refresh",
+        "AIzaFixtureGoogleApiKey",
+        "eyJfixture.abc123.sig456",
+        "escape-payload",
+      ];
+      const assertError = async () => {
+        const response = await login();
+        expect(response.statusCode).toBe(400);
+        // Keep test failures from printing unsanitized diagnostics.
+        expect(secrets.some((secret) => response.body.includes(secret))).toBe(false);
+        const { error } = response.json<{ error: typeof expectedError & { details?: string } }>();
+        expect(error.code).toBe(expectedError.code);
+        expect(error.message).toBe(expectedError.message);
+        expect(typeof error.details).toBe("string");
+        return error.details!;
+      };
+
+      await writeFile(
+        outcomePath,
+        JSON.stringify({
+          printRefresh: true,
+          stdout:
+            [
+              "Native service response",
+              "\x1b[31mline two\x1b[0m",
+              "\x1b]8;;https://escape-payload.invalid\x1b\\line three\x1b]8;;\x1b\\",
+              "Proxy: " + proxyUrl + " (" + proxyPass + ")",
+              "Basic " + Buffer.from(proxyUser + ":" + proxyPass).toString("base64"),
+              "Proxy alternative: https://unrelated-userinfo:other-pass@proxy.example.test",
+              '{"access_token":"synthetic-access-credential","id_token":"synthetic-id-credential"}',
+              "refresh_token=synthetic-rotated-refresh",
+            ].join("\r\n") + "\r\n",
+          stderr: [
+            "stderr: upstream rejected the request",
+            "client%5fsecret%3dsynthetic-oauth-secret",
+            "https://example.test/?client%5Fsecret=synthetic-query-prefix%26synthetic-query-suffix&reason=denied",
+            "Authorization: Bearer synthetic-bearer",
+            "Google: ya29.fixture-access 1//fixture-google-refresh AIzaFixtureGoogleApiKey eyJfixture.abc123.sig456",
+            "Final\0 line",
+            "",
+          ].join("\n"),
+        }),
+      );
+      const details = await assertError();
+      expect(details.includes("Native service response\nline two\nline three\n")).toBe(true);
+      expect(details.includes("stderr: upstream rejected the request\n")).toBe(true);
+      expect(details.endsWith("Final line\n")).toBe(true);
+      expect(details.includes("\x1b") || details.includes("\r") || details.includes("\0")).toBe(
+        false,
+      );
+
+      await writeFile(outcomePath, "{}");
+      expect((await assertError()) === "Antigravity CLI завершился с кодом 7.").toBe(true);
+
+      await writeFile(
+        outcomePath,
+        JSON.stringify({
+          stdout: "first stdout\n" + "x".repeat(40 * 1024),
+          stderr: "first stderr\n" + "я".repeat(20 * 1024),
+        }),
+      );
+      const limited = await assertError();
+      expect(limited === "first stdout\n[Вывод CLI усечён]\nfirst stderr\n[Вывод CLI усечён]").toBe(
+        true,
+      );
+
+      const invalid = await login({ refreshToken: "", proxy: direct });
+      expect(invalid.statusCode).toBe(400);
+      expect(Object.hasOwn(invalid.json().error, "details")).toBe(false);
+
+      await writeFile(outcomePath, '{"ok":true}');
+      const successful = await login({ refreshToken, proxy: direct });
+      expect(successful.statusCode).toBe(200);
+      expect(successful.json().accounts[0]?.email).toBe("fixture@example.test");
+    },
+  );
 
   it("orders HTTP, WebSocket events, and snapshots by account status capture", async () => {
     const { config } = await makeConfig("gemininest-status-version-");
