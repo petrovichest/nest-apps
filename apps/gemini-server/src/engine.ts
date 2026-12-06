@@ -2689,8 +2689,9 @@ export class Engine extends EventEmitter {
     const hadInProgressTool = Boolean(
       turn?.items.some((item) => item.type === "tool" && item.status === "inProgress"),
     );
+    const flushedPending = this.replayGuard(id).flushPending();
     if (turn) {
-      for (const flushed of this.replayGuard(id).flushPending()) {
+      for (const flushed of flushedPending) {
         this.appendTextToTurn(turn, flushed.type, flushed.text);
       }
       turn.status = status;

@@ -1,28 +1,5 @@
 import type { ActivityItem, TurnView } from "@codexnest/protocol";
 
-export type HistoryEntry =
-  | {
-      kind: "tool";
-      turnIndex: number;
-      itemIndex: number;
-      toolCallId: string;
-      status: ActivityItem["status"];
-      title: string;
-      detail: string;
-    }
-  | {
-      kind: "reasoning";
-      turnIndex: number;
-      itemIndex: number;
-      text: string;
-    }
-  | {
-      kind: "agentMessage";
-      turnIndex: number;
-      itemIndex: number;
-      text: string;
-    };
-
 export type SyncedReplayItem =
   | { kind: "reasoning"; text: string; fromTranscript?: boolean }
   | { kind: "agentMessage"; text: string; fromTranscript?: boolean }
@@ -48,17 +25,42 @@ export type ReplayDecision =
       flush?: Array<{ type: "reasoning" | "agentMessage"; text: string }>;
     };
 
-type PriorToolEntry = Extract<HistoryEntry, { kind: "tool" }> & { historyIndex: number };
+type TextKind = "reasoning" | "agentMessage";
 
-type ActiveCandidate =
-  | { kind: "tool"; toolCallId?: string; name?: string; rawInputJson?: string }
-  | { kind: "reasoning"; text: string }
-  | { kind: "agentMessage"; text: string };
+type PriorToolEntry = {
+  turnIndex: number;
+  itemIndex: number;
+  toolCallId: string;
+  status: ActivityItem["status"];
+  title: string;
+  detail: string;
+};
 
-type PendingPrefixBuffer = {
-  type: "reasoning" | "agentMessage";
-  text: string;
-  entryIndex: number;
+type HistorySnapshot = {
+  hasHistory: boolean;
+  priorTools: Map<string, PriorToolEntry>;
+  longTexts: Record<TextKind, Set<string>>;
+  shortCounts: Record<TextKind, Map<string, number>>;
+  mergedReasonings: string[];
+};
+
+type PendingPrefixBuffer =
+  | {
+      mode: "synced";
+      type: TextKind;
+      text: string;
+      candidateIndex: number;
+    }
+  | {
+      mode: "history";
+      type: TextKind;
+      text: string;
+    };
+
+type CarryoverBoundary = {
+  type: TextKind;
+  /** Maps remaining suffix -> corresponding short fullText (or null if long/derived). */
+  suffixes: Map<string, string | null>;
 };
 
 const PASSIVE_REASONING_MIN_LEN = 20;
@@ -113,62 +115,102 @@ function stableJson(value: unknown): string | undefined {
   }
 }
 
-function buildHistorySnapshot(turns: TurnView[]): {
-  entries: HistoryEntry[];
-  priorTools: Map<string, PriorToolEntry>;
-  priorToolIndices: Map<string, number[]>;
-} {
-  const entries: HistoryEntry[] = [];
-  const priorTools = new Map<string, PriorToolEntry>();
-  const priorToolIndices = new Map<string, number[]>();
+function stripTrailingNewlines(text: string): string {
+  return text.replace(/(?:\r?\n)+$/, "");
+}
+
+function emptyHistorySnapshot(): HistorySnapshot {
+  return {
+    hasHistory: false,
+    priorTools: new Map(),
+    longTexts: { reasoning: new Set(), agentMessage: new Set() },
+    shortCounts: { reasoning: new Map(), agentMessage: new Map() },
+    mergedReasonings: [],
+  };
+}
+
+function buildHistorySnapshot(turns: TurnView[]): HistorySnapshot {
+  const snapshot = emptyHistorySnapshot();
   for (let turnIndex = 0; turnIndex < turns.length; turnIndex++) {
     const items = turns[turnIndex]!.items;
     for (let itemIndex = 0; itemIndex < items.length; itemIndex++) {
       const item = items[itemIndex]!;
       if (item.type === "tool") {
-        const entry: HistoryEntry = {
-          kind: "tool",
+        snapshot.hasHistory = true;
+        // Keep the latest occurrence for update_prior_tool targeting.
+        snapshot.priorTools.set(item.id, {
           turnIndex,
           itemIndex,
           toolCallId: item.id,
           status: item.status,
           title: item.title,
           detail: item.detail,
-        };
-        const historyIndex = entries.push(entry) - 1;
-        // Keep the latest occurrence for update_prior_tool targeting.
-        priorTools.set(item.id, { ...entry, historyIndex });
-        const indices = priorToolIndices.get(item.id);
-        if (indices) indices.push(historyIndex);
-        else priorToolIndices.set(item.id, [historyIndex]);
+        });
       } else if (item.type === "reasoning" && item.text) {
-        entries.push({ kind: "reasoning", turnIndex, itemIndex, text: item.text });
+        snapshot.hasHistory = true;
+        const text = item.text;
+        const trimmed = stripTrailingNewlines(text);
+        if (text.length >= PASSIVE_REASONING_MIN_LEN) {
+          snapshot.longTexts.reasoning.add(text);
+          if (trimmed.length >= PASSIVE_REASONING_MIN_LEN) {
+            snapshot.longTexts.reasoning.add(trimmed);
+            snapshot.longTexts.reasoning.add(`${trimmed}\n\n`);
+          }
+        } else {
+          snapshot.shortCounts.reasoning.set(
+            text,
+            (snapshot.shortCounts.reasoning.get(text) ?? 0) + 1,
+          );
+        }
+        if (text.includes("\n\n")) {
+          snapshot.mergedReasonings.push(text);
+          for (const rawSeg of text.split(/\n{2,}/)) {
+            if (!rawSeg) continue;
+            const seg = stripTrailingNewlines(rawSeg.replace(/^\n+/, ""));
+            if (rawSeg.length >= PASSIVE_REASONING_MIN_LEN) {
+              snapshot.longTexts.reasoning.add(rawSeg);
+            }
+            if (seg.length >= PASSIVE_REASONING_MIN_LEN) {
+              snapshot.longTexts.reasoning.add(seg);
+              snapshot.longTexts.reasoning.add(`${seg}\n\n`);
+            }
+          }
+        }
       } else if (item.type === "agentMessage" && item.text) {
-        entries.push({ kind: "agentMessage", turnIndex, itemIndex, text: item.text });
+        snapshot.hasHistory = true;
+        const text = item.text;
+        if (text.length >= PASSIVE_MESSAGE_MIN_LEN) {
+          snapshot.longTexts.agentMessage.add(text);
+        } else {
+          snapshot.shortCounts.agentMessage.set(
+            text,
+            (snapshot.shortCounts.agentMessage.get(text) ?? 0) + 1,
+          );
+        }
       }
     }
   }
-  return { entries, priorTools, priorToolIndices };
+  return snapshot;
 }
 
 /**
  * Guards a Gemini thread against historical session/update replay leaking from
  * agy 1.5.9's session/load (100ms/2s cutoff, un-fenced replay goroutine, missing
- * SkipHistory) and deduplicates warm-client flushes of post-end_turn messages
- * already synced from the native transcript.
+ * SkipHistory, out-of-order steps, and previously damaged/merged history) and
+ * deduplicates warm-client flushes of post-end_turn messages already synced from
+ * the native transcript.
  */
 export class SessionReplayGuard {
-  private historyEntries: HistoryEntry[] = [];
-  private priorTools = new Map<string, PriorToolEntry>();
-  private priorToolIndices = new Map<string, number[]>();
+  private snapshot: HistorySnapshot = emptyHistorySnapshot();
 
   // State gathered during session/load or session/resume before the next turn.
   private pendingLoadMethod: "session/load" | "session/resume" | null = null;
-  private sawReplay = false;
   private sawTruncation = false;
-  private replayedCursor = 0;
-  private replayPartial: { entryIndex: number; offset: number } | null = null;
-  private lastReplayToolId: string | null = null;
+  private observedShortCounts: Record<TextKind, Map<string, number>> = {
+    reasoning: new Map(),
+    agentMessage: new Map(),
+  };
+  private replayPartial: { type: TextKind; text: string } | null = null;
 
   // Post-end_turn items already synced into thread.detail.turns while idle.
   private syncedItems: SyncedReplayItem[] = [];
@@ -177,24 +219,23 @@ export class SessionReplayGuard {
   private active = false;
   private syncedOnly = false;
   private replayConfirmed = false;
-  private activeCandidates: ActiveCandidate[] = [];
-  private cursor = 0;
+  private syncedCandidates: SyncedReplayItem[] = [];
+  private syncedCursor = 0;
+  private shortBudgets: Record<TextKind, Map<string, number>> = {
+    reasoning: new Map(),
+    agentMessage: new Map(),
+  };
+  private carryover: CarryoverBoundary | null = null;
   private pendingBuffer: PendingPrefixBuffer | null = null;
-  private lastActiveReplayToolId: string | null = null;
   private accumulatedReplayTools = new Map<string, any>();
   private droppedSyncedToolIds = new Set<string>();
 
   beginLoad(priorTurns: TurnView[], method: "session/load" | "session/resume") {
-    const snapshot = buildHistorySnapshot(priorTurns);
-    this.historyEntries = snapshot.entries;
-    this.priorTools = snapshot.priorTools;
-    this.priorToolIndices = snapshot.priorToolIndices;
+    this.snapshot = buildHistorySnapshot(priorTurns);
     this.pendingLoadMethod = method;
-    this.sawReplay = false;
     this.sawTruncation = false;
-    this.replayedCursor = 0;
+    this.observedShortCounts = { reasoning: new Map(), agentMessage: new Map() };
     this.replayPartial = null;
-    this.lastReplayToolId = null;
     this.syncedItems = [];
     this.disarm();
     this.accumulatedReplayTools.clear();
@@ -219,8 +260,7 @@ export class SessionReplayGuard {
     ) {
       return;
     }
-    this.sawReplay = true;
-    this.advanceReplayCursor(update);
+    this.observeLoadUpdate(update);
   }
 
   recordSyncedPostTurnItems(items: SyncedReplayItem[]) {
@@ -248,103 +288,53 @@ export class SessionReplayGuard {
 
   /** Arm the guard for a brand-new turn (not steer). */
   beginTurn(priorTurns: TurnView[]) {
-    const snapshot = buildHistorySnapshot(priorTurns);
-    this.historyEntries = snapshot.entries;
-    this.priorTools = snapshot.priorTools;
-    this.priorToolIndices = snapshot.priorToolIndices;
+    this.snapshot = buildHistorySnapshot(priorTurns);
     this.accumulatedReplayTools.clear();
     this.droppedSyncedToolIds.clear();
-    this.pendingBuffer = null;
-    this.lastActiveReplayToolId = null;
+    this.disarm();
 
     const loadMethod = this.pendingLoadMethod;
-    const sawReplay = this.sawReplay;
     const sawTruncation = this.sawTruncation;
-    const replayedCursor = this.replayedCursor;
+    const observedShortCounts = this.observedShortCounts;
     const replayPartial = this.replayPartial;
 
     this.pendingLoadMethod = null;
-    this.sawReplay = false;
     this.sawTruncation = false;
-    this.replayedCursor = 0;
+    this.observedShortCounts = { reasoning: new Map(), agentMessage: new Map() };
     this.replayPartial = null;
-    this.lastReplayToolId = null;
 
-    if (loadMethod === "session/load" && this.historyEntries.length > 0) {
-      const partialEntry = replayPartial
-        ? this.historyEntries[replayPartial.entryIndex]
-        : undefined;
-      const validPartial =
-        replayPartial &&
-        partialEntry &&
-        (partialEntry.kind === "agentMessage" || partialEntry.kind === "reasoning") &&
-        replayPartial.offset > 0 &&
-        replayPartial.offset < partialEntry.text.length
-          ? {
-              entryIndex: replayPartial.entryIndex,
-              offset: replayPartial.offset,
-              entry: partialEntry,
-            }
-          : null;
-      const hasUnreplayedTail =
-        sawTruncation ||
-        Boolean(validPartial) ||
-        (sawReplay && replayedCursor < this.historyEntries.length);
-      if (hasUnreplayedTail) {
-        this.active = true;
-        this.syncedOnly = false;
-        this.replayConfirmed = sawTruncation;
-        if (validPartial) {
-          this.activeCandidates = [
-            {
-              kind: validPartial.entry.kind,
-              text: validPartial.entry.text.slice(validPartial.offset),
-            },
-            ...this.historyEntries.slice(validPartial.entryIndex + 1),
-          ];
-        } else {
-          this.activeCandidates = this.historyEntries.slice(replayedCursor);
+    if (loadMethod === "session/load" && this.snapshot.hasHistory) {
+      const shortBudgets: Record<TextKind, Map<string, number>> = {
+        reasoning: new Map(),
+        agentMessage: new Map(),
+      };
+      for (const type of ["reasoning", "agentMessage"] as const) {
+        for (const [text, total] of this.snapshot.shortCounts[type]) {
+          const observed = observedShortCounts[type].get(text) ?? 0;
+          const remaining = total - observed;
+          if (remaining > 0) {
+            shortBudgets[type].set(text, remaining);
+          }
         }
-        this.cursor = 0;
-        // Preserve sawReplay signal for exact cursor[0] matching while keeping
-        // short-answer safety for later entries.
-        this.sawReplayForTurn = sawReplay;
-        return;
       }
-      if (!sawReplay && !sawTruncation) {
-        // Passive watch mode: catches 0-frame session/load timeout dumps starting
-        // with a historical tool/reasoning/long message without suppressing short
-        // legitimate answers in servers/tests that never replay on session/load.
-        this.active = true;
-        this.syncedOnly = false;
-        this.replayConfirmed = false;
-        this.activeCandidates = this.historyEntries;
-        this.cursor = 0;
-        this.sawReplayForTurn = false;
-        return;
-      }
+      const carryover = replayPartial ? this.buildCarryover(replayPartial, shortBudgets) : null;
+      this.active = true;
+      this.syncedOnly = false;
+      this.shortBudgets = shortBudgets;
+      this.carryover = carryover;
+      this.replayConfirmed = sawTruncation || Boolean(carryover);
+      return;
     }
 
     if (this.syncedItems.length > 0) {
       this.active = true;
       this.syncedOnly = true;
       this.replayConfirmed = true;
-      this.activeCandidates = this.syncedItems;
+      this.syncedCandidates = this.syncedItems;
       this.syncedItems = [];
-      this.cursor = 0;
-      this.sawReplayForTurn = false;
-      return;
+      this.syncedCursor = 0;
     }
-
-    this.active = false;
-    this.syncedOnly = false;
-    this.replayConfirmed = false;
-    this.activeCandidates = [];
-    this.cursor = 0;
-    this.sawReplayForTurn = false;
   }
-
-  private sawReplayForTurn = false;
 
   handleUpdate(update: any, inActiveTurn: boolean): ReplayDecision {
     const kind = update?.sessionUpdate;
@@ -356,17 +346,23 @@ export class SessionReplayGuard {
       update.content?.type === "text" &&
       typeof update.content.text === "string"
     ) {
-      const type = kind === "agent_message_chunk" ? "agentMessage" : "reasoning";
+      const type: TextKind = kind === "agent_message_chunk" ? "agentMessage" : "reasoning";
       return this.handleTextUpdate(type, update.content.text, inActiveTurn);
     }
     return { action: "accept" };
   }
 
+  /** Flush any buffered tentative prefix and disarm at turn completion or on a new tool call. */
   flushPending(): Array<{ type: "reasoning" | "agentMessage"; text: string }> {
+    const flushed = this.takePendingBuffer();
+    this.disarm();
+    return flushed;
+  }
+
+  private takePendingBuffer(): Array<{ type: "reasoning" | "agentMessage"; text: string }> {
     if (!this.pendingBuffer) return [];
     const flushed = [{ type: this.pendingBuffer.type, text: this.pendingBuffer.text }];
     this.pendingBuffer = null;
-    this.disarm();
     return flushed;
   }
 
@@ -374,29 +370,110 @@ export class SessionReplayGuard {
     this.active = false;
     this.syncedOnly = false;
     this.replayConfirmed = false;
-    this.activeCandidates = [];
-    this.cursor = 0;
+    this.syncedCandidates = [];
+    this.syncedCursor = 0;
+    this.shortBudgets = { reasoning: new Map(), agentMessage: new Map() };
+    this.carryover = null;
     this.pendingBuffer = null;
-    this.lastActiveReplayToolId = null;
-    this.sawReplayForTurn = false;
   }
 
-  private advanceReplayCursor(update: any): boolean {
+  private isReasoningSegmentSpan(text: string): boolean {
+    if (!this.snapshot.mergedReasonings.length || !text.includes("\n\n")) return false;
+    const trimmed = stripTrailingNewlines(text);
+    if (trimmed.length < PASSIVE_REASONING_MIN_LEN) return false;
+    for (const merged of this.snapshot.mergedReasonings) {
+      let pos = merged.indexOf(trimmed);
+      while (pos !== -1) {
+        const atStart =
+          pos === 0 || (pos >= 2 && merged[pos - 1] === "\n" && merged[pos - 2] === "\n");
+        const end = pos + trimmed.length;
+        const atEnd =
+          end === merged.length ||
+          merged.startsWith("\n\n", end) ||
+          /^(?:\r?\n)+$/.test(merged.slice(end));
+        if (atStart && atEnd) return true;
+        pos = merged.indexOf(trimmed, pos + 1);
+      }
+    }
+    return false;
+  }
+
+  private hasReasoningSegmentSpanPrefix(prefix: string): boolean {
+    if (!this.snapshot.mergedReasonings.length || !prefix.includes("\n\n")) return false;
+    for (const merged of this.snapshot.mergedReasonings) {
+      let pos = merged.indexOf(prefix);
+      while (pos !== -1) {
+        const atStart =
+          pos === 0 || (pos >= 2 && merged[pos - 1] === "\n" && merged[pos - 2] === "\n");
+        if (
+          atStart &&
+          merged.length - pos >= PASSIVE_REASONING_MIN_LEN &&
+          merged.length - pos > prefix.length
+        ) {
+          return true;
+        }
+        pos = merged.indexOf(prefix, pos + 1);
+      }
+    }
+    return false;
+  }
+
+  private matchesLongHistory(type: TextKind, text: string): boolean {
+    const minLen = type === "reasoning" ? PASSIVE_REASONING_MIN_LEN : PASSIVE_MESSAGE_MIN_LEN;
+    if (text.length < minLen) return false;
+    if (this.snapshot.longTexts[type].has(text)) return true;
+    if (type === "reasoning") {
+      const trimmed = stripTrailingNewlines(text);
+      if (
+        trimmed.length >= PASSIVE_REASONING_MIN_LEN &&
+        this.snapshot.longTexts.reasoning.has(trimmed)
+      ) {
+        return true;
+      }
+      if (this.isReasoningSegmentSpan(text)) return true;
+    }
+    return false;
+  }
+
+  private hasLongHistoryPrefix(type: TextKind, prefix: string): boolean {
+    for (const fullText of this.snapshot.longTexts[type]) {
+      if (fullText.length > prefix.length && fullText.startsWith(prefix)) {
+        return true;
+      }
+    }
+    if (type === "reasoning" && this.hasReasoningSegmentSpanPrefix(prefix)) {
+      return true;
+    }
+    return false;
+  }
+
+  private matchAndRecordLoadExact(type: TextKind, text: string): boolean {
+    if (this.matchesLongHistory(type, text)) return true;
+    const totalShort = this.snapshot.shortCounts[type].get(text) ?? 0;
+    if (totalShort > 0) {
+      const observed = this.observedShortCounts[type].get(text) ?? 0;
+      if (observed >= totalShort) return false;
+      this.observedShortCounts[type].set(text, observed + 1);
+      return true;
+    }
+    return false;
+  }
+
+  private hasLoadStrictPrefix(type: TextKind, prefix: string): boolean {
+    if (this.hasLongHistoryPrefix(type, prefix)) return true;
+    for (const [text, total] of this.snapshot.shortCounts[type]) {
+      if ((this.observedShortCounts[type].get(text) ?? 0) >= total) continue;
+      if (text.length > prefix.length && text.startsWith(prefix)) return true;
+    }
+    return false;
+  }
+
+  private observeLoadUpdate(update: any): boolean {
     const kind = update?.sessionUpdate;
     if (kind === "tool_call" || kind === "tool_call_update") {
       const id = update.toolCallId;
-      if (typeof id !== "string") return false;
-      const indices = this.priorToolIndices.get(id);
-      if (!indices?.length) return false;
+      if (typeof id !== "string" || !this.snapshot.priorTools.has(id)) return false;
       this.replayPartial = null;
-      if (kind === "tool_call_update" && this.lastReplayToolId === id) {
-        return true;
-      }
-      const nextIndex = indices.find((index) => index >= this.replayedCursor);
-      if (nextIndex !== undefined) {
-        this.replayedCursor = nextIndex + 1;
-      }
-      this.lastReplayToolId = id;
       return true;
     }
     if (
@@ -405,41 +482,140 @@ export class SessionReplayGuard {
       typeof update.content.text === "string" &&
       update.content.text.length > 0
     ) {
-      this.lastReplayToolId = null;
-      const type = kind === "agent_message_chunk" ? "agentMessage" : "reasoning";
-      const text: string = update.content.text;
+      const type: TextKind = kind === "agent_message_chunk" ? "agentMessage" : "reasoning";
+      const chunk: string = update.content.text;
       if (this.replayPartial) {
-        const entry = this.historyEntries[this.replayPartial.entryIndex];
-        if (
-          entry &&
-          entry.kind === type &&
-          entry.text.startsWith(text, this.replayPartial.offset)
-        ) {
-          const nextOffset = this.replayPartial.offset + text.length;
-          if (nextOffset >= entry.text.length) {
-            this.replayedCursor = Math.max(this.replayedCursor, this.replayPartial.entryIndex + 1);
+        if (this.replayPartial.type === type) {
+          const combined = this.replayPartial.text + chunk;
+          if (this.matchAndRecordLoadExact(type, combined)) {
             this.replayPartial = null;
-          } else {
-            this.replayPartial.offset = nextOffset;
+            return true;
           }
-          return true;
+          if (this.hasLoadStrictPrefix(type, combined)) {
+            this.replayPartial = { type, text: combined };
+            return true;
+          }
         }
         this.replayPartial = null;
       }
-      for (let i = this.replayedCursor; i < this.historyEntries.length; i++) {
-        const entry = this.historyEntries[i]!;
-        if (entry.kind !== type) continue;
-        if (entry.text === text) {
-          this.replayedCursor = i + 1;
+      if (this.matchAndRecordLoadExact(type, chunk)) {
+        return true;
+      }
+      if (this.hasLoadStrictPrefix(type, chunk)) {
+        this.replayPartial = { type, text: chunk };
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private buildCarryover(
+    partial: { type: TextKind; text: string },
+    shortBudgets: Record<TextKind, Map<string, number>>,
+  ): CarryoverBoundary | null {
+    const { type, text: prefix } = partial;
+    const suffixes = new Map<string, string | null>();
+    for (const fullText of this.snapshot.longTexts[type]) {
+      if (fullText.length > prefix.length && fullText.startsWith(prefix)) {
+        suffixes.set(fullText.slice(prefix.length), null);
+      }
+    }
+    for (const [fullText, remaining] of shortBudgets[type]) {
+      if (remaining > 0 && fullText.length > prefix.length && fullText.startsWith(prefix)) {
+        const suffix = fullText.slice(prefix.length);
+        if (!suffixes.has(suffix)) {
+          suffixes.set(suffix, fullText);
+        }
+      }
+    }
+    if (type === "reasoning" && this.snapshot.mergedReasonings.length && prefix.includes("\n\n")) {
+      for (const merged of this.snapshot.mergedReasonings) {
+        let pos = merged.indexOf(prefix);
+        while (pos !== -1) {
+          const atStart =
+            pos === 0 || (pos >= 2 && merged[pos - 1] === "\n" && merged[pos - 2] === "\n");
+          if (atStart && merged.length - pos > prefix.length) {
+            const rest = merged.slice(pos + prefix.length);
+            const trimmedRest = stripTrailingNewlines(rest);
+            if (rest) suffixes.set(rest, null);
+            if (trimmedRest) suffixes.set(trimmedRest, null);
+            let boundary = rest.indexOf("\n\n");
+            while (boundary !== -1) {
+              const sub = rest.slice(0, boundary);
+              if (sub) {
+                suffixes.set(sub, null);
+                suffixes.set(`${sub}\n\n`, null);
+              }
+              boundary = rest.indexOf("\n\n", boundary + 2);
+            }
+          }
+          pos = merged.indexOf(prefix, pos + 1);
+        }
+      }
+    }
+    return suffixes.size > 0 ? { type, suffixes } : null;
+  }
+
+  private matchExactHistory(type: TextKind, text: string): "carryover" | "long" | "short" | null {
+    if (this.carryover && this.carryover.type === type && this.carryover.suffixes.has(text)) {
+      return "carryover";
+    }
+    if (this.matchesLongHistory(type, text)) {
+      return "long";
+    }
+    if (this.replayConfirmed && (this.shortBudgets[type].get(text) ?? 0) > 0) {
+      return "short";
+    }
+    return null;
+  }
+
+  private hasHistoryStrictPrefix(type: TextKind, prefix: string): boolean {
+    if (this.carryover && this.carryover.type === type) {
+      for (const suffix of this.carryover.suffixes.keys()) {
+        if (suffix.length > prefix.length && suffix.startsWith(prefix)) {
           return true;
         }
-        if (entry.text.startsWith(text)) {
-          this.replayPartial = { entryIndex: i, offset: text.length };
+      }
+    }
+    if (this.hasLongHistoryPrefix(type, prefix)) {
+      return true;
+    }
+    if (this.replayConfirmed) {
+      for (const [fullText, remaining] of this.shortBudgets[type]) {
+        if (remaining > 0 && fullText.length > prefix.length && fullText.startsWith(prefix)) {
           return true;
         }
       }
     }
     return false;
+  }
+
+  private decrementShortBudget(type: TextKind, text: string) {
+    const remaining = this.shortBudgets[type].get(text) ?? 0;
+    if (remaining <= 1) {
+      this.shortBudgets[type].delete(text);
+    } else {
+      this.shortBudgets[type].set(text, remaining - 1);
+    }
+  }
+
+  private consumeExactHistoryMatch(
+    type: TextKind,
+    text: string,
+    matchKind: "carryover" | "long" | "short",
+  ) {
+    if (matchKind === "carryover") {
+      const shortFullText = this.carryover?.suffixes.get(text) ?? null;
+      this.carryover = null;
+      if (shortFullText) {
+        this.decrementShortBudget(type, shortFullText);
+      }
+      return;
+    }
+    this.carryover = null;
+    if (matchKind === "short") {
+      this.decrementShortBudget(type, text);
+    }
   }
 
   private handleToolUpdate(update: any, inActiveTurn: boolean): ReplayDecision {
@@ -451,8 +627,8 @@ export class SessionReplayGuard {
     // Match against synced post-end_turn tool calls (by toolCallId or name+rawInput).
     if (inActiveTurn && this.active && this.syncedOnly && toolCallId) {
       const incomingRawJson = stableJson(update.rawInput);
-      for (let i = this.cursor; i < this.activeCandidates.length; i++) {
-        const candidate = this.activeCandidates[i]!;
+      for (let i = this.syncedCursor; i < this.syncedCandidates.length; i++) {
+        const candidate = this.syncedCandidates[i]!;
         if (candidate.kind !== "tool") continue;
         const idMatch = candidate.toolCallId && candidate.toolCallId === toolCallId;
         const shapeMatch =
@@ -465,15 +641,15 @@ export class SessionReplayGuard {
         if (idMatch || shapeMatch) {
           this.droppedSyncedToolIds.add(toolCallId);
           this.pendingBuffer = null;
-          this.cursor = i + 1;
-          if (this.cursor >= this.activeCandidates.length) this.disarm();
+          this.syncedCursor = i + 1;
+          if (this.syncedCursor >= this.syncedCandidates.length) this.disarm();
           return { action: "drop_replay" };
         }
       }
     }
 
     // Check whether this toolCallId already belongs to a prior turn.
-    const prior = toolCallId ? this.priorTools.get(toolCallId) : undefined;
+    const prior = toolCallId ? this.snapshot.priorTools.get(toolCallId) : undefined;
     if (prior) {
       const merged = { ...this.accumulatedReplayTools.get(toolCallId), ...update };
       this.accumulatedReplayTools.set(toolCallId, merged);
@@ -486,6 +662,11 @@ export class SessionReplayGuard {
           merged.status === "completed" ||
           merged.status === "failed");
       if (isProgressUpdate) {
+        if (inActiveTurn && this.active && !this.syncedOnly) {
+          this.replayConfirmed = true;
+          this.pendingBuffer = null;
+          this.carryover = null;
+        }
         const item = toToolActivityItem(merged);
         prior.detail = item.detail;
         prior.status = item.status;
@@ -498,46 +679,30 @@ export class SessionReplayGuard {
         };
       }
       if (!inActiveTurn && this.pendingLoadMethod === "session/load") {
-        this.advanceReplayCursor(update);
+        this.observeLoadUpdate(update);
       } else if (inActiveTurn && this.active && !this.syncedOnly) {
         this.replayConfirmed = true;
         // Confirmed prior-tool replay invalidates any partial text prefix held from an earlier step.
         this.pendingBuffer = null;
-        if (!(
-          update.sessionUpdate === "tool_call_update" && this.lastActiveReplayToolId === toolCallId
-        )) {
-          const matchedIdx = this.activeCandidates.findIndex(
-            (candidate, index) =>
-              index >= this.cursor &&
-              candidate.kind === "tool" &&
-              candidate.toolCallId === toolCallId,
-          );
-          if (matchedIdx >= 0) this.cursor = matchedIdx + 1;
-          this.lastActiveReplayToolId = toolCallId;
-        }
+        this.carryover = null;
       }
       return { action: "drop_replay" };
     }
 
-    // Brand-new toolCallId: flush any tentative text prefix and accept.
+    // Brand-new toolCallId: flush any tentative text prefix and disarm.
     if (!inActiveTurn) return { action: "accept" };
     const flush = this.flushPending();
-    this.disarm();
     return flush.length ? { action: "accept", flush } : { action: "accept" };
   }
 
-  private handleTextUpdate(
-    type: "reasoning" | "agentMessage",
-    chunk: string,
-    inActiveTurn: boolean,
-  ): ReplayDecision {
+  private handleTextUpdate(type: TextKind, chunk: string, inActiveTurn: boolean): ReplayDecision {
     if (!chunk) return { action: "accept" };
 
     if (!inActiveTurn) {
       // Drop straggler replay notifications arriving right after session/load.
       if (
         this.pendingLoadMethod === "session/load" &&
-        this.advanceReplayCursor({
+        this.observeLoadUpdate({
           sessionUpdate: type === "agentMessage" ? "agent_message_chunk" : "agent_thought_chunk",
           content: { type: "text", text: chunk },
         })
@@ -553,19 +718,23 @@ export class SessionReplayGuard {
     }
 
     if (!this.active) return { action: "accept" };
-    this.lastActiveReplayToolId = null;
 
-    // Continue an active strict-prefix buffer if present.
-    if (this.pendingBuffer) {
+    if (this.syncedOnly) {
+      return this.handleSyncedTextUpdate(type, chunk);
+    }
+    return this.handleHistoryTextUpdate(type, chunk);
+  }
+
+  private handleSyncedTextUpdate(type: TextKind, chunk: string): ReplayDecision {
+    if (this.pendingBuffer && this.pendingBuffer.mode === "synced") {
       if (this.pendingBuffer.type === type) {
         const combined = this.pendingBuffer.text + chunk;
-        const candidate = this.activeCandidates[this.pendingBuffer.entryIndex];
+        const candidate = this.syncedCandidates[this.pendingBuffer.candidateIndex];
         if (candidate && candidate.kind === type && candidate.text.startsWith(combined)) {
           if (combined.length === candidate.text.length) {
-            this.cursor = this.pendingBuffer.entryIndex + 1;
+            this.syncedCursor = this.pendingBuffer.candidateIndex + 1;
             this.pendingBuffer = null;
-            this.replayConfirmed = true;
-            if (this.cursor >= this.activeCandidates.length) this.disarm();
+            if (this.syncedCursor >= this.syncedCandidates.length) this.disarm();
             return { action: "drop_replay" };
           }
           this.pendingBuffer.text = combined;
@@ -576,50 +745,79 @@ export class SessionReplayGuard {
       return { action: "accept", flush };
     }
 
-    // Search forward from cursor for a matching candidate.
-    for (let i = this.cursor; i < this.activeCandidates.length; i++) {
-      const candidate = this.activeCandidates[i]!;
+    for (let i = this.syncedCursor; i < this.syncedCandidates.length; i++) {
+      const candidate = this.syncedCandidates[i]!;
       if (candidate.kind !== type) continue;
       if (candidate.text === chunk) {
-        if (!this.shouldSuppressExact(type, chunk, i)) break;
-        this.cursor = i + 1;
-        this.replayConfirmed = true;
-        if (this.cursor >= this.activeCandidates.length) this.disarm();
+        this.syncedCursor = i + 1;
+        if (this.syncedCursor >= this.syncedCandidates.length) this.disarm();
         return { action: "drop_replay" };
       }
       if (candidate.text.startsWith(chunk)) {
-        if (!this.shouldBufferPrefix(type, chunk, candidate.text, i)) break;
-        this.pendingBuffer = { type, text: chunk, entryIndex: i };
+        this.pendingBuffer = { mode: "synced", type, text: chunk, candidateIndex: i };
         return { action: "buffer_replay" };
       }
     }
 
-    // No historical match -> genuine new live content; disarm for the rest of the turn.
     this.disarm();
     return { action: "accept" };
   }
 
-  private shouldSuppressExact(
-    type: "reasoning" | "agentMessage",
-    text: string,
-    index: number,
-  ): boolean {
-    if (this.syncedOnly || this.replayConfirmed) return true;
-    if (this.sawReplayForTurn && index === this.cursor) return true;
-    if (type === "reasoning") return text.length >= PASSIVE_REASONING_MIN_LEN;
-    return text.length >= PASSIVE_MESSAGE_MIN_LEN;
-  }
+  private handleHistoryTextUpdate(type: TextKind, chunk: string): ReplayDecision {
+    if (this.pendingBuffer && this.pendingBuffer.mode === "history") {
+      if (this.pendingBuffer.type === type) {
+        const combined = this.pendingBuffer.text + chunk;
+        const exact = this.matchExactHistory(type, combined);
+        if (exact) {
+          this.consumeExactHistoryMatch(type, combined, exact);
+          this.pendingBuffer = null;
+          this.replayConfirmed = true;
+          return { action: "drop_replay" };
+        }
+        if (this.hasHistoryStrictPrefix(type, combined)) {
+          this.pendingBuffer.text = combined;
+          return { action: "buffer_replay" };
+        }
+        if (this.matchesLongHistory(type, chunk)) {
+          this.pendingBuffer = null;
+          this.carryover = null;
+          this.replayConfirmed = true;
+          return { action: "drop_replay" };
+        }
+        const flush = this.takePendingBuffer();
+        this.carryover = null;
+        this.replayConfirmed = false;
+        return { action: "accept", flush };
+      }
 
-  private shouldBufferPrefix(
-    type: "reasoning" | "agentMessage",
-    chunk: string,
-    fullText: string,
-    index: number,
-  ): boolean {
-    if (this.syncedOnly || this.replayConfirmed) return true;
-    if (this.sawReplayForTurn && index === this.cursor) return true;
-    if (type === "reasoning")
-      return fullText.length >= PASSIVE_REASONING_MIN_LEN && chunk.length >= 1;
-    return fullText.length >= PASSIVE_MESSAGE_MIN_LEN && chunk.length >= 1;
+      if (this.matchesLongHistory(type, chunk)) {
+        this.pendingBuffer = null;
+        this.carryover = null;
+        this.replayConfirmed = true;
+        return { action: "drop_replay" };
+      }
+      const flush = this.takePendingBuffer();
+      this.carryover = null;
+      this.replayConfirmed = false;
+      return { action: "accept", flush };
+    }
+
+    const exact = this.matchExactHistory(type, chunk);
+    if (exact) {
+      this.consumeExactHistoryMatch(type, chunk, exact);
+      this.replayConfirmed = true;
+      return { action: "drop_replay" };
+    }
+    if (this.hasHistoryStrictPrefix(type, chunk)) {
+      this.pendingBuffer = { mode: "history", type, text: chunk };
+      return { action: "buffer_replay" };
+    }
+
+    // No match before a brand-new tool_call: accept this text and clear replayConfirmed so
+    // short live replies are not suppressed, while keeping priorTools and long historical
+    // text matching active in case a replay tail resumes.
+    this.carryover = null;
+    this.replayConfirmed = false;
+    return { action: "accept" };
   }
 }

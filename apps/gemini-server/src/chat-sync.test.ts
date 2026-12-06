@@ -1348,3 +1348,756 @@ describe("Scenario 2: post-end_turn background agent messages and warm-client de
     ]);
   });
 });
+
+describe("Scenario 3: Meteora T16-T18 full-history replay guard regressions", () => {
+  const makeStoredTurn = (id: string, items: any[]) => ({
+    id,
+    status: "completed" as const,
+    startedAt: Date.now(),
+    completedAt: Date.now(),
+    durationMs: 10,
+    progress: {
+      startedAt: null,
+      explanation: null,
+      steps: [],
+      filesChanged: 0,
+      additions: 0,
+      deletions: 0,
+    },
+    items,
+  });
+
+  it("drops out-of-order replay steps even when session/load or early updates jump ahead of earlier reasoning and messages", async () => {
+    const { engine, clients, currentClient, thread } = await setupHarness({
+      advertiseResume: false,
+    });
+
+    const t7Reasoning =
+      "Inspecting Meteora DAMM v2 pool reserves before recalculating price impact.\n\n";
+    const t7Message =
+      "Pool parameters verified across active bins: fee tier 25bps, reserves balanced, ready for swap execution.";
+    const t8Reasoning = "Checking live RPC latency and priority fees for Solana swap submission.";
+
+    await engine.send(thread.id, { input: "Turn 7", clientMessageId: "ooo-7" });
+    currentClient().update({
+      sessionUpdate: "tool_call",
+      toolCallId: "call_102738973118547",
+      name: "run_command",
+      title: "check_pool",
+      status: "completed",
+      content: [{ type: "content", content: { text: "pool ok" } }],
+    });
+    currentClient().update({
+      sessionUpdate: "agent_thought_chunk",
+      content: { type: "text", text: t7Reasoning },
+    });
+    currentClient().update({
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: t7Message },
+    });
+    currentClient().update({
+      sessionUpdate: "tool_call",
+      toolCallId: "call_164169648929137",
+      name: "read_file",
+      title: "config.toml",
+      status: "completed",
+      content: [{ type: "content", content: { text: "slippage = 50" } }],
+    });
+    currentClient().pending.shift()!.resolve({ stopReason: "end_turn" });
+    await vi.waitFor(() => expect(engine.summary(thread.id).state).toBe("completed"));
+
+    await engine.send(thread.id, { input: "Turn 8", clientMessageId: "ooo-8" });
+    currentClient().update({
+      sessionUpdate: "tool_call",
+      toolCallId: "call_507743601588250",
+      name: "run_command",
+      title: "check_rpc",
+      status: "completed",
+      content: [{ type: "content", content: { text: "rpc 18ms" } }],
+    });
+    currentClient().update({
+      sessionUpdate: "agent_thought_chunk",
+      content: { type: "text", text: t8Reasoning },
+    });
+    currentClient().update({
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: "Swap parameters confirmed." },
+    });
+    currentClient().pending.shift()!.resolve({ stopReason: "end_turn" });
+    await vi.waitFor(() => expect(engine.summary(thread.id).state).toBe("completed"));
+
+    // Cold reload: session/load replays LATER Turn 8 items first, then cuts off before Turn 7 items.
+    currentClient().close();
+    const origFactory = (engine as any).clientFactory;
+    const cold = new ReplayFakeAcp(false);
+    cold.onLoad = (client) => {
+      client.update({
+        sessionUpdate: "tool_call",
+        toolCallId: "call_507743601588250",
+        name: "run_command",
+        title: "check_rpc",
+        status: "completed",
+        content: [{ type: "content", content: { text: "rpc 18ms" } }],
+      });
+      client.update({
+        sessionUpdate: "agent_thought_chunk",
+        content: { type: "text", text: t8Reasoning },
+      });
+    };
+    (engine as any).clientFactory = () => {
+      clients.push(cold);
+      return cold as unknown as AcpClient;
+    };
+
+    const timing = new SendTiming(0, "turns", vi.fn());
+    await engine.send(thread.id, { input: "Turn 9", clientMessageId: "ooo-9" }, false, timing);
+    (engine as any).clientFactory = origFactory;
+
+    // Out-of-order replay tail: Turn 8 tool first, then earlier Turn 7 items (including chunked text
+    // and trailing-\n\n-stripped reasoning), then Turn 8 short message.
+    cold.update({
+      sessionUpdate: "tool_call",
+      toolCallId: "call_507743601588250",
+      name: "run_command",
+      title: "check_rpc",
+      status: "completed",
+      content: [{ type: "content", content: { text: "rpc 18ms" } }],
+    });
+    cold.update({
+      sessionUpdate: "tool_call",
+      toolCallId: "call_102738973118547",
+      name: "run_command",
+      title: "check_pool",
+      status: "completed",
+      content: [{ type: "content", content: { text: "pool ok" } }],
+    });
+    cold.update({
+      sessionUpdate: "agent_thought_chunk",
+      content: { type: "text", text: t7Reasoning.trimEnd() },
+    });
+    cold.update({
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: t7Message.slice(0, 40) },
+    });
+    cold.update({
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: t7Message.slice(40) },
+    });
+    cold.update({
+      sessionUpdate: "tool_call",
+      toolCallId: "call_164169648929137",
+      name: "read_file",
+      title: "config.toml",
+      status: "completed",
+      content: [{ type: "content", content: { text: "slippage = 50" } }],
+    });
+    cold.update({
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: "Swap parameters confirmed." },
+    });
+
+    // Filtered out-of-order replay must not trigger SendTiming activity.
+    expect((timing as any).observation).toBeUndefined();
+
+    // Brand-new tool disarms the guard; live work follows cleanly.
+    cold.update({
+      sessionUpdate: "tool_call",
+      toolCallId: "call_new_turn9",
+      name: "run_command",
+      title: "execute_swap",
+      status: "completed",
+      content: [{ type: "content", content: { text: "tx confirmed" } }],
+    });
+    cold.update({
+      sessionUpdate: "agent_thought_chunk",
+      content: { type: "text", text: "Transaction landed cleanly on-chain." },
+    });
+    cold.update({
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: "Turn 9 completed successfully." },
+    });
+    expect((timing as any).observation).toBe("activity");
+
+    cold.pending.shift()!.resolve({ stopReason: "end_turn" });
+    await vi.waitFor(() => expect(engine.summary(thread.id).state).toBe("completed"));
+
+    expect(
+      engine.detail(thread.id).turns[2]!.items.map((item) => ({
+        type: item.type,
+        value: "text" in item ? item.text : item.id,
+      })),
+    ).toEqual([
+      { type: "userMessage", value: "Turn 9" },
+      { type: "tool", value: "call_new_turn9" },
+      { type: "reasoning", value: "Transaction landed cleanly on-chain." },
+      { type: "agentMessage", value: "Turn 9 completed successfully." },
+    ]);
+  });
+
+  it("drops 100% of historical reasoning, messages, and tools in an already-damaged thread with duplicate turns and \\n\\n-merged reasoning blocks", async () => {
+    const { engine, clients, currentClient, thread } = await setupHarness({
+      advertiseResume: false,
+    });
+
+    await engine.send(thread.id, { input: "Init bot", clientMessageId: "dmg-1" });
+    currentClient().update({
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: "Bot initialized." },
+    });
+    currentClient().pending.shift()!.resolve({ stopReason: "end_turn" });
+    await vi.waitFor(() => expect(engine.summary(thread.id).state).toBe("completed"));
+
+    const seg1 = "Analyzing Meteora DAMM v2 position state across active liquidity ticks.";
+    const seg2 = "Comparing current pool price against configured lower and upper bounds.";
+    const seg3 = "Checking recent swap execution logs for partial fills or RPC timeouts.";
+    const seg4 = "Verifying Jito bundle tip ceiling and remaining SOL balance for gas fees.";
+    const seg5 = "Preparing concise status report with current PnL and active orders.";
+    const mergedBlock = `${seg1}\n\n${seg2}\n\n${seg3}\n\n${seg4}\n\n${seg5}\n\n`;
+    const m15 =
+      "Текущий статус Meteora DAMM v2 бота: позиция активна, баланс в норме, ошибок исполнения транзакций за последний час нет.";
+
+    // Seed already-damaged turns (duplicate toolCallIds + merged \n\n reasoning block).
+    const stored = engine.thread(thread.id);
+    stored.detail.turns.push(
+      makeStoredTurn("turn-damaged-7", [
+        {
+          type: "tool",
+          id: "call_damaged_t7",
+          status: "completed",
+          title: "read_logs",
+          detail: "ok",
+        },
+        {
+          type: "reasoning",
+          id: "r-dmg-7",
+          status: "completed",
+          text: seg1,
+          images: [],
+          timestamp: Date.now(),
+          phase: null,
+        },
+        {
+          type: "agentMessage",
+          id: "m-dmg-7",
+          status: "completed",
+          text: "Готово.",
+          images: [],
+          timestamp: Date.now(),
+          phase: "final_answer",
+        },
+      ]),
+      makeStoredTurn("turn-damaged-15", [
+        {
+          type: "tool",
+          id: "call_damaged_t7",
+          status: "completed",
+          title: "read_logs",
+          detail: "ok",
+        },
+        {
+          type: "reasoning",
+          id: "r-dmg-15-merged",
+          status: "completed",
+          text: mergedBlock,
+          images: [],
+          timestamp: Date.now(),
+          phase: null,
+        },
+        {
+          type: "tool",
+          id: "call_damaged_t15",
+          status: "completed",
+          title: "check_balance",
+          detail: "1.5 SOL",
+        },
+        {
+          type: "agentMessage",
+          id: "m-dmg-15",
+          status: "completed",
+          text: m15,
+          images: [],
+          timestamp: Date.now(),
+          phase: "final_answer",
+        },
+      ]),
+    );
+
+    // Cold reload: session/load sees the late tool from Turn 15, then cuts off.
+    currentClient().close();
+    const origFactory = (engine as any).clientFactory;
+    const cold = new ReplayFakeAcp(false);
+    cold.onLoad = (client) => {
+      client.update({
+        sessionUpdate: "tool_call",
+        toolCallId: "call_damaged_t15",
+        name: "run_command",
+        title: "check_balance",
+        status: "completed",
+        content: [{ type: "content", content: { text: "1.5 SOL" } }],
+      });
+    };
+    (engine as any).clientFactory = () => {
+      clients.push(cold);
+      return cold as unknown as AcpClient;
+    };
+
+    const timing = new SendTiming(0, "turns", vi.fn());
+    await engine.send(
+      thread.id,
+      { input: "Проверь статус бота сейчас", clientMessageId: "dmg-16" },
+      false,
+      timing,
+    );
+    (engine as any).clientFactory = origFactory;
+
+    // Replay dumps tools + individual segments from the \n\n-merged block (with/without trailing \n\n,
+    // chunked, and multi-segment span) + old short & long replies.
+    cold.update({
+      sessionUpdate: "tool_call",
+      toolCallId: "call_damaged_t7",
+      name: "read_logs",
+      title: "read_logs",
+      status: "completed",
+      content: [{ type: "content", content: { text: "ok" } }],
+    });
+    cold.update({
+      sessionUpdate: "agent_thought_chunk",
+      content: { type: "text", text: seg2 },
+    });
+    cold.update({
+      sessionUpdate: "agent_thought_chunk",
+      content: { type: "text", text: `${seg3}\n\n` },
+    });
+    cold.update({
+      sessionUpdate: "agent_thought_chunk",
+      content: { type: "text", text: seg4.slice(0, 22) },
+    });
+    cold.update({
+      sessionUpdate: "agent_thought_chunk",
+      content: { type: "text", text: `${seg4.slice(22)}\n\n` },
+    });
+    cold.update({
+      sessionUpdate: "agent_thought_chunk",
+      content: { type: "text", text: `${seg3}\n\n${seg4}` },
+    });
+    cold.update({
+      sessionUpdate: "agent_thought_chunk",
+      content: { type: "text", text: `${seg5}\n\n` },
+    });
+    cold.update({
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: "Готово." },
+    });
+    cold.update({
+      sessionUpdate: "tool_call",
+      toolCallId: "call_damaged_t15",
+      name: "run_command",
+      title: "check_balance",
+      status: "completed",
+      content: [{ type: "content", content: { text: "1.5 SOL" } }],
+    });
+    cold.update({
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: m15 },
+    });
+
+    expect((timing as any).observation).toBeUndefined();
+
+    // Real Turn 16 answer (no tools!) arrives cleanly right after userMessage.
+    cold.update({
+      sessionUpdate: "agent_thought_chunk",
+      content: { type: "text", text: "Fresh T16 check: everything is healthy right now." },
+    });
+    cold.update({
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: "Бот работает штатно, последняя сделка 2 минуты назад." },
+    });
+    expect((timing as any).observation).toBe("activity");
+
+    cold.pending.shift()!.resolve({ stopReason: "end_turn" });
+    await vi.waitFor(() => expect(engine.summary(thread.id).state).toBe("completed"));
+
+    const turn16 = engine.detail(thread.id).turns.at(-1)!;
+    expect(
+      turn16.items.map((item) => ({
+        type: item.type,
+        value: "text" in item ? item.text : item.id,
+      })),
+    ).toEqual([
+      { type: "userMessage", value: "Проверь статус бота сейчас" },
+      { type: "reasoning", value: "Fresh T16 check: everything is healthy right now." },
+      { type: "agentMessage", value: "Бот работает штатно, последняя сделка 2 минуты назад." },
+    ]);
+  });
+
+  it("does not irreversibly disarm when an unmatched text arrives mid-replay tail before continuing priorTools and old messages", async () => {
+    const { engine, clients, currentClient, thread } = await setupHarness({
+      advertiseResume: false,
+    });
+
+    const reasoningA = "First historical reasoning step from earlier turn in Meteora chat.";
+    const reasoningB = "Second historical reasoning step that arrives after an unmatched line.";
+    const longMsg =
+      "Historical detailed response from Turn 1 that must never leak into Turn 2 even after a mid-tail mismatch.";
+
+    await engine.send(thread.id, { input: "Turn 1", clientMessageId: "mid-1" });
+    currentClient().update({
+      sessionUpdate: "tool_call",
+      toolCallId: "call_tail_1",
+      name: "read_file",
+      title: "read_file",
+      status: "completed",
+      content: [{ type: "content", content: { text: "a" } }],
+    });
+    currentClient().update({
+      sessionUpdate: "agent_thought_chunk",
+      content: { type: "text", text: reasoningA },
+    });
+    currentClient().update({
+      sessionUpdate: "tool_call",
+      toolCallId: "call_tail_2",
+      name: "read_file",
+      title: "read_file",
+      status: "completed",
+      content: [{ type: "content", content: { text: "b" } }],
+    });
+    currentClient().update({
+      sessionUpdate: "agent_thought_chunk",
+      content: { type: "text", text: reasoningB },
+    });
+    currentClient().update({
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: "OK" },
+    });
+    currentClient().update({
+      sessionUpdate: "tool_call",
+      toolCallId: "call_tail_3",
+      name: "read_file",
+      title: "read_file",
+      status: "completed",
+      content: [{ type: "content", content: { text: "c" } }],
+    });
+    currentClient().update({
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: longMsg },
+    });
+    currentClient().pending.shift()!.resolve({ stopReason: "end_turn" });
+    await vi.waitFor(() => expect(engine.summary(thread.id).state).toBe("completed"));
+
+    currentClient().close();
+    const origFactory = (engine as any).clientFactory;
+    const cold = new ReplayFakeAcp(false);
+    cold.onLoad = (client) => client.emit("truncatedReplay", "native-session");
+    (engine as any).clientFactory = () => {
+      clients.push(cold);
+      return cold as unknown as AcpClient;
+    };
+    await engine.send(thread.id, { input: "Turn 2", clientMessageId: "mid-2" });
+    (engine as any).clientFactory = origFactory;
+
+    // Replay tail starts...
+    cold.update({
+      sessionUpdate: "tool_call",
+      toolCallId: "call_tail_1",
+      name: "read_file",
+      title: "read_file",
+      status: "completed",
+      content: [{ type: "content", content: { text: "a" } }],
+    });
+    cold.update({
+      sessionUpdate: "agent_thought_chunk",
+      content: { type: "text", text: reasoningA },
+    });
+    // One unmatched/missed text arrives mid-tail (e.g. unrecorded post-end_turn message).
+    cold.update({
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: "Missed intermediate note." },
+    });
+    // Replay tail CONTINUES with priorTool + old reasoning + old short "OK" -> MUST be re-confirmed & dropped!
+    cold.update({
+      sessionUpdate: "tool_call",
+      toolCallId: "call_tail_2",
+      name: "read_file",
+      title: "read_file",
+      status: "completed",
+      content: [{ type: "content", content: { text: "b" } }],
+    });
+    cold.update({
+      sessionUpdate: "agent_thought_chunk",
+      content: { type: "text", text: reasoningB },
+    });
+    cold.update({
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: "OK" },
+    });
+    // Second unmatched text resets replayConfirmed=false, then a long historical reasoning WITHOUT a tool
+    // re-confirms replay and drops the remaining long message!
+    cold.update({
+      sessionUpdate: "agent_thought_chunk",
+      content: { type: "text", text: "Another unrecorded thought." },
+    });
+    cold.update({
+      sessionUpdate: "agent_thought_chunk",
+      content: { type: "text", text: reasoningA },
+    });
+    cold.update({
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: longMsg },
+    });
+    // Real Turn 2 final reply.
+    cold.update({
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: "Fresh Turn 2 reply." },
+    });
+    cold.pending.shift()!.resolve({ stopReason: "end_turn" });
+    await vi.waitFor(() => expect(engine.summary(thread.id).state).toBe("completed"));
+
+    const turn2Items = engine.detail(thread.id).turns[1]!.items;
+    expect(turn2Items.filter((i) => i.type === "tool")).toHaveLength(0);
+    expect(turn2Items.map((i) => ({ type: i.type, text: "text" in i ? i.text : i.id }))).toEqual([
+      { type: "userMessage", text: "Turn 2" },
+      { type: "agentMessage", text: "Missed intermediate note." },
+      { type: "reasoning", text: "Another unrecorded thought." },
+      { type: "agentMessage", text: "Fresh Turn 2 reply." },
+    ]);
+  });
+
+  it("tracks short-reply budgets across observeReplay so real «Готово.» passes both with and without replay", async () => {
+    const { engine, clients, currentClient, thread } = await setupHarness({
+      advertiseResume: false,
+    });
+
+    // Turn 1 & Turn 2 both end with short "Готово."
+    await engine.send(thread.id, { input: "Step 1", clientMessageId: "short-1" });
+    currentClient().update({
+      sessionUpdate: "tool_call",
+      toolCallId: "call_short_1",
+      name: "read_file",
+      title: "read_file",
+      status: "completed",
+      content: [{ type: "content", content: { text: "1" } }],
+    });
+    currentClient().update({
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: "Готово." },
+    });
+    currentClient().pending.shift()!.resolve({ stopReason: "end_turn" });
+    await vi.waitFor(() => expect(engine.summary(thread.id).state).toBe("completed"));
+
+    await engine.send(thread.id, { input: "Step 2", clientMessageId: "short-2" });
+    currentClient().update({
+      sessionUpdate: "tool_call",
+      toolCallId: "call_short_2",
+      name: "read_file",
+      title: "read_file",
+      status: "completed",
+      content: [{ type: "content", content: { text: "2" } }],
+    });
+    currentClient().update({
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: "Готово." },
+    });
+    currentClient().pending.shift()!.resolve({ stopReason: "end_turn" });
+    await vi.waitFor(() => expect(engine.summary(thread.id).state).toBe("completed"));
+
+    // Case A: 0-frame session/load (unconfirmed replay), tool-less Turn 3 replies "Готово." -> passes.
+    currentClient().close();
+    await engine.send(thread.id, { input: "Step 3", clientMessageId: "short-3" });
+    currentClient().update({
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: "Готово." },
+    });
+    currentClient().pending.shift()!.resolve({ stopReason: "end_turn" });
+    await vi.waitFor(() => expect(engine.summary(thread.id).state).toBe("completed"));
+    expect(engine.detail(thread.id).turns[2]!.items.map((i) => (i as any).text)).toEqual([
+      "Step 3",
+      "Готово.",
+    ]);
+
+    // Case B: session/load observes 1 of the 3 prior "Готово." and emits truncatedReplay -> budget is 2.
+    // Turn 4 receives priorTool + 2 leaked "Готово." + 1 genuine "Готово." (no tools!).
+    currentClient().close();
+    const origFactory = (engine as any).clientFactory;
+    const coldPartial = new ReplayFakeAcp(false);
+    coldPartial.onLoad = (client) => {
+      client.update({
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: "Готово." },
+      });
+      client.emit("truncatedReplay", "native-session");
+    };
+    (engine as any).clientFactory = () => {
+      clients.push(coldPartial);
+      return coldPartial as unknown as AcpClient;
+    };
+    await engine.send(thread.id, { input: "Step 4", clientMessageId: "short-4" });
+    (engine as any).clientFactory = origFactory;
+
+    coldPartial.update({
+      sessionUpdate: "tool_call",
+      toolCallId: "call_short_2",
+      name: "read_file",
+      title: "read_file",
+      status: "completed",
+      content: [{ type: "content", content: { text: "2" } }],
+    });
+    coldPartial.update({
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: "Готово." },
+    });
+    coldPartial.update({
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: "Готово." },
+    });
+    // 3rd "Готово." exceeds remaining budget (2) -> real Turn 4 answer!
+    coldPartial.update({
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: "Готово." },
+    });
+    coldPartial.pending.shift()!.resolve({ stopReason: "end_turn" });
+    await vi.waitFor(() => expect(engine.summary(thread.id).state).toBe("completed"));
+
+    expect(
+      engine.detail(thread.id).turns[3]!.items.map((i) => ({
+        type: i.type,
+        value: "text" in i ? i.text : i.id,
+      })),
+    ).toEqual([
+      { type: "userMessage", value: "Step 4" },
+      { type: "agentMessage", value: "Готово." },
+    ]);
+
+    // Case C: session/load observes ALL 4 prior "Готово." -> remaining budget is 0 even with truncatedReplay.
+    coldPartial.close();
+    const coldAllObserved = new ReplayFakeAcp(false);
+    coldAllObserved.onLoad = (client) => {
+      for (let i = 0; i < 4; i++) {
+        client.update({
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "Готово." },
+        });
+      }
+      client.emit("truncatedReplay", "native-session");
+    };
+    (engine as any).clientFactory = () => {
+      clients.push(coldAllObserved);
+      return coldAllObserved as unknown as AcpClient;
+    };
+    await engine.send(thread.id, { input: "Step 5", clientMessageId: "short-5" });
+    (engine as any).clientFactory = origFactory;
+
+    coldAllObserved.update({
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: "Готово." },
+    });
+    coldAllObserved.pending.shift()!.resolve({ stopReason: "end_turn" });
+    await vi.waitFor(() => expect(engine.summary(thread.id).state).toBe("completed"));
+
+    expect(engine.detail(thread.id).turns[4]!.items.map((i) => (i as any).text)).toEqual([
+      "Step 5",
+      "Готово.",
+    ]);
+  });
+
+  it("matches multi-chunk replay across shared prefixes, flushes on divergence and end_turn, and disarms on tool-less turn finish", async () => {
+    const { engine, clients, currentClient, thread } = await setupHarness({
+      advertiseResume: false,
+    });
+
+    const long1 =
+      "Отчёт по Meteora DAMM v2: пул проверен, комиссии в норме, состояние стабильное и без ошибок.";
+    const long2 =
+      "Отчёт по Meteora DAMM v2: пул проверен, комиссии в норме, состояние стабильное и без ошибок. Дополнительно обновлена конфигурация.";
+
+    await engine.send(thread.id, { input: "Report 1", clientMessageId: "pfx-1" });
+    currentClient().update({
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: long1 },
+    });
+    currentClient().pending.shift()!.resolve({ stopReason: "end_turn" });
+    await vi.waitFor(() => expect(engine.summary(thread.id).state).toBe("completed"));
+
+    await engine.send(thread.id, { input: "Report 2", clientMessageId: "pfx-2" });
+    currentClient().update({
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: long2 },
+    });
+    currentClient().pending.shift()!.resolve({ stopReason: "end_turn" });
+    await vi.waitFor(() => expect(engine.summary(thread.id).state).toBe("completed"));
+
+    // Cold reload (0-frame session/load): replay sends long2 in 3 chunks (colliding with long1's prefix!),
+    // then real Turn 3 streams a prefix that diverges.
+    currentClient().close();
+    await engine.send(thread.id, { input: "Report 3", clientMessageId: "pfx-3" });
+    currentClient().update({
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: "Отчёт по Meteora DAMM v2: " },
+    });
+    currentClient().update({
+      sessionUpdate: "agent_message_chunk",
+      content: {
+        type: "text",
+        text: "пул проверен, комиссии в норме, состояние стабильное и без ошибок. ",
+      },
+    });
+    currentClient().update({
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: "Дополнительно обновлена конфигурация." },
+    });
+    // Real diverging Turn 3 reply (no tools!).
+    currentClient().update({
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: "Отчёт по Meteora " },
+    });
+    currentClient().update({
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: "DAMM v2 обновлён по новым метрикам." },
+    });
+    currentClient().pending.shift()!.resolve({ stopReason: "end_turn" });
+    await vi.waitFor(() => expect(engine.summary(thread.id).state).toBe("completed"));
+
+    expect(engine.detail(thread.id).turns[2]!.items.map((i) => (i as any).text)).toEqual([
+      "Report 3",
+      "Отчёт по Meteora DAMM v2 обновлён по новым метрикам.",
+    ]);
+
+    // Cold reload with truncatedReplay: tool-less Turn 4 ends as a strict prefix right at end_turn.
+    currentClient().close();
+    const origFactory = (engine as any).clientFactory;
+    const cold = new ReplayFakeAcp(false);
+    cold.onLoad = (client) => client.emit("truncatedReplay", "native-session");
+    (engine as any).clientFactory = () => {
+      clients.push(cold);
+      return cold as unknown as AcpClient;
+    };
+    await engine.send(thread.id, { input: "Short prefix", clientMessageId: "pfx-4" });
+    (engine as any).clientFactory = origFactory;
+
+    cold.update({
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: "Отчёт по Meteora" },
+    });
+    cold.pending.shift()!.resolve({ stopReason: "end_turn" });
+    await vi.waitFor(() => expect(engine.summary(thread.id).state).toBe("completed"));
+
+    expect(engine.detail(thread.id).turns[3]!.items.map((i) => (i as any).text)).toEqual([
+      "Short prefix",
+      "Отчёт по Meteora",
+    ]);
+
+    // Turn 5 on the SAME warm client (no session/load): guard was disarmed on Turn 4 finish,
+    // so repeating long1 verbatim on a tool-less turn passes through intact.
+    await engine.send(thread.id, { input: "Repeat report 1", clientMessageId: "pfx-5" });
+    cold.update({
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: long1 },
+    });
+    cold.pending.shift()!.resolve({ stopReason: "end_turn" });
+    await vi.waitFor(() => expect(engine.summary(thread.id).state).toBe("completed"));
+
+    expect(engine.detail(thread.id).turns[4]!.items.map((i) => (i as any).text)).toEqual([
+      "Repeat report 1",
+      long1,
+    ]);
+  });
+});
