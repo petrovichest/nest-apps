@@ -122,10 +122,7 @@ export async function registerClaudeKanban(
         if (ui.store.data.threads[id]) await ui.interrupt(id);
       },
       async archive(id) {
-        await ui.store.update((data) => {
-          if (data.threads[id]) data.threads[id]!.archived = true;
-        });
-        ui.publish({ type: "thread.upserted", thread: ui.summary(id) });
+        if (ui.store.data.threads[id]) await ui.setArchived(id, true);
       },
       async readReply(id) {
         if (!ui.checkReply || !ui.store.data.threads[id]) return null;

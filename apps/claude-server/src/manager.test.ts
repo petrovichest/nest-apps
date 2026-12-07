@@ -410,6 +410,66 @@ describe("Claude backend manager integration", () => {
     expect(old.transport.stops).toBe(0);
   });
 
+  it("resumes a failed session on a manually selected targetAccountId with auto-switch off without rotating", async () => {
+    const { backend, launcher, input, config } = await fixture();
+    const a = { accountId: "a", configDir: config.configDir, proxy: null };
+    const b = {
+      accountId: "b",
+      configDir: join(config.stateDir, "b"),
+      proxy: { protocol: "http" as const, url: "http://proxy:8080" },
+    };
+    const rotate = vi.fn(async () => b);
+    const launchAccount = vi.fn(async (accountId?: string) => (accountId === "b" ? b : a));
+    const accounts = {
+      status: () => ({ autoSwitch: false, currentAccountId: "a" }),
+      launchAccount,
+      rotate,
+      accountIdForConfigDir: () => "a",
+    } as unknown as ClaudeAccounts;
+    const manager = await backend(accounts);
+    await manager.create(input);
+    const old = launcher.owners.get(input.sessionId)!;
+    old.transport.emit("event", { type: "result", is_error: true });
+    const recovery = {
+      failedRunnerInstanceId: old.runner.runnerInstanceId,
+      failedAccountId: "a",
+      continuationId: randomUUID(),
+    };
+    expect(await manager.recoverQuota(input.sessionId, recovery, () => true)).toEqual({
+      state: "waiting",
+    });
+    expect(
+      await manager.recoverQuota(input.sessionId, recovery, () => true, { targetAccountId: "a" }),
+    ).toEqual({ state: "waiting" });
+    expect(rotate).not.toHaveBeenCalled();
+    expect(old.transport.stops).toBe(0);
+
+    expect(
+      await manager.recoverQuota(input.sessionId, recovery, () => true, { targetAccountId: "b" }),
+    ).toMatchObject({ state: "continued" });
+    expect(rotate).not.toHaveBeenCalled();
+    expect(launchAccount).toHaveBeenCalledWith("b");
+    expect(old.transport.stops).toBe(1);
+    const replacement = launcher.owners.get(input.sessionId)!;
+    expect(replacement.runner.descriptor).toMatchObject({
+      sessionId: input.sessionId,
+      resume: true,
+      accountId: "b",
+      configDir: b.configDir,
+      proxy: b.proxy,
+    });
+    expect(replacement.transport.sends).toEqual([
+      { requestId: recovery.continuationId, text: QUOTA_CONTINUATION_MESSAGE },
+    ]);
+
+    // Repeating the manual recovery with the same continuationId is idempotent.
+    expect(
+      await manager.recoverQuota(input.sessionId, recovery, () => true, { targetAccountId: "b" }),
+    ).toMatchObject({ state: "continued" });
+    expect(launcher.starts).toBe(2);
+    expect(replacement.transport.sends).toHaveLength(1);
+  });
+
   it("shares usage updates across waiting sessions without starting a refresh loop", async () => {
     const { backend, launcher, input, config } = await fixture();
     let usedPercent = 100;

@@ -752,13 +752,12 @@ export class ClaudeAccounts extends EventEmitter {
       return this.status();
     });
   }
-  async launchAccount(): Promise<ClaudeLaunchAccount> {
+  async launchAccount(accountId?: string): Promise<ClaudeLaunchAccount> {
     await this.initialize();
-    const selected =
-      this.registry.currentAccountId &&
-      this.registry.accounts.find((item) => item.accountId === this.registry.currentAccountId);
+    const targetId = accountId ?? this.registry.currentAccountId;
+    const selected = targetId && this.registry.accounts.find((item) => item.accountId === targetId);
     if (selected) {
-      if (selected.connectionError === AUTH_EXPIRED)
+      if (selected.connectionError === AUTH_EXPIRED || (accountId && !selected.authenticated))
         throw new AppError(
           "unavailable",
           "Sign in to an available Claude account in settings",

@@ -172,6 +172,14 @@ export class UiService extends EventEmitter {
   private rateLimitsTimer?: NodeJS.Timeout;
   private readonly quotaEvents = new Map<string, Record<string, unknown>[]>();
   private readonly recoveries = new Map<string, Promise<void>>();
+  private readonly manualRecoveries = new Map<string, Promise<void>>();
+  private manualRecoveryTarget(status: ClaudeAccountsStatus | undefined): string | undefined {
+    if (!status || status.autoSwitch) return undefined;
+    const selected = status.accounts.find((account) => account.id === status.currentAccountId);
+    return selected && selected.authenticated && !selected.connectionError
+      ? selected.id
+      : undefined;
+  }
   private readonly accountsChanged = (status: ClaudeAccountsStatus): void => {
     this.publish({ type: "claudeAccounts.changed", claudeAccounts: status });
     const selected = status.accounts.find((account) => account.id === status.currentAccountId);
@@ -183,8 +191,49 @@ export class UiService extends EventEmitter {
         refreshError: false,
       },
     );
+    if (!status.autoSwitch) {
+      const manualTarget = this.manualRecoveryTarget(status);
+      for (const thread of Object.values(this.store.data.threads)) {
+        if (thread.archived || thread.subagent) continue;
+        const recovery = thread.quotaRecovery;
+        if (!recovery) continue;
+        if (
+          recovery.state === "pending" ||
+          (recovery.state === "resuming" && !this.manualRecoveries.has(thread.id))
+        ) {
+          const continuationId = recovery.continuationId;
+          const failedAccountId = recovery.failedAccountId;
+          void this.store
+            .update((data) => {
+              const current = data.threads[thread.id]?.quotaRecovery;
+              if (
+                current?.continuationId === continuationId &&
+                (current.state === "pending" ||
+                  (current.state === "resuming" && !this.manualRecoveries.has(thread.id)))
+              )
+                current.state = "waiting";
+            })
+            .then(() => {
+              if (this.closed) return;
+              this.publish({ type: "thread.upserted", thread: this.summary(thread.id) });
+              if (manualTarget && manualTarget !== failedAccountId)
+                this.recoverQuotaManual(thread.id, manualTarget);
+            });
+          continue;
+        }
+        if (
+          recovery.state === "waiting" &&
+          manualTarget &&
+          manualTarget !== recovery.failedAccountId
+        )
+          this.recoverQuotaManual(thread.id, manualTarget);
+      }
+      return;
+    }
     for (const thread of Object.values(this.store.data.threads))
       if (
+        !thread.archived &&
+        !thread.subagent &&
         thread.quotaRecovery &&
         ["pending", "waiting", "resuming"].includes(thread.quotaRecovery.state)
       )
@@ -282,18 +331,30 @@ export class UiService extends EventEmitter {
             .then((descriptor) => (descriptor ? this.attach(thread.id) : undefined))
             .catch(() => this.reconcileDeadOwner(thread.id).catch(() => undefined));
         if (thread.queue.length) this.schedule(thread.id);
-        if (thread.quotaRecovery && ["pending", "resuming"].includes(thread.quotaRecovery.state))
+        if (
+          !thread.archived &&
+          !thread.subagent &&
+          thread.quotaRecovery &&
+          ["pending", "resuming"].includes(thread.quotaRecovery.state) &&
+          this.manager.accounts?.status().autoSwitch
+        )
           this.recoverQuota(thread.id);
       }
     }, 5_000);
     this.reconnect.unref();
+    const accountsStatus = this.manager.accounts?.status();
+    const manualTarget = this.manualRecoveryTarget(accountsStatus);
     for (const thread of Object.values(this.store.data.threads))
       if (
+        !thread.archived &&
+        !thread.subagent &&
         thread.quotaRecovery &&
         ["pending", "waiting", "resuming"].includes(thread.quotaRecovery.state)
-      )
-        this.recoverQuota(thread.id);
-      else if (thread.queue.length) this.schedule(thread.id);
+      ) {
+        if (accountsStatus?.autoSwitch) this.recoverQuota(thread.id);
+        else if (manualTarget && manualTarget !== thread.quotaRecovery.failedAccountId)
+          this.recoverQuotaManual(thread.id, manualTarget);
+      } else if (thread.queue.length) this.schedule(thread.id);
   }
   /** Uses subscription state only; a warm-up must never delay a user's message with extra RPC. */
   accountIdle(accountId: string): boolean {
@@ -536,7 +597,9 @@ export class UiService extends EventEmitter {
                 thread.quotaRecovery.state === "waiting"
                   ? thread.quotaRecovery.reason === "authentication"
                     ? "Нет доступного аккаунта Claude. Войдите в аккаунт в настройках; задача продолжится автоматически."
-                    : "Нет аккаунта с доступной квотой. Ожидаем восстановления лимитов."
+                    : this.manager.accounts?.status().autoSwitch === false
+                      ? "Лимит аккаунта исчерпан. Выберите другой аккаунт в настройках — задача продолжится автоматически."
+                      : "Нет аккаунта с доступной квотой. Ожидаем восстановления лимитов."
                   : thread.quotaRecovery.state === "failed"
                     ? (thread.quotaRecovery.error ??
                       "Не удалось продолжить сессию после переключения аккаунта.")
@@ -1230,7 +1293,7 @@ export class UiService extends EventEmitter {
   }
 
   private async observeQuotaFailure(id: string, owner: RunnerSnapshot): Promise<void> {
-    if (!this.manager.accounts || this.thread(id).subagent) return;
+    if (!this.manager.accounts || this.thread(id).subagent || this.thread(id).archived) return;
     const failure =
       owner.quotaFailure ??
       (() => {
@@ -1251,7 +1314,7 @@ export class UiService extends EventEmitter {
       (descriptor ? this.manager.accounts.accountIdForConfigDir(descriptor.configDir) : undefined);
     if (failure.reason === "authentication" && failedAccountId)
       await this.manager.accounts.invalidateAuth(failedAccountId, descriptor?.configDir);
-    if (!this.manager.accounts.status().autoSwitch) return;
+    const autoSwitch = this.manager.accounts.status().autoSwitch;
     await this.store.update((data) => {
       const thread = data.threads[id]!;
       const continuationId = stableUuid(
@@ -1269,29 +1332,47 @@ export class UiService extends EventEmitter {
         continuationId,
         confirmed: failure.confirmed,
         failedResetAt: failure.resetAt,
-        state: "pending",
+        state: autoSwitch ? "pending" : "waiting",
       };
     });
     this.views.get(id)?.rememberQuotaContinuation(this.thread(id).quotaRecovery!.continuationId);
     this.publish({ type: "thread.upserted", thread: this.summary(id) });
-    this.recoverQuota(id);
+    if (autoSwitch) this.recoverQuota(id);
   }
 
   private recoverQuota(id: string): void {
-    if (this.closed || !this.manager.accepting || this.recoveries.has(id) || !this.manager.accounts)
+    if (
+      this.closed ||
+      !this.manager.accepting ||
+      this.recoveries.has(id) ||
+      this.manualRecoveries.has(id) ||
+      !this.manager.accounts
+    )
       return;
-    const recovery = this.thread(id).quotaRecovery;
+    const thread = this.thread(id);
+    if (thread.archived || thread.subagent) return;
+    const recovery = thread.quotaRecovery;
     if (!recovery || !["pending", "waiting", "resuming"].includes(recovery.state)) return;
     const allowed = () =>
       !this.closed &&
+      !this.thread(id).archived &&
       this.thread(id).quotaRecovery?.continuationId === recovery.continuationId &&
       ["pending", "waiting", "resuming"].includes(this.thread(id).quotaRecovery!.state);
+    const autoAllowed = () =>
+      allowed() &&
+      Boolean(this.manager.accounts?.status().autoSwitch) &&
+      !this.manualRecoveries.has(id);
     const task = (async () => {
       try {
         if (!this.manager.accounts!.status().autoSwitch) {
           await this.store.update((data) => {
-            if (data.threads[id]!.quotaRecovery?.continuationId === recovery.continuationId)
-              data.threads[id]!.quotaRecovery!.state = "cancelled";
+            const current = data.threads[id]?.quotaRecovery;
+            if (
+              current?.continuationId === recovery.continuationId &&
+              (current.state === "pending" ||
+                (current.state === "resuming" && !this.manualRecoveries.has(id)))
+            )
+              current.state = "waiting";
           });
           return;
         }
@@ -1302,7 +1383,7 @@ export class UiService extends EventEmitter {
                 recovery.model,
               )
             : false;
-          if (!allowed()) return;
+          if (!autoAllowed()) return;
           await this.store.update((data) => {
             const current = data.threads[id]!.quotaRecovery!;
             current.confirmed = exhausted;
@@ -1310,6 +1391,85 @@ export class UiService extends EventEmitter {
           });
           if (!exhausted) return;
         }
+        if (!autoAllowed()) return;
+        await this.store.update((data) => {
+          const current = data.threads[id]!.quotaRecovery!;
+          if (
+            current.continuationId === recovery.continuationId &&
+            current.state !== "cancelled" &&
+            autoAllowed()
+          )
+            current.state = "resuming";
+        });
+        if (!autoAllowed()) return;
+        this.publish({ type: "thread.upserted", thread: this.summary(id) });
+        const result = await this.manager.recoverQuota(id, recovery, allowed);
+        if (this.closed || !allowed() || this.manualRecoveries.has(id)) return;
+        await this.store.update((data) => {
+          const current = data.threads[id]!.quotaRecovery!;
+          current.state = result.state;
+          if (result.state === "waiting" && this.manager.accounts!.status().autoSwitch)
+            current.wasWaiting = true;
+          delete current.error;
+          if (result.state === "continued") data.threads[id]!.nativeHistory = true;
+        });
+        if (result.state === "continued") {
+          this.subscriptions.get(id)?.close();
+          this.subscriptions.delete(id);
+          this.owners.delete(id);
+          await this.attach(id).catch(() => undefined);
+        }
+      } catch (error) {
+        if (this.closed || !allowed() || this.manualRecoveries.has(id)) return;
+        await this.store.update((data) => {
+          const current = data.threads[id]!.quotaRecovery!;
+          current.state =
+            error instanceof AppError && error.code === "unavailable"
+              ? this.manager.accounts?.status().autoSwitch
+                ? "pending"
+                : "waiting"
+              : "failed";
+          current.error =
+            error instanceof Error ? error.message : "Failed to resume Claude session";
+        });
+      } finally {
+        if (!this.closed) this.publish({ type: "thread.upserted", thread: this.summary(id) });
+      }
+    })().finally(() => {
+      this.recoveries.delete(id);
+      if (!this.closed) this.schedule(id);
+    });
+    this.recoveries.set(id, task);
+  }
+
+  private recoverQuotaManual(id: string, targetAccountId: string): void {
+    if (
+      this.closed ||
+      !this.manager.accepting ||
+      this.manualRecoveries.has(id) ||
+      !this.manager.accounts
+    )
+      return;
+    const thread = this.thread(id);
+    if (thread.archived || thread.subagent) return;
+    const recovery = thread.quotaRecovery;
+    if (!recovery || recovery.state !== "waiting") return;
+    if (recovery.failedAccountId && targetAccountId === recovery.failedAccountId) return;
+    const owner = this.owners.get(id);
+    if (
+      owner &&
+      (owner.awaitingResult ||
+        owner.pendingRequests.length ||
+        !["idle", "interrupted", "failed", "closed"].includes(owner.state))
+    )
+      return;
+    const allowed = () =>
+      !this.closed &&
+      !this.thread(id).archived &&
+      this.thread(id).quotaRecovery?.continuationId === recovery.continuationId &&
+      ["pending", "waiting", "resuming"].includes(this.thread(id).quotaRecovery!.state);
+    const task = (async () => {
+      try {
         if (!allowed()) return;
         await this.store.update((data) => {
           const current = data.threads[id]!.quotaRecovery!;
@@ -1317,12 +1477,13 @@ export class UiService extends EventEmitter {
             current.state = "resuming";
         });
         this.publish({ type: "thread.upserted", thread: this.summary(id) });
-        const result = await this.manager.recoverQuota(id, recovery, allowed);
+        const result = await this.manager.recoverQuota(id, recovery, allowed, {
+          targetAccountId,
+        });
         if (this.closed || !allowed()) return;
         await this.store.update((data) => {
           const current = data.threads[id]!.quotaRecovery!;
           current.state = result.state;
-          if (result.state === "waiting") current.wasWaiting = true;
           delete current.error;
           if (result.state === "continued") data.threads[id]!.nativeHistory = true;
         });
@@ -1337,7 +1498,7 @@ export class UiService extends EventEmitter {
         await this.store.update((data) => {
           const current = data.threads[id]!.quotaRecovery!;
           current.state =
-            error instanceof AppError && error.code === "unavailable" ? "pending" : "failed";
+            error instanceof AppError && error.code === "unavailable" ? "waiting" : "failed";
           current.error =
             error instanceof Error ? error.message : "Failed to resume Claude session";
         });
@@ -1345,10 +1506,29 @@ export class UiService extends EventEmitter {
         if (!this.closed) this.publish({ type: "thread.upserted", thread: this.summary(id) });
       }
     })().finally(() => {
-      this.recoveries.delete(id);
+      this.manualRecoveries.delete(id);
       if (!this.closed) this.schedule(id);
     });
-    this.recoveries.set(id, task);
+    this.manualRecoveries.set(id, task);
+  }
+
+  async setArchived(id: string, archived: boolean): Promise<ThreadSummary> {
+    this.thread(id);
+    await this.store.update((data) => {
+      const thread = data.threads[id]!;
+      thread.archived = archived;
+      if (
+        archived &&
+        thread.quotaRecovery &&
+        ["pending", "waiting", "resuming"].includes(thread.quotaRecovery.state)
+      ) {
+        thread.quotaRecovery.state = "cancelled";
+        thread.quotaRecovery.cancelledByUser = true;
+      }
+    });
+    const summary = this.summary(id);
+    this.publish({ type: "thread.upserted", thread: summary });
+    return summary;
   }
 
   /** Persist presentation repair without rewriting history or replaying commands. */
@@ -1442,7 +1622,12 @@ export class UiService extends EventEmitter {
         recovery.cancelledByUser = true;
       });
       this.publish({ type: "thread.upserted", thread: this.summary(id) });
-      await bounded(this.recoveries.get(id) ?? Promise.resolve()).catch(() => undefined);
+      await bounded(
+        Promise.allSettled([
+          this.recoveries.get(id) ?? Promise.resolve(),
+          this.manualRecoveries.get(id) ?? Promise.resolve(),
+        ]),
+      ).catch(() => undefined);
     }
     try {
       let owner = await bounded(this.manager.snapshot(id));
@@ -2641,6 +2826,7 @@ export class UiService extends EventEmitter {
       ...this.dispatches.values(),
       ...this.permissionUpdates.values(),
       ...this.recoveries.values(),
+      ...this.manualRecoveries.values(),
       ...this.stops.values(),
     ]);
     await this.store.flush();

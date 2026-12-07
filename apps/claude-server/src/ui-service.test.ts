@@ -42,13 +42,40 @@ class FakeAccounts extends EventEmitter {
   readonly accountActivityChanged = vi.fn();
   autoSwitch = true;
   available = true;
+  currentAccountId: string | null = "a";
+  accountsList: ClaudeAccountsStatus["accounts"] = [
+    {
+      id: "a",
+      email: "a@example.com",
+      plan: "max",
+      authenticated: true,
+      proxy: {
+        enabled: false,
+        protocol: "http",
+        host: null,
+        port: null,
+        username: null,
+        hasPassword: false,
+      },
+      rateLimits: { limits: null, updatedAt: null, refreshing: false, refreshError: false },
+      connectionError: null,
+    },
+  ];
   readonly confirm = vi.fn(async () => true);
   selected: ClaudeLaunchAccount = { accountId: "a", configDir: "/native", proxy: null };
-  async launchAccount(): Promise<ClaudeLaunchAccount> {
+  async launchAccount(accountId?: string): Promise<ClaudeLaunchAccount> {
+    if (accountId && accountId !== this.selected.accountId)
+      return { accountId, configDir: `/accounts/${accountId}`, proxy: null };
     return this.selected;
   }
   status(): ClaudeAccountsStatus {
-    return { cliVersion: "fake", autoSwitch: this.autoSwitch, currentAccountId: "a", accounts: [] };
+    return {
+      cliVersion: "fake",
+      autoSwitch: this.autoSwitch,
+      warmLimits: false,
+      currentAccountId: this.currentAccountId,
+      accounts: this.accountsList,
+    };
   }
   accountIdForConfigDir(): string {
     return "a";
@@ -86,6 +113,7 @@ class FakeManager {
     id: string;
     continuationId: string;
     failedRunnerInstanceId: string;
+    targetAccountId?: string;
   }> = [];
   recoveryHook?: () => Promise<void>;
   readonly owners = new Map<string, RunnerSnapshot>();
@@ -218,13 +246,24 @@ class FakeManager {
   }
   async recoverQuota(
     id: string,
-    recovery: { continuationId: string; failedRunnerInstanceId: string },
+    recovery: {
+      continuationId: string;
+      failedRunnerInstanceId: string;
+      failedAccountId?: string;
+    },
     allowed: () => boolean,
+    options?: { targetAccountId?: string },
   ) {
-    this.recoveries.push({ id, ...recovery });
+    this.recoveries.push({ id, ...recovery, targetAccountId: options?.targetAccountId });
     await this.recoveryHook?.();
-    if (!allowed() || !this.accounts?.autoSwitch) return { state: "cancelled" as const };
-    if (!this.accounts.available) return { state: "waiting" as const };
+    if (!allowed() || !this.accounts) return { state: "cancelled" as const };
+    if (options?.targetAccountId) {
+      if (recovery.failedAccountId && options.targetAccountId === recovery.failedAccountId)
+        return { state: "waiting" as const };
+    } else {
+      if (!this.accounts.autoSwitch) return { state: "waiting" as const };
+      if (!this.accounts.available) return { state: "waiting" as const };
+    }
     const owner = this.owners.get(id)!;
     const receipt: CommandReceipt = {
       requestId: recovery.continuationId,
@@ -234,6 +273,7 @@ class FakeManager {
     };
     if (!owner.commands.some((item) => item.requestId === recovery.continuationId)) {
       owner.runnerInstanceId = randomUUID();
+      if (options?.targetAccountId) owner.accountId = options.targetAccountId;
       owner.state = "running";
       owner.awaitingResult = true;
       owner.commands.push(receipt);
@@ -1002,7 +1042,7 @@ describe("Claude UI durable session facade", () => {
     },
   );
 
-  it("marks an expired account even with auto-switch off", async () => {
+  it("marks an expired account and keeps waiting recovery with auto-switch off", async () => {
     const { manager, start, reserve } = await fixture();
     manager.accounts = new FakeAccounts();
     manager.accounts.autoSwitch = false;
@@ -1015,7 +1055,9 @@ describe("Claude UI durable session facade", () => {
     manager.emit(id, "native", { type: "result", is_error: true });
     manager.emit(id, "state", { state: "idle", awaitingResult: false });
     await expect.poll(() => manager.accounts!.invalidateAuth.mock.calls.length).toBeGreaterThan(0);
-    expect(service.thread(id).quotaRecovery).toBeUndefined();
+    await expect.poll(() => service.thread(id).quotaRecovery?.state).toBe("waiting");
+    expect(service.thread(id).quotaRecovery?.reason).toBe("authentication");
+    expect(service.thread(id).quotaRecovery?.failedAccountId).toBe("a");
     expect(manager.recoveries).toHaveLength(0);
   });
 
@@ -1100,10 +1142,26 @@ describe("Claude UI durable session facade", () => {
     expect(manager.owners.get(id)!.commands).toHaveLength(1);
   });
 
-  it("turning automation off cancels durable waiting without probing or continuing", async () => {
+  it("turning automation off keeps durable waiting without probing or continuing until manual switch", async () => {
     const { manager, start, reserve } = await fixture();
     manager.accounts = new FakeAccounts();
     manager.accounts.available = false;
+    manager.accounts.accountsList.push({
+      id: "b",
+      email: "b@example.com",
+      plan: "max",
+      authenticated: true,
+      proxy: {
+        enabled: false,
+        protocol: "http",
+        host: null,
+        port: null,
+        username: null,
+        hasPassword: false,
+      },
+      rateLimits: { limits: null, updatedAt: null, refreshing: false, refreshError: false },
+      connectionError: null,
+    });
     manager.accepting = true;
     const service = await start(),
       id = await reserve(service);
@@ -1113,11 +1171,200 @@ describe("Claude UI durable session facade", () => {
     manager.emit(id, "native", { type: "result", is_error: true });
     manager.emit(id, "state", { state: "idle", awaitingResult: false });
     await expect.poll(() => service.thread(id).quotaRecovery?.state).toBe("waiting");
+    const token = service.thread(id).quotaRecovery!.continuationId;
     manager.accounts.autoSwitch = false;
     manager.accounts.emit("changed", manager.accounts.status());
-    await expect.poll(() => service.thread(id).quotaRecovery?.state).toBe("cancelled");
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(service.thread(id).quotaRecovery?.state).toBe("waiting");
     expect(manager.recoveries).toHaveLength(1);
     expect(manager.accounts.confirm).toHaveBeenCalledTimes(1);
+
+    manager.accounts.currentAccountId = "b";
+    manager.accounts.emit("changed", manager.accounts.status());
+    await expect.poll(() => service.thread(id).quotaRecovery?.state).toBe("continued");
+    expect(manager.recoveries).toHaveLength(2);
+    expect(manager.recoveries[1]).toMatchObject({ continuationId: token, targetAccountId: "b" });
+    expect(manager.accounts.confirm).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["rate_limit", "authentication"] as const)(
+    "resumes a waiting %s session on manual account switch with auto-switch off without confirming quota",
+    async (reason) => {
+      const { manager, start, reserve } = await fixture();
+      manager.accounts = new FakeAccounts();
+      manager.accounts.autoSwitch = false;
+      manager.accounts.confirm.mockResolvedValue(false);
+      manager.accounts.accountsList.push(
+        {
+          id: "b",
+          email: "b@example.com",
+          plan: "max",
+          authenticated: true,
+          proxy: {
+            enabled: false,
+            protocol: "http",
+            host: null,
+            port: null,
+            username: null,
+            hasPassword: false,
+          },
+          rateLimits: { limits: null, updatedAt: null, refreshing: false, refreshError: false },
+          connectionError: null,
+        },
+        {
+          id: "c",
+          email: "c@example.com",
+          plan: "max",
+          authenticated: false,
+          proxy: {
+            enabled: false,
+            protocol: "http",
+            host: null,
+            port: null,
+            username: null,
+            hasPassword: false,
+          },
+          rateLimits: { limits: null, updatedAt: null, refreshing: false, refreshError: false },
+          connectionError: null,
+        },
+      );
+      manager.accepting = true;
+      const service = await start(),
+        id = await reserve(service);
+      await service.enqueue(id, { clientMessageId: randomUUID(), input: "Task", images: [] });
+      await waitForQueue(service, id, 0);
+      manager.emit(id, "native", {
+        type: "assistant",
+        error: reason === "authentication" ? "authentication_failed" : "rate_limit",
+      });
+      manager.emit(id, "native", { type: "result", is_error: true });
+      manager.emit(id, "state", { state: "idle", awaitingResult: false });
+      await expect.poll(() => service.thread(id).quotaRecovery?.state).toBe("waiting");
+      const token = service.thread(id).quotaRecovery!.continuationId;
+      expect(manager.recoveries).toHaveLength(0);
+      expect(manager.accounts.confirm).not.toHaveBeenCalled();
+
+      // Re-emitting on the failed account or switching to an unauthenticated account stays waiting.
+      manager.accounts.emit("changed", manager.accounts.status());
+      manager.accounts.currentAccountId = "c";
+      manager.accounts.emit("changed", manager.accounts.status());
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      expect(service.thread(id).quotaRecovery?.state).toBe("waiting");
+      expect(manager.recoveries).toHaveLength(0);
+
+      // Selecting another authenticated account resumes immediately without probing the old account.
+      manager.accounts.currentAccountId = "b";
+      manager.accounts.emit("changed", manager.accounts.status());
+      await expect.poll(() => service.thread(id).quotaRecovery?.state).toBe("continued");
+      expect(manager.recoveries).toEqual([
+        expect.objectContaining({ id, continuationId: token, targetAccountId: "b" }),
+      ]);
+      expect(manager.accounts.confirm).not.toHaveBeenCalled();
+
+      // Repeated account status broadcasts never duplicate the continuation.
+      manager.accounts.emit("changed", manager.accounts.status());
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      expect(manager.recoveries).toHaveLength(1);
+    },
+  );
+
+  it("turning auto-switch off mid-probe keeps waiting and lets manual switch resume without late probe cancellation", async () => {
+    const { manager, start, reserve } = await fixture();
+    manager.accounts = new FakeAccounts();
+    manager.accounts.accountsList.push({
+      id: "b",
+      email: "b@example.com",
+      plan: "max",
+      authenticated: true,
+      proxy: {
+        enabled: false,
+        protocol: "http",
+        host: null,
+        port: null,
+        username: null,
+        hasPassword: false,
+      },
+      rateLimits: { limits: null, updatedAt: null, refreshing: false, refreshError: false },
+      connectionError: null,
+    });
+    let resolveConfirm!: (exhausted: boolean) => void;
+    manager.accounts.confirm.mockImplementation(
+      () =>
+        new Promise<boolean>((resolve) => {
+          resolveConfirm = resolve;
+        }),
+    );
+    manager.accepting = true;
+    const service = await start(),
+      id = await reserve(service);
+    await service.enqueue(id, { clientMessageId: randomUUID(), input: "Task", images: [] });
+    await waitForQueue(service, id, 0);
+    manager.emit(id, "native", { type: "assistant", error: "rate_limit" });
+    manager.emit(id, "native", { type: "result", is_error: true });
+    manager.emit(id, "state", { state: "idle", awaitingResult: false });
+    await expect.poll(() => manager.accounts!.confirm.mock.calls.length).toBe(1);
+
+    manager.accounts.autoSwitch = false;
+    manager.accounts.emit("changed", manager.accounts.status());
+    await expect.poll(() => service.thread(id).quotaRecovery?.state).toBe("waiting");
+
+    manager.accounts.currentAccountId = "b";
+    manager.accounts.emit("changed", manager.accounts.status());
+    await expect.poll(() => service.thread(id).quotaRecovery?.state).toBe("continued");
+    expect(manager.recoveries).toEqual([expect.objectContaining({ id, targetAccountId: "b" })]);
+
+    resolveConfirm(false);
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(service.thread(id).quotaRecovery?.state).toBe("continued");
+  });
+
+  it("does not resume archived, interrupted, or active sessions on manual account switch", async () => {
+    const { manager, start, reserve } = await fixture();
+    manager.accounts = new FakeAccounts();
+    manager.accounts.autoSwitch = false;
+    manager.accounts.accountsList.push({
+      id: "b",
+      email: "b@example.com",
+      plan: "max",
+      authenticated: true,
+      proxy: {
+        enabled: false,
+        protocol: "http",
+        host: null,
+        port: null,
+        username: null,
+        hasPassword: false,
+      },
+      rateLimits: { limits: null, updatedAt: null, refreshing: false, refreshError: false },
+      connectionError: null,
+    });
+    manager.accepting = true;
+    const service = await start(),
+      archivedId = await reserve(service),
+      interruptedId = await reserve(service),
+      activeId = await reserve(service);
+    for (const id of [archivedId, interruptedId, activeId]) {
+      await service.enqueue(id, { clientMessageId: randomUUID(), input: "Task", images: [] });
+      await waitForQueue(service, id, 0);
+    }
+    for (const id of [archivedId, interruptedId]) {
+      manager.emit(id, "native", { type: "assistant", error: "rate_limit" });
+      manager.emit(id, "native", { type: "result", is_error: true });
+      manager.emit(id, "state", { state: "idle", awaitingResult: false });
+      await expect.poll(() => service.thread(id).quotaRecovery?.state).toBe("waiting");
+    }
+    await service.setArchived(archivedId, true);
+    expect(service.thread(archivedId).quotaRecovery?.state).toBe("cancelled");
+    await service.interrupt(interruptedId);
+    expect(service.thread(interruptedId).quotaRecovery?.state).toBe("cancelled");
+
+    manager.accounts.currentAccountId = "b";
+    manager.accounts.emit("changed", manager.accounts.status());
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(manager.recoveries).toHaveLength(0);
+    expect(service.thread(archivedId).quotaRecovery?.state).toBe("cancelled");
+    expect(service.thread(interruptedId).quotaRecovery?.state).toBe("cancelled");
+    expect(manager.owners.get(activeId)?.state).toBe("running");
   });
   it("reserves a thread and draft without starting a native owner", async () => {
     const { manager, start, directory, config } = await fixture();

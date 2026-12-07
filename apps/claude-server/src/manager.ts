@@ -674,13 +674,17 @@ export class SessionManager {
       continuationId: string;
     },
     allowed: () => boolean,
+    options?: { targetAccountId?: string },
   ): Promise<{ state: "waiting" | "continued" | "cancelled"; receipt?: CommandReceipt }> {
     this.assertAccepting();
     assertUuid(id, "sessionId");
     assertUuid(recovery.continuationId, "continuationId");
     id = id.toLowerCase();
+    const targetAccountId = options?.targetAccountId;
+    const manual = Boolean(targetAccountId);
     return this.withLock(id, async () => {
-      if (!allowed() || !this.accounts?.status().autoSwitch) return { state: "cancelled" };
+      if (!allowed() || !this.accounts) return { state: "cancelled" };
+      if (!manual && !this.accounts.status().autoSwitch) return { state: "waiting" };
       let connection = await this.connect(id).catch((error) => {
         if (error instanceof AppError && error.code === "conflict") throw error;
         return undefined;
@@ -730,15 +734,23 @@ export class SessionManager {
           recovery.failedAccountId ??
           previous.accountId ??
           this.accounts.accountIdForConfigDir(previous.configDir);
-        const canReuseFailed =
-          recovery.wasWaiting && (!recovery.failedResetAt || recovery.failedResetAt <= Date.now());
-        const next = await this.accounts.rotate(
-          canReuseFailed ? undefined : failedAccountId,
-          recovery.model ??
-            quotaModel(snapshot?.model ?? previous.model, snapshot?.supportedModels),
-          { refresh: !recovery.wasWaiting },
-        );
-        if (!allowed() || !this.accounts.status().autoSwitch) return { state: "cancelled" };
+        let next: ClaudeLaunchAccount | null;
+        if (manual) {
+          if (failedAccountId && targetAccountId === failedAccountId) return { state: "waiting" };
+          next = await this.accounts.launchAccount(targetAccountId);
+        } else {
+          const canReuseFailed =
+            recovery.wasWaiting &&
+            (!recovery.failedResetAt || recovery.failedResetAt <= Date.now());
+          next = await this.accounts.rotate(
+            canReuseFailed ? undefined : failedAccountId,
+            recovery.model ??
+              quotaModel(snapshot?.model ?? previous.model, snapshot?.supportedModels),
+            { refresh: !recovery.wasWaiting },
+          );
+        }
+        if (!allowed()) return { state: "cancelled" };
+        if (!manual && !this.accounts.status().autoSwitch) return { state: "waiting" };
         if (!next) return { state: "waiting" };
         if (snapshot) {
           if (
@@ -762,7 +774,8 @@ export class SessionManager {
         }
         this.connections.get(id)?.close();
         this.connections.delete(id);
-        if (!allowed() || !this.accounts.status().autoSwitch) return { state: "cancelled" };
+        if (!allowed()) return { state: "cancelled" };
+        if (!manual && !this.accounts.status().autoSwitch) return { state: "waiting" };
         const nextDescriptor = await this.makeDescriptor(
           id,
           previous.cwd,
@@ -776,7 +789,8 @@ export class SessionManager {
         connection = await this.launch(nextDescriptor);
         previous = nextDescriptor;
       }
-      if (!allowed() || !this.accounts.status().autoSwitch) return { state: "cancelled" };
+      if (!allowed()) return { state: "cancelled" };
+      if (!manual && !this.accounts.status().autoSwitch) return { state: "waiting" };
       if (!connection) {
         if (await this.launcher.active(id))
           throw new AppError("unavailable", "Existing session owner is not reachable", 503);

@@ -623,15 +623,9 @@ export async function registerUiRoutes(
     ui.settings(params(request).id, record(request.body) as Partial<SessionSettings>),
   );
   for (const action of ["archive", "unarchive"])
-    app.post(`/api/v1/threads/:id/${action}`, async (request) => {
-      const id = params(request).id;
-      ui.thread(id);
-      await ui.store.update((data) => {
-        data.threads[id]!.archived = action === "archive";
-      });
-      ui.publish({ type: "thread.upserted", thread: ui.summary(id) });
-      return ui.summary(id);
-    });
+    app.post(`/api/v1/threads/:id/${action}`, async (request) =>
+      ui.setArchived(params(request).id, action === "archive"),
+    );
   for (const action of ["read", "viewed"])
     app.put(`/api/v1/threads/:id/${action}`, async (request, reply) => {
       const id = params(request).id;
