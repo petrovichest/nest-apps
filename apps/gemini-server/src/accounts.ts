@@ -190,6 +190,87 @@ export function classifyGeminiTurnFailure(error: unknown): "authentication" | "q
   return null;
 }
 
+export type GeminiWarningFailure = {
+  reason: "quota" | "authentication";
+  resetAt?: number;
+};
+
+/** Parses durations like `Resets in 132h10m0s`, `Resets in 4h12m`, or `Resets in 30m5s`. */
+export function parseGeminiResetDurationMs(text: string): number | undefined {
+  const match =
+    /\bResets?\s+in\s+((?:\d+(?:\.\d+)?\s*(?:ms|days?|d|hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)(?![a-z])\s*)+)/i.exec(
+      text,
+    );
+  if (!match?.[1]) return undefined;
+  let totalMs = 0;
+  let matchedAny = false;
+  const unitPattern =
+    /(\d+(?:\.\d+)?)\s*(ms|days?|d|hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)(?![a-z])/gi;
+  for (const part of match[1].matchAll(unitPattern)) {
+    const value = Number(part[1]);
+    if (!Number.isFinite(value) || value < 0) continue;
+    matchedAny = true;
+    const unit = part[2]!.toLowerCase();
+    if (unit === "ms") totalMs += value;
+    else if (unit.startsWith("d")) totalMs += value * 24 * 60 * 60_000;
+    else if (unit.startsWith("h")) totalMs += value * 60 * 60_000;
+    else if (unit.startsWith("m")) totalMs += value * 60_000;
+    else if (unit.startsWith("s")) totalMs += value * 1_000;
+  }
+  return matchedAny && totalMs > 0 ? Math.round(totalMs) : undefined;
+}
+
+/**
+ * Strictly matches standalone Antigravity CLI warning messages returned as normal
+ * `agentMessage` text on `end_turn` (e.g. `⚠ Individual quota reached... Resets in 132h10m0s.`).
+ * Ordinary assistant answers quoting or discussing quota messages must return null.
+ */
+export function classifyGeminiWarningMessage(
+  text: string,
+  now = Date.now(),
+): GeminiWarningFailure | null {
+  const trimmed = text.trim();
+  if (!trimmed || trimmed.length > 500 || trimmed.includes("```") || /\n\s*\n/.test(trimmed)) {
+    return null;
+  }
+  const nonEmptyLines = trimmed.split(/\r?\n/).filter((line) => line.trim().length > 0);
+  if (nonEmptyLines.length > 2) return null;
+  const prefix = /^⚠\uFE0F?\s+/.exec(trimmed);
+  if (!prefix) return null;
+  const body = trimmed.slice(prefix[0].length).trim();
+  if (!body) return null;
+
+  if (
+    /^(?:authentication\s+required|unauthenticated|not\s+logged\s+in|login\s+required|re-?authenticate|invalid\s+credentials|oauth\s+(?:session|token)\s+(?:has\s+)?expired|token\s+(?:has\s+)?expired|session\s+(?:has\s+)?expired)\b/i.test(
+      body,
+    )
+  ) {
+    return { reason: "authentication" };
+  }
+
+  if (
+    /overload(?:ed)?|capacity|temporarily\s+unavailable|context\s+(?:window|length|limit)|model\s+(?:is\s+)?not\s+(?:available|supported)|not\s+(?:available|included)\s+(?:on|in)\s+(?:your|this)\s+plan|permission[_\s]denied/i.test(
+      body,
+    )
+  ) {
+    return null;
+  }
+
+  if (
+    /^(?:(?:individual|account|model|daily|weekly|five[- ]?hour|usage|rate)\s+)?(?:quota|rate\s+limit|usage\s+limit|limit)\s+(?:reached|exceeded|exhausted)\b|^(?:resource[_\s]exhausted|too\s+many\s+requests)\b|^(?:you(?:'ve| have)\s+reached\s+(?:your|the)\s+(?:[a-z0-9-]+\s+){0,3}(?:quota|limit))\b|^(?:your\s+(?:[a-z0-9-]+\s+){0,2}(?:quota|limit)\s+(?:has\s+been\s+|is\s+)?(?:reached|exceeded|exhausted))\b/i.test(
+      body,
+    )
+  ) {
+    const durationMs = parseGeminiResetDurationMs(body);
+    return {
+      reason: "quota",
+      ...(durationMs !== undefined ? { resetAt: now + durationMs } : {}),
+    };
+  }
+
+  return null;
+}
+
 /**
  * Antigravity CLI reports an un-warmed 5-hour bucket with `remaining_fraction: 1` (usedPercent: 0)
  * and a sliding `reset_time` equal to `now + 5h`. Distinguish that idle placeholder from a ticking window.
@@ -323,6 +404,7 @@ export class GeminiAccounts extends EventEmitter {
   private connections = new Map<string, Set<AccountNativeConnection>>();
   private warmAttempts = new Map<string, { at: number; succeeded: boolean }>();
   private warmSchedule = new Map<string, { at: number; resetAt: number | null }>();
+  private confirmedQuotaUntil = new Map<string, number>();
   private warming?: Promise<void>;
   private warmArmed: boolean;
   private timer?: NodeJS.Timeout;
@@ -342,6 +424,55 @@ export class GeminiAccounts extends EventEmitter {
 
   private now(): number {
     return (this.options.now ?? Date.now)();
+  }
+
+  currentTime(): number {
+    return this.now();
+  }
+
+  private confirmedQuotaKey(accountId: string, model?: string | null): string {
+    return isThirdPartyModel(model) ? `${accountId}:3p` : accountId;
+  }
+
+  private isConfirmedQuotaExhausted(
+    accountId: string,
+    model?: string | null,
+    now = this.now(),
+  ): boolean {
+    const baseUntil = this.confirmedQuotaUntil.get(accountId);
+    if (baseUntil !== undefined) {
+      if (baseUntil > now) return true;
+      this.confirmedQuotaUntil.delete(accountId);
+    }
+    if (isThirdPartyModel(model)) {
+      const thirdPartyKey = `${accountId}:3p`;
+      const thirdPartyUntil = this.confirmedQuotaUntil.get(thirdPartyKey);
+      if (thirdPartyUntil !== undefined) {
+        if (thirdPartyUntil > now) return true;
+        this.confirmedQuotaUntil.delete(thirdPartyKey);
+      }
+    }
+    return false;
+  }
+
+  private clearConfirmedQuota(accountId: string): void {
+    this.confirmedQuotaUntil.delete(accountId);
+    this.confirmedQuotaUntil.delete(`${accountId}:3p`);
+  }
+
+  /** Records a confirmed quota exhaustion (e.g. from a standalone CLI warning) until resetAt or POLL_MS. */
+  markQuotaExhausted(id: string, model?: string | null, resetAt?: number): void {
+    if (!this.registry.accounts.some((account) => account.id === id)) return;
+    const now = this.now();
+    const until =
+      typeof resetAt === "number" && Number.isFinite(resetAt) && resetAt > now
+        ? resetAt
+        : now + POLL_MS;
+    const key = this.confirmedQuotaKey(id, model);
+    const existing = this.confirmedQuotaUntil.get(key) ?? 0;
+    if (until > existing) {
+      this.confirmedQuotaUntil.set(key, until);
+    }
   }
 
   initialize(): Promise<void> {
@@ -797,6 +928,9 @@ export class GeminiAccounts extends EventEmitter {
     ) {
       return false;
     }
+    if (this.isConfirmedQuotaExhausted(account.id, model, now)) {
+      return false;
+    }
     const limits = state.limits;
     if (limits) {
       if (isWindowExhausted(limits.primary, now) || isWindowExhausted(limits.secondary, now)) {
@@ -831,6 +965,14 @@ export class GeminiAccounts extends EventEmitter {
           Number.isFinite(window.resetsAt),
       )
       .map((window) => window!.resetsAt!);
+    for (const confirmed of [
+      this.confirmedQuotaUntil.get(account.id),
+      this.confirmedQuotaUntil.get(`${account.id}:3p`),
+    ]) {
+      if (typeof confirmed === "number" && Number.isFinite(confirmed) && confirmed > now) {
+        resets.push(confirmed);
+      }
+    }
     return resets.length ? Math.max(...resets) : undefined;
   }
 
@@ -1513,6 +1655,7 @@ export class GeminiAccounts extends EventEmitter {
       }
       this.registry.accounts = this.registry.accounts.filter((item) => item !== account);
       this.retired.set(account.id, account);
+      this.clearConfirmedQuota(account.id);
       if (this.registry.currentAccountId === id) {
         this.registry.currentAccountId =
           this.registry.accounts.find((item) => item.authenticated)?.id ??
@@ -1605,6 +1748,7 @@ export class GeminiAccounts extends EventEmitter {
         } else {
           this.registry.accounts.push(nextAccount);
         }
+        this.clearConfirmedQuota(accountId);
 
         if (
           !this.registry.currentAccountId ||

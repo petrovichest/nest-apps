@@ -14,10 +14,12 @@ import {
 } from "../../claude-server/src/quota-recovery";
 import {
   classifyGeminiTurnFailure,
+  classifyGeminiWarningMessage,
   effectiveFiveHourReset,
   FIVE_HOURS_MS,
   GeminiAccounts,
   isFiveHourWindowIdle,
+  parseGeminiResetDurationMs,
   WARM_SLOT_TOLERANCE_MS,
 } from "./accounts";
 import type { AcpClient } from "./acp";
@@ -141,6 +143,57 @@ describe("Gemini multi-account helpers", () => {
     );
     expect(classifyGeminiTurnFailure(new Error("Model is temporarily overloaded"))).toBeNull();
     expect(classifyGeminiTurnFailure(new Error("Context window limit exceeded"))).toBeNull();
+  });
+
+  it("classifies standalone Antigravity warning notices and parses reset durations without false positives", () => {
+    const now = 1_800_000_000_000;
+    expect(parseGeminiResetDurationMs("Resets in 132h10m0s.")).toBe((132 * 60 + 10) * 60_000);
+    expect(parseGeminiResetDurationMs("Resets in 4h12m")).toBe((4 * 60 + 12) * 60_000);
+    expect(parseGeminiResetDurationMs("Resets in 30m5s.")).toBe((30 * 60 + 5) * 1_000);
+    expect(parseGeminiResetDurationMs("No reset timestamp here")).toBeUndefined();
+
+    expect(
+      classifyGeminiWarningMessage(
+        "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 132h10m0s.",
+        now,
+      ),
+    ).toEqual({
+      reason: "quota",
+      resetAt: now + (132 * 60 + 10) * 60_000,
+    });
+    expect(
+      classifyGeminiWarningMessage("  ⚠️ Usage limit exceeded. Resets in 4h12m.\n", now),
+    ).toEqual({
+      reason: "quota",
+      resetAt: now + (4 * 60 + 12) * 60_000,
+    });
+    expect(
+      classifyGeminiWarningMessage("⚠ OAuth token has expired. Please re-authenticate.", now),
+    ).toEqual({ reason: "authentication" });
+
+    // Ordinary assistant responses quoting or explaining the warning must NOT match.
+    expect(
+      classifyGeminiWarningMessage(
+        'The CLI printed "⚠ Individual quota reached. Resets in 132h10m0s." when the account ran out.',
+        now,
+      ),
+    ).toBeNull();
+    expect(
+      classifyGeminiWarningMessage(
+        "Individual quota reached. Please upgrade your subscription to increase your limits.",
+        now,
+      ),
+    ).toBeNull();
+    expect(
+      classifyGeminiWarningMessage(
+        "⚠ Note: Individual quota reached happens when you exceed the 5-hour cap.",
+        now,
+      ),
+    ).toBeNull();
+    expect(classifyGeminiWarningMessage("⚠ Context window limit exceeded.", now)).toBeNull();
+    expect(
+      classifyGeminiWarningMessage("⚠ Model is temporarily overloaded. Please retry.", now),
+    ).toBeNull();
   });
 
   it("parses both Gemini and 3p model quota groups", () => {

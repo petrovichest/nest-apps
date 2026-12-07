@@ -38,6 +38,7 @@ import {
 } from "../../claude-server/src/quota-recovery";
 import {
   classifyGeminiTurnFailure,
+  classifyGeminiWarningMessage,
   GeminiAccountError,
   GeminiAccounts,
   type AccountNativeConnection,
@@ -137,10 +138,18 @@ export interface StoredQuotaRecovery {
   reason: "quota" | "authentication";
   model?: string;
   state: "pending" | "waiting" | "resuming" | "continued" | "cancelled" | "failed";
+  confirmed?: boolean;
   wasWaiting?: boolean;
   failedResetAt?: number;
   error?: string;
 }
+
+type TurnQuotaRecovery = {
+  failedAccountId: string;
+  reason: "quota" | "authentication";
+  confirmed?: boolean;
+  failedResetAt?: number;
+};
 
 type ThreadCreationOptions = {
   cwd?: string;
@@ -365,7 +374,10 @@ export class Engine extends EventEmitter {
   private rootQuotaWaiters = new Set<string>();
   private changingConnection = false;
   private closing = false;
-  private outcomes = new Map<string, { status: "failed" | "interrupted"; error?: string }>();
+  private outcomes = new Map<
+    string,
+    { status: "failed" | "interrupted"; error?: string; recovery?: TurnQuotaRecovery }
+  >();
   private replaying = new Set<string>();
   private readonly replayGuards = new Map<string, SessionReplayGuard>();
   private readonly backgroundTurnIds = new Map<string, string>();
@@ -376,6 +388,8 @@ export class Engine extends EventEmitter {
   private transcriptWatchTimer?: NodeJS.Timeout;
   private readonly transcriptPollMs: number;
   private recoveries = new Map<string, Promise<void>>();
+  private manualRecoveries = new Map<string, Promise<void>>();
+  private accountFailureTasks = new Set<Promise<void>>();
   private writing = Promise.resolve();
   private pendingWrite?: Promise<void>;
   private readonly writeState: typeof writeSerializedJsonAtomic;
@@ -454,17 +468,50 @@ export class Engine extends EventEmitter {
         }
       }
       if (!status.autoSwitch) {
-        for (const thread of Object.values(this.data.threads)) {
+        let updatedRecovery = false;
+        for (const [id, thread] of Object.entries(this.data.threads)) {
+          const recovery = thread.quotaRecovery;
+          if (!recovery || thread.detail.summary.archived) continue;
           if (
-            thread.quotaRecovery &&
-            ["pending", "waiting", "resuming"].includes(thread.quotaRecovery.state)
+            recovery.state === "pending" ||
+            (recovery.state === "resuming" && !this.manualRecoveries.has(id))
           ) {
-            thread.quotaRecovery.state = "cancelled";
+            recovery.state = "waiting";
+            this.rootQuotaWaiters.delete(id);
+            updatedRecovery = true;
+          }
+        }
+        if (updatedRecovery) {
+          void this.save().catch(() => undefined);
+        }
+        const current = this.accounts.currentAccount();
+        if (!this.changingConnection && current?.authenticated && current.proxyConfigured) {
+          for (const [id, thread] of Object.entries(this.data.threads)) {
+            const recovery = thread.quotaRecovery;
+            if (
+              !recovery ||
+              recovery.state !== "waiting" ||
+              thread.detail.summary.archived ||
+              this.active.has(id) ||
+              this.settingThreads.has(id) ||
+              thread.commandWait ||
+              current.id === recovery.failedAccountId
+            ) {
+              continue;
+            }
+            this.resumeQuotaManually(id, current.id);
           }
         }
       } else {
         for (const [id, thread] of Object.entries(this.data.threads)) {
-          if (thread.quotaRecovery?.state === "waiting") {
+          const recovery = thread.quotaRecovery;
+          if (
+            recovery &&
+            (recovery.state === "waiting" || recovery.state === "pending") &&
+            !thread.detail.summary.archived &&
+            !this.active.has(id) &&
+            !thread.commandWait
+          ) {
             this.recoverQuota(id);
           }
         }
@@ -473,6 +520,11 @@ export class Engine extends EventEmitter {
         this.pollModels();
       }
     }
+  }
+
+  private commandWaitOwnerAccountId(id: string, wait: CommandWait): string | undefined {
+    if (wait.service) return undefined;
+    return wait.accountId ?? this.data.threads[id]?.accountId;
   }
 
   isAccountBusy(accountId: string): boolean {
@@ -487,8 +539,8 @@ export class Engine extends EventEmitter {
       const thread = this.data.threads[threadId];
       if (thread?.accountId === accountId) return true;
     }
-    for (const id of this.commandWaits.keys()) {
-      if (this.data.threads[id]?.accountId === accountId) return true;
+    for (const [id, { wait }] of this.commandWaits) {
+      if (this.commandWaitOwnerAccountId(id, wait) === accountId) return true;
     }
     return this.changingAccounts.has(accountId);
   }
@@ -711,6 +763,13 @@ export class Engine extends EventEmitter {
     if (patch.archived) {
       this.transcriptWatches.delete(id);
       this.backgroundTurnIds.delete(id);
+      this.rootQuotaWaiters.delete(id);
+      if (
+        thread.quotaRecovery &&
+        ["pending", "waiting", "resuming"].includes(thread.quotaRecovery.state)
+      ) {
+        thread.quotaRecovery.state = "cancelled";
+      }
     }
     if (patch.archived && this.discardCommandWait(id, { state: "cancelled", reason: "archived" }))
       this.accountActivityChanged();
@@ -1423,9 +1482,9 @@ export class Engine extends EventEmitter {
         if (this.clients.get(accountId) === entry) {
           this.clients.delete(accountId);
           if (!this.closing) {
-            for (const id of this.commandWaits.keys()) {
+            for (const [id, { wait }] of [...this.commandWaits]) {
               if (
-                this.thread(id).accountId === accountId &&
+                this.commandWaitOwnerAccountId(id, wait) === accountId &&
                 this.discardCommandWait(id, { state: "cancelled", reason: "disconnected" })
               ) {
                 this.changed(id);
@@ -1486,6 +1545,7 @@ export class Engine extends EventEmitter {
   private registerCommandWait(id: string, tool: any, client: AcpClient) {
     const thread = this.thread(id);
     const turnId = thread.detail.summary.currentTurnId;
+    const ownerAccountId = this.activeAccount.get(id) ?? thread.accountId;
     if (
       tool.name !== "run_command" ||
       typeof tool.toolCallId !== "string" ||
@@ -1494,8 +1554,8 @@ export class Engine extends EventEmitter {
       this.outcomes.has(id) ||
       this.closedOrStopping ||
       thread.detail.summary.archived ||
-      !thread.accountId ||
-      this.clients.get(thread.accountId)?.client !== client ||
+      !ownerAccountId ||
+      this.clients.get(ownerAccountId)?.client !== client ||
       !isWaitCommand(this.config.stateDir, turnId, tool.rawInput?.CommandLine)
     )
       return;
@@ -1507,6 +1567,7 @@ export class Engine extends EventEmitter {
         typeof tool.rawInput.toolSummary === "string"
           ? tool.rawInput.toolSummary.slice(0, 200)
           : "run_command",
+      accountId: ownerAccountId,
     };
     try {
       // ACP reports the call before permission or launch. Reserve the private
@@ -1546,13 +1607,14 @@ export class Engine extends EventEmitter {
     client: AcpClient,
   ) {
     const id = thread.detail.summary.id;
+    const ownerAccountId = this.activeAccount.get(id) ?? thread.accountId ?? "";
     if (
       thread.commandWait ||
       this.serviceChecks.has(id) ||
       this.closedOrStopping ||
       thread.detail.summary.archived ||
       (this.config.rootWorkingAcp && observation.manager === "user") ||
-      this.clients.get(thread.accountId ?? "")?.client !== client
+      this.clients.get(ownerAccountId)?.client !== client
     )
       return;
     const done = (async () => {
@@ -1566,7 +1628,7 @@ export class Engine extends EventEmitter {
         this.outcomes.has(id) ||
         !this.active.has(id) ||
         thread.detail.summary.currentTurnId !== turnId ||
-        this.clients.get(thread.accountId ?? "")?.client !== client
+        this.clients.get(this.activeAccount.get(id) ?? thread.accountId ?? "")?.client !== client
       )
         return;
       this.reserveCommandWait(thread, { toolCallId, turnId, label: service.name, service });
@@ -1730,7 +1792,7 @@ export class Engine extends EventEmitter {
   private resolveTargetAccountId(thread: StoredThread, forcedAccountId?: string): string {
     if (forcedAccountId) return forcedAccountId;
     const threadId = thread.detail.summary.id;
-    if ((this.active.has(threadId) || thread.commandWait) && thread.accountId) {
+    if (this.active.has(threadId) && thread.accountId) {
       return thread.accountId;
     }
     const current = this.accounts.currentAccount();
@@ -2133,6 +2195,7 @@ export class Engine extends EventEmitter {
         ["pending", "waiting", "resuming"].includes(thread.quotaRecovery.state)
       ) {
         thread.quotaRecovery.state = "cancelled";
+        this.rootQuotaWaiters.delete(id);
       }
     }
     const journalAdmission = Boolean(this.deliveryWriter) && !receipt;
@@ -2428,11 +2491,13 @@ export class Engine extends EventEmitter {
       { sessionId: thread.nativeId, prompt },
       0,
     );
-    if (continuation)
+    if (continuation) {
       this.discardCommandWait(id, {
         state: "exited",
         ...(continuation.exitCode !== undefined && { exitCode: continuation.exitCode }),
       });
+      this.accountActivityChanged();
+    }
     timing?.promptWritten();
     detail.queuedMessages = detail.queuedMessages.filter((m) => m.id !== message.id);
     this.changed(id);
@@ -2447,8 +2512,6 @@ export class Engine extends EventEmitter {
         settleDelivery();
         const check = this.serviceChecks.get(id);
         if (result.stopReason === "end_turn" && check?.turnId === turnId) await check.done;
-        if (workerContext) thread.initialWorkerContext = null;
-        timing?.stop("ended");
         this.completePrompt(
           id,
           turnId,
@@ -2456,7 +2519,9 @@ export class Engine extends EventEmitter {
           undefined,
           undefined,
           result.stopReason === "end_turn",
+          Boolean(workerContext),
         );
+        timing?.stop("ended");
       },
       (error: unknown) => {
         settleDelivery();
@@ -2472,11 +2537,12 @@ export class Engine extends EventEmitter {
             reason: "deliveryFailed",
           });
         const failure = classifyGeminiTurnFailure(error);
+        const autoSwitch = this.accounts.status().autoSwitch;
         const shouldRecover =
           !commandWait &&
           failure !== null &&
-          this.accounts.status().autoSwitch &&
           !this.closing &&
+          !thread.detail.summary.archived &&
           this.outcomes.get(id)?.status !== "interrupted";
         this.completePrompt(
           id,
@@ -2485,14 +2551,23 @@ export class Engine extends EventEmitter {
           commandWait
             ? undefined
             : shouldRecover
-              ? failure === "authentication"
-                ? "Авторизация аккаунта Google истекла. Пробуем переключиться на другой аккаунт…"
-                : "Достигнут лимит аккаунта Google. Пробуем переключиться на другой аккаунт…"
+              ? this.quotaFailureMessage(failure, autoSwitch)
               : "Gemini не завершил запрос. Проверьте вход, прокси и доступ к модели. Запрос автоматически не повторялся.",
           shouldRecover ? { failedAccountId, reason: failure } : undefined,
         );
       },
     );
+  }
+
+  private quotaFailureMessage(reason: "quota" | "authentication", autoSwitch: boolean): string {
+    if (reason === "authentication") {
+      return autoSwitch
+        ? "Авторизация аккаунта Google истекла. Пробуем переключиться на другой аккаунт…"
+        : "Авторизация аккаунта Google истекла. Выберите другой аккаунт или выполните вход заново.";
+    }
+    return autoSwitch
+      ? "Достигнут лимит аккаунта Google. Пробуем переключиться на другой аккаунт…"
+      : "Достигнут лимит аккаунта Google. Выберите другой аккаунт или включите автопереключение, чтобы продолжить.";
   }
 
   private observeSend(id: string, client: AcpClient, timing?: SendTiming) {
@@ -2515,43 +2590,213 @@ export class Engine extends EventEmitter {
     turnId: string,
     status: "completed" | "failed" | "interrupted",
     error?: string,
-    recovery?: { failedAccountId: string; reason: "quota" | "authentication" },
+    recovery?: TurnQuotaRecovery,
     endedNormally = false,
+    clearInitialWorkerContext = false,
   ) {
     if (!this.active.has(id) || this.thread(id).detail.summary.currentTurnId !== turnId) return;
-    if (status !== "completed") this.outcomes.set(id, { status, error });
+    if (status !== "completed") {
+      const existing = this.outcomes.get(id);
+      if (existing?.status !== "interrupted") {
+        this.outcomes.set(id, {
+          status,
+          error,
+          ...(recovery ? { recovery } : existing?.recovery ? { recovery: existing.recovery } : {}),
+        });
+      }
+    }
     const count = this.active.get(id)! - 1;
     if (count > 0) this.active.set(id, count);
     else {
       const outcome = this.outcomes.get(id);
-      this.finish(id, outcome?.status ?? status, outcome?.error ?? error, endedNormally);
-      if (recovery && (outcome?.status ?? status) === "failed") {
-        const thread = this.thread(id);
-        thread.quotaRecovery = {
-          continuationId: randomUUID(),
-          failedAccountId: recovery.failedAccountId,
-          failedTurnId: turnId,
-          reason: recovery.reason,
-          model: thread.detail.summary.settings.model,
-          state: "pending",
-        };
-        void this.save().catch(() => undefined);
-        this.recoverQuota(id);
-      }
+      const effectiveStatus = outcome?.status ?? status;
+      const effectiveError = outcome?.error ?? error;
+      const effectiveRecovery =
+        effectiveStatus === "failed" ? (outcome?.recovery ?? recovery) : undefined;
+      this.finish(
+        id,
+        effectiveStatus,
+        effectiveError,
+        endedNormally,
+        effectiveRecovery,
+        clearInitialWorkerContext,
+      );
     }
   }
 
-  private recoverQuota(id: string): void {
-    if (this.closedOrStopping || this.recoveries.has(id)) return;
+  private trackAccountFailure(
+    failure: TurnQuotaRecovery,
+    model: string | undefined,
+    rotate: boolean,
+  ): Promise<void> {
+    if (this.closedOrStopping) return Promise.resolve();
+    if (failure.reason === "quota" && failure.confirmed) {
+      this.accounts.markQuotaExhausted(failure.failedAccountId, model, failure.failedResetAt);
+    }
+    const task = (async () => {
+      try {
+        if (failure.reason === "authentication") {
+          await this.accounts.invalidateAuth(failure.failedAccountId);
+          if (rotate && this.accounts.status().autoSwitch && !this.closedOrStopping) {
+            await this.accounts.rotate(failure.failedAccountId, model);
+          }
+          return;
+        }
+        if (failure.confirmed) {
+          const check = await this.accounts
+            .confirmQuotaExhausted(failure.failedAccountId, model)
+            .catch(() => undefined);
+          if (this.closedOrStopping) return;
+          if (check?.authFailed) {
+            await this.accounts.invalidateAuth(failure.failedAccountId);
+          } else if (check?.resetAt && !failure.failedResetAt) {
+            this.accounts.markQuotaExhausted(failure.failedAccountId, model, check.resetAt);
+          }
+          if (rotate && this.accounts.status().autoSwitch && !this.closedOrStopping) {
+            await this.accounts.rotate(failure.failedAccountId, model);
+          }
+        } else if (rotate && this.accounts.status().autoSwitch) {
+          const check = await this.accounts
+            .confirmQuotaExhausted(failure.failedAccountId, model)
+            .catch(() => undefined);
+          if (this.closedOrStopping) return;
+          if (check?.authFailed) {
+            await this.accounts.invalidateAuth(failure.failedAccountId);
+          } else if (check?.exhausted && this.accounts.status().autoSwitch) {
+            await this.accounts.rotate(failure.failedAccountId, model);
+          }
+        }
+      } catch {
+        // Best-effort account status update.
+      }
+    })().finally(() => {
+      this.accountFailureTasks.delete(task);
+    });
+    this.accountFailureTasks.add(task);
+    return task;
+  }
+
+  private async continueQuotaRecovery(
+    id: string,
+    recovery: StoredQuotaRecovery,
+    targetAccountId: string,
+  ): Promise<void> {
     const thread = this.data.threads[id];
-    const recovery = thread?.quotaRecovery;
-    if (!thread || !recovery || !["pending", "waiting", "resuming"].includes(recovery.state)) {
+    if (
+      !thread ||
+      this.closedOrStopping ||
+      this.active.has(id) ||
+      thread.detail.summary.archived ||
+      thread.commandWait ||
+      thread.quotaRecovery?.continuationId !== recovery.continuationId ||
+      recovery.state !== "resuming"
+    ) {
       return;
     }
-    // A quota probe uses the ordinary CLI and the same credential lock as the working ACP.
+    if (Object.hasOwn(thread.receipts, recovery.continuationId)) {
+      recovery.state = "continued";
+      delete recovery.error;
+      await this.save();
+      return;
+    }
+    recovery.state = "continued";
+    delete recovery.error;
+    await this.save();
+
+    const continuationText =
+      recovery.reason === "authentication" ? AUTH_CONTINUATION_MESSAGE : QUOTA_CONTINUATION_MESSAGE;
+    try {
+      await this.admission(id, () =>
+        this.admit(
+          id,
+          { input: continuationText, clientMessageId: recovery.continuationId },
+          false,
+          { forcedAccountId: targetAccountId, isContinuation: true },
+        ),
+      );
+    } catch (error) {
+      if (
+        !this.closedOrStopping &&
+        this.data.threads[id]?.quotaRecovery?.continuationId === recovery.continuationId &&
+        !Object.hasOwn(thread.receipts, recovery.continuationId)
+      ) {
+        recovery.state = "failed";
+        recovery.error =
+          error instanceof Error
+            ? error.message
+            : "Не удалось продолжить задачу на другом аккаунте.";
+        await this.save().catch(() => undefined);
+      }
+      throw error;
+    }
+  }
+
+  private resumeQuotaManually(id: string, targetAccountId: string): void {
+    if (this.closedOrStopping || this.manualRecoveries.has(id)) return;
+    const thread = this.data.threads[id];
+    const recovery = thread?.quotaRecovery;
+    if (
+      !thread ||
+      !recovery ||
+      recovery.state !== "waiting" ||
+      thread.detail.summary.archived ||
+      this.active.has(id) ||
+      thread.commandWait ||
+      targetAccountId === recovery.failedAccountId
+    ) {
+      return;
+    }
+    this.rootQuotaWaiters.delete(id);
+    recovery.state = "resuming";
+    const task = (async () => {
+      try {
+        await this.continueQuotaRecovery(id, recovery, targetAccountId);
+      } catch (error) {
+        if (
+          !this.closedOrStopping &&
+          this.data.threads[id]?.quotaRecovery?.continuationId === recovery.continuationId &&
+          recovery.state === "resuming"
+        ) {
+          recovery.state = "failed";
+          recovery.error =
+            error instanceof Error
+              ? error.message
+              : "Не удалось продолжить задачу на другом аккаунте.";
+          await this.save().catch(() => undefined);
+        }
+      }
+    })().finally(() => {
+      if (this.manualRecoveries.get(id) === task) this.manualRecoveries.delete(id);
+    });
+    this.manualRecoveries.set(id, task);
+  }
+
+  private recoverQuota(id: string): void {
+    if (this.closedOrStopping || this.recoveries.has(id) || this.manualRecoveries.has(id)) return;
+    const thread = this.data.threads[id];
+    const recovery = thread?.quotaRecovery;
+    if (
+      !thread ||
+      !recovery ||
+      thread.detail.summary.archived ||
+      this.active.has(id) ||
+      thread.commandWait ||
+      !["pending", "waiting", "resuming"].includes(recovery.state)
+    ) {
+      return;
+    }
+    if (!this.accounts.status().autoSwitch) {
+      if (recovery.state === "pending" || recovery.state === "resuming") {
+        recovery.state = "waiting";
+        void this.save().catch(() => undefined);
+      }
+      return;
+    }
+    // An unconfirmed quota probe uses the ordinary CLI and the same credential lock as the working ACP.
     if (
       this.config.rootWorkingAcp &&
-      recovery.state === "pending" &&
+      !recovery.confirmed &&
+      !recovery.wasWaiting &&
       recovery.reason === "quota" &&
       this.isAccountBusy(recovery.failedAccountId)
     ) {
@@ -2561,19 +2806,52 @@ export class Engine extends EventEmitter {
     const allowed = () =>
       !this.closedOrStopping &&
       !this.active.has(id) &&
+      !thread.detail.summary.archived &&
+      !thread.commandWait &&
+      !this.manualRecoveries.has(id) &&
       this.data.threads[id]?.quotaRecovery?.continuationId === recovery.continuationId &&
       ["pending", "waiting", "resuming"].includes(this.data.threads[id]!.quotaRecovery!.state);
+
+    const pauseForManualSwitch = async () => {
+      const state: StoredQuotaRecovery["state"] = recovery.state;
+      if (state !== "waiting") {
+        recovery.state = "waiting";
+        await this.save().catch(() => undefined);
+      }
+    };
 
     const task = (async () => {
       try {
         if (!this.accounts.status().autoSwitch) {
-          recovery.state = "cancelled";
-          await this.save();
+          await pauseForManualSwitch();
           return;
         }
-        if (recovery.state === "pending") {
+        if (recovery.state === "pending" || (!recovery.confirmed && !recovery.wasWaiting)) {
           if (recovery.reason === "authentication") {
             await this.accounts.invalidateAuth(recovery.failedAccountId);
+          } else if (recovery.confirmed) {
+            this.accounts.markQuotaExhausted(
+              recovery.failedAccountId,
+              recovery.model,
+              recovery.failedResetAt,
+            );
+            if (!this.isAccountBusy(recovery.failedAccountId)) {
+              const check = await this.accounts
+                .confirmQuotaExhausted(recovery.failedAccountId, recovery.model)
+                .catch(() => undefined);
+              if (!allowed()) return;
+              if (check?.authFailed) {
+                recovery.reason = "authentication";
+                await this.accounts.invalidateAuth(recovery.failedAccountId);
+              } else if (check?.resetAt && !recovery.failedResetAt) {
+                recovery.failedResetAt = check.resetAt;
+                this.accounts.markQuotaExhausted(
+                  recovery.failedAccountId,
+                  recovery.model,
+                  recovery.failedResetAt,
+                );
+              }
+            }
           } else {
             const check = await this.accounts.confirmQuotaExhausted(
               recovery.failedAccountId,
@@ -2587,47 +2865,46 @@ export class Engine extends EventEmitter {
               recovery.state = "cancelled";
               await this.save();
               return;
-            } else if (check.resetAt) {
-              recovery.failedResetAt = check.resetAt;
+            } else {
+              recovery.confirmed = true;
+              if (check.resetAt) recovery.failedResetAt = check.resetAt;
             }
           }
         }
-        if (!allowed() || !this.accounts.status().autoSwitch) return;
+        if (!allowed()) return;
+        if (!this.accounts.status().autoSwitch) {
+          await pauseForManualSwitch();
+          return;
+        }
         recovery.state = "resuming";
         await this.save();
 
         const canReuseFailed =
-          recovery.wasWaiting && (!recovery.failedResetAt || recovery.failedResetAt <= Date.now());
+          recovery.wasWaiting &&
+          (!recovery.failedResetAt || recovery.failedResetAt <= this.accounts.currentTime());
         const next = await this.accounts.rotate(
           canReuseFailed ? undefined : recovery.failedAccountId,
           recovery.model,
           { refresh: !recovery.wasWaiting },
         );
-        if (!allowed() || !this.accounts.status().autoSwitch) return;
+        if (!allowed()) return;
+        if (!this.accounts.status().autoSwitch) {
+          await pauseForManualSwitch();
+          return;
+        }
         if (!next) {
           recovery.state = "waiting";
           recovery.wasWaiting = true;
           await this.save();
           return;
         }
-        recovery.state = "continued";
-        delete recovery.error;
-        await this.save();
-
-        const continuationText =
-          recovery.reason === "authentication"
-            ? AUTH_CONTINUATION_MESSAGE
-            : QUOTA_CONTINUATION_MESSAGE;
-        await this.admission(id, () =>
-          this.admit(
-            id,
-            { input: continuationText, clientMessageId: recovery.continuationId },
-            false,
-            { forcedAccountId: next.id, isContinuation: true },
-          ),
-        );
+        await this.continueQuotaRecovery(id, recovery, next.id);
       } catch (error) {
         if (!allowed()) return;
+        if (!this.accounts.status().autoSwitch) {
+          await pauseForManualSwitch();
+          return;
+        }
         recovery.state = "failed";
         recovery.error =
           error instanceof Error
@@ -2650,13 +2927,35 @@ export class Engine extends EventEmitter {
     status: "completed" | "failed" | "interrupted",
     error?: string,
     endedNormally = false,
+    recovery?: TurnQuotaRecovery,
+    clearInitialWorkerContext = false,
   ) {
-    this.sendObservations.get(id)?.timing.stop(status === "completed" ? "ended" : "failed");
     this.active.delete(id);
     this.commandWaitPrompts.delete(id);
     const thread = this.thread(id);
     const { detail, commandWait } = thread;
-    if (!this.closing && commandWait && commandWait.turnId === detail.summary.currentTurnId) {
+    const turnId = detail.summary.currentTurnId;
+    const ownerAccountId = this.activeAccount.get(id);
+    this.activeAccount.delete(id);
+    this.outcomes.delete(id);
+    const threadTools: any[] = [];
+    for (const [key, value] of this.tools.entries()) {
+      if (key.startsWith(`${id}:`)) {
+        threadTools.push(value);
+        this.tools.delete(key);
+      }
+    }
+    const turn = detail.turns.find((t) => t.id === turnId);
+    const hadInProgressTool = Boolean(
+      turn?.items.some((item) => item.type === "tool" && item.status === "inProgress"),
+    );
+    const flushedPending = this.replayGuard(id).flushPending();
+    if (turn) {
+      for (const flushed of flushedPending) {
+        this.appendTextToTurn(turn, flushed.type, flushed.text);
+      }
+    }
+    if (!this.closing && commandWait && commandWait.turnId === turnId) {
       const awaitingApproval = [...this.requests.values()].some(
         ({ attention }) =>
           attention.kind === "commandApproval" &&
@@ -2675,25 +2974,42 @@ export class Engine extends EventEmitter {
         this.discardCommandWait(id, { state: "cancelled" });
       }
     }
-    const ownerAccountId = this.activeAccount.get(id);
-    this.activeAccount.delete(id);
-    this.outcomes.delete(id);
-    const threadTools: any[] = [];
-    for (const [key, value] of this.tools.entries()) {
-      if (key.startsWith(`${id}:`)) {
-        threadTools.push(value);
-        this.tools.delete(key);
+    const waiting = thread.commandWait?.expiresAt !== undefined;
+    let waitingWarning: TurnQuotaRecovery | undefined;
+    if (
+      status === "completed" &&
+      endedNormally &&
+      !this.closing &&
+      !detail.summary.archived &&
+      turn &&
+      ownerAccountId
+    ) {
+      const lastAgent = [...turn.items].reverse().find((i) => i.type === "agentMessage");
+      const warning =
+        lastAgent && lastAgent.type === "agentMessage"
+          ? classifyGeminiWarningMessage(lastAgent.text, this.accounts.currentTime())
+          : null;
+      if (warning) {
+        const warningInfo: TurnQuotaRecovery = {
+          failedAccountId: ownerAccountId,
+          reason: warning.reason,
+          confirmed: true,
+          ...(warning.resetAt !== undefined ? { failedResetAt: warning.resetAt } : {}),
+        };
+        if (waiting) {
+          waitingWarning = warningInfo;
+        } else {
+          status = "failed";
+          error = this.quotaFailureMessage(warning.reason, this.accounts.status().autoSwitch);
+          recovery = warningInfo;
+        }
       }
     }
-    const turn = detail.turns.find((t) => t.id === detail.summary.currentTurnId);
-    const hadInProgressTool = Boolean(
-      turn?.items.some((item) => item.type === "tool" && item.status === "inProgress"),
-    );
-    const flushedPending = this.replayGuard(id).flushPending();
+    if (clearInitialWorkerContext && status === "completed") {
+      thread.initialWorkerContext = null;
+    }
+    this.sendObservations.get(id)?.timing.stop(status === "completed" ? "ended" : "failed");
     if (turn) {
-      for (const flushed of flushedPending) {
-        this.appendTextToTurn(turn, flushed.type, flushed.text);
-      }
       turn.status = status;
       turn.completedAt = Date.now();
       turn.durationMs = turn.startedAt ? turn.completedAt - turn.startedAt : null;
@@ -2708,13 +3024,31 @@ export class Engine extends EventEmitter {
       if (error)
         turn.items.push({ type: "error", id: randomUUID(), status: "failed", message: error });
     }
-    const waiting = thread.commandWait?.expiresAt !== undefined;
     detail.summary.state = waiting ? "running" : status;
     detail.summary.currentTurnId = null;
     detail.summary.updatedAt = Date.now();
     if (!waiting) {
       detail.summary.unread = true;
       detail.summary.unseen = true;
+    }
+    const pendingRecovery =
+      !waiting && !this.closing && !detail.summary.archived && status === "failed" && turnId
+        ? recovery
+        : undefined;
+    if (pendingRecovery) {
+      const autoSwitch = this.accounts.status().autoSwitch;
+      thread.quotaRecovery = {
+        continuationId: randomUUID(),
+        failedAccountId: pendingRecovery.failedAccountId,
+        failedTurnId: turnId!,
+        reason: pendingRecovery.reason,
+        model: thread.detail.summary.settings.model,
+        state: autoSwitch ? "pending" : "waiting",
+        ...(pendingRecovery.confirmed ? { confirmed: true } : {}),
+        ...(pendingRecovery.failedResetAt !== undefined
+          ? { failedResetAt: pendingRecovery.failedResetAt }
+          : {}),
+      };
     }
     this.clearRequests(id);
     this.changed(id);
@@ -2740,6 +3074,26 @@ export class Engine extends EventEmitter {
     ) {
       void this.resetAccountClient(ownerAccountId).catch(() => undefined);
     }
+    let waitingAccountTask: Promise<void> | undefined;
+    if (pendingRecovery) {
+      if (thread.quotaRecovery?.state === "pending") {
+        this.recoverQuota(id);
+      } else if (thread.quotaRecovery?.state === "waiting") {
+        this.trackAccountFailure(pendingRecovery, thread.detail.summary.settings.model, false);
+      }
+    } else if (waitingWarning) {
+      waitingAccountTask = this.trackAccountFailure(
+        waitingWarning,
+        thread.detail.summary.settings.model,
+        this.accounts.status().autoSwitch,
+      );
+    } else if (waiting && status === "failed" && recovery) {
+      waitingAccountTask = this.trackAccountFailure(
+        recovery,
+        thread.detail.summary.settings.model,
+        this.accounts.status().autoSwitch,
+      );
+    }
     const completion =
       turn?.completedAt != null &&
       this.workerSummaryProvider?.(id).workerCompletionNotification !== undefined
@@ -2751,7 +3105,8 @@ export class Engine extends EventEmitter {
           })
         : undefined;
     const saved = completion ? completion.then(() => this.saveThread(id)) : this.saveThread(id);
-    void saved
+    const afterAccount = waitingAccountTask ? saved.then(() => waitingAccountTask) : saved;
+    void afterAccount
       .then(async () => {
         if (status !== "completed" || this.closing) return;
         const next = detail.queuedMessages.find(
@@ -3225,7 +3580,7 @@ export class Engine extends EventEmitter {
         wait?.turnId === turn.id &&
         !wait.service &&
         wait.toolCallId === update.toolCallId &&
-        this.clients.get(thread.accountId ?? "")?.client === client &&
+        this.clients.get(this.commandWaitOwnerAccountId(id, wait) ?? "")?.client === client &&
         (tool.status === "failed" ||
           (tool.status === "completed" && Number.isInteger(update.rawOutput?.exit_code)))
       ) {
@@ -3377,6 +3732,7 @@ export class Engine extends EventEmitter {
       ["pending", "waiting", "resuming"].includes(thread.quotaRecovery.state)
     ) {
       thread.quotaRecovery.state = "cancelled";
+      this.rootQuotaWaiters.delete(id);
       void this.save().catch(() => undefined);
     }
     const cancelledWait = this.discardCommandWait(id, { state: "cancelled", reason: "stopped" });
@@ -3409,6 +3765,15 @@ export class Engine extends EventEmitter {
           409,
           "conflict",
         );
+      if (!onlyWhenIdle) {
+        if (
+          thread.quotaRecovery &&
+          ["pending", "waiting", "resuming"].includes(thread.quotaRecovery.state)
+        ) {
+          thread.quotaRecovery.state = "cancelled";
+          this.rootQuotaWaiters.delete(id);
+        }
+      }
       timing?.validate();
       const entry = await this.load(id, undefined, timing);
       if (!this.active.has(id))
@@ -3441,6 +3806,8 @@ export class Engine extends EventEmitter {
     }
     await Promise.allSettled([
       ...this.recoveries.values(),
+      ...this.manualRecoveries.values(),
+      ...this.accountFailureTasks,
       this.rateLimitsRequest,
       this.modelsRequest,
     ]);

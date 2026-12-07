@@ -8,6 +8,8 @@ export type CommandWait = {
   toolCallId: string;
   turnId: string;
   label: string;
+  /** Account whose ACP child process owns a non-service background shell command. */
+  accountId?: string;
   service?: ServiceInvocation;
   /** Undefined while only the command result directory is reserved. */
   expiresAt?: number;
