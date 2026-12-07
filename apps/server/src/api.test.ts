@@ -753,20 +753,119 @@ describe("model capacity recovery", () => {
   afterEach(() => vi.useRealTimers());
 
   async function harness(mode: "default" | "plan" | "team" = "default", accountRecovery = false) {
-    const accountStatus = {
+    const emitter = new EventEmitter();
+    const accountStatus: {
+      cliVersion: string | null;
+      autoSwitch: boolean;
+      warmLimits: boolean;
+      currentAccountId: string | null;
+      accounts: Array<{
+        id: string;
+        email: string | null;
+        plan: string | null;
+        authenticated: boolean;
+        proxy: {
+          enabled: boolean;
+          protocol: "http" | "socks5";
+          host: string | null;
+          port: number | null;
+          hasPassword: boolean;
+        };
+        rateLimits: {
+          limits: null;
+          updatedAt: number | null;
+          refreshing: boolean;
+          refreshError: boolean;
+        };
+        connectionError: string | null;
+      }>;
+    } = {
       cliVersion: null,
       autoSwitch: accountRecovery,
       warmLimits: false,
-      currentAccountId: null,
-      accounts: [],
+      currentAccountId: accountRecovery ? "acc-1" : null,
+      accounts: accountRecovery
+        ? [
+            {
+              id: "acc-1",
+              email: "a@example.test",
+              plan: "plus",
+              authenticated: true,
+              proxy: {
+                enabled: false,
+                protocol: "http",
+                host: null,
+                port: null,
+                hasPassword: false,
+              },
+              rateLimits: {
+                limits: null,
+                updatedAt: Date.now(),
+                refreshing: false,
+                refreshError: false,
+              },
+              connectionError: null,
+            },
+            {
+              id: "acc-2",
+              email: "b@example.test",
+              plan: "plus",
+              authenticated: true,
+              proxy: {
+                enabled: false,
+                protocol: "http",
+                host: null,
+                port: null,
+                hasPassword: false,
+              },
+              rateLimits: {
+                limits: null,
+                updatedAt: Date.now(),
+                refreshing: false,
+                refreshError: false,
+              },
+              connectionError: null,
+            },
+          ]
+        : [],
     };
+    let eligibleAccountAvailable = true;
     const accounts = {
       status: () => accountStatus,
-      on: vi.fn(),
-      off: vi.fn(),
+      on: (event: string, listener: (...args: any[]) => void) => emitter.on(event, listener),
+      off: (event: string, listener: (...args: any[]) => void) => emitter.off(event, listener),
+      emit: (event: string, ...args: any[]) => emitter.emit(event, ...args),
       observeLimits: vi.fn(),
+      refresh: vi.fn(async () => accountStatus),
       close: vi.fn(),
+      failedAccountId: vi.fn(() => accountStatus.currentAccountId),
+      hasEligibleAccount: vi.fn(() => eligibleAccountAvailable),
+      setEligibleAvailable: (value: boolean) => {
+        eligibleAccountAvailable = value;
+      },
       canRecover: (turn: Turn) => accountStatus.autoSwitch && isAccountFailure(turn),
+      canManualRecover: (_threadId: string, _turnId: string, failedAccountId?: string | null) => {
+        const selected = accountStatus.accounts.find(
+          (a) => a.id === accountStatus.currentAccountId,
+        );
+        return Boolean(
+          selected &&
+          selected.authenticated &&
+          (!failedAccountId || selected.id !== failedAccountId),
+        );
+      },
+      recoverManual: vi.fn(
+        async (_threadId: string, _turn: Turn, failedAccountId?: string | null) => {
+          const selected = accountStatus.accounts.find(
+            (a) => a.id === accountStatus.currentAccountId,
+          );
+          return Boolean(
+            selected &&
+            selected.authenticated &&
+            (!failedAccountId || selected.id !== failedAccountId),
+          );
+        },
+      ),
       recover: vi.fn(async () => true),
     };
     const context = await createTeamHarness(
@@ -874,17 +973,141 @@ describe("model capacity recovery", () => {
     },
   );
 
-  it("cancels account continuation when automatic switching is disabled before dispatch", async () => {
+  it("keeps account continuation waiting when automatic switching is disabled and resumes on manual account select", async () => {
     const context = await harness("default", true);
     try {
       await fail(context, "account-failure", "thread", false, "unauthorized");
       context.accountStatus.autoSwitch = false;
       context.projection.setCodexAccounts({ ...context.accountStatus });
+      context.recoveryAccounts.emit("changed", { ...context.accountStatus });
       await vi.advanceTimersByTimeAsync(100);
+      expect(context.store.view().threadMeta.thread?.capacityRetry).toMatchObject({
+        reason: "account",
+        failedAccountId: "acc-1",
+        failedTurnId: "account-failure",
+      });
+      expect(context.recoveryAccounts.recover).not.toHaveBeenCalled();
+      expect(context.recoveryAccounts.recoverManual).not.toHaveBeenCalled();
+
+      // Re-selecting the same failed account must NOT resume.
+      context.recoveryAccounts.emit("selected");
+      await vi.advanceTimersByTimeAsync(100);
+      expect(context.recoveryAccounts.recoverManual).not.toHaveBeenCalled();
+
+      // Manually selecting another account resumes immediately without auto-rotation.
+      context.accountStatus.currentAccountId = "acc-2";
+      context.projection.setCodexAccounts({ ...context.accountStatus });
+      context.recoveryAccounts.emit("changed", { ...context.accountStatus });
+      context.recoveryAccounts.emit("selected");
+      await vi.advanceTimersByTimeAsync(50);
       await vi.waitFor(() =>
         expect(context.store.view().threadMeta.thread?.capacityRetry).toBeUndefined(),
       );
       expect(context.recoveryAccounts.recover).not.toHaveBeenCalled();
+      expect(context.recoveryAccounts.recoverManual).toHaveBeenCalledTimes(1);
+      const commands = context.bridge.request.mock.calls.filter(
+        ([method, params]) => method === "turn/start" && (params as any).threadId === "thread",
+      );
+      expect(commands).toHaveLength(1);
+      expect(commands[0]?.[1]).toMatchObject({
+        input: [{ type: "text", text: ACCOUNT_RETRY_MESSAGE }],
+      });
+    } finally {
+      await context.app.close();
+    }
+  });
+
+  it("saves account retry when autoSwitch is already false and resumes on manual select without timer polling", async () => {
+    const context = await harness("default", true);
+    try {
+      context.accountStatus.autoSwitch = false;
+      context.projection.setCodexAccounts({ ...context.accountStatus });
+      context.recoveryAccounts.emit("changed", { ...context.accountStatus });
+
+      await fail(context, "manual-account-failure", "thread", false, "usageLimitExceeded");
+      expect(context.store.view().threadMeta.thread?.capacityRetry).toMatchObject({
+        reason: "account",
+        failedAccountId: "acc-1",
+        failedTurnId: "manual-account-failure",
+      });
+
+      // Even after 10 minutes, autoSwitch=false must NOT auto-rotate or poll recover().
+      await vi.advanceTimersByTimeAsync(10 * 60_000);
+      expect(context.recoveryAccounts.recover).not.toHaveBeenCalled();
+      expect(context.recoveryAccounts.recoverManual).not.toHaveBeenCalled();
+
+      // Selecting another account resumes immediately.
+      context.accountStatus.currentAccountId = "acc-2";
+      context.projection.setCodexAccounts({ ...context.accountStatus });
+      context.recoveryAccounts.emit("selected");
+      await vi.advanceTimersByTimeAsync(50);
+      await vi.waitFor(() =>
+        expect(context.store.view().threadMeta.thread?.capacityRetry).toBeUndefined(),
+      );
+      expect(context.recoveryAccounts.recoverManual).toHaveBeenCalledTimes(1);
+      expect(context.recoveryAccounts.recover).not.toHaveBeenCalled();
+    } finally {
+      await context.app.close();
+    }
+  });
+
+  it("wakes a delayed 5-minute account retry immediately when an eligible account appears without a zero-delay retry loop", async () => {
+    const context = await harness("default", true);
+    try {
+      context.recoveryAccounts.setEligibleAvailable(false);
+      context.recoveryAccounts.recover.mockImplementation(async () => {
+        // Simulate refresh() emitting changed while all accounts are still exhausted.
+        context.recoveryAccounts.emit("changed", { ...context.accountStatus });
+        return false;
+      });
+
+      await fail(context, "exhausted-all", "thread", false, "usageLimitExceeded");
+      await vi.advanceTimersByTimeAsync(50);
+      await vi.waitFor(() => expect(context.recoveryAccounts.recover).toHaveBeenCalledTimes(1));
+      const delayedAt = context.store.view().threadMeta.thread!.capacityRetry!.nextAttemptAt;
+      expect(delayedAt).toBeGreaterThan(Date.now() + 60_000);
+
+      // Repeated changed events while no eligible account exists must NOT cause a retry loop.
+      context.recoveryAccounts.emit("changed", { ...context.accountStatus });
+      context.recoveryAccounts.emit("changed", { ...context.accountStatus });
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(context.recoveryAccounts.recover).toHaveBeenCalledTimes(1);
+
+      // As soon as an eligible account becomes available, changed wakes the retry immediately (no 5m wait).
+      context.recoveryAccounts.setEligibleAvailable(true);
+      context.recoveryAccounts.recover.mockResolvedValueOnce(true);
+      context.recoveryAccounts.emit("changed", { ...context.accountStatus });
+      await vi.advanceTimersByTimeAsync(50);
+      await vi.waitFor(() =>
+        expect(context.store.view().threadMeta.thread?.capacityRetry).toBeUndefined(),
+      );
+      expect(context.recoveryAccounts.recover).toHaveBeenCalledTimes(2);
+    } finally {
+      await context.app.close();
+    }
+  });
+
+  it("does not resume a waiting account retry after explicit interrupt", async () => {
+    const context = await harness("default", true);
+    try {
+      context.accountStatus.autoSwitch = false;
+      context.projection.setCodexAccounts({ ...context.accountStatus });
+      await fail(context, "cancel-manual", "thread", false, "usageLimitExceeded");
+      expect(context.store.view().threadMeta.thread?.capacityRetry?.reason).toBe("account");
+
+      const stop = await context.app.inject({
+        method: "POST",
+        url: "/api/v1/threads/thread/interrupt",
+        headers: context.headers,
+        payload: {},
+      });
+      expect(stop.statusCode).toBe(204);
+      expect(context.store.view().threadMeta.thread?.capacityRetry).toBeUndefined();
+
+      context.accountStatus.currentAccountId = "acc-2";
+      context.recoveryAccounts.emit("selected");
+      await vi.advanceTimersByTimeAsync(100);
+      expect(context.recoveryAccounts.recoverManual).not.toHaveBeenCalled();
     } finally {
       await context.app.close();
     }

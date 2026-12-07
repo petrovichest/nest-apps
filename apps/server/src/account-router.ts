@@ -277,16 +277,21 @@ export class CodexAccountRouter {
       const owner = this.options.state.threadOwners[threadId];
       if (owner && owner !== LEGACY) {
         descriptor = this.pool.descriptor(owner);
-        if (startsWork) this.options.beforeStart(descriptor.accountId);
         client = await this.pool.connect(owner);
-        const account = this.options.account(descriptor.accountId);
-        if (
-          account &&
-          !this.pool.matches(descriptor, account) &&
-          ["turn/start", "thread/goal/set", "review/start"].includes(method)
-        ) {
-          client = await this.migrate(threadId, account);
-          descriptor = this.pool.descriptor(this.options.state.threadOwners[threadId]!);
+        if (startsWork) {
+          if (client.threadActive(threadId)) {
+            this.options.beforeStart(descriptor.accountId);
+          } else {
+            const target = this.ephemeral.has(threadId)
+              ? this.options.account(descriptor.accountId)
+              : (this.options.selected() ?? this.options.account(descriptor.accountId));
+            if (target && !this.pool.matches(descriptor, target)) {
+              client = await this.migrate(threadId, target);
+              descriptor = this.pool.descriptor(this.options.state.threadOwners[threadId]!);
+            } else {
+              this.options.beforeStart(descriptor.accountId);
+            }
+          }
         }
       } else if (method === "thread/resume" && !owner && workAllowed) {
         const selected = await this.selected();

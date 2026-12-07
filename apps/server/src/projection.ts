@@ -284,6 +284,11 @@ export class AppProjection extends EventEmitter {
   }
 
   private accounts?: AppSnapshot["codexAccounts"];
+  private accountOwnerProvider?: (threadId: string, turnId: string) => string | null;
+
+  setAccountOwnerProvider(provider: (threadId: string, turnId: string) => string | null): void {
+    this.accountOwnerProvider = provider;
+  }
 
   setCodexAccounts(accounts: NonNullable<AppSnapshot["codexAccounts"]>): void {
     if (isDeepStrictEqual(this.accounts, accounts)) return;
@@ -3173,9 +3178,7 @@ export class AppProjection extends EventEmitter {
   }
 
   canAutomaticallyRetry(turn: Pick<Turn, "status" | "error">): boolean {
-    return (
-      isCapacityFailure(turn) || (this.accounts?.autoSwitch === true && isAccountFailure(turn))
-    );
+    return isCapacityFailure(turn) || (Boolean(this.accounts) && isAccountFailure(turn));
   }
 
   private updateCapacityRetry(
@@ -3206,12 +3209,19 @@ export class AppProjection extends EventEmitter {
       meta.capacityRetryHandledTurnId = turn.id;
       return;
     }
+    const accountFailure = isAccountFailure(turn);
+    const failedAccountId = accountFailure
+      ? (this.accountOwnerProvider?.(cached.thread.id, turn.id) ??
+        this.accounts?.currentAccountId ??
+        undefined)
+      : undefined;
     meta.capacityRetry = {
       failedTurnId: turn.id,
-      ...(isAccountFailure(turn) ? { reason: "account" as const } : {}),
+      ...(accountFailure ? { reason: "account" as const } : {}),
+      ...(failedAccountId ? { failedAccountId } : {}),
       nextAttemptAt:
         (turn.completedAt === null ? Date.now() : turn.completedAt * 1_000) +
-        (isAccountFailure(turn) ? 0 : CAPACITY_RETRY_INTERVAL_MS),
+        (accountFailure ? 0 : CAPACITY_RETRY_INTERVAL_MS),
       ...(goal
         ? {
             goal: {
@@ -4066,7 +4076,9 @@ export class AppProjection extends EventEmitter {
               state: meta.capacityRetry.dispatching ? ("resuming" as const) : ("waiting" as const),
               message: meta.capacityRetry.dispatching
                 ? "Продолжаем задачу с доступным аккаунтом."
-                : "Ждём доступный аккаунт Codex. История и очередь сохранены.",
+                : this.accounts?.autoSwitch === false
+                  ? "Задача остановлена из-за лимита или авторизации аккаунта. Выберите другой аккаунт, чтобы продолжить."
+                  : "Ждём доступный аккаунт Codex. История и очередь сохранены.",
             },
           }
         : {}),

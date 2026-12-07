@@ -237,6 +237,7 @@ export interface UserInputDraftState extends UserInputDraft {
 
 export interface CapacityRetryState {
   reason?: "account";
+  failedAccountId?: string;
   failedTurnId: string;
   nextAttemptAt: number;
   dispatching?: true;
@@ -1338,6 +1339,7 @@ function isCapacityRetry(value: unknown): value is CapacityRetryState {
     isBoundedString(value.failedTurnId, 500) &&
     isNonNegativeFiniteNumber(value.nextAttemptAt) &&
     (value.reason === undefined || value.reason === "account") &&
+    (value.failedAccountId === undefined || isBoundedString(value.failedAccountId, 200)) &&
     (value.dispatching === undefined || value.dispatching === true) &&
     (value.goal === undefined ||
       (isRecord(value.goal) &&

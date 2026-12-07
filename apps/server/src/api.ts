@@ -129,7 +129,7 @@ import {
   BridgeUnavailableError,
   type CodexBridge,
 } from "./codex/bridge";
-import { CodexAccountError, type CodexAccounts } from "./codex-accounts";
+import { CodexAccountError, isAccountFailure, type CodexAccounts } from "./codex-accounts";
 import { AccountProxyError, testAccountProxy } from "./account-proxy";
 import { AccountRuntimeError } from "./account-runtime";
 import type { ClaudeProxyInput } from "@codexnest/protocol";
@@ -211,6 +211,7 @@ import {
   messageContentHash,
 } from "./message-queue";
 import type {
+  CapacityRetryState,
   CodexNestState,
   CodexNestStateView,
   DeepReadonly,
@@ -593,6 +594,11 @@ export function registerApi(app: FastifyInstance, services: ApiServices): void {
   const teamToolOperationLocks = new Map<string, Promise<unknown>>();
   const stoppedTeamParents = new Set<string>();
   const skillsByCwd = new Map<string, SkillsListEntry>();
+  if (codexAccounts) {
+    projection.setAccountOwnerProvider(
+      (threadId, turnId) => codexAccounts.failedAccountId?.(threadId, turnId) ?? null,
+    );
+  }
   projection.on("event", (_sequence: number, event: ServerEvent) => {
     if (event.type === "skills.changed") skillsByCwd.clear();
   });
@@ -2599,10 +2605,29 @@ export function registerApi(app: FastifyInstance, services: ApiServices): void {
     return lifecycle?.track(promise, "Team background run") ?? promise;
   };
   const capacityRetryTimers = new Map<string, NodeJS.Timeout>();
+  const activeCapacityRetries = new Set<string>();
+  const pendingAccountRetryWakes = new Set<string>();
+  let lastAccountAutoSwitch = codexAccounts?.status().autoSwitch ?? false;
+  let lastAccountSelectedId = codexAccounts?.status().currentAccountId ?? null;
+  const canManuallyRecoverThread = (
+    threadId: string,
+    retry: DeepReadonly<CapacityRetryState>,
+  ): boolean => {
+    if (!codexAccounts || retry.reason !== "account") return false;
+    if (typeof codexAccounts.canManualRecover === "function") {
+      return codexAccounts.canManualRecover(threadId, retry.failedTurnId, retry.failedAccountId);
+    }
+    const status = codexAccounts.status();
+    const selected = status.accounts.find((account) => account.id === status.currentAccountId);
+    const failedId =
+      retry.failedAccountId ?? codexAccounts.failedAccountId?.(threadId, retry.failedTurnId);
+    return Boolean(selected && selected.authenticated && (!failedId || selected.id !== failedId));
+  };
   const cancelCapacityRetry = async (threadId: string): Promise<void> => {
     const timer = capacityRetryTimers.get(threadId);
     if (timer) clearTimeout(timer);
     capacityRetryTimers.delete(threadId);
+    pendingAccountRetryWakes.delete(threadId);
     await projection.cancelCapacityRetry(threadId, undefined, false);
   };
   const runCapacityRetry = async (threadId: string): Promise<void> => {
@@ -2621,6 +2646,7 @@ export function registerApi(app: FastifyInstance, services: ApiServices): void {
       await projection.cancelCapacityRetry(threadId, retry.failedTurnId);
       return;
     }
+    activeCapacityRetries.add(threadId);
     const release = codexManager?.beginTurn();
     try {
       // Only the retry path reads history. It also recovers a start whose reply was lost.
@@ -2695,18 +2721,40 @@ export function registerApi(app: FastifyInstance, services: ApiServices): void {
       }
       if (summary.currentTurnId && summary.currentTurnId !== retry.failedTurnId) return;
       if (retry.reason === "account") {
-        if (!codexAccounts?.canRecover(latest)) {
+        if (!codexAccounts || !isAccountFailure(latest)) {
           await projection.cancelCapacityRetry(threadId, retry.failedTurnId);
           return;
         }
-        if (!(await codexAccounts.recover(threadId, latest, summary.settings.model))) {
-          await store.update((state) => {
-            const current = state.threadMeta[threadId]?.capacityRetry;
-            if (current?.failedTurnId === retry.failedTurnId)
-              current.nextAttemptAt = Date.now() + CAPACITY_RETRY_INTERVAL_MS;
-          });
-          projection.publishThreadState(threadId);
-          return;
+        const autoSwitch = codexAccounts.status().autoSwitch;
+        if (!autoSwitch) {
+          if (!canManuallyRecoverThread(threadId, retry)) {
+            projection.publishThreadState(threadId);
+            return;
+          }
+          const moved =
+            typeof codexAccounts.recoverManual === "function"
+              ? await codexAccounts.recoverManual(threadId, latest, retry.failedAccountId)
+              : false;
+          if (!moved) {
+            projection.publishThreadState(threadId);
+            return;
+          }
+        } else {
+          if (!codexAccounts.canRecover(latest)) {
+            projection.publishThreadState(threadId);
+            return;
+          }
+          if (!(await codexAccounts.recover(threadId, latest, summary.settings.model))) {
+            if (codexAccounts.status().autoSwitch) {
+              await store.update((state) => {
+                const current = state.threadMeta[threadId]?.capacityRetry;
+                if (current?.failedTurnId === retry.failedTurnId)
+                  current.nextAttemptAt = Date.now() + CAPACITY_RETRY_INTERVAL_MS;
+              });
+            }
+            projection.publishThreadState(threadId);
+            return;
+          }
         }
       }
       const parent = managed ? projection.summary(managed.parentThreadId) : summary;
@@ -2857,6 +2905,7 @@ export function registerApi(app: FastifyInstance, services: ApiServices): void {
         projection.publishThreadState(threadId);
       }
     } finally {
+      activeCapacityRetries.delete(threadId);
       release?.();
     }
   };
@@ -2864,6 +2913,16 @@ export function registerApi(app: FastifyInstance, services: ApiServices): void {
     const retry = store.view().threadMeta[threadId]?.capacityRetry;
     const timer = capacityRetryTimers.get(threadId);
     if (!retry || teamContinuationsClosed) {
+      if (timer) clearTimeout(timer);
+      capacityRetryTimers.delete(threadId);
+      return;
+    }
+    if (
+      retry.reason === "account" &&
+      codexAccounts &&
+      !codexAccounts.status().autoSwitch &&
+      !canManuallyRecoverThread(threadId, retry)
+    ) {
       if (timer) clearTimeout(timer);
       capacityRetryTimers.delete(threadId);
       return;
@@ -2882,8 +2941,18 @@ export function registerApi(app: FastifyInstance, services: ApiServices): void {
           .finally(async () => {
             // A busy or unloaded thread must not create a zero-delay retry loop.
             const pending = store.view().threadMeta[threadId]?.capacityRetry;
+            if (pendingAccountRetryWakes.delete(threadId) && pending?.reason === "account") {
+              await wakeAccountRetries("changed");
+              return;
+            }
+            const pausedForManual =
+              pending?.reason === "account" &&
+              Boolean(codexAccounts) &&
+              !codexAccounts!.status().autoSwitch &&
+              !canManuallyRecoverThread(threadId, pending);
             if (
               pending &&
+              !pausedForManual &&
               pending.nextAttemptAt <= Date.now() &&
               !teamContinuationsClosed &&
               !teamContinuationsPaused
@@ -2904,6 +2973,85 @@ export function registerApi(app: FastifyInstance, services: ApiServices): void {
     );
     next.unref();
     capacityRetryTimers.set(threadId, next);
+  };
+  const resetAndScheduleAccountRetry = async (
+    threadId: string,
+    failedTurnId: string,
+  ): Promise<void> => {
+    const timer = capacityRetryTimers.get(threadId);
+    if (timer) {
+      clearTimeout(timer);
+      capacityRetryTimers.delete(threadId);
+    }
+    const retry = store.view().threadMeta[threadId]?.capacityRetry;
+    if (!retry || retry.failedTurnId !== failedTurnId) return;
+    if (retry.nextAttemptAt > Date.now()) {
+      await store.update((state) => {
+        const current = state.threadMeta[threadId]?.capacityRetry;
+        if (current?.failedTurnId === failedTurnId && current.nextAttemptAt > Date.now()) {
+          current.nextAttemptAt = Date.now();
+        }
+      });
+      projection.publishThreadState(threadId);
+    }
+    scheduleCapacityRetry(threadId);
+  };
+  const wakeAccountRetries = async (source: "changed" | "selected"): Promise<void> => {
+    if (!codexAccounts || teamContinuationsClosed) return;
+    const status = codexAccounts.status();
+    const autoSwitch = status.autoSwitch;
+    const autoSwitchTurnedOn = !lastAccountAutoSwitch && autoSwitch;
+    const autoSwitchTurnedOff = lastAccountAutoSwitch && !autoSwitch;
+    const selectionChanged =
+      source === "selected" ||
+      (status.currentAccountId !== null && status.currentAccountId !== lastAccountSelectedId);
+    lastAccountAutoSwitch = autoSwitch;
+    lastAccountSelectedId = status.currentAccountId;
+
+    const threadIds = Object.entries(store.view().threadMeta)
+      .filter(([, meta]) => meta.capacityRetry?.reason === "account")
+      .map(([threadId]) => threadId);
+    if (!threadIds.length) return;
+
+    for (const threadId of threadIds) {
+      const retry = store.view().threadMeta[threadId]?.capacityRetry;
+      const summary = projection.summary(threadId);
+      if (!retry || retry.reason !== "account" || !summary || summary.archived) continue;
+
+      if (!autoSwitch) {
+        if (canManuallyRecoverThread(threadId, retry)) {
+          if (activeCapacityRetries.has(threadId)) {
+            pendingAccountRetryWakes.add(threadId);
+            continue;
+          }
+          await resetAndScheduleAccountRetry(threadId, retry.failedTurnId);
+        } else {
+          const timer = capacityRetryTimers.get(threadId);
+          if (timer) {
+            clearTimeout(timer);
+            capacityRetryTimers.delete(threadId);
+          }
+          if (autoSwitchTurnedOff) projection.publishThreadState(threadId);
+        }
+        continue;
+      }
+
+      const failedId =
+        retry.failedAccountId ?? codexAccounts.failedAccountId?.(threadId, retry.failedTurnId);
+      const eligibleReady =
+        codexAccounts.hasEligibleAccount?.(failedId, summary.settings.model) ?? false;
+      const selectedOtherValid = selectionChanged && canManuallyRecoverThread(threadId, retry);
+      const shouldWake = autoSwitchTurnedOn || eligibleReady || selectedOtherValid;
+      if (!shouldWake) continue;
+
+      if (activeCapacityRetries.has(threadId)) {
+        pendingAccountRetryWakes.add(threadId);
+        continue;
+      }
+      if (retry.nextAttemptAt > Date.now() || !capacityRetryTimers.has(threadId)) {
+        await resetAndScheduleAccountRetry(threadId, retry.failedTurnId);
+      }
+    }
   };
   const resumeCapacityRetries = (): void => {
     for (const [threadId, meta] of Object.entries(store.view().threadMeta)) {
@@ -4052,6 +4200,10 @@ export function registerApi(app: FastifyInstance, services: ApiServices): void {
     const selected = status.accounts.find((account) => account.id === status.currentAccountId);
     if (!selected?.rateLimits.updatedAt || Date.now() - selected.rateLimits.updatedAt > 60_000)
       pollRateLimits();
+    void trackTeamBackground(wakeAccountRetries("selected")).catch(() => undefined);
+  };
+  const accountChangedHandler = () => {
+    void trackTeamBackground(wakeAccountRetries("changed")).catch(() => undefined);
   };
   const rateLimitsBridgeStateHandler = (state: string) => {
     if (state === "ready") {
@@ -4069,6 +4221,7 @@ export function registerApi(app: FastifyInstance, services: ApiServices): void {
   app.addHook("onReady", async () => {
     bridge.on("state", rateLimitsBridgeStateHandler);
     codexAccounts?.on("selected", accountSelectionHandler);
+    codexAccounts?.on("changed", accountChangedHandler);
     modelCatalogTimer = setInterval(refreshModelCatalog, 300_000);
     modelCatalogTimer.unref();
     if (!codexAccounts) {
@@ -4084,6 +4237,7 @@ export function registerApi(app: FastifyInstance, services: ApiServices): void {
     clearInterval(modelCatalogTimer);
     bridge.off("state", rateLimitsBridgeStateHandler);
     codexAccounts?.off("selected", accountSelectionHandler);
+    codexAccounts?.off("changed", accountChangedHandler);
   });
   app.get("/api/v1/codex/rate-limits", refreshRateLimits);
 

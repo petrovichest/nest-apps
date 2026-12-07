@@ -825,6 +825,14 @@ export class CodexAccounts extends EventEmitter {
   private observeRuntime(descriptor: AccountRuntimeDescriptor, notice: ServerNotification): void {
     if (notice.method === "turn/completed" && isAccountFailure(notice.params.turn)) {
       this.registry.failedAccountTurns[notice.params.turn.id] ??= descriptor.accountId;
+      if (notice.params.turn.error?.codexErrorInfo === "unauthorized") {
+        const failed = this.registry.accounts.find((entry) => entry.id === descriptor.accountId);
+        if (failed && failed.authenticated) {
+          failed.authenticated = false;
+          failed.connectionError = "Codex account needs a ChatGPT login";
+          this.changed();
+        }
+      }
       void this.save().catch(() => undefined);
     }
     const account = this.registry.accounts.find((entry) => entry.id === descriptor.accountId);
@@ -907,6 +915,57 @@ export class CodexAccounts extends EventEmitter {
   }
   canRecover(turn: Pick<Turn, "status" | "error">): boolean {
     return this.registry.autoSwitch && isAccountFailure(turn);
+  }
+  failedAccountId(threadId: string, turnId: string): string | null {
+    return (
+      this.registry.failedAccountTurns[turnId] ??
+      this.router?.owner(threadId) ??
+      this.registry.currentAccountId ??
+      null
+    );
+  }
+  hasEligibleAccount(failedAccountId?: string | null, model?: string | null): boolean {
+    if (this.closed) return false;
+    return this.registry.accounts.some(
+      (account) => account.id !== failedAccountId && this.eligible(account, model),
+    );
+  }
+  private manualRecoveryTarget(failedAccountId?: string | null): SavedAccount | null {
+    if (this.closed || !this.registry.currentAccountId) return null;
+    const selected = this.registry.accounts.find(
+      (account) => account.id === this.registry.currentAccountId,
+    );
+    if (
+      !selected ||
+      !selected.authenticated ||
+      !selected.proxyConfigured ||
+      this.changingConnections.has(selected.id) ||
+      (failedAccountId && selected.id === failedAccountId)
+    ) {
+      return null;
+    }
+    return selected;
+  }
+  canManualRecover(
+    threadId: string,
+    failedTurnId: string,
+    storedFailedAccountId?: string | null,
+  ): boolean {
+    const failedId = storedFailedAccountId ?? this.failedAccountId(threadId, failedTurnId);
+    return this.manualRecoveryTarget(failedId) !== null;
+  }
+  async recoverManual(
+    threadId: string,
+    turn: Pick<Turn, "id" | "status" | "error">,
+    storedFailedAccountId?: string | null,
+  ): Promise<boolean> {
+    if (!isAccountFailure(turn) || !this.router || this.closed) return false;
+    const failedId = storedFailedAccountId ?? this.failedAccountId(threadId, turn.id);
+    if (failedId) this.registry.failedAccountTurns[turn.id] ??= failedId;
+    const target = this.manualRecoveryTarget(failedId);
+    if (!target) return false;
+    await this.router.move(threadId, this.profile(target));
+    return true;
   }
   async recover(threadId: string, turn: Turn, model?: string | null): Promise<boolean> {
     if (!this.canRecover(turn) || !this.router) return false;

@@ -567,7 +567,7 @@ it.skipIf(!binary)(
       await bridge.request("thread/resume", { threadId: thread.id });
       expect((await run(thread.id, "Reply ACCOUNT_OK after reconnect")).status).toBe("completed");
       expect(requests.filter((request) => request.path.endsWith("/responses")).at(-1)?.route).toBe(
-        "A",
+        "B",
       );
       expect(
         await bridge.requestNative("getAuthStatus", { includeToken: true, refreshToken: false }),
@@ -601,6 +601,7 @@ it.skipIf(!binary)(
       expect(
         requests.some((request) => request.path === "/oauth/token" && request.route === "B"),
       ).toBe(true);
+      await manager.select(ids[0]!);
       await manager.setAutoSwitch(true);
       failFirst = true;
       const failed = await run(thread.id, "Continue ACCOUNT_OK");

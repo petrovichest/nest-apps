@@ -416,3 +416,105 @@ it("isolates identical native approval IDs and their resolution across account c
   expect(attention.list().map((request) => request.threadId)).toEqual(["legacy-thread"]);
   await router.close();
 });
+
+it.each(["turn/start", "thread/goal/set", "review/start", "thread/compact/start"] as const)(
+  "migrates an idle account-owned thread to the newly selected account on %s without interrupting active turns",
+  async (method) => {
+    const accountA = { id: "acc-A", native: false, home: "/fixture/a", proxy: null };
+    const accountB = { id: "acc-B", native: false, home: "/fixture/b", proxy: null };
+    const descriptorA = { id: "rt-A", accountId: "acc-A", proxyUrl: null };
+    const descriptorB = { id: "rt-B", accountId: "acc-B", proxyUrl: null };
+    let selected = accountB;
+    let activeOnA = false;
+    const state = { threadOwners: { chat: "rt-A" }, legacyAccountId: null };
+    const bridge = Object.assign(new EventEmitter(), {
+      setRequestRouter: vi.fn(),
+      setNativeNotificationFilter: vi.fn(),
+      acceptNotification: vi.fn(),
+      threadActive: () => false,
+    });
+    const clientA = {
+      threadActive: () => activeOnA,
+      request: vi.fn(async (reqMethod: string) =>
+        reqMethod === "thread/read"
+          ? {
+              thread: {
+                status: { type: activeOnA ? "active" : "idle" },
+                path: "/fixture/chat.jsonl",
+              },
+            }
+          : { ok: "A" },
+      ),
+    };
+    const clientB = {
+      threadActive: () => false,
+      request: vi.fn(async () => ({ ok: "B" })),
+    };
+    const descriptors = new Map<string, any>([
+      ["rt-A", descriptorA],
+      ["rt-B", descriptorB],
+    ]);
+    const pool = Object.assign(new EventEmitter(), {
+      descriptor: (id: string) => descriptors.get(id),
+      connect: vi.fn(async (id: string) => (id === "rt-A" ? clientA : clientB)),
+      ensure: vi.fn(async (account: typeof accountA) => ({
+        descriptor: account.id === "acc-A" ? descriptorA : descriptorB,
+        bridge: account.id === "acc-A" ? clientA : clientB,
+      })),
+      matches: (descriptor: { accountId: string }, account: { id: string }) =>
+        descriptor.accountId === account.id,
+      close: vi.fn(async () => undefined),
+    });
+    const beforeStart = vi.fn((id: string) => {
+      if (id === "acc-A" && !activeOnA) {
+        throw new Error("Old account auth expired");
+      }
+    });
+    const router = new CodexAccountRouter(
+      bridge as unknown as CodexBridge,
+      pool as unknown as AccountRuntimePool,
+      {
+        state,
+        selected: () => selected,
+        save: async () => undefined,
+        observe: () => undefined,
+        userWork: () => undefined,
+        account: (id) => (id === "acc-A" ? accountA : accountB),
+        beforeStart,
+      },
+    );
+    const route = bridge.setRequestRouter.mock.calls[0]![0] as (
+      reqMethod: string,
+      params: unknown,
+      timeout: number,
+    ) => Promise<unknown>;
+    try {
+      // 1. Active turn stays on rt-A and does NOT migrate to selected acc-B.
+      activeOnA = true;
+      await expect(route(method, { threadId: "chat" }, 5_000)).resolves.toEqual({ ok: "A" });
+      expect(state.threadOwners.chat).toBe("rt-A");
+      expect(clientB.request).not.toHaveBeenCalled();
+
+      // 2. Idle thread migrates to selected acc-B even if old acc-A fails beforeStart.
+      activeOnA = false;
+      await expect(route(method, { threadId: "chat" }, 5_000)).resolves.toEqual({ ok: "B" });
+      expect(state.threadOwners.chat).toBe("rt-B");
+      expect(clientA.request).toHaveBeenCalledWith("thread/archive", { threadId: "chat" }, 30_000);
+      expect(clientB.request).toHaveBeenCalledWith(
+        "thread/unarchive",
+        { threadId: "chat" },
+        30_000,
+      );
+      expect(clientB.request).toHaveBeenCalledWith(method, { threadId: "chat" }, 5_000);
+      expect(beforeStart).toHaveBeenLastCalledWith("acc-B");
+
+      // 3. Selecting acc-A again does not migrate back on non-work read requests.
+      selected = accountA;
+      clientB.request.mockClear();
+      await expect(route("thread/read", { threadId: "chat" }, 5_000)).resolves.toEqual({ ok: "B" });
+      expect(state.threadOwners.chat).toBe("rt-B");
+    } finally {
+      await router.close();
+    }
+  },
+);

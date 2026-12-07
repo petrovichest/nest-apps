@@ -421,6 +421,70 @@ describe("CodexAccounts", () => {
     expect(h.ensure).not.toHaveBeenCalled();
     expect(h.nativeRpc.mock.calls.map(([method]) => method)).not.toContain("turn/start");
   });
+
+  it("supports manual recovery on a selected other account without changing currentAccountId and detects eligible availability", async () => {
+    const h = await harness();
+    await h.accounts.restore();
+    const first = h.accounts.status().accounts[0]!.id;
+    const second = await add(h, "second");
+    await h.accounts.setAutoSwitch(false);
+    await h.accounts.select(first);
+
+    const move = vi.spyOn(h.accounts.router!, "move").mockResolvedValue(undefined);
+    const failedTurn = {
+      id: "turn-quota",
+      status: "failed" as const,
+      error: {
+        message: "Usage limit exceeded",
+        codexErrorInfo: "usageLimitExceeded" as const,
+        additionalDetails: null,
+        misalignment: null,
+      },
+    };
+
+    // Cannot manually recover while still on the failed account.
+    expect(h.accounts.canManualRecover("chat", failedTurn.id, first)).toBe(false);
+    expect(await h.accounts.recoverManual("chat", failedTurn, first)).toBe(false);
+    expect(move).not.toHaveBeenCalled();
+
+    // Selecting the second account enables manual recovery without changing selection.
+    await h.accounts.select(second);
+    expect(h.accounts.canManualRecover("chat", failedTurn.id, first)).toBe(true);
+    expect(await h.accounts.recoverManual("chat", failedTurn, first)).toBe(true);
+    expect(move).toHaveBeenCalledWith("chat", expect.objectContaining({ id: second }));
+    expect(h.accounts.status().currentAccountId).toBe(second);
+
+    // hasEligibleAccount returns false when all other accounts are exhausted and true once one recovers.
+    h.quota.set("first", {
+      primary: {
+        usedPercent: 100,
+        windowDurationMins: 300,
+        resetsAt: Math.floor(Date.now() / 1000) + 3600,
+      },
+      secondary: null,
+    });
+    h.quota.set("second", {
+      primary: {
+        usedPercent: 100,
+        windowDurationMins: 300,
+        resetsAt: Math.floor(Date.now() / 1000) + 3600,
+      },
+      secondary: null,
+    });
+    await h.accounts.refresh();
+    expect(h.accounts.hasEligibleAccount(first)).toBe(false);
+
+    h.quota.set("second", {
+      primary: {
+        usedPercent: 20,
+        windowDurationMins: 300,
+        resetsAt: Math.floor(Date.now() / 1000) + 3600,
+      },
+      secondary: null,
+    });
+    await h.accounts.refresh(second);
+    expect(h.accounts.hasEligibleAccount(first)).toBe(true);
+  });
 });
 
 function token(name: string): string {
