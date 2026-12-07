@@ -1,7 +1,7 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { access, mkdir, mkdtemp, rm } from "node:fs/promises";
+import { access, mkdir, mkdtemp, open, readdir, rm, stat } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import type {
   ClaudeProxyInput,
@@ -45,6 +45,10 @@ export const WARM_RETRY_MS = 15 * 60_000;
 const LOGIN_TIMEOUT_MS = 10 * 60_000;
 const MAX_OUTPUT_BYTES = 256 * 1024;
 const AUTH_EXPIRED = "Требуется повторный вход в аккаунт Google.";
+const TRANSIENT_REFRESH_ERROR = "Не удалось обновить лимиты или подключение аккаунта.";
+const TERMINAL_OAUTH_ERROR_PATTERN =
+  /\b(?:invalid_grant|unauthorized_client|invalid_client|deleted_client|invalid_rapt)\b/i;
+const MAX_LOG_SCAN_BYTES = 256 * 1024;
 const IMPORTED_PROXY_ERROR =
   "Исходный прокси Gemini требует настройки. Выберите корректный прокси или прямое подключение.";
 
@@ -82,7 +86,7 @@ type Registry = {
   accounts: SavedAccount[];
 };
 
-type StoredOAuthFile = {
+export type StoredOAuthFile = {
   auth_method?: string;
   email?: string;
   subject?: string;
@@ -95,6 +99,13 @@ type StoredOAuthFile = {
     expiry?: string;
   };
 };
+
+export type GeminiAuthRecoveryOutcome = "recovered" | "transient" | "invalidated";
+
+export type GeminiTokenRefreshResult =
+  | { status: "recovered"; credential: StoredOAuthFile }
+  | { status: "transient" }
+  | { status: "invalidated" };
 
 type LoginSession = {
   status: GeminiAccountLoginStatus;
@@ -113,6 +124,7 @@ type LoginSession = {
 
 export type AccountNativeConnection = Awaited<ReturnType<typeof nativeConnection>> & {
   accountId: string;
+  credentialPath: string | null;
   fingerprint: string;
   workingCredential?: ReturnType<typeof rootAcpCredential>;
 };
@@ -135,6 +147,10 @@ export type GeminiAccountsOptions = {
   ) => Promise<{ email: string | null; subject?: string | null; plan?: string | null }>;
   warmAccount?: (account: GeminiAccountProfile) => Promise<void>;
   verifyToken?: (refreshToken: string, proxy: ParsedClaudeProxy | null) => Promise<StoredOAuthFile>;
+  refreshAccountToken?: (
+    account: GeminiAccountProfile,
+    stored: StoredOAuthFile,
+  ) => Promise<GeminiTokenRefreshResult>;
 };
 
 export type GeminiAccountProfile = {
@@ -163,9 +179,15 @@ export class GeminiAccountError extends Error {
   }
 }
 
-export function isGeminiAuthError(error: unknown): boolean {
+export function isTerminalGeminiOAuthError(error: unknown): boolean {
   const message = error instanceof Error ? error.message : String(error ?? "");
-  return /unauthenticated|\b401\b|invalid_grant|oauth\s+(?:session|token)\s+(?:has\s+)?expired|token\s+(?:has\s+)?expired|authentication\s+required|not\s+logged\s+in|login\s+required|re-?authenticate|invalid\s+credentials/i.test(
+  return TERMINAL_OAUTH_ERROR_PATTERN.test(message);
+}
+
+export function isGeminiAuthError(error: unknown): boolean {
+  if (isTerminalGeminiOAuthError(error)) return true;
+  const message = error instanceof Error ? error.message : String(error ?? "");
+  return /unauthenticated|\b401\b|oauth\s+(?:session|token)\s+(?:has\s+)?expired|token\s+(?:has\s+)?expired|authentication\s+required|not\s+logged\s+in|login\s+required|re-?authenticate|invalid\s+credentials/i.test(
     message,
   );
 }
@@ -381,6 +403,93 @@ function proxyFingerprint(
   ]);
 }
 
+async function writeJsonInPlace(path: string, value: unknown): Promise<void> {
+  await mkdir(dirname(path), { recursive: true, mode: 0o700 });
+  const content = Buffer.from(`${JSON.stringify(value)}\n`, "utf8");
+  const handle = await open(path, "r+", 0o600).catch(async (error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT") return open(path, "wx", 0o600);
+    throw error;
+  });
+  try {
+    await handle.chmod(0o600);
+    await handle.truncate(0);
+    let written = 0;
+    while (written < content.length) {
+      const { bytesWritten } = await handle.write(
+        content,
+        written,
+        content.length - written,
+        written,
+      );
+      if (bytesWritten <= 0) break;
+      written += bytesWritten;
+    }
+    await handle.sync();
+  } finally {
+    await handle.close();
+  }
+}
+
+async function hasTerminalOAuthErrorInLogs(nativeDirs: string[]): Promise<boolean> {
+  const visited = new Set<string>();
+  for (const nativeDir of nativeDirs) {
+    const logDir = join(nativeDir, "gemininest", "log");
+    if (visited.has(logDir)) continue;
+    visited.add(logDir);
+    let entries: string[];
+    try {
+      entries = await readdir(logDir);
+    } catch {
+      continue;
+    }
+    for (const entry of entries.sort()) {
+      if (!entry.endsWith(".log")) continue;
+      const filePath = join(logDir, entry);
+      try {
+        const info = await stat(filePath);
+        if (!info.isFile() || info.size === 0) continue;
+        const handle = await open(filePath, "r");
+        try {
+          const size = Math.min(info.size, MAX_LOG_SCAN_BYTES);
+          const offset = Math.max(0, info.size - size);
+          const buffer = Buffer.alloc(size);
+          const { bytesRead } = await handle.read(buffer, 0, size, offset);
+          const text = buffer.toString("utf8", 0, bytesRead);
+          if (TERMINAL_OAUTH_ERROR_PATTERN.test(text)) {
+            return true;
+          }
+        } finally {
+          await handle.close();
+        }
+      } catch {
+        // Ignore unreadable or removed log files.
+      }
+    }
+  }
+  return false;
+}
+
+function mergeRefreshedCredential(
+  stored: StoredOAuthFile,
+  refreshed: StoredOAuthFile,
+): StoredOAuthFile | null {
+  const accessToken =
+    typeof refreshed.token?.access_token === "string" ? refreshed.token.access_token.trim() : "";
+  const refreshToken =
+    typeof refreshed.token?.refresh_token === "string" ? refreshed.token.refresh_token.trim() : "";
+  if (!accessToken || !refreshToken) return null;
+  return {
+    ...stored,
+    ...refreshed,
+    auth_method: refreshed.auth_method ?? stored.auth_method ?? "consumer",
+    token: {
+      ...refreshed.token,
+      access_token: accessToken,
+      refresh_token: refreshToken,
+    },
+  };
+}
+
 /**
  * Multi-account registry, per-account proxy isolation, staggered 5-hour warm-up,
  * and automatic failover on quota exhaustion or expired Google authorization.
@@ -399,6 +508,10 @@ export class GeminiAccounts extends EventEmitter {
   private updates: Promise<unknown> = Promise.resolve();
   private rotation: Promise<unknown> = Promise.resolve();
   private refreshes = new Map<string, Promise<void>>();
+  private authVerifications = new Map<
+    string,
+    { credentialPath: string | null; promise: Promise<GeminiAuthRecoveryOutcome> }
+  >();
   private logins = new Map<string, LoginSession>();
   private retired = new Map<string, SavedAccount>();
   private connections = new Map<string, Set<AccountNativeConnection>>();
@@ -836,6 +949,7 @@ export class GeminiAccounts extends EventEmitter {
     const tracked: AccountNativeConnection = {
       ...raw,
       accountId: account.id,
+      credentialPath: account.credentialPath,
       fingerprint,
       workingCredential,
       close: () => {
@@ -1173,6 +1287,8 @@ export class GeminiAccounts extends EventEmitter {
     account.rateLimits = { ...account.rateLimits, refreshing: true, refreshError: false };
     this.emitChanged();
 
+    const initialCredentialPath = account.credentialPath;
+    const initialProxyUrl = account.proxy?.url ?? null;
     const fingerprint = proxyFingerprint(account);
     const unchanged = () =>
       !this.closed &&
@@ -1192,15 +1308,65 @@ export class GeminiAccounts extends EventEmitter {
       } catch (error) {
         if (!unchanged()) return;
         if (isGeminiAuthError(error)) {
-          account.authenticated = false;
-          account.connectionError = AUTH_EXPIRED;
-          account.rateLimits = unknownLimits();
-          account.modelLimits = undefined;
+          const outcome = await this.handleAuthError(account.id, {
+            credentialPath: initialCredentialPath,
+            error,
+          });
+          if (outcome === "recovered") {
+            if (
+              this.closed ||
+              !this.registry.accounts.includes(account) ||
+              !account.authenticated ||
+              account.connectionError === AUTH_EXPIRED ||
+              (account.proxy?.url ?? null) !== initialProxyUrl
+            ) {
+              return;
+            }
+            const retryFingerprint = proxyFingerprint(account);
+            const stillRecovered = () =>
+              !this.closed &&
+              this.registry.accounts.includes(account) &&
+              account.authenticated &&
+              account.connectionError !== AUTH_EXPIRED &&
+              proxyFingerprint(account) === retryFingerprint;
+            try {
+              const usage = await this.readUsageForAccount(account);
+              if (!stillRecovered()) return;
+              this.applyUsage(account, usage);
+              if (!account.email) {
+                await this.populateAccountProfile(account).catch(() => undefined);
+              }
+            } catch (retryError) {
+              if (!stillRecovered()) return;
+              if (isTerminalGeminiOAuthError(retryError)) {
+                await this.markAccountAuthExpired(account.id, account.credentialPath);
+              } else {
+                account.rateLimits = {
+                  ...account.rateLimits,
+                  refreshing: false,
+                  refreshError: true,
+                };
+                account.connectionError = TRANSIENT_REFRESH_ERROR;
+              }
+            }
+          } else if (
+            outcome === "transient" &&
+            !this.closed &&
+            this.registry.accounts.includes(account) &&
+            account.authenticated &&
+            account.connectionError !== AUTH_EXPIRED
+          ) {
+            account.rateLimits = { ...account.rateLimits, refreshing: false, refreshError: true };
+            account.connectionError = TRANSIENT_REFRESH_ERROR;
+          }
         } else {
           account.rateLimits = { ...account.rateLimits, refreshing: false, refreshError: true };
-          account.connectionError = "Не удалось обновить лимиты или подключение аккаунта.";
+          account.connectionError = TRANSIENT_REFRESH_ERROR;
         }
       } finally {
+        if (account.rateLimits.refreshing) {
+          account.rateLimits = { ...account.rateLimits, refreshing: false };
+        }
         await this.edit(async () => {
           await this.save();
           this.emitChanged();
@@ -1325,6 +1491,7 @@ export class GeminiAccounts extends EventEmitter {
         if (!limits?.secondary || limits.secondary.usedPercent >= 100) continue;
         if (!isFiveHourWindowIdle(limits.primary, now, this.warmAttempts.get(account.id))) continue;
 
+        const initialCredentialPath = account.credentialPath;
         const fingerprint = proxyFingerprint(account);
         const attempt = { at: now, succeeded: false };
         this.warmAttempts.set(account.id, attempt);
@@ -1375,10 +1542,10 @@ export class GeminiAccounts extends EventEmitter {
           }
         } catch (error) {
           if (isGeminiAuthError(error) && proxyFingerprint(account) === fingerprint) {
-            account.authenticated = false;
-            account.connectionError = AUTH_EXPIRED;
-            account.rateLimits = unknownLimits();
-            account.modelLimits = undefined;
+            await this.handleAuthError(account.id, {
+              credentialPath: initialCredentialPath,
+              error,
+            });
           }
         } finally {
           account.rateLimits.refreshing = false;
@@ -1479,11 +1646,22 @@ export class GeminiAccounts extends EventEmitter {
     };
   }
 
-  async invalidateAuth(id: string): Promise<void> {
-    await this.initialize();
-    await this.edit(async () => {
+  private async markAccountAuthExpired(
+    id: string,
+    expectedCredentialPath?: string | null,
+  ): Promise<boolean> {
+    return this.edit(async () => {
       const account = this.registry.accounts.find((item) => item.id === id);
-      if (!account || account.connectionError === AUTH_EXPIRED) return;
+      if (!account) return false;
+      if (
+        expectedCredentialPath !== undefined &&
+        account.credentialPath !== expectedCredentialPath
+      ) {
+        return false;
+      }
+      if (!account.authenticated && account.connectionError === AUTH_EXPIRED) {
+        return true;
+      }
       account.authenticated = false;
       account.connectionError = AUTH_EXPIRED;
       account.rateLimits = unknownLimits();
@@ -1496,7 +1674,339 @@ export class GeminiAccounts extends EventEmitter {
       }
       await this.save();
       this.emitChanged();
+      return true;
     });
+  }
+
+  private async markAccountTransientError(
+    id: string,
+    expectedCredentialPath: string | null,
+  ): Promise<void> {
+    await this.edit(async () => {
+      const account = this.registry.accounts.find((item) => item.id === id);
+      if (
+        !account ||
+        account.credentialPath !== expectedCredentialPath ||
+        !account.authenticated ||
+        account.connectionError === AUTH_EXPIRED
+      ) {
+        return;
+      }
+      account.rateLimits = { ...account.rateLimits, refreshError: true };
+      account.connectionError = TRANSIENT_REFRESH_ERROR;
+      await this.save();
+      this.emitChanged();
+    });
+  }
+
+  private async commitRecoveredCredential(
+    id: string,
+    expectedCredentialPath: string | null,
+    credential: StoredOAuthFile,
+  ): Promise<GeminiAuthRecoveryOutcome> {
+    return this.edit(async () => {
+      const account = this.registry.accounts.find((item) => item.id === id);
+      if (!account) return "invalidated";
+      if (account.credentialPath !== expectedCredentialPath) {
+        return account.authenticated && account.connectionError !== AUTH_EXPIRED
+          ? "recovered"
+          : "invalidated";
+      }
+      if (!account.authenticated || account.connectionError === AUTH_EXPIRED) {
+        return "invalidated";
+      }
+      const inline = extractInlineProfile(credential);
+      if (!account.email && inline.email) account.email = inline.email;
+      if (!account.subject && inline.subject) account.subject = inline.subject;
+      if (!account.plan && inline.plan) account.plan = inline.plan;
+
+      if (account.credentialPath !== null) {
+        const credentialId = randomUUID();
+        const nextCredentialPath = this.credentialPathFor(account.id, credentialId);
+        await mkdir(dirname(nextCredentialPath), { recursive: true, mode: 0o700 });
+        await writeJsonAtomic(nextCredentialPath, credential);
+        account.credentialPath = nextCredentialPath;
+        account.legacy = false;
+      } else {
+        await writeJsonInPlace(nativeCredentialPath(this.config.nativeDir), credential);
+      }
+
+      account.connectionError = null;
+      account.rateLimits = { ...account.rateLimits, refreshError: false };
+      const nextFingerprint = proxyFingerprint(account);
+      const stale = [...(this.connections.get(account.id) ?? [])].filter(
+        (conn) => expectedCredentialPath === null || conn.fingerprint !== nextFingerprint,
+      );
+      await Promise.all(stale.map((conn) => conn.close().catch(() => undefined)));
+      await this.save();
+      this.emitChanged();
+      return "recovered";
+    });
+  }
+
+  private async runWithAccountCredentialSerialization<T>(
+    account: SavedAccount,
+    action: () => Promise<T>,
+  ): Promise<T> {
+    const runLocked = async () => {
+      if (!this.config.rootWorkingAcp) return action();
+      const previous = rootAcpCredential(this.config, account.id, account.credentialPath);
+      if (
+        !previous ||
+        !(await access(previous.path).then(
+          () => true,
+          () => false,
+        ))
+      ) {
+        return action();
+      }
+      return withNativeCredentialLock(previous.path, action);
+    };
+    if (!this.options.replaceCredential) return runLocked();
+    return this.options.replaceCredential(account.id, runLocked);
+  }
+
+  private async verifyAndRefreshStoredToken(
+    account: SavedAccount,
+    stored: StoredOAuthFile,
+  ): Promise<GeminiTokenRefreshResult> {
+    const refreshToken =
+      typeof stored.token?.refresh_token === "string" ? stored.token.refresh_token.trim() : "";
+    if (!refreshToken) return { status: "invalidated" };
+
+    const profile: GeminiAccountProfile = {
+      id: account.id,
+      email: account.email,
+      plan: account.plan,
+      proxy: account.proxy,
+      credentialPath: account.credentialPath,
+      ...(account.legacy ? { legacy: true } : {}),
+    };
+
+    if (this.options.refreshAccountToken) {
+      try {
+        const result = await this.options.refreshAccountToken(profile, stored);
+        if (result.status === "recovered") {
+          const merged = mergeRefreshedCredential(stored, result.credential);
+          return merged ? { status: "recovered", credential: merged } : { status: "transient" };
+        }
+        return result;
+      } catch (error) {
+        return isTerminalGeminiOAuthError(error)
+          ? { status: "invalidated" }
+          : { status: "transient" };
+      }
+    }
+
+    // Legacy mock tests stub importRefreshToken via verifyToken without a real agy binary.
+    if (this.options.verifyToken) {
+      return { status: "invalidated" };
+    }
+
+    await mkdir(this.config.stateDir, { recursive: true, mode: 0o700 });
+    const directory = await mkdtemp(join(this.config.stateDir, "token-refresh-"));
+    const credFile = join(directory, "credential");
+    const tempNativeDir = join(directory, "native");
+    const nativeCfg: NativeConfig = {
+      agyBin: this.config.agyBin,
+      nativeDir: tempNativeDir,
+    };
+    let conn: Awaited<ReturnType<typeof nativeConnection>> | undefined;
+    try {
+      await writeJsonAtomic(credFile, {
+        auth_method: stored.auth_method ?? "consumer",
+        token: {
+          refresh_token: refreshToken,
+          expiry: "1970-01-01T00:00:00Z",
+        },
+      });
+      conn = await nativeConnection(account.proxy, nativeCfg, credFile, {
+        isolateNetwork: Boolean(account.proxy),
+        disableDbus: true,
+        routeMode: "all",
+      });
+      let modelsOutput = "";
+      try {
+        await readGeminiModels(
+          conn.native,
+          { ...conn.env, DBUS_SESSION_BUS_ADDRESS: "unix:path=/dev/null" },
+          undefined,
+          undefined,
+          { refreshToken, proxy: account.proxy },
+        );
+      } catch (error) {
+        if (error instanceof GeminiModelsDiagnosticError) {
+          modelsOutput = error.details;
+        } else if (error instanceof Error) {
+          modelsOutput = error.message;
+        }
+      }
+
+      const refreshed = await readJson<StoredOAuthFile>(credFile).catch(() => undefined);
+      let merged = refreshed ? mergeRefreshedCredential(stored, refreshed) : null;
+      if (!merged) {
+        const nativeFile = nativeCredentialPath(conn.native.nativeDir);
+        if (nativeFile !== credFile) {
+          const fallback = await readJson<StoredOAuthFile>(nativeFile).catch(() => undefined);
+          if (fallback) merged = mergeRefreshedCredential(stored, fallback);
+        }
+      }
+      if (merged) {
+        return { status: "recovered", credential: merged };
+      }
+      if (
+        isTerminalGeminiOAuthError(modelsOutput) ||
+        (await hasTerminalOAuthErrorInLogs([conn.native.nativeDir, tempNativeDir]))
+      ) {
+        return { status: "invalidated" };
+      }
+      return { status: "transient" };
+    } catch (error) {
+      if (
+        isTerminalGeminiOAuthError(error) ||
+        (await hasTerminalOAuthErrorInLogs([
+          conn?.native.nativeDir ?? tempNativeDir,
+          tempNativeDir,
+        ]))
+      ) {
+        return { status: "invalidated" };
+      }
+      return { status: "transient" };
+    } finally {
+      await conn?.close().catch(() => undefined);
+      await rm(directory, { recursive: true, force: true }).catch(() => undefined);
+    }
+  }
+
+  private async handleAuthError(
+    id: string,
+    options?: {
+      credentialPath?: string | null;
+      error?: unknown;
+      terminal?: boolean;
+    },
+  ): Promise<GeminiAuthRecoveryOutcome> {
+    if (this.closed) return "transient";
+    const account = this.registry.accounts.find((item) => item.id === id);
+    if (!account) return "invalidated";
+    const expectedCredentialPath =
+      options && "credentialPath" in options && options.credentialPath !== undefined
+        ? options.credentialPath
+        : account.credentialPath;
+    if (account.credentialPath !== expectedCredentialPath) {
+      return account.authenticated && account.connectionError !== AUTH_EXPIRED
+        ? "recovered"
+        : "invalidated";
+    }
+    if (!account.authenticated || account.connectionError === AUTH_EXPIRED) {
+      return "invalidated";
+    }
+    if (this.isAccountLoggingIn(account.id) || !account.proxyConfigured) {
+      await this.markAccountTransientError(account.id, expectedCredentialPath);
+      return "transient";
+    }
+    if (options?.terminal || isTerminalGeminiOAuthError(options?.error)) {
+      const expired = await this.markAccountAuthExpired(account.id, expectedCredentialPath);
+      if (expired) return "invalidated";
+      const latest = this.registry.accounts.find((item) => item.id === id);
+      return latest?.authenticated && latest.connectionError !== AUTH_EXPIRED
+        ? "recovered"
+        : "invalidated";
+    }
+
+    const inFlight = this.authVerifications.get(id);
+    if (inFlight && inFlight.credentialPath === expectedCredentialPath) {
+      return inFlight.promise;
+    }
+
+    if (
+      this.options.canRefresh?.(account.id) === false ||
+      this.options.canWarm?.(account.id) === false
+    ) {
+      await this.markAccountTransientError(account.id, expectedCredentialPath);
+      return "transient";
+    }
+
+    const verification = (async (): Promise<GeminiAuthRecoveryOutcome> => {
+      try {
+        return await this.runWithAccountCredentialSerialization(account, async () => {
+          if (this.closed) return "transient";
+          const current = this.registry.accounts.find((item) => item.id === id);
+          if (!current) return "invalidated";
+          if (current.credentialPath !== expectedCredentialPath) {
+            return current.authenticated && current.connectionError !== AUTH_EXPIRED
+              ? "recovered"
+              : "invalidated";
+          }
+          if (!current.authenticated || current.connectionError === AUTH_EXPIRED) {
+            return "invalidated";
+          }
+          if (this.isAccountLoggingIn(current.id) || !current.proxyConfigured) {
+            await this.markAccountTransientError(current.id, expectedCredentialPath);
+            return "transient";
+          }
+
+          const credPath = current.credentialPath ?? nativeCredentialPath(this.config.nativeDir);
+          const stored = await readJson<StoredOAuthFile>(credPath).catch(() => undefined);
+          const refreshToken =
+            typeof stored?.token?.refresh_token === "string"
+              ? stored.token.refresh_token.trim()
+              : "";
+          if (!stored || !refreshToken) {
+            const expired = await this.markAccountAuthExpired(current.id, expectedCredentialPath);
+            if (expired) return "invalidated";
+            const latest = this.registry.accounts.find((item) => item.id === id);
+            return latest?.authenticated && latest.connectionError !== AUTH_EXPIRED
+              ? "recovered"
+              : "invalidated";
+          }
+
+          const result = await this.verifyAndRefreshStoredToken(current, stored);
+          if (this.closed) return "transient";
+          if (result.status === "recovered") {
+            return await this.commitRecoveredCredential(
+              current.id,
+              expectedCredentialPath,
+              result.credential,
+            );
+          }
+          if (result.status === "invalidated") {
+            const expired = await this.markAccountAuthExpired(current.id, expectedCredentialPath);
+            if (expired) return "invalidated";
+            const latest = this.registry.accounts.find((item) => item.id === id);
+            return latest?.authenticated && latest.connectionError !== AUTH_EXPIRED
+              ? "recovered"
+              : "invalidated";
+          }
+          await this.markAccountTransientError(current.id, expectedCredentialPath);
+          return "transient";
+        });
+      } catch {
+        await this.markAccountTransientError(id, expectedCredentialPath);
+        return "transient";
+      }
+    })().finally(() => {
+      if (this.authVerifications.get(id)?.promise === verification) {
+        this.authVerifications.delete(id);
+      }
+    });
+    this.authVerifications.set(id, {
+      credentialPath: expectedCredentialPath,
+      promise: verification,
+    });
+    return verification;
+  }
+
+  async invalidateAuth(
+    id: string,
+    options?: {
+      credentialPath?: string | null;
+      error?: unknown;
+      terminal?: boolean;
+    },
+  ): Promise<GeminiAuthRecoveryOutcome> {
+    await this.initialize();
+    return this.handleAuthError(id, options);
   }
 
   async rotate(
@@ -1509,7 +2019,21 @@ export class GeminiAccounts extends EventEmitter {
       .catch(() => undefined)
       .then(async (): Promise<GeminiAccountProfile | null> => {
         if (!this.registry.autoSwitch || this.closed) return null;
-        if (options.refresh !== false) await this.refresh();
+        if (options.refresh !== false) {
+          const targets = this.registry.accounts.filter(
+            (account) =>
+              !(
+                failedAccountId &&
+                account.id === failedAccountId &&
+                account.rateLimits.refreshError
+              ),
+          );
+          await Promise.all(targets.map((account) => this.refreshAccount(account)));
+          if (this.warmArmed && this.registry.warmLimits) {
+            await this.warmAccounts(targets);
+          }
+          await this.preferEarlierReset();
+        }
         if (!this.registry.autoSwitch || this.closed) return null;
         const eligible = this.registry.accounts.filter((account) => this.eligible(account, model));
         const current = eligible.find((account) => account.id === this.registry.currentAccountId);
@@ -1767,6 +2291,7 @@ export class GeminiAccounts extends EventEmitter {
       return this.options.replaceCredential(existing.id, async () => {
         // An expired or removed old credential cannot have a live native consumer.
         if (
+          !this.config.rootWorkingAcp ||
           !previous ||
           !(await access(previous.path).then(
             () => true,
@@ -2185,6 +2710,7 @@ export class GeminiAccounts extends EventEmitter {
     await this.disconnectAll();
     await Promise.allSettled([
       ...this.refreshes.values(),
+      ...[...this.authVerifications.values()].map((entry) => entry.promise),
       this.warming,
       this.updates,
       this.rotation,

@@ -1,11 +1,12 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ServerFrame } from "@codexnest/protocol";
 import { describe, expect, it, vi } from "vitest";
+import { isGeminiAuthError, isTerminalGeminiOAuthError } from "./accounts";
 import { paths } from "./config";
 import { Engine } from "./engine";
-import { parseGeminiUsage, usageArgs } from "./rate-limits";
+import { parseGeminiUsage, readGeminiUsageDetailed, usageArgs } from "./rate-limits";
 
 describe("Gemini usage limits", () => {
   it("maps the Gemini Models five-hour and weekly buckets onto the sidebar limits", () => {
@@ -194,6 +195,41 @@ describe("Gemini usage limits", () => {
         [false, true],
       ]);
       await engine.close();
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("aborts immediately instead of waiting for timeout when usage prints an interactive login prompt", async () => {
+    const root = await mkdtemp(join(tmpdir(), "gemininest-usage-auth-abort-"));
+    try {
+      const fakeAgy = join(root, "fake-agy.mjs");
+      await writeFile(
+        fakeAgy,
+        `#!${process.execPath}
+process.stderr.write("Authentication required. Please visit the URL to log in:\\nhttps://accounts.google.com/o/oauth2/auth?secret=do-not-leak\\n");
+// Simulate agy hanging until interactive login completes.
+setInterval(() => {}, 60_000);
+`,
+        { mode: 0o755 },
+      );
+      const startedAt = Date.now();
+      let caught: unknown;
+      try {
+        await readGeminiUsageDetailed(
+          { agyBin: fakeAgy, nativeDir: join(root, "native") },
+          process.env,
+          15_000,
+        );
+      } catch (error) {
+        caught = error;
+      }
+      const elapsedMs = Date.now() - startedAt;
+      expect(caught).toBeInstanceOf(Error);
+      expect(isGeminiAuthError(caught)).toBe(true);
+      expect(isTerminalGeminiOAuthError(caught)).toBe(false);
+      expect((caught as Error).message).not.toContain("do-not-leak");
+      expect(elapsedMs).toBeLessThan(5_000);
     } finally {
       await rm(root, { recursive: true, force: true });
     }

@@ -41,8 +41,10 @@ import {
   classifyGeminiWarningMessage,
   GeminiAccountError,
   GeminiAccounts,
+  isTerminalGeminiOAuthError,
   type AccountNativeConnection,
   type GeminiAccountsOptions,
+  type GeminiAuthRecoveryOutcome,
 } from "./accounts";
 import { AcpClient, clientSupportsSessionResume, RpcError } from "./acp";
 import type { StoredArtifactRecord } from "./artifacts";
@@ -134,8 +136,10 @@ export interface BrowserBindingState {
 export interface StoredQuotaRecovery {
   continuationId: string;
   failedAccountId: string;
+  failedCredentialPath?: string | null;
   failedTurnId: string;
   reason: "quota" | "authentication";
+  terminalAuthError?: boolean;
   model?: string;
   state: "pending" | "waiting" | "resuming" | "continued" | "cancelled" | "failed";
   confirmed?: boolean;
@@ -146,7 +150,9 @@ export interface StoredQuotaRecovery {
 
 type TurnQuotaRecovery = {
   failedAccountId: string;
+  failedCredentialPath?: string | null;
   reason: "quota" | "authentication";
+  terminalAuthError?: boolean;
   confirmed?: boolean;
   failedResetAt?: number;
 };
@@ -398,6 +404,7 @@ export class Engine extends EventEmitter {
   private active = new Map<string, number>();
   private readonly sendObservations = new Map<string, { client: AcpClient; timing: SendTiming }>();
   private activeAccount = new Map<string, string>();
+  private activeCredentialPath = new Map<string, string | null>();
   private requests = new Map<
     string,
     { attention: AttentionRequest; params: any; resolve: (response: any) => void }
@@ -428,9 +435,7 @@ export class Engine extends EventEmitter {
     this.accounts = new GeminiAccounts(config, {
       poll: this.pollRateLimitsEnabled && !this.customReadRateLimits,
       canWarm: (accountId) => !this.isAccountBusy(accountId),
-      replaceCredential: config.rootWorkingAcp
-        ? (accountId, commit) => this.replaceWorkingCredential(accountId, commit)
-        : undefined,
+      replaceCredential: (accountId, commit) => this.replaceWorkingCredential(accountId, commit),
       canRefresh: config.rootWorkingAcp
         ? (accountId) => !this.clients.has(accountId) || !this.isAccountBusy(accountId)
         : undefined,
@@ -2398,6 +2403,7 @@ export class Engine extends EventEmitter {
       this.active.set(id, (this.active.get(id) ?? 0) + 1);
       if (commandWait) this.commandWaitPrompts.set(id, commandWait);
       this.activeAccount.set(id, entry.accountId);
+      this.activeCredentialPath.set(id, entry.connection.credentialPath);
       this.transcriptWatches.delete(id);
       this.backgroundTurnIds.delete(id);
       if (newTurn) {
@@ -2502,6 +2508,7 @@ export class Engine extends EventEmitter {
     detail.queuedMessages = detail.queuedMessages.filter((m) => m.id !== message.id);
     this.changed(id);
     const failedAccountId = entry.accountId;
+    const failedCredentialPath = entry.connection.credentialPath;
     const turnId = turn.id;
     const settleDelivery = () => {
       const pending = this.journalPrompts.get(id);
@@ -2553,7 +2560,16 @@ export class Engine extends EventEmitter {
             : shouldRecover
               ? this.quotaFailureMessage(failure, autoSwitch)
               : "Gemini не завершил запрос. Проверьте вход, прокси и доступ к модели. Запрос автоматически не повторялся.",
-          shouldRecover ? { failedAccountId, reason: failure } : undefined,
+          shouldRecover
+            ? {
+                failedAccountId,
+                failedCredentialPath,
+                reason: failure,
+                ...(failure === "authentication" && isTerminalGeminiOAuthError(error)
+                  ? { terminalAuthError: true }
+                  : {}),
+              }
+            : undefined,
         );
       },
     );
@@ -2624,6 +2640,25 @@ export class Engine extends EventEmitter {
     }
   }
 
+  private async handleAccountAuthFailure(
+    accountId: string,
+    options?: { credentialPath?: string | null; terminal?: boolean },
+  ): Promise<GeminiAuthRecoveryOutcome> {
+    const credentialPath =
+      options && "credentialPath" in options && options.credentialPath !== undefined
+        ? options.credentialPath
+        : (this.clients.get(accountId)?.connection.credentialPath ??
+          this.accounts.profileFor(accountId)?.credentialPath);
+    const outcome = await this.accounts.invalidateAuth(accountId, {
+      ...(credentialPath !== undefined ? { credentialPath } : {}),
+      ...(options?.terminal ? { terminal: true } : {}),
+    });
+    if (outcome === "recovered" && !this.isAccountBusy(accountId)) {
+      await this.resetAccountClient(accountId);
+    }
+    return outcome;
+  }
+
   private trackAccountFailure(
     failure: TurnQuotaRecovery,
     model: string | undefined,
@@ -2636,8 +2671,16 @@ export class Engine extends EventEmitter {
     const task = (async () => {
       try {
         if (failure.reason === "authentication") {
-          await this.accounts.invalidateAuth(failure.failedAccountId);
-          if (rotate && this.accounts.status().autoSwitch && !this.closedOrStopping) {
+          const outcome = await this.handleAccountAuthFailure(failure.failedAccountId, {
+            credentialPath: failure.failedCredentialPath,
+            terminal: failure.terminalAuthError,
+          });
+          if (
+            outcome !== "recovered" &&
+            rotate &&
+            this.accounts.status().autoSwitch &&
+            !this.closedOrStopping
+          ) {
             await this.accounts.rotate(failure.failedAccountId, model);
           }
           return;
@@ -2648,7 +2691,9 @@ export class Engine extends EventEmitter {
             .catch(() => undefined);
           if (this.closedOrStopping) return;
           if (check?.authFailed) {
-            await this.accounts.invalidateAuth(failure.failedAccountId);
+            await this.handleAccountAuthFailure(failure.failedAccountId, {
+              credentialPath: failure.failedCredentialPath,
+            });
           } else if (check?.resetAt && !failure.failedResetAt) {
             this.accounts.markQuotaExhausted(failure.failedAccountId, model, check.resetAt);
           }
@@ -2661,7 +2706,9 @@ export class Engine extends EventEmitter {
             .catch(() => undefined);
           if (this.closedOrStopping) return;
           if (check?.authFailed) {
-            await this.accounts.invalidateAuth(failure.failedAccountId);
+            await this.handleAccountAuthFailure(failure.failedAccountId, {
+              credentialPath: failure.failedCredentialPath,
+            });
           } else if (check?.exhausted && this.accounts.status().autoSwitch) {
             await this.accounts.rotate(failure.failedAccountId, model);
           }
@@ -2826,9 +2873,14 @@ export class Engine extends EventEmitter {
           await pauseForManualSwitch();
           return;
         }
+        let authOutcome: GeminiAuthRecoveryOutcome | undefined;
         if (recovery.state === "pending" || (!recovery.confirmed && !recovery.wasWaiting)) {
           if (recovery.reason === "authentication") {
-            await this.accounts.invalidateAuth(recovery.failedAccountId);
+            authOutcome = await this.handleAccountAuthFailure(recovery.failedAccountId, {
+              credentialPath: recovery.failedCredentialPath,
+              terminal: recovery.terminalAuthError,
+            });
+            if (!allowed()) return;
           } else if (recovery.confirmed) {
             this.accounts.markQuotaExhausted(
               recovery.failedAccountId,
@@ -2842,7 +2894,10 @@ export class Engine extends EventEmitter {
               if (!allowed()) return;
               if (check?.authFailed) {
                 recovery.reason = "authentication";
-                await this.accounts.invalidateAuth(recovery.failedAccountId);
+                authOutcome = await this.handleAccountAuthFailure(recovery.failedAccountId, {
+                  credentialPath: recovery.failedCredentialPath,
+                });
+                if (!allowed()) return;
               } else if (check?.resetAt && !recovery.failedResetAt) {
                 recovery.failedResetAt = check.resetAt;
                 this.accounts.markQuotaExhausted(
@@ -2860,7 +2915,10 @@ export class Engine extends EventEmitter {
             if (!allowed()) return;
             if (check.authFailed) {
               recovery.reason = "authentication";
-              await this.accounts.invalidateAuth(recovery.failedAccountId);
+              authOutcome = await this.handleAccountAuthFailure(recovery.failedAccountId, {
+                credentialPath: recovery.failedCredentialPath,
+              });
+              if (!allowed()) return;
             } else if (!check.exhausted) {
               recovery.state = "cancelled";
               await this.save();
@@ -2880,8 +2938,9 @@ export class Engine extends EventEmitter {
         await this.save();
 
         const canReuseFailed =
-          recovery.wasWaiting &&
-          (!recovery.failedResetAt || recovery.failedResetAt <= this.accounts.currentTime());
+          authOutcome === "recovered" ||
+          (recovery.wasWaiting &&
+            (!recovery.failedResetAt || recovery.failedResetAt <= this.accounts.currentTime()));
         const next = await this.accounts.rotate(
           canReuseFailed ? undefined : recovery.failedAccountId,
           recovery.model,
@@ -2897,6 +2956,13 @@ export class Engine extends EventEmitter {
           recovery.wasWaiting = true;
           await this.save();
           return;
+        }
+        if (
+          recovery.reason === "authentication" &&
+          next.id === recovery.failedAccountId &&
+          !this.isAccountBusy(next.id)
+        ) {
+          await this.resetAccountClient(next.id);
         }
         await this.continueQuotaRecovery(id, recovery, next.id);
       } catch (error) {
@@ -2936,7 +3002,14 @@ export class Engine extends EventEmitter {
     const { detail, commandWait } = thread;
     const turnId = detail.summary.currentTurnId;
     const ownerAccountId = this.activeAccount.get(id);
+    const ownerCredentialPath = this.activeCredentialPath.has(id)
+      ? this.activeCredentialPath.get(id)
+      : ownerAccountId
+        ? (this.clients.get(ownerAccountId)?.connection.credentialPath ??
+          this.accounts.profileFor(ownerAccountId)?.credentialPath)
+        : undefined;
     this.activeAccount.delete(id);
+    this.activeCredentialPath.delete(id);
     this.outcomes.delete(id);
     const threadTools: any[] = [];
     for (const [key, value] of this.tools.entries()) {
@@ -2992,7 +3065,15 @@ export class Engine extends EventEmitter {
       if (warning) {
         const warningInfo: TurnQuotaRecovery = {
           failedAccountId: ownerAccountId,
+          ...(ownerCredentialPath !== undefined
+            ? { failedCredentialPath: ownerCredentialPath }
+            : {}),
           reason: warning.reason,
+          ...(warning.reason === "authentication" &&
+          lastAgent?.type === "agentMessage" &&
+          isTerminalGeminiOAuthError(lastAgent.text)
+            ? { terminalAuthError: true }
+            : {}),
           confirmed: true,
           ...(warning.resetAt !== undefined ? { failedResetAt: warning.resetAt } : {}),
         };
@@ -3040,8 +3121,12 @@ export class Engine extends EventEmitter {
       thread.quotaRecovery = {
         continuationId: randomUUID(),
         failedAccountId: pendingRecovery.failedAccountId,
+        ...(pendingRecovery.failedCredentialPath !== undefined
+          ? { failedCredentialPath: pendingRecovery.failedCredentialPath }
+          : {}),
         failedTurnId: turnId!,
         reason: pendingRecovery.reason,
+        ...(pendingRecovery.terminalAuthError ? { terminalAuthError: true } : {}),
         model: thread.detail.summary.settings.model,
         state: autoSwitch ? "pending" : "waiting",
         ...(pendingRecovery.confirmed ? { confirmed: true } : {}),

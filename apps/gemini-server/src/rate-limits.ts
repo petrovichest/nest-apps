@@ -5,6 +5,9 @@ import { spawnNative, type NativeConfig } from "./native-process";
 const FIVE_HOURS_MINS = 5 * 60;
 const SEVEN_DAYS_MINS = 7 * 24 * 60;
 const MAX_USAGE_STDOUT_BYTES = 256 * 1024;
+const INTERACTIVE_LOGIN_PROMPT_PATTERN =
+  /authentication\s+required\.?\s+please\s+visit\s+the\s+url\s+to\s+log\s+in/i;
+const INTERACTIVE_LOGIN_KILL_GRACE_MS = 1_000;
 
 export type GeminiUsageDetails = CodexRateLimitsResponse & {
   modelLimits?: Record<string, CodexRateLimitsResponse>;
@@ -140,17 +143,35 @@ export async function readGeminiUsageDetailed(
     child.stdin.on("error", () => undefined);
     child.stdin.end();
     let stderr = "";
-    child.stderr.on("data", (chunk: Buffer) => {
-      if (stderr.length < 16_000) stderr += chunk.toString("utf8");
-    });
     let stdout = "";
     let settled = false;
+    let interactiveLoginDetected = false;
+    let killTimer: NodeJS.Timeout | undefined;
     const finish = (fn: () => void) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      if (killTimer) clearTimeout(killTimer);
       fn();
     };
+    const abortInteractiveLogin = () => {
+      if (settled || interactiveLoginDetected) return;
+      interactiveLoginDetected = true;
+      child.kill("SIGTERM");
+      killTimer = setTimeout(() => {
+        child.kill("SIGKILL");
+        finish(() =>
+          reject(new Error("Antigravity usage requires authentication: Authentication required")),
+        );
+      }, INTERACTIVE_LOGIN_KILL_GRACE_MS);
+      killTimer.unref?.();
+    };
+    child.stderr.on("data", (chunk: Buffer) => {
+      if (stderr.length < 16_000) stderr += chunk.toString("utf8");
+      if (!interactiveLoginDetected && INTERACTIVE_LOGIN_PROMPT_PATTERN.test(stderr)) {
+        abortInteractiveLogin();
+      }
+    });
     const timer = setTimeout(() => {
       child.kill();
       finish(() => reject(new Error("Timed out reading Gemini usage")));
@@ -159,12 +180,19 @@ export async function readGeminiUsageDetailed(
       if (stdout.length < MAX_USAGE_STDOUT_BYTES) {
         stdout += chunk.toString("utf8");
       }
+      if (!interactiveLoginDetected && INTERACTIVE_LOGIN_PROMPT_PATTERN.test(stdout)) {
+        abortInteractiveLogin();
+      }
     });
     child.once("error", (error) => {
       finish(() => reject(error));
     });
     child.once("close", (code) => {
       finish(() => {
+        if (interactiveLoginDetected) {
+          reject(new Error("Antigravity usage requires authentication: Authentication required"));
+          return;
+        }
         if (code !== 0) {
           const detail = stderr.trim().slice(0, 300);
           reject(
