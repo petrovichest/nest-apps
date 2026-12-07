@@ -111,7 +111,7 @@ export class CodexAccountRouter {
     if (
       account.id === this.options.state.legacyAccountId &&
       Object.entries(this.options.state.threadOwners).some(
-        ([id, owner]) => owner === LEGACY && this.bridge.threadActive(id),
+        ([id, owner]) => owner === LEGACY && Boolean(this.bridge.threadActive?.(id)),
       )
     )
       throw new AccountRuntimeError(
@@ -279,7 +279,7 @@ export class CodexAccountRouter {
         descriptor = this.pool.descriptor(owner);
         client = await this.pool.connect(owner);
         if (startsWork) {
-          if (client.threadActive(threadId)) {
+          if (client.threadActive?.(threadId)) {
             this.options.beforeStart(descriptor.accountId);
           } else {
             const target = this.ephemeral.has(threadId)
@@ -301,7 +301,7 @@ export class CodexAccountRouter {
           await this.bind(threadId, descriptor.id);
         }
       } else if ((!owner || owner === LEGACY) && startsWork) {
-        if (this.bridge.threadActive(threadId)) {
+        if (this.bridge.threadActive?.(threadId)) {
           if (method === "turn/start")
             throw new AccountRuntimeError(
               "Wait for the active response before changing its account",
@@ -376,13 +376,13 @@ export class CodexAccountRouter {
         { threadId, includeTurns: false },
         30_000,
       ).catch((error: unknown) => {
-        if (account || previous.threadActive(threadId) || !isThreadNotLoadedError(error))
+        if (account || previous.threadActive?.(threadId) || !isThreadNotLoadedError(error))
           throw error;
         // Native can unload a finished ephemeral context after loaded/list.
         // It has no writer or persisted history to transfer back to the daemon.
         return { thread: { status: { type: "notLoaded" } } };
       });
-      if (thread.status?.type === "active" || previous.threadActive(threadId))
+      if (thread.status?.type === "active" || previous.threadActive?.(threadId))
         throw new AccountRuntimeError("Wait for the active response before changing its account");
       const next = account
         ? await this.pool.ensure(account)
