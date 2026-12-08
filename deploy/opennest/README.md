@@ -54,12 +54,14 @@ credential redaction, native tool context, and a managed native-subagent denial.
 HTTP and SOCKS5 bridge unit checks additionally cover upstream authentication and
 remote DNS. These checks do not qualify application installation or rollback.
 
-The rolling channel publishes an installer, signed APK and extension after
-`verify` and `opennest-native-contract` pass on the exact commit on `main`.
-The manifest is published after the assets and points at the versioned installer
-and its SHA-256. The installed updater checks the recovery protocol and current
-native runtime before building the exact candidate. The installed commit must
-be an ancestor of the candidate, so installations can skip rolling releases.
+The unified `rolling-latest` channel publishes an installer, signed APK and
+extension after `verify`, `native-account-network`, and
+`opennest-native-contract` pass on the exact commit on `main`. The manifest
+(`NestApps-latest.json`, mirrored as `OpenNest-latest.json`) is published after
+the assets and points at `rolling-latest/install-opennest.sh` and its SHA-256.
+The installed updater checks the recovery protocol and current native runtime
+before building the exact candidate. The installed commit must be an ancestor of
+the candidate, so installations can skip rolling releases.
 
 The updater builds a detached Git worktree and verifies the packaged installer
 against the source before switching the API. The native service stays running.
@@ -68,13 +70,22 @@ API. The updater records `rolled_back` after confirming readiness and the origin
 native process identity.
 
 `OpenNest native diagnostics` runs on an isolated GitHub runner. Use
-`diagnostic_scope=full` for runtime, installer, and recovery changes. Set
-`baseline_release` to reproduce a particular upgrade from an older published tag.
+`diagnostic_scope=full` for runtime, installer, and recovery changes. By default
+it selects `rolling-latest/NestApps-latest.json` when its commit strictly
+precedes the candidate, falling back to published `opennest-v*` tags; set
+`baseline_release` to `rolling-latest` or an `opennest-v*` tag to reproduce a
+particular upgrade.
 
 ## Upgrading a legacy installation
 
+`opennest-rolling`, `opennest-claude-latest`, and `opennest-latest` are retained
+only as transition channels for existing installations. Existing Claude-runtime
+installations still pointing at `opennest-rolling/OpenNest-latest.json` receive
+a bridge manifest pointing to `rolling-latest/install-opennest.sh` and
+automatically switch to `rolling-latest/NestApps-latest.json` after updating.
+
 An installation at `0.1.9-4098f78` can use its normal update button to install the
-bridge from `opennest-claude-latest`. The bridge uses the rolling channel for
+bridge from `opennest-claude-latest`. The bridge uses `rolling-latest` for
 subsequent updates.
 
 Older updaters require the exact next release. If an older installation skipped

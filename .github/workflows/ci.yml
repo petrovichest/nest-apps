@@ -338,17 +338,9 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-  publish-opennest:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    needs: [verify, opennest-native-contract]
-    permissions:
-      contents: write
-    uses: ./.github/workflows/opennest-publish.yml
-    secrets: inherit
-
   publish:
     if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-    needs: [verify, native-account-network]
+    needs: [verify, native-account-network, opennest-native-contract]
     runs-on: ubuntu-latest
     concurrency:
       group: release-rolling
@@ -397,10 +389,11 @@ jobs:
           sed -e "s/^gemininest_default_version=.*/gemininest_default_version=\"$version\"/" \
               -e "s/^gemininest_default_ref=.*/gemininest_default_ref=\"$GITHUB_SHA\"/" \
               deploy/gemininest/install.sh > release/install-gemininest.sh
+          sed -e "s/^opennest_default_version=.*/opennest_default_version=\"$version\"/" \
+              -e "s/^opennest_default_ref=.*/opennest_default_ref=\"$GITHUB_SHA\"/" \
+              deploy/opennest/install.sh > release/install-opennest.sh
           chmod 0755 release/*.sh
-          bash -n release/install.sh release/install-claudenest.sh release/install-gemininest.sh
-          printf '{"schemaVersion":1,"version":"%s","commit":"%s"}\n' "$version" "$GITHUB_SHA" > release/NestApps-latest.json
-          cp release/NestApps-latest.json release/CodexNest-latest.json
+          bash -n release/install.sh release/install-claudenest.sh release/install-gemininest.sh release/install-opennest.sh
           shopt -s nullglob
           archives=(apps/extension/artifacts/codexnest-browser-[0-9]*.zip)
           test "${#archives[@]}" -eq 1
@@ -417,6 +410,11 @@ jobs:
           cp "${gemini_archives[0]}" release/
           cp "${gemini_archives[0]}" release/gemininest-browser-latest.zip
           unzip -t release/gemininest-browser-latest.zip
+          open_archives=(apps/extension/artifacts/opennest-browser-[0-9]*.zip)
+          test "${#open_archives[@]}" -eq 1
+          cp "${open_archives[0]}" release/
+          cp "${open_archives[0]}" release/opennest-browser-latest.zip
+          unzip -t release/opennest-browser-latest.zip
           echo "version=$version" >> "$GITHUB_OUTPUT"
       - uses: actions/setup-java@c1e323688fd81a25caa38c78aa6df2d33d3e20d9 # v4
         if: steps.source.outputs.current == 'true'
@@ -455,14 +453,14 @@ jobs:
           CODEXNEST_ANDROID_VERSION_NAME: ${{ steps.assets.outputs.version }}
         run: |
           set -euo pipefail
-          export CODEXNEST_ANDROID_VERSION_CODE="$((2000000 + GITHUB_RUN_NUMBER))"
+          export CODEXNEST_ANDROID_VERSION_CODE="$((4000000 + GITHUB_RUN_NUMBER))"
           android_build_tools="$(printf '%s\n' "$ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)"
           signing_certificate="$RUNNER_TEMP/codexnest-signing-certificate.der"
           keytool -exportcert -keystore "$CODEXNEST_KEYSTORE_PATH" -alias "$CODEXNEST_KEY_ALIAS" -storepass:env CODEXNEST_KEYSTORE_PASSWORD -file "$signing_certificate"
           keystore_certificate="$(sha256sum "$signing_certificate" | cut -d ' ' -f 1)"
           rm -f -- "$signing_certificate"
           printf 'Keystore certificate SHA-256: %s\n' "$keystore_certificate"
-          for provider in codex claude gemini; do
+          for provider in codex claude gemini open; do
             export NEST_APP_PROVIDER="$provider"
             app_name=CodexNest
             application_id=com.codexnest.app
@@ -473,6 +471,10 @@ jobs:
             if [[ "$provider" == gemini ]]; then
               app_name=GeminiNest
               application_id=com.gemininest.app
+            fi
+            if [[ "$provider" == open ]]; then
+              app_name=OpenNest
+              application_id=com.opennest.app
             fi
             npm --prefix .. run android:sync
             ./gradlew testDebugUnitTest assembleRelease
@@ -492,7 +494,9 @@ jobs:
             [[ "$apk_metadata" == *"versionCode='$CODEXNEST_ANDROID_VERSION_CODE'"* ]]
             [[ "$apk_metadata" == *"versionName='$CODEXNEST_ANDROID_VERSION_NAME'"* ]]
             unzip -p "$apk" assets/capacitor.config.json | node -e 'let text = ""; process.stdin.on("data", chunk => text += chunk); process.stdin.on("end", () => { if (JSON.parse(text).appId !== process.argv[1]) process.exit(1); });' "$application_id"
-            if [[ "$provider" == gemini ]]; then
+            if [[ "$provider" == open ]]; then
+              unzip -p "$apk" assets/public/index.html | grep -F 'data-application="opennest"' > /dev/null
+            elif [[ "$provider" == gemini ]]; then
               unzip -p "$apk" assets/public/index.html | grep -F 'data-application="gemininest"' > /dev/null
             elif [[ "$provider" == claude ]]; then
               unzip -p "$apk" assets/public/index.html | grep -F 'data-application="claudenest"' > /dev/null
@@ -505,6 +509,46 @@ jobs:
             cp "$apk" "../../../release/$app_name-latest.apk"
           done
         working-directory: apps/client/android
+      - name: Prepare release manifests
+        if: steps.source.outputs.current == 'true'
+        env:
+          RELEASE_VERSION: ${{ steps.assets.outputs.version }}
+        run: |
+          set -euo pipefail
+          node --input-type=module <<'JS'
+          import assert from "node:assert/strict";
+          import { createHash } from "node:crypto";
+          import { readFileSync, writeFileSync } from "node:fs";
+
+          const repository = process.env.GITHUB_REPOSITORY;
+          const version = process.env.RELEASE_VERSION;
+          const commit = process.env.GITHUB_SHA;
+          const tag = "rolling-latest";
+          const assetUrl = `https://github.com/${repository}/releases/download/${tag}`;
+          const files = {
+            installer: "install-opennest.sh",
+            android: "OpenNest-latest.apk",
+            extension: "opennest-browser-latest.zip",
+          };
+          const opennest = { runtime: "claude", restartProtocolVersion: 1 };
+          for (const [key, name] of Object.entries(files)) {
+            const bytes = readFileSync(`release/${name}`);
+            assert.ok(bytes.length > 0, `Empty OpenNest release asset ${name}`);
+            opennest[key] = {
+              url: `${assetUrl}/${name}`,
+              sha256: createHash("sha256").update(bytes).digest("hex"),
+            };
+          }
+          const manifest = {
+            schemaVersion: 1,
+            version,
+            commit,
+            applications: { opennest },
+          };
+          writeFileSync("release/NestApps-latest.json", JSON.stringify(manifest, null, 2) + "\n");
+          JS
+          cp release/NestApps-latest.json release/CodexNest-latest.json
+          cp release/NestApps-latest.json release/OpenNest-latest.json
       - name: Check main before rolling publication
         if: steps.source.outputs.current == 'true'
         id: publish
@@ -521,16 +565,32 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RELEASE_VERSION: ${{ steps.assets.outputs.version }}
         run: |
+          set -euo pipefail
           tag=rolling-latest
-          release_assets=(release/install.sh release/install-claudenest.sh release/install-gemininest.sh release/codexnest-browser-*.zip release/claudenest-browser-*.zip release/gemininest-browser-*.zip)
-          printf 'CodexNest and ClaudeNest from verified commit `%s`.\n\nCodexNest: `curl -fsSL https://github.com/%s/releases/download/%s/install.sh | bash`\n\nClaudeNest: `curl -fsSL https://github.com/%s/releases/download/%s/install-claudenest.sh | bash`\n\nThe installers build the server and web client from this exact commit.\n' \
-            "$GITHUB_SHA" "$GITHUB_REPOSITORY" "$tag" "$GITHUB_REPOSITORY" "$tag" > release/notes.md
-          printf '\nGeminiNest (Google AI Ultra through Antigravity ACP): `curl -fsSL https://github.com/%s/releases/download/%s/install-gemininest.sh | bash`\n' "$GITHUB_REPOSITORY" "$tag" >> release/notes.md
+          release_assets=(
+            release/install.sh
+            release/install-claudenest.sh
+            release/install-gemininest.sh
+            release/install-opennest.sh
+            release/codexnest-browser-*.zip
+            release/claudenest-browser-*.zip
+            release/gemininest-browser-*.zip
+            release/opennest-browser-*.zip
+            release/CodexNest-latest.apk
+            release/ClaudeNest-latest.apk
+            release/GeminiNest-latest.apk
+            release/OpenNest-latest.apk
+          )
+          printf 'CodexNest, ClaudeNest, GeminiNest and OpenNest from verified commit `%s`.\n\nCodexNest: `curl -fsSL https://github.com/%s/releases/download/%s/install.sh | bash`\n\nClaudeNest: `curl -fsSL https://github.com/%s/releases/download/%s/install-claudenest.sh | bash`\n\nGeminiNest (Google AI Ultra through Antigravity ACP): `curl -fsSL https://github.com/%s/releases/download/%s/install-gemininest.sh | bash`\n\nOpenNest (Claude Code over OpenRouter): `curl -fsSL https://github.com/%s/releases/download/%s/install-opennest.sh | bash`\n\nThe installers build the server and web client from this exact commit.\n' \
+            "$GITHUB_SHA" \
+            "$GITHUB_REPOSITORY" "$tag" \
+            "$GITHUB_REPOSITORY" "$tag" \
+            "$GITHUB_REPOSITORY" "$tag" \
+            "$GITHUB_REPOSITORY" "$tag" > release/notes.md
           required_native="$(node -p "require('./deploy/restart-protocol.json').minimumNativeVersion")"
           printf '\nCodexNest uses stable Codex CLI %s. Older CLI versions must be upgraded before updating CodexNest.\n' "$required_native" >> release/notes.md
-          release_assets+=(release/CodexNest-latest.apk release/ClaudeNest-latest.apk release/GeminiNest-latest.apk)
-          printf '\nThe signed CodexNest, ClaudeNest and GeminiNest Android APKs and the CodexNest, ClaudeNest and GeminiNest Chrome extensions are built from the same verified commit.\n' >> release/notes.md
-          sha256sum "${release_assets[@]}" release/CodexNest-latest.json release/NestApps-latest.json | sed 's@  release/@  @' > release/SHA256SUMS
+          printf '\nThe signed CodexNest, ClaudeNest, GeminiNest and OpenNest Android APKs and the CodexNest, ClaudeNest, GeminiNest and OpenNest Chrome extensions are built from the same verified commit.\n' >> release/notes.md
+          sha256sum "${release_assets[@]}" release/CodexNest-latest.json release/OpenNest-latest.json release/NestApps-latest.json | sed 's@  release/@  @' > release/SHA256SUMS
           release_assets+=(release/SHA256SUMS)
           if gh release view "$tag" >/dev/null 2>&1; then
             gh release upload "$tag" "${release_assets[@]}" --clobber
@@ -539,6 +599,12 @@ jobs:
           else
             gh release create "$tag" "${release_assets[@]}" --latest --target "$GITHUB_SHA" --title "Nest Apps $RELEASE_VERSION" --notes-file release/notes.md
           fi
-          # Publish both update pointers after the assets, with the authoritative one last.
+          # Publish update pointers after the assets, with the authoritative one last.
           gh release upload "$tag" release/CodexNest-latest.json --clobber
+          gh release upload "$tag" release/OpenNest-latest.json --clobber
           gh release upload "$tag" release/NestApps-latest.json --clobber
+          # Keep existing OpenNest installations on opennest-rolling able to migrate onto rolling-latest.
+          if gh release view opennest-rolling >/dev/null 2>&1; then
+            gh release upload opennest-rolling release/OpenNest-latest.json --clobber
+            gh release edit opennest-rolling --latest=false --title "OpenNest $RELEASE_VERSION (moved to rolling-latest)" --notes "OpenNest now publishes in [\`rolling-latest\`](https://github.com/$GITHUB_REPOSITORY/releases/tag/$tag). This legacy channel keeps \`OpenNest-latest.json\` updated as a transition bridge for existing OpenNest installations."
+          fi

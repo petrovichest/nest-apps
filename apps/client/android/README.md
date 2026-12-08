@@ -46,7 +46,7 @@ and every app can be installed side by side:
 | `codex` (default) | `com.codexnest.app` | `dist` | `codexnest` | `/api/v1/events` | `CodexNest-latest.apk` (`rolling-latest`) |
 | `claude` | `com.claudenest.app` | `dist-claude` | `claudenest` | `/api/v1/ui/events` | `ClaudeNest-latest.apk` (`rolling-latest`) |
 | `gemini` | `com.gemininest.app` | `dist-gemini` | `gemininest` | `/api/v1/ui/events` | `GeminiNest-latest.apk` (`rolling-latest`) |
-| `open` | `com.opennest.app` | `dist-open` | `opennest` | `/api/v1/ui/events` | `OpenNest-latest.apk` (`opennest-rolling`) |
+| `open` | `com.opennest.app` | `dist-open` | `opennest` | `/api/v1/ui/events` | `OpenNest-latest.apk` (`rolling-latest`) |
 
 If building directly with Gradle, sync the matching provider first (example for
 `claude` or `gemini`):
@@ -95,20 +95,19 @@ export CODEXNEST_KEY_PASSWORD=...
 
 Every successful push to `main` that is still the branch head updates the GitHub
 `Latest` release, `rolling-latest`, with signed `CodexNest-latest.apk`,
-`ClaudeNest-latest.apk`, and `GeminiNest-latest.apk`, installers, and the three
-Chrome extensions from the same verified commit. The pipeline runs
-`testDebugUnitTest assembleRelease`, verifies each APK signature against the
-configured keystore certificate, and checks the selected application ID, bundled
-web client, version name, and version code. Only the public certificate SHA-256
-digest is printed.
+`ClaudeNest-latest.apk`, `GeminiNest-latest.apk`, and `OpenNest-latest.apk`,
+installers, and all four Chrome extensions from the same verified commit. The
+pipeline runs `testDebugUnitTest assembleRelease`, verifies each APK signature
+against the configured keystore certificate, and checks the selected application
+ID, bundled web client, version name, and version code. Only the public
+certificate SHA-256 digest is printed.
 
 `CODEXNEST_ANDROID_VERSION_NAME` matches the rolling release version, while
-`CODEXNEST_ANDROID_VERSION_CODE` is `2000000 + GITHUB_RUN_NUMBER` in
-`rolling-latest` (and `4000000 + GITHUB_RUN_NUMBER` in `opennest-rolling`). The
-higher base keeps new repository builds above the previous repository's APK
-version codes. Preserve the existing signing key to update installed APKs
-without reinstalling. Versioned `v*` releases continue to publish installers and
-extension assets without an APK.
+`CODEXNEST_ANDROID_VERSION_CODE` is `4000000 + GITHUB_RUN_NUMBER` for all four
+apps in `rolling-latest`. The higher base keeps new repository builds above
+previous APK version codes across all four clients. Preserve the existing
+signing key to update installed APKs without reinstalling. Versioned `v*`
+releases continue to publish installers and extension assets without an APK.
 
 All four applications use the existing signing key and these four repository secrets:
 
@@ -121,10 +120,10 @@ The two other migrated repository secrets, `WEB_EXT_API_KEY` and
 `WEB_EXT_API_SECRET`, are retained but unused. Firefox packaging and signing
 remain disabled.
 
-`CodexNest-latest.json` mirrors `NestApps-latest.json`. Both manifests pin Android
-and Linux installations to the same commit; all APK, installer, and extension
-assets are uploaded before the manifests, with the authoritative
-`NestApps-latest.json` uploaded last.
+`CodexNest-latest.json` and `OpenNest-latest.json` mirror `NestApps-latest.json`.
+These manifests pin Android and Linux installations to the same commit; all APK,
+installer, and extension assets are uploaded before the manifests, with the
+authoritative `NestApps-latest.json` uploaded last.
 
 Notifications do not use Firebase, Google Play Services, or a third-party push provider.
 The Android app starts a `remoteMessaging` foreground service that keeps an authenticated

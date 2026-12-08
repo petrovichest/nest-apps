@@ -412,3 +412,29 @@ test("managed services preserve explicit TLS trust configuration", async (t) => 
   for (const key of ["NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE", "CURL_CA_BUNDLE", "GIT_SSL_CAINFO"])
     assert.equal(config[key], "/fixture/ca.pem");
 });
+
+test("Claude runtime setup points updates at the unified rolling-latest manifest", async (t) => {
+  const f = await fixture(t);
+  await writeFile(join(f.release, "apps/open-server/dist/claude-runner.js"), "");
+  const claudeBin = join(f.home, "claude");
+  await writeFile(claudeBin, "#!/bin/sh\n", { mode: 0o700 });
+  const manager = createManager({
+    env: {
+      ...f.env,
+      OPENNEST_RUNTIME: "claude",
+      OPENNEST_CLAUDE_BIN: claudeBin,
+    },
+    run: async (command, args, options) =>
+      command === claudeBin
+        ? { stdout: "2.1.289 (Claude Code)\n", stderr: "" }
+        : f.run(command, args, options),
+    fetcher: f.fetcher,
+  });
+  await manager.setup(f.release);
+  const config = parseEnvironment(await readFile(paths(f.env).env, "utf8"));
+  assert.equal(config.OPENNEST_RUNTIME, "claude");
+  assert.equal(
+    config.OPENNEST_UPDATE_MANIFEST_URL,
+    "https://github.com/petrovichest/nest-apps/releases/download/rolling-latest/NestApps-latest.json",
+  );
+});

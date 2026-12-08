@@ -50,8 +50,8 @@ curl -fsSL https://github.com/petrovichest/nest-apps/releases/download/rolling-l
 # GeminiNest (rolling-latest)
 curl -fsSL https://github.com/petrovichest/nest-apps/releases/download/rolling-latest/install-gemininest.sh | bash
 
-# OpenNest (opennest-rolling)
-curl -fsSL https://github.com/petrovichest/nest-apps/releases/download/opennest-rolling/install-opennest.sh | bash
+# OpenNest (rolling-latest)
+curl -fsSL https://github.com/petrovichest/nest-apps/releases/download/rolling-latest/install-opennest.sh | bash
 ```
 
 ### Где взять токен владельца
@@ -89,8 +89,7 @@ curl -fsSL https://github.com/petrovichest/nest-apps/releases/download/opennest-
 - **Android APK:** Скачайте подписанный APK (`CodexNest-latest.apk`, `ClaudeNest-latest.apk`,
   `GeminiNest-latest.apk` или `OpenNest-latest.apk`) прямо из **Настройки → Обслуживание** в
   веб-интерфейсе или со страницы релизов GitHub
-  ([`rolling-latest`](https://github.com/petrovichest/nest-apps/releases/tag/rolling-latest) /
-  [`opennest-rolling`](https://github.com/petrovichest/nest-apps/releases/tag/opennest-rolling)).
+  ([`rolling-latest`](https://github.com/petrovichest/nest-apps/releases/tag/rolling-latest)).
   У всех четырёх APK разные идентификаторы (`com.codexnest.app`, `com.claudenest.app`,
   `com.gemininest.app`, `com.opennest.app`), поэтому их можно ставить рядом друг с другом.
 - **Фоновые уведомления:** Android держит полностью self-hosted foreground WebSocket прямо до вашего
@@ -163,7 +162,7 @@ curl -fsSL https://github.com/petrovichest/nest-apps/releases/download/opennest-
 ### 6. Подключите Chrome-расширение и голосовой ввод (по желанию)
 
 - **Chrome-расширение:** Скачайте `codexnest-browser-latest.zip`, `claudenest-browser-latest.zip`,
-  `gemininest-browser-latest.zip` или `opennest-browser-latest.zip` из соответствующего релиза,
+  `gemininest-browser-latest.zip` или `opennest-browser-latest.zip` из релиза `rolling-latest`,
   распакуйте архив, откройте `chrome://extensions`, включите **Режим разработчика** и выберите
   **Загрузить распакованное расширение**. Введите URL и токен в popup, нажмите **Открыть сбоку** для
   работы в Chrome Side Panel, включите **Browser** в сессии и прикрепите вкладки. У всех четырёх

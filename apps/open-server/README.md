@@ -8,8 +8,8 @@ Its configuration, API token, drafts, queues, receipts, PWA, Android package
 private Kanban board are independent of CodexNest, ClaudeNest, and GeminiNest.
 The API defaults to `127.0.0.1:4313`.
 
-The `opennest-rolling` channel publishes after `verify` and
-`opennest-native-contract` pass on `main`. The
+The unified `rolling-latest` channel publishes after `verify`,
+`native-account-network`, and `opennest-native-contract` pass on `main`. The
 [release safety rules](../../docs/release-safety.md) describe the manual native
 diagnostics required for changes to the runtime, installer, or recovery.
 
@@ -21,13 +21,13 @@ OpenCode **1.19.5** first. Set `OPENNEST_CLAUDE_BIN` and `OPENNEST_OPENCODE_BIN`
 to absolute paths when the executables are outside `PATH`.
 
 ```sh
-curl -fsSL https://github.com/petrovichest/nest-apps/releases/download/opennest-rolling/install-opennest.sh | bash
+curl -fsSL https://github.com/petrovichest/nest-apps/releases/download/rolling-latest/install-opennest.sh | bash
 ```
 
 Open `http://127.0.0.1:4313`. The owner token is in `~/.config/opennest/token`
 (`0600`); enter your OpenRouter API key in OpenNest settings (plus an optional
 upstream proxy) and choose a model from the live OpenRouter catalog. The
-[OpenNest rolling channel](https://github.com/petrovichest/nest-apps/releases/tag/opennest-rolling)
+[`rolling-latest` release](https://github.com/petrovichest/nest-apps/releases/tag/rolling-latest)
 also publishes signed `OpenNest-latest.apk` and `opennest-browser-latest.zip`.
 
 Use **Settings → Maintenance** for regular updates. The updater can skip rolling
@@ -60,7 +60,7 @@ sockets, and session services isolated from ClaudeNest:
 - **Credentials & proxy:** OpenRouter API key stored privately under OpenNest's
   config directory (`openrouter-key.json`), optional upstream HTTP/HTTPS/SOCKS5
   proxy routed through a local bridge without exposing upstream credentials to
-  child processes, and in-app updates via `opennest-rolling`.
+  child processes, and in-app updates via `rolling-latest`.
 
 In this default Claude Code + OpenRouter runtime, **Team**, **Goal**, and
 **OpenAI STT** are disabled.

@@ -9,7 +9,7 @@ on:
         default: full
         options: [baseline, full]
       baseline_release:
-        description: Optional published opennest-v tag to upgrade from
+        description: Optional published release tag (rolling-latest or opennest-v*) to upgrade from
         type: string
 
 permissions:
@@ -40,42 +40,100 @@ jobs:
           BASELINE_RELEASE: ${{ inputs.baseline_release }}
         run: |
           set -euo pipefail
-          if [[ -n "$BASELINE_RELEASE" ]]; then
-            tags="$BASELINE_RELEASE"
+          try_rolling() {
+            local dir="$RUNNER_TEMP/opennest-baseline-rolling"
+            rm -rf "$dir"
+            mkdir -p "$dir"
+            gh release download rolling-latest -p NestApps-latest.json -D "$dir" >/dev/null 2>&1 || return 1
+            local manifest="$dir/NestApps-latest.json"
+            local sha
+            sha="$(jq -er '
+              .commit as $commit |
+              .applications.opennest as $app |
+              ($app.runtime // "opencode") as $runtime |
+              ($app.restartProtocolVersion // 0) as $protocol |
+              select(
+                ($commit | type == "string" and test("^[a-f0-9]{40}$")) and
+                (.version | type == "string" and test("^[0-9]+\\.[0-9]+\\.[0-9]+-[a-f0-9]{7}$") and endswith("-" + $commit[0:7])) and
+                $app != null and
+                ($runtime == "opencode" or $runtime == "claude") and
+                ($protocol == 0 or $protocol == 1) and
+                ($app.installer.sha256 | type == "string" and test("^[a-f0-9]{64}$")) and
+                $app.installer.url == "https://github.com/petrovichest/nest-apps/releases/download/rolling-latest/install-opennest.sh"
+              ) | $commit
+            ' "$manifest" 2>/dev/null)" || return 1
+            git rev-parse --verify "${sha}^{commit}" >/dev/null 2>&1 || return 1
+            [[ "$sha" != "$GITHUB_SHA" ]] || return 1
+            git merge-base --is-ancestor "$sha" "$GITHUB_SHA" || return 1
+            jq -er --arg sha "$sha" '
+              .applications.opennest as $app |
+              ($app.runtime // "opencode") as $runtime |
+              ($app.restartProtocolVersion // 0) as $protocol |
+              "OPENNEST_QUALIFICATION_BASELINE=\($sha)",
+              "OPENNEST_QUALIFICATION_BASELINE_KIND=published",
+              "OPENNEST_QUALIFICATION_BASELINE_VERSION=\(.version)",
+              "OPENNEST_QUALIFICATION_BASELINE_RUNTIME=\($runtime)",
+              "OPENNEST_QUALIFICATION_BASELINE_INSTALLER_URL=\($app.installer.url)",
+              "OPENNEST_QUALIFICATION_BASELINE_INSTALLER_SHA256=\($app.installer.sha256)",
+              "OPENNEST_DIAGNOSTIC_ROLLING_BASELINE=\($protocol)"
+            ' "$manifest" >> "$GITHUB_ENV" || return 1
+          }
+          try_versioned() {
+            local tags="$1" tag sha baseline=""
+            while IFS= read -r tag; do
+              [[ "$tag" =~ ^opennest-v[0-9]+\.[0-9]+\.[0-9]+-[a-f0-9]{7}$ ]] || continue
+              sha="$(git rev-parse --verify "refs/tags/$tag^{commit}" 2>/dev/null)" || continue
+              [[ "$sha" != "$GITHUB_SHA" ]] || continue
+              git merge-base --is-ancestor "$sha" "$GITHUB_SHA" || continue
+              baseline="$sha"
+              break
+            done <<< "$tags"
+            [[ -n "$baseline" ]] || return 1
+            local dir="$RUNNER_TEMP/opennest-baseline"
+            rm -rf "$dir"
+            mkdir -p "$dir"
+            gh release download "$tag" -p OpenNest-latest.json -D "$dir" || return 1
+            local manifest="$dir/OpenNest-latest.json"
+            jq -er --arg sha "$baseline" --arg tag "$tag" '
+              .applications.opennest as $app |
+              ($app.runtime // "opencode") as $runtime |
+              ($app.restartProtocolVersion // 0) as $protocol |
+              select(.commit == $sha and ("opennest-v" + .version) == $tag and
+                ($runtime == "opencode" or $runtime == "claude") and ($protocol == 0 or $protocol == 1) and
+                ($app.installer.sha256 | test("^[a-f0-9]{64}$")) and
+                $app.installer.url == "https://github.com/petrovichest/nest-apps/releases/download/\($tag)/install-opennest.sh") |
+              "OPENNEST_QUALIFICATION_BASELINE=\($sha)",
+              "OPENNEST_QUALIFICATION_BASELINE_KIND=published",
+              "OPENNEST_QUALIFICATION_BASELINE_VERSION=\(.version)",
+              "OPENNEST_QUALIFICATION_BASELINE_RUNTIME=\($runtime)",
+              "OPENNEST_QUALIFICATION_BASELINE_INSTALLER_URL=\($app.installer.url)",
+              "OPENNEST_QUALIFICATION_BASELINE_INSTALLER_SHA256=\($app.installer.sha256)",
+              "OPENNEST_DIAGNOSTIC_ROLLING_BASELINE=\($protocol)"
+            ' "$manifest" >> "$GITHUB_ENV" || return 1
+          }
+          resolved=false
+          if [[ -z "$BASELINE_RELEASE" ]]; then
+            if try_rolling; then
+              resolved=true
+            else
+              tags="$(gh release list --exclude-drafts --limit 50 --json tagName --jq '.[].tagName')"
+              if try_versioned "$tags"; then
+                resolved=true
+              fi
+            fi
+          elif [[ "$BASELINE_RELEASE" == "rolling-latest" ]]; then
+            if try_rolling; then
+              resolved=true
+            fi
           else
-            tags="$(gh release list --exclude-drafts --limit 50 --json tagName --jq '.[].tagName')"
+            if try_versioned "$BASELINE_RELEASE"; then
+              resolved=true
+            fi
           fi
-          baseline=
-          while IFS= read -r tag; do
-            [[ "$tag" =~ ^opennest-v[0-9]+\.[0-9]+\.[0-9]+-[a-f0-9]{7}$ ]] || continue
-            sha="$(git rev-parse --verify "refs/tags/$tag^{commit}" 2>/dev/null)" || continue
-            [[ "$sha" != "$GITHUB_SHA" ]] || continue
-            git merge-base --is-ancestor "$sha" "$GITHUB_SHA" || continue
-            baseline="$sha"
-            break
-          done <<< "$tags"
-          if [[ -z "$baseline" ]]; then
-            echo "::error::Select a published OpenNest release that precedes this commit."
+          if [[ "$resolved" != true ]]; then
+            echo "::error::Select a published OpenNest release (rolling-latest or opennest-v*) that precedes this commit."
             exit 1
           fi
-          gh release download "$tag" -p OpenNest-latest.json -D "$RUNNER_TEMP/opennest-baseline"
-          manifest="$RUNNER_TEMP/opennest-baseline/OpenNest-latest.json"
-          jq -er --arg sha "$baseline" --arg tag "$tag" '
-            .applications.opennest as $app |
-            ($app.runtime // "opencode") as $runtime |
-            ($app.restartProtocolVersion // 0) as $protocol |
-            select(.commit == $sha and ("opennest-v" + .version) == $tag and
-              ($runtime == "opencode" or $runtime == "claude") and ($protocol == 0 or $protocol == 1) and
-              ($app.installer.sha256 | test("^[a-f0-9]{64}$")) and
-              $app.installer.url == "https://github.com/petrovichest/nest-apps/releases/download/\($tag)/install-opennest.sh") |
-            "OPENNEST_QUALIFICATION_BASELINE=\($sha)",
-            "OPENNEST_QUALIFICATION_BASELINE_KIND=published",
-            "OPENNEST_QUALIFICATION_BASELINE_VERSION=\(.version)",
-            "OPENNEST_QUALIFICATION_BASELINE_RUNTIME=\($runtime)",
-            "OPENNEST_QUALIFICATION_BASELINE_INSTALLER_URL=\($app.installer.url)",
-            "OPENNEST_QUALIFICATION_BASELINE_INSTALLER_SHA256=\($app.installer.sha256)",
-            "OPENNEST_DIAGNOSTIC_ROLLING_BASELINE=\($protocol)"
-          ' "$manifest" >> "$GITHUB_ENV"
       - name: Exercise native installation and recovery in isolation
         env:
           OPENNEST_DIAGNOSTIC_STARTUP_ONLY: ${{ inputs.diagnostic_scope == 'baseline' && '1' || '0' }}

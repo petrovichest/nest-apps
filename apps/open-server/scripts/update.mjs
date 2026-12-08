@@ -20,7 +20,12 @@ const claudeVersion = "2.1.289";
 export const legacyChannel =
   "https://github.com/petrovichest/nest-apps/releases/download/opennest-latest/OpenNest-latest.json";
 const claudeChannel = legacyChannel.replace("/opennest-latest/", "/opennest-claude-latest/");
-export const rollingChannel = legacyChannel.replace("/opennest-latest/", "/opennest-rolling/");
+export const legacyRollingChannel = legacyChannel.replace(
+  "/opennest-latest/",
+  "/opennest-rolling/",
+);
+export const rollingChannel =
+  "https://github.com/petrovichest/nest-apps/releases/download/rolling-latest/NestApps-latest.json";
 const notFound = (error) => error.code === 22 && /\b404\b/.test(error.stderr ?? "");
 
 function runtimeVersion(runtime) {
@@ -242,14 +247,16 @@ export function createUpdater({
     let fromClaudeChannel = false;
     if (
       config.OPENNEST_RUNTIME === "claude" &&
-      [legacyChannel, claudeChannel, rollingChannel].includes(configured)
+      [legacyChannel, claudeChannel, legacyRollingChannel, rollingChannel].includes(configured)
     ) {
-      // Existing installations keep their saved channel URL after the bridge update.
-      try {
-        raw = await download(rollingChannel);
-      } catch (error) {
-        if (!notFound(error)) throw error;
-        raw = await download(claudeChannel);
+      // Existing installations keep their saved channel URL after bridge or channel moves.
+      for (const channel of [rollingChannel, legacyRollingChannel, claudeChannel]) {
+        try {
+          raw = await download(channel);
+          break;
+        } catch (error) {
+          if (!notFound(error) || channel === claudeChannel) throw error;
+        }
       }
       fromClaudeChannel = true;
     } else if (configured !== legacyChannel) raw = await download(configured);

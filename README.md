@@ -14,7 +14,6 @@
 <p align="center">
   <a href="https://github.com/petrovichest/nest-apps/actions/workflows/ci.yml"><img src="https://github.com/petrovichest/nest-apps/actions/workflows/ci.yml/badge.svg" alt="CI status" /></a>
   <a href="https://github.com/petrovichest/nest-apps/releases/tag/rolling-latest"><img src="https://img.shields.io/github/v/release/petrovichest/nest-apps?label=rolling-latest&amp;color=646660" alt="rolling-latest release" /></a>
-  <a href="https://github.com/petrovichest/nest-apps/releases/tag/opennest-rolling"><img src="https://img.shields.io/badge/release-opennest--rolling-4f5b66" alt="opennest-rolling release" /></a>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-292a29" alt="License: Apache 2.0" /></a>
 </p>
 
@@ -45,12 +44,12 @@ host with separate ports, tokens, PWAs, Android APKs, and Chrome extensions:
 - **Use [OpenNest](./apps/open-server/README.md)** if you prefer pay-as-you-go OpenRouter models
   through Claude Code with forks, artifacts, and a private Kanban board.
 
-| App (port)                                                 | Native runtime                                                                   | Channel            | Accounts & network                                                                                                                                                                               | Workflows & board                                                                    | Extension, voice & APK                                                           |
-| ---------------------------------------------------------- | -------------------------------------------------------------------------------- | ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------- |
-| **[CodexNest](./deploy/DEPLOYMENT.md)** (`:4310`)          | Codex CLI `>=0.174.0` (bundled Node `24.18.0`)                                   | `rolling-latest`   | ChatGPT OAuth device-code; multi-account, proxy, `autoSwitch`, `warmLimits`                                                                                                                      | Plan, Team, Goal, forks, artifacts, **shared Kanban** & Workers, `nest_sessions`     | `codexnest-browser-*`, Local + OpenAI STT, `CodexNest-latest.apk`                |
-| **[ClaudeNest](./apps/claude-server/README.md)** (`:4311`) | Claude Code `2.1.289` (bundled Node `24.18.0`)                                   | `rolling-latest`   | Native CLI login; multi-account, proxy, `autoSwitch`, `warmLimits`                                                                                                                               | Plan, **shared Kanban** & Workers, `nest_sessions` (no Team, Goal, forks, artifacts) | `claudenest-browser-*`, Local STT, `ClaudeNest-latest.apk`                       |
-| **[GeminiNest](./apps/gemini-server/README.md)** (`:4312`) | Antigravity CLI ACP v1 (`agy`/`antigravity`, host Node 24)                       | `rolling-latest`   | Google AI Ultra OAuth & refresh token (`bwrap`); multi-account, per-account proxy, `google-only` routing, `autoSwitch`, `warmLimits`, [opt-in root ACP](./deploy/gemininest/root-working-acp.md) | Artifacts, **shared Kanban** & Workers, `nest_sessions` (no Plan, Team, Goal, forks) | `gemininest-browser-*`, Local + OpenAI STT, `GeminiNest-latest.apk`, CLI updater |
-| **[OpenNest](./apps/open-server/README.md)** (`:4313`)     | Default: Claude Code `2.1.289` via OpenRouter (Linux `x86_64`, Node 24, `bwrap`) | `opennest-rolling` | OpenRouter API key + optional proxy                                                                                                                                                              | Plan, forks, artifacts, **private Kanban** & Workers, `nest_sessions`                | `opennest-browser-*`, Local STT, `OpenNest-latest.apk`                           |
+| App (port)                                                 | Native runtime                                                                   | Channel          | Accounts & network                                                                                                                                                                               | Workflows & board                                                                    | Extension, voice & APK                                                           |
+| ---------------------------------------------------------- | -------------------------------------------------------------------------------- | ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------- |
+| **[CodexNest](./deploy/DEPLOYMENT.md)** (`:4310`)          | Codex CLI `>=0.174.0` (bundled Node `24.18.0`)                                   | `rolling-latest` | ChatGPT OAuth device-code; multi-account, proxy, `autoSwitch`, `warmLimits`                                                                                                                      | Plan, Team, Goal, forks, artifacts, **shared Kanban** & Workers, `nest_sessions`     | `codexnest-browser-*`, Local + OpenAI STT, `CodexNest-latest.apk`                |
+| **[ClaudeNest](./apps/claude-server/README.md)** (`:4311`) | Claude Code `2.1.289` (bundled Node `24.18.0`)                                   | `rolling-latest` | Native CLI login; multi-account, proxy, `autoSwitch`, `warmLimits`                                                                                                                               | Plan, **shared Kanban** & Workers, `nest_sessions` (no Team, Goal, forks, artifacts) | `claudenest-browser-*`, Local STT, `ClaudeNest-latest.apk`                       |
+| **[GeminiNest](./apps/gemini-server/README.md)** (`:4312`) | Antigravity CLI ACP v1 (`agy`/`antigravity`, host Node 24)                       | `rolling-latest` | Google AI Ultra OAuth & refresh token (`bwrap`); multi-account, per-account proxy, `google-only` routing, `autoSwitch`, `warmLimits`, [opt-in root ACP](./deploy/gemininest/root-working-acp.md) | Artifacts, **shared Kanban** & Workers, `nest_sessions` (no Plan, Team, Goal, forks) | `gemininest-browser-*`, Local + OpenAI STT, `GeminiNest-latest.apk`, CLI updater |
+| **[OpenNest](./apps/open-server/README.md)** (`:4313`)     | Default: Claude Code `2.1.289` via OpenRouter (Linux `x86_64`, Node 24, `bwrap`) | `rolling-latest` | OpenRouter API key + optional proxy                                                                                                                                                              | Plan, forks, artifacts, **private Kanban** & Workers, `nest_sessions`                | `opennest-browser-*`, Local STT, `OpenNest-latest.apk`                           |
 
 > **OpenNest legacy runtime:** Older installations using OpenCode `1.19.5` (with Team, Goal, and
 > OpenAI STT) remain documented in [apps/open-server/README.md](./apps/open-server/README.md#legacy-opencode-runtime).
@@ -73,8 +72,8 @@ curl -fsSL https://github.com/petrovichest/nest-apps/releases/download/rolling-l
 # GeminiNest (:4312)
 curl -fsSL https://github.com/petrovichest/nest-apps/releases/download/rolling-latest/install-gemininest.sh | bash
 
-# OpenNest (:4313, separate opennest-rolling channel)
-curl -fsSL https://github.com/petrovichest/nest-apps/releases/download/opennest-rolling/install-opennest.sh | bash
+# OpenNest (:4313)
+curl -fsSL https://github.com/petrovichest/nest-apps/releases/download/rolling-latest/install-opennest.sh | bash
 ```
 
 ### Preflight requirements
@@ -214,16 +213,15 @@ Use `npm run dev` (CodexNest `:4310`/`:5173`), `npm run dev:claude` (`:4311`/`:5
 `npm run dev:gemini` (`:4312`/`:5175`), or `npm run dev:open` (`:4313`/`:5176` — do not bind a port
 already owned by an installed service).
 
-**Release channels:**
+**Release channel:**
 
-- **`rolling-latest`** publishes on pushes to `main` after `verify` and `native-account-network`
-  pass. It ships `install.sh`, `install-claudenest.sh`, `install-gemininest.sh`, signed
-  `CodexNest-latest.apk`, `ClaudeNest-latest.apk`, `GeminiNest-latest.apk`, Chrome extensions
-  (`codexnest-browser-*`, `claudenest-browser-*`, `gemininest-browser-*`), `SHA256SUMS`, and
-  `NestApps-latest.json` (mirrored as `CodexNest-latest.json`).
-- **`opennest-rolling`** publishes independently on `main` after `verify` and
-  `opennest-native-contract` pass, shipping `install-opennest.sh`, signed `OpenNest-latest.apk`, and
-  `opennest-browser-latest.zip` alongside `opennest-v*` tags. See
+- **`rolling-latest`** publishes on pushes to `main` after `verify`, `native-account-network`, and
+  `opennest-native-contract` pass. It ships `install.sh`, `install-claudenest.sh`,
+  `install-gemininest.sh`, `install-opennest.sh`, signed `CodexNest-latest.apk`,
+  `ClaudeNest-latest.apk`, `GeminiNest-latest.apk`, `OpenNest-latest.apk`, all four Chrome
+  extensions (`codexnest-browser-*`, `claudenest-browser-*`, `gemininest-browser-*`,
+  `opennest-browser-*`), `SHA256SUMS`, and `NestApps-latest.json` (mirrored as
+  `CodexNest-latest.json` and `OpenNest-latest.json`). See
   [docs/release-safety.md](./docs/release-safety.md) before changing native runtimes or updaters.
 
 ## Documentation and license

@@ -7,6 +7,7 @@ import test from "node:test";
 import { parseEnvironment } from "../../apps/open-server/scripts/manage.mjs";
 import {
   createUpdater,
+  legacyRollingChannel,
   manifestCandidate,
   qualifyCandidate,
   rollingChannel,
@@ -21,6 +22,8 @@ const template =
   'opennest_default_version="__OPENNEST_VERSION__"\nopennest_default_ref="__OPENNEST_REF__"\n';
 const installer = template.replace("__OPENNEST_VERSION__", version).replace("__OPENNEST_REF__", B);
 const baseURL = "https://github.com/petrovichest/nest-apps/releases/download/opennest-latest/";
+const rollingBaseURL =
+  "https://github.com/petrovichest/nest-apps/releases/download/rolling-latest/";
 function report() {
   return {
     schemaVersion: 1,
@@ -128,7 +131,9 @@ async function fixture(t) {
     nextRuntime,
     rolling = false,
     candidateIsDescendant = true,
-    pendingWorkCount = 0;
+    pendingWorkCount = 0,
+    notFoundUrls = new Set(),
+    installerBody = installer;
   const evidence = () =>
     nextRuntime
       ? {
@@ -144,6 +149,7 @@ async function fixture(t) {
     if (rolling) {
       delete publication.applications.opennest.qualification;
       publication.applications.opennest.restartProtocolVersion = 1;
+      publication.applications.opennest.installer.url = rollingBaseURL + "install-opennest.sh";
     }
     return publication;
   };
@@ -151,6 +157,11 @@ async function fixture(t) {
     calls.push({ command, args });
     if (command === "curl") {
       const url = args.at(-1);
+      if (notFoundUrls.has(url))
+        throw Object.assign(new Error("Channel is not published"), {
+          code: 22,
+          stderr: "curl: (22) error: 404",
+        });
       if (!nextRuntime && url.includes("/opennest-claude-latest/"))
         throw Object.assign(new Error("Claude channel is not published"), {
           code: 22,
@@ -159,11 +170,12 @@ async function fixture(t) {
       if (rolling && url.endsWith("opennest-qualification.json"))
         throw new Error("A rolling release has no qualification artifact");
       return {
-        stdout: url.endsWith("OpenNest-latest.json")
-          ? JSON.stringify(legacy ? { schemaVersion: 1, version, commit: B } : offered())
-          : url.endsWith("opennest-qualification.json")
-            ? JSON.stringify(evidence())
-            : installer,
+        stdout:
+          url.endsWith("OpenNest-latest.json") || url.endsWith("NestApps-latest.json")
+            ? JSON.stringify(legacy ? { schemaVersion: 1, version, commit: B } : offered())
+            : url.endsWith("opennest-qualification.json")
+              ? JSON.stringify(evidence())
+              : installerBody,
         stderr: "",
       };
     }
@@ -252,16 +264,22 @@ async function fixture(t) {
       nextRuntime = "claude";
       pendingWorkCount = pending;
     },
-    rolling: async ({ currentRuntime = "claude", descendant = true } = {}) => {
+    rolling: async ({ currentRuntime = "claude", descendant = true, manifestUrl } = {}) => {
       rolling = true;
       nextRuntime = "claude";
       candidateIsDescendant = descendant;
-      if (currentRuntime === "claude") {
-        await writeFile(
-          location.env,
-          `${await readFile(location.env, "utf8")}OPENNEST_RUNTIME=claude\n`,
-        );
+      let additions = "";
+      if (currentRuntime === "claude") additions += "OPENNEST_RUNTIME=claude\n";
+      if (manifestUrl) additions += `OPENNEST_UPDATE_MANIFEST_URL=${JSON.stringify(manifestUrl)}\n`;
+      if (additions) {
+        await writeFile(location.env, `${await readFile(location.env, "utf8")}${additions}`);
       }
+    },
+    notFound: (url) => {
+      notFoundUrls.add(url);
+    },
+    corruptInstaller: () => {
+      installerBody = "#!/usr/bin/env bash\necho tampered\n";
     },
     unsupportedNative: () => {
       nativeVersion = "1.20.0";
@@ -298,6 +316,10 @@ test("legacy channels offer no OpenNest candidate and do not touch native state"
 });
 
 test("a rolling release checks the installed Claude API and upgrades without a qualification report", async (t) => {
+  assert.equal(
+    rollingChannel,
+    "https://github.com/petrovichest/nest-apps/releases/download/rolling-latest/NestApps-latest.json",
+  );
   const f = await fixture(t);
   await f.rolling();
   assert.equal((await f.updater.checkUpdate()).updateAvailable, true);
@@ -311,6 +333,40 @@ test("a rolling release checks the installed Claude API and upgrades without a q
       .map(({ args }) => args.slice(-2)),
     [[A, B]],
   );
+});
+
+test("existing Claude installations with the legacy opennest-rolling URL migrate to rolling-latest", async (t) => {
+  const f = await fixture(t);
+  await f.rolling({ manifestUrl: legacyRollingChannel });
+  assert.equal((await f.updater.checkUpdate()).updateAvailable, true);
+  assert.deepEqual(
+    f.calls.filter(({ command }) => command === "curl").map(({ args }) => args.at(-1)),
+    [rollingChannel, rollingBaseURL + "install-opennest.sh"],
+  );
+  await f.updater.updateWorker();
+  assert.equal(await realpath(join(f.root, "current")), f.target);
+  assert.equal(f.nativePid(), 4242);
+});
+
+test("rolling channel falls back to legacy opennest-rolling on 404", async (t) => {
+  const f = await fixture(t);
+  await f.rolling({ manifestUrl: rollingChannel });
+  f.notFound(rollingChannel);
+  assert.equal((await f.updater.checkUpdate()).updateAvailable, true);
+  assert.deepEqual(
+    f.calls.filter(({ command }) => command === "curl").map(({ args }) => args.at(-1)),
+    [rollingChannel, legacyRollingChannel, rollingBaseURL + "install-opennest.sh"],
+  );
+});
+
+test("rolling release rejects an installer SHA-256 mismatch before touching services", async (t) => {
+  const f = await fixture(t);
+  await f.rolling({ manifestUrl: rollingChannel });
+  f.corruptInstaller();
+  await assert.rejects(f.updater.checkUpdate(), /check failed/);
+  await assert.rejects(f.updater.updateWorker(), /OpenNest update failed/);
+  assert.ok(f.calls.every((call) => !["git", "npm", "systemctl"].includes(call.command)));
+  assert.equal(await realpath(join(f.root, "current")), f.previous);
 });
 
 test("a failed rolling release restores the previous ready Claude API", async (t) => {

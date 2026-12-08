@@ -49,8 +49,8 @@ curl -fsSL https://github.com/petrovichest/nest-apps/releases/download/rolling-l
 # GeminiNest (rolling-latest)
 curl -fsSL https://github.com/petrovichest/nest-apps/releases/download/rolling-latest/install-gemininest.sh | bash
 
-# OpenNest (opennest-rolling)
-curl -fsSL https://github.com/petrovichest/nest-apps/releases/download/opennest-rolling/install-opennest.sh | bash
+# OpenNest (rolling-latest)
+curl -fsSL https://github.com/petrovichest/nest-apps/releases/download/rolling-latest/install-opennest.sh | bash
 ```
 
 ### Get your owner bearer token
@@ -87,8 +87,7 @@ independently.
 - **Android APK:** Download the matching signed APK (`CodexNest-latest.apk`, `ClaudeNest-latest.apk`,
   `GeminiNest-latest.apk`, or `OpenNest-latest.apk`) directly from **Settings → Maintenance** in the
   web UI, or from the GitHub Releases page
-  ([`rolling-latest`](https://github.com/petrovichest/nest-apps/releases/tag/rolling-latest) /
-  [`opennest-rolling`](https://github.com/petrovichest/nest-apps/releases/tag/opennest-rolling)).
+  ([`rolling-latest`](https://github.com/petrovichest/nest-apps/releases/tag/rolling-latest)).
   All four APKs have distinct application IDs (`com.codexnest.app`, `com.claudenest.app`,
   `com.gemininest.app`, `com.opennest.app`) and can be installed side by side.
 - **Background notifications:** Android runs a self-hosted foreground WebSocket service directly to
@@ -159,7 +158,7 @@ Open **Task board** from a project's menu or header icon:
 ### 6. Add the Chrome extension and voice input (optional)
 
 - **Chrome extension:** Download `codexnest-browser-latest.zip`, `claudenest-browser-latest.zip`,
-  `gemininest-browser-latest.zip`, or `opennest-browser-latest.zip` from the matching release, unzip
+  `gemininest-browser-latest.zip`, or `opennest-browser-latest.zip` from `rolling-latest`, unzip
   it, open `chrome://extensions`, enable **Developer mode**, and click **Load unpacked**. Enter the
   app's URL and bearer token in the popup, click **Open side panel** to dock controls in Chrome Side
   Panel, enable **Browser** in a session, and attach tabs. All four extensions have unique IDs and

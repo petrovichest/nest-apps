@@ -160,7 +160,7 @@ when they are busy simultaneously; neither instance is reconfigured by Claude.
 ## Rolling releases and browser updates
 
 Successful CI on `main` publishes `rolling-latest` in `petrovichest/nest-apps`.
-Its `NestApps-latest.json` pins CodexNest, ClaudeNest, and GeminiNest to one
+Its `NestApps-latest.json` pins CodexNest, ClaudeNest, GeminiNest, and OpenNest to one
 tested Git commit, alongside signed `ClaudeNest-latest.apk` and
 `claudenest-browser-latest.zip`. Install ClaudeNest as a regular Linux user with
 an installed, signed-in Claude CLI:

@@ -17,7 +17,7 @@
 ## Release and lifecycle diagnostics
 
 - Follow [docs/release-safety.md](docs/release-safety.md) before publication.
-  The shared and OpenNest rolling releases publish after CI for the exact commit.
+  The unified rolling release (`rolling-latest`) publishes all four apps after CI for the exact commit.
   The full native lifecycle workflow runs manually for diagnosis.
   Run the full OpenNest diagnostics for changes to its native runtime, installer, or recovery.
 - Verify the exact commit on a working branch, then fast-forward `main` after
