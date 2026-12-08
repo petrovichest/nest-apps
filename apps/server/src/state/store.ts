@@ -1650,7 +1650,24 @@ function isTimelineArtifact(value: unknown): value is TimelineArtifact {
       )
     );
   }
-  if (value.type === "workerMemorySaved") return value.status === "completed";
+  if (value.type === "workerMemorySaved") {
+    return (
+      value.status === "completed" &&
+      (value.target === undefined || value.target === "notes" || value.target === "user") &&
+      (value.scope === undefined || value.scope === "worker" || value.scope === "project") &&
+      (value.changes === undefined ||
+        (Array.isArray(value.changes) &&
+          value.changes.every(
+            (change) =>
+              isRecord(change) &&
+              (change.action === "add" ||
+                change.action === "patch" ||
+                change.action === "remove") &&
+              typeof change.text === "string" &&
+              (change.previousText === undefined || typeof change.previousText === "string"),
+          )))
+    );
+  }
   if (value.type === "orchestrationNotice") {
     return (
       value.status === "completed" &&

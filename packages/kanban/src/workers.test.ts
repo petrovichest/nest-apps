@@ -162,6 +162,7 @@ it("fits an atomic consolidation against the final budget and preserves existing
       success: true,
       done: true,
       entry_count: 2,
+      added_entries: { 1: add.content },
       patched_entries: { 2: keep },
       patched_entries_after: {
         2: "Default command: npm test -- --run. Reports include file paths.",
@@ -174,12 +175,12 @@ it("fits an atomic consolidation against the final budget and preserves existing
       code: "invalid_request",
     });
     await second.acknowledgeMemory(id, project, requestId);
-    expect(await second.curate(id, project, { target: "memory", operations: [add] })).toMatchObject(
-      {
-        success: true,
-        entry_count: 2,
-      },
-    );
+    const duplicateAdd = await second.curate(id, project, { target: "memory", operations: [add] });
+    expect(duplicateAdd).toMatchObject({
+      success: true,
+      entry_count: 2,
+    });
+    expect(duplicateAdd).not.toHaveProperty("added_entries");
     expect((await first.snapshot(id, project)).memory).toEqual([
       { ...original[0], text: "Default command: npm test -- --run. Reports include file paths." },
       original[2],
@@ -211,11 +212,18 @@ it("uses whole-entry matches before substrings and rejects an ambiguous patch or
     ).toMatchObject({
       success: true,
       entry_count: 3,
+      added_entries: {
+        1: "tea",
+        2: "Refer to ‘tea’ — twice: tea",
+        3: "tea is the default",
+      },
     });
-    expect(await call([remove("tea")])).toMatchObject({
+    const removeOnly = await call([remove("tea")]);
+    expect(removeOnly).toMatchObject({
       success: true,
       removed_entries: { 1: "tea" },
     });
+    expect(removeOnly).not.toHaveProperty("added_entries");
     expect(await call([{ action: "patch", old_text: "tea", content: "coffee" }])).toMatchObject({
       success: false,
       code: "memory_ambiguous",

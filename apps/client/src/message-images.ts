@@ -4,7 +4,7 @@ import remarkGfm from "remark-gfm";
 import remarkParse from "remark-parse";
 import { unified } from "unified";
 
-import { artifactDescriptor, localDownloadPath } from "./artifacts";
+import { artifactDescriptor, localImagePath } from "./artifacts";
 
 export type MessageImage = { key: string; src: string; localPath: string | null; label: string };
 
@@ -16,12 +16,8 @@ export function messageImage(
   explicit = false,
 ): MessageImage | null {
   if (!src || !defaultUrlTransform(src)) return null;
-  let localPath = cwd ? localDownloadPath(src, cwd) : null;
-  if (!localPath && cwd && src.startsWith("/") && !src.startsWith("//")) {
-    const path = localDownloadPath(src, "/");
-    // The download API authorizes external images against this session's tool history.
-    if (path && artifactDescriptor(path)?.kind === "image") localPath = path;
-  }
+  // The download API authorizes external images against this session's tool history.
+  const localPath = localImagePath(src, cwd, { allowExternal: true });
   let fileName = localPath ?? src;
   let url: URL | undefined;
   if (/^https?:\/\//i.test(src)) {
@@ -43,7 +39,7 @@ export function messageImage(
   return {
     key: localPath ?? src,
     src,
-    localPath: descriptor?.kind === "image" ? localPath : null,
+    localPath,
     label: src.startsWith("data:") ? "" : (fileName.split("/").at(-1) ?? ""),
   };
 }

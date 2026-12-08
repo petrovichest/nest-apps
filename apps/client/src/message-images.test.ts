@@ -103,4 +103,66 @@ describe("message image collection", () => {
       ),
     ).toHaveLength(2);
   });
+  it("resolves and deduplicates relative image paths against cwd", () => {
+    const bare = messageImage("apps/client/a.png", "/work", true);
+    const dotted = messageImage("./apps/client/a.png", "/work/", false);
+    const absolute = messageImage("/work/apps/client/a.png", "/work", true);
+    expect(bare).toEqual({
+      key: "/work/apps/client/a.png",
+      src: "apps/client/a.png",
+      localPath: "/work/apps/client/a.png",
+      label: "a.png",
+    });
+    expect(dotted?.localPath).toBe("/work/apps/client/a.png");
+    expect(dotted?.key).toBe("/work/apps/client/a.png");
+    expect(absolute?.localPath).toBe("/work/apps/client/a.png");
+    expect(absolute?.key).toBe("/work/apps/client/a.png");
+
+    expect(
+      collectMessageImages(
+        "![Превью](apps/client/a.png)\n\n[С точкой](./apps/client/a.png)\n\n[Абсолютный](/work/apps/client/a.png)\n\n[Ссылка](docs/shot%201.png)",
+        ["./apps/client/a.png"],
+        "/work",
+      ),
+    ).toEqual([
+      {
+        key: "/work/apps/client/a.png",
+        src: "apps/client/a.png",
+        localPath: "/work/apps/client/a.png",
+        label: "Превью",
+      },
+      {
+        key: "/work/docs/shot 1.png",
+        src: "docs/shot%201.png",
+        localPath: "/work/docs/shot 1.png",
+        label: "Ссылка",
+      },
+    ]);
+  });
+  it("never resolves unsafe, non-image, remote or scheme paths to localPath", () => {
+    for (const src of [
+      "../secret.png",
+      "a/../b.png",
+      "a/./b.png",
+      "a/%2e%2e/b.png",
+      "a//b.png",
+      "a\\b.png",
+      "a.png?v=1",
+      "a.png#hash",
+      "report.pdf",
+      "javascript:alert(1)",
+      "https://example.test/a.png",
+      "//host/a.png",
+    ]) {
+      expect(messageImage(src, "/work", true)?.localPath ?? null, src).toBeNull();
+    }
+    expect(
+      collectMessageImages(
+        "[Выход](../secret.png) [Обход](a/../b.png) [Кодированный](a/%2e%2e/b.png) [PDF](report.pdf) [Скрипт](javascript:alert(1)) [Сеть](//host/a.png)",
+        [],
+        "/work",
+      ),
+    ).toEqual([]);
+    expect(collectMessageImages("[Без cwd](apps/client/a.png)", [])).toEqual([]);
+  });
 });

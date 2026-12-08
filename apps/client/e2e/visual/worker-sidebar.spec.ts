@@ -127,6 +127,7 @@ for (const viewport of [DESKTOP_VIEWPORT, PHONE_VIEWPORT, { ...PHONE_VIEWPORT, w
           await expect(workerLink).toHaveAccessibleName(new RegExp(worker.title, "u"));
           await expect(workerLink).toHaveAccessibleDescription(label);
           await expect(workerLink.locator(".thread-link-title-text")).toHaveText(worker.title);
+          await expect(workerLink.locator(".thread-link-project")).toHaveCount(0);
         }
         for (const nonWorker of [ordinary, native]) {
           const ordinaryLink = link(nonWorker.id);
@@ -257,3 +258,139 @@ test("fits the largest worker caption into the mobile header", async ({ page }, 
   await expect(header.getByRole("button", { name: "Показать сведения" })).toBeVisible();
   await page.screenshot({ path: info.outputPath("worker-header-font32.png") });
 });
+
+for (const viewport of [DESKTOP_VIEWPORT, PHONE_VIEWPORT]) {
+  for (const theme of ["light", "dark"] as const) {
+    for (const language of ["ru", "en"] as const) {
+      test(`shows project labels for worker and team lead rows in Active mode at ${viewport.width}px in ${theme}/${language}`, async ({
+        page,
+      }, info) => {
+        const en = language === "en";
+        const mobile = viewport.width <= PHONE_VIEWPORT.width;
+        const longProject = {
+          ...snapshot.projects[1]!,
+          displayName: (en ? "Solana analytics workspace " : "Исследования кошельков Solana ")
+            .repeat(3)
+            .trim(),
+        };
+        const pinnedLead: ThreadSummary = {
+          ...mainThread,
+          id: "active-pinned-lead",
+          title: en ? "Release coordination" : "Координация релиза",
+          pinned: true,
+          teamLead: true,
+          state: "completed",
+          workerSession: {
+            name: en ? "Team lead" : "Тимлид",
+            workerId: "lead",
+            projectKey: "canonical-project",
+          },
+        };
+        const nestedChild: ThreadSummary = {
+          ...pinnedLead,
+          id: "active-nested-child",
+          title: en ? "Check sidebar typography" : "Проверить типографику панели",
+          pinned: false,
+          teamLead: false,
+          state: "running",
+          relation: { kind: "session", sessionId: "active-nested-child" },
+          workerSession: {
+            name: en ? "Frontend" : "Фронтенд",
+            parentThreadId: pinnedLead.id,
+            workerId: "frontend",
+            projectKey: "canonical-project",
+          },
+        };
+        const longProjectLead: ThreadSummary = {
+          ...mainThread,
+          id: "active-solana-lead",
+          projectId: longProject.id,
+          cwd: longProject.path,
+          title: en ? "Wallet rotation report" : "Отчёт по ротации кошельков",
+          pinned: false,
+          teamLead: true,
+          state: "running",
+          relation: { kind: "session", sessionId: "active-solana-lead" },
+          workerSession: {
+            name: en ? "Solana research team lead" : "Тимлид исследований Solana",
+            workerId: "solana-lead",
+          },
+        };
+        const ungroupedLead: ThreadSummary = {
+          ...mainThread,
+          id: "active-ungrouped-lead",
+          projectId: null,
+          cwd: "/tmp/scene",
+          title: en ? "Scene assembly" : "Сборка 3D-сцены",
+          pinned: false,
+          teamLead: true,
+          state: "running",
+          relation: { kind: "session", sessionId: "active-ungrouped-lead" },
+          workerSession: {
+            name: en ? "3D coordinator" : "Координатор 3D",
+            workerId: "coord-3d",
+          },
+        };
+
+        await page.setViewportSize(viewport);
+        await installVisualFixture(page, {
+          theme,
+          language,
+          snapshot: {
+            ...snapshot,
+            projects: [snapshot.projects[0]!, longProject],
+            threads: [pinnedLead, nestedChild, longProjectLead, ungroupedLead],
+          },
+        });
+        await page.addInitScript(() => {
+          localStorage.setItem("codexnest.sessionListMode", "active");
+        });
+        await page.goto(`/threads/${pinnedLead.id}`);
+        if (mobile) {
+          await page
+            .locator(".workspace-header")
+            .getByRole("button", { name: en ? "Open task list" : "Открыть список задач" })
+            .click();
+        }
+
+        const sidebar = page.locator(".sidebar");
+        const link = (id: string) => sidebar.locator(`a[href="/threads/${id}"]`);
+        const pinnedCaption = link(pinnedLead.id).locator(".thread-link-project");
+        await expect(pinnedCaption).toHaveText("CodexNest");
+        await expect(pinnedCaption).toHaveAttribute("title", "CodexNest");
+        await expect(pinnedCaption).toHaveCSS("font-family", /^Onest,/u);
+        await expect(pinnedCaption).toHaveCSS("font-weight", "400");
+        await expect(link(pinnedLead.id)).not.toContainText(pinnedLead.workerSession!.name);
+
+        const longCaption = link(longProjectLead.id).locator(".thread-link-project");
+        await expect(longCaption).toHaveText(longProject.displayName);
+        await expect(longCaption).toHaveAttribute("title", longProject.displayName);
+        await expect(longCaption).toHaveCSS("text-overflow", "ellipsis");
+        expect(
+          await longCaption.evaluate((element) => element.scrollWidth > element.clientWidth),
+        ).toBe(true);
+        await expect(link(longProjectLead.id)).not.toContainText(
+          longProjectLead.workerSession!.name,
+        );
+
+        const noProjectText = en ? "No project" : "Без проекта";
+        const ungroupedCaption = link(ungroupedLead.id).locator(".thread-link-project");
+        await expect(ungroupedCaption).toHaveText(noProjectText);
+        await expect(ungroupedCaption).toHaveAttribute("title", noProjectText);
+        await expect(link(ungroupedLead.id)).not.toContainText(ungroupedLead.workerSession!.name);
+
+        await sidebar.locator(".thread-subagent-count").click();
+        await expect(link(nestedChild.id)).toBeVisible();
+        await expect(link(nestedChild.id).locator(".thread-link-project")).toHaveCount(0);
+
+        expect(
+          await sidebar.evaluate((element) => element.scrollWidth - element.clientWidth),
+        ).toBeLessThanOrEqual(1);
+        await waitForVisualReady(page);
+        await page.screenshot({
+          path: info.outputPath(`active-sidebar-${viewport.width}-${theme}-${language}.png`),
+        });
+      });
+    }
+  }
+}

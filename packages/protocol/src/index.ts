@@ -2,7 +2,12 @@ import { pastedText, type PastedText } from "./pasted-text.js";
 import type { ClaudeAccountsStatus } from "./claude-accounts.js";
 import type { CodexAccountsStatus } from "./codex-accounts.js";
 import type { GeminiAccountsStatus } from "./gemini.js";
-import type { WorkerSessionSummary } from "./workers.js";
+import type {
+  WorkerMemorySaveChange,
+  WorkerMemorySaveScope,
+  WorkerMemorySaveTarget,
+  WorkerSessionSummary,
+} from "./workers.js";
 export * from "./pasted-text.js";
 
 export type AppProvider = "codex" | "claude" | "gemini" | "open";
@@ -555,6 +560,9 @@ export type ActivityItem =
       status: "completed";
       timestamp: number;
       afterItemId: string | null;
+      target?: WorkerMemorySaveTarget;
+      scope?: WorkerMemorySaveScope;
+      changes?: WorkerMemorySaveChange[];
     }
   | {
       type: "orchestrationNotice";

@@ -2,7 +2,7 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Link, MemoryRouter, Route, Routes, useLocation } from "react-router";
 
-import { DEFAULT_SESSION_SETTINGS } from "@codexnest/protocol";
+import { DEFAULT_SESSION_SETTINGS, WORKER_MEMORY_SAVED_MARKER } from "@codexnest/protocol";
 import type {
   ActivityItem,
   AppCapabilities,
@@ -22,6 +22,7 @@ import type {
 import { annotationStorageKey, type PendingAnnotation } from "../annotations";
 import { ApiClientError } from "../api";
 import { application } from "../application";
+import { I18nProvider } from "../i18n";
 import type { ForkOperationSummary } from "../forks";
 import type { OptimisticMessage } from "../state";
 import {
@@ -2635,9 +2636,14 @@ describe("Activity", () => {
     }
   });
 
-  it.each(["/work/project/artifacts/chart.png", "/tmp/chart.png"])(
+  it.each([
+    ["/work/project/artifacts/chart.png", "/work/project/artifacts/chart.png"],
+    ["/tmp/chart.png", "/tmp/chart.png"],
+    ["artifacts/chart.png", "/work/project/artifacts/chart.png"],
+    ["./artifacts/chart.png", "/work/project/artifacts/chart.png"],
+  ])(
     "loads an explicitly linked image %s through a download ticket",
-    async (imagePath) => {
+    async (imagePath, expectedDownloadPath) => {
       const api = threadApi();
       api.createDownload.mockResolvedValueOnce({
         downloadUrl: "/downloads/ticket/chart.png",
@@ -2683,7 +2689,9 @@ describe("Activity", () => {
 
       const view = renderThread();
 
-      await waitFor(() => expect(api.createDownload).toHaveBeenCalledWith("thread", imagePath));
+      await waitFor(() =>
+        expect(api.createDownload).toHaveBeenCalledWith("thread", expectedDownloadPath),
+      );
       await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
       expect(api.createDownload).toHaveBeenCalledTimes(1);
       expect(String(fetchMock.mock.calls[0]![0])).toBe(
@@ -8165,6 +8173,213 @@ describe("Activity", () => {
     await act(async () => finishLocalDraftDelete?.());
 
     expect(context.refreshDetail).toHaveBeenCalledWith("thread", { force: true });
+  });
+});
+
+describe("workerMemorySaved notice", () => {
+  it("keeps legacy workerMemorySaved notices without changes non-interactive", () => {
+    render(
+      <MemoryRouter>
+        <Activity
+          item={{
+            type: "workerMemorySaved",
+            id: "memory-legacy",
+            status: "completed",
+            timestamp: 1,
+            afterItemId: null,
+          }}
+        />
+      </MemoryRouter>,
+    );
+
+    const status = screen.getByRole("status");
+    expect(status).toHaveClass("worker-memory-notice");
+    expect(status).toHaveTextContent("Сохранено в память");
+    expect(screen.queryByRole("button", { name: "Сохранено в память" })).toBeNull();
+  });
+
+  it("toggles single-add memory details by click and keyboard without an Added label", () => {
+    const view = render(
+      <MemoryRouter>
+        <Activity
+          item={{
+            type: "workerMemorySaved",
+            id: "memory-add",
+            status: "completed",
+            timestamp: 1,
+            afterItemId: null,
+            target: "user",
+            scope: "project",
+            changes: [{ action: "add", text: "Предпочитает краткие ответы без вводных." }],
+          }}
+        />
+      </MemoryRouter>,
+    );
+
+    const toggle = screen.getByRole("button", { name: "Сохранено в память" });
+    expect(toggle).toHaveAttribute("type", "button");
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    const panelId = toggle.getAttribute("aria-controls");
+    expect(panelId).toBeTruthy();
+    const panel = view.container.querySelector(`#${CSS.escape(panelId!)}`);
+    expect(panel).toHaveAttribute("hidden");
+    expect(screen.queryByText("Предпочитает краткие ответы без вводных.")).toBeNull();
+
+    toggle.focus();
+    expect(toggle).toHaveFocus();
+    fireEvent.click(toggle);
+
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+    expect(panel).not.toHaveAttribute("hidden");
+    expect(screen.getByText("Предпочтения пользователя · проект")).toBeInTheDocument();
+    expect(screen.getByText("Предпочитает краткие ответы без вводных.")).toBeInTheDocument();
+    expect(screen.queryByText("Добавлено")).toBeNull();
+
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    expect(panel).toHaveAttribute("hidden");
+  });
+
+  it("renders mixed patch, remove, and add consolidation changes with previousText and English copy", () => {
+    localStorage.setItem("codexnest.uiLanguage", "en");
+    const item: Extract<ActivityItem, { type: "workerMemorySaved" }> = {
+      type: "workerMemorySaved",
+      id: "memory-batch",
+      status: "completed",
+      timestamp: 1,
+      afterItemId: null,
+      target: "notes",
+      scope: "worker",
+      changes: [
+        {
+          action: "patch",
+          text: "Use Onest 400 across chat disclosures.",
+          previousText: "Use regular typography in chat.",
+        },
+        {
+          action: "patch",
+          text: "Unchanged text stays without Was caption.",
+          previousText: "Unchanged text stays without Was caption.",
+        },
+        {
+          action: "remove",
+          text: "Outdated WebKit note.",
+        },
+        {
+          action: "add",
+          text: "Check 320px mobile width alongside 390px.",
+        },
+      ],
+    };
+
+    const view = render(
+      <MemoryRouter>
+        <I18nProvider>
+          <Activity item={item} />
+        </I18nProvider>
+      </MemoryRouter>,
+    );
+
+    const toggle = screen.getByRole("button", { name: "Saved to memory" });
+    fireEvent.click(toggle);
+
+    expect(screen.getByText("Working notes · shared memory")).toBeInTheDocument();
+    const rows = view.container.querySelectorAll("ul.worker-memory-changes > li");
+    expect(rows).toHaveLength(4);
+    expect(within(rows[0] as HTMLElement).getByText("Updated")).toBeInTheDocument();
+    expect(
+      within(rows[0] as HTMLElement).getByText("Use Onest 400 across chat disclosures."),
+    ).toBeInTheDocument();
+    expect(
+      within(rows[0] as HTMLElement).getByText("Was: Use regular typography in chat."),
+    ).toBeInTheDocument();
+    expect(within(rows[1] as HTMLElement).queryByText(/^Was:/)).toBeNull();
+    expect(rows[2]).toHaveClass("worker-memory-change-remove");
+    expect(within(rows[2] as HTMLElement).getByText("Removed")).toBeInTheDocument();
+    expect(within(rows[2] as HTMLElement).getByText("Outdated WebKit note.")).toBeInTheDocument();
+    expect(within(rows[3] as HTMLElement).getByText("Added")).toBeInTheDocument();
+    expect(
+      within(rows[3] as HTMLElement).getByText("Check 320px mobile width alongside 390px."),
+    ).toBeInTheDocument();
+  });
+
+  it("parses non-Codex command and tool worker memory saves into expandable notices", () => {
+    const originalProvider = application.provider;
+    application.provider = "claude";
+    try {
+      const api = threadApi();
+      const workerThread: ThreadSummary = {
+        ...summary,
+        workerSession: { name: "Фронтенд", workerId: "frontend", projectKey: "project-key" },
+      };
+      const commandPayload = JSON.stringify({
+        success: true,
+        done: true,
+        target: "user",
+        scope: "project",
+        added_entries: { "1": "Сначала показывать превью перед правкой основного UI." },
+      });
+      const toolPayload = JSON.stringify({
+        success: true,
+        done: true,
+        target: "memory",
+        scope: "worker",
+        patched_entries: { "1": "Старое правило" },
+        patched_entries_after: { "1": "Новое правило без жирного шрифта" },
+        removed_entries: { "2": "Устаревшая заметка" },
+      });
+      mockThreadConnection(api, workerThread, {
+        turns: [
+          {
+            id: "worker-turn",
+            status: "completed",
+            startedAt: 10,
+            completedAt: 20,
+            durationMs: 10,
+            progress: progress(),
+            items: [
+              {
+                type: "command",
+                id: "cmd-memory",
+                status: "completed",
+                kind: "command",
+                command:
+                  "node /home/hon/.local/share/nest-apps/kanban/agent.mjs /home/hon/.local/share/nest-apps/kanban/capabilities/worker-1.json memory '{}'",
+                cwd: "/work/project",
+                exitCode: 0,
+                output: `${WORKER_MEMORY_SAVED_MARKER}\n${commandPayload}`,
+              },
+              {
+                type: "tool",
+                id: "tool-memory",
+                status: "completed",
+                title: "memory",
+                detail: `${WORKER_MEMORY_SAVED_MARKER}\n${toolPayload}`,
+              },
+            ],
+          },
+        ],
+      });
+
+      renderThread();
+
+      const toggles = screen.getAllByRole("button", { name: "Сохранено в память" });
+      expect(toggles).toHaveLength(2);
+
+      fireEvent.click(toggles[0]!);
+      expect(screen.getByText("Предпочтения пользователя · проект")).toBeInTheDocument();
+      expect(
+        screen.getByText("Сначала показывать превью перед правкой основного UI."),
+      ).toBeInTheDocument();
+
+      fireEvent.click(toggles[1]!);
+      expect(screen.getByText("Рабочие заметки · общая память")).toBeInTheDocument();
+      expect(screen.getByText("Новое правило без жирного шрифта")).toBeInTheDocument();
+      expect(screen.getByText("Было: Старое правило")).toBeInTheDocument();
+      expect(screen.getByText("Устаревшая заметка")).toBeInTheDocument();
+    } finally {
+      application.provider = originalProvider;
+    }
   });
 });
 

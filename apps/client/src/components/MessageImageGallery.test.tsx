@@ -188,3 +188,74 @@ it("retries a failed local image from the viewer and closes safely when streamin
   );
   expect(screen.queryByRole("dialog")).toBeNull();
 });
+
+it("loads relative Markdown image paths and links via onLoadImage and deduplicates with absolute paths", async () => {
+  vi.spyOn(URL, "createObjectURL")
+    .mockReturnValueOnce("blob:preview-a")
+    .mockReturnValueOnce("blob:preview-b");
+  const revoke = vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
+  const load = vi.fn(async () => new Blob(["image"], { type: "image/png" }));
+  const download = vi.fn(async () => {});
+  const view = render(
+    <Activity
+      item={{
+        type: "agentMessage",
+        id: "relative-images",
+        text: "![Превью](apps/client/a.png)\n\n[С точкой](./apps/client/a.png)\n\n[Абсолютный](/work/apps/client/a.png)\n\n[Документация](docs/shot.png)",
+        images: [],
+        timestamp: null,
+        phase: null,
+        status: "completed",
+      }}
+      cwd="/work"
+      onLoadImage={load}
+      onDownload={download}
+    />,
+  );
+  const gallery = screen.getByRole("group", { name: "Изображения" });
+  await waitFor(() => expect(load).toHaveBeenCalledTimes(2));
+  expect(load).toHaveBeenNthCalledWith(1, "/work/apps/client/a.png");
+  expect(load).toHaveBeenNthCalledWith(2, "/work/docs/shot.png");
+  await waitFor(() =>
+    expect(within(gallery).getByAltText("Превью")).toHaveAttribute("src", "blob:preview-a"),
+  );
+  await waitFor(() =>
+    expect(within(gallery).getByAltText("Документация")).toHaveAttribute("src", "blob:preview-b"),
+  );
+  fireEvent.load(within(gallery).getByAltText("Превью"));
+  fireEvent.click(view.container.querySelectorAll<HTMLButtonElement>(".gallery-image-link")[1]!);
+  const viewer = screen.getByRole("dialog", { name: "Просмотр изображений" });
+  expect(within(viewer).getByText("Изображение 1 из 2")).toBeInTheDocument();
+  fireEvent.click(within(viewer).getByRole("button", { name: "Скачать Превью" }));
+  await waitFor(() => expect(download).toHaveBeenCalledWith("/work/apps/client/a.png"));
+  view.unmount();
+  expect(revoke).toHaveBeenCalledTimes(2);
+});
+
+it("loads relative Markdown images through onLoadImage in standalone MarkdownImage", async () => {
+  vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:standalone");
+  const revoke = vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
+  const load = vi.fn(async () => new Blob(["image"], { type: "image/png" }));
+  const view = render(
+    <Activity
+      item={{
+        type: "reasoning",
+        id: "reasoning-relative-image",
+        text: "![Скрин](./docs/shot.png)",
+        images: [],
+        timestamp: null,
+        phase: null,
+        status: "completed",
+      }}
+      cwd="/work"
+      onLoadImage={load}
+    />,
+  );
+  fireEvent.click(screen.getByText("Рассуждение"));
+  await waitFor(() => expect(load).toHaveBeenCalledWith("/work/docs/shot.png"));
+  await waitFor(() =>
+    expect(screen.getByAltText("Скрин")).toHaveAttribute("src", "blob:standalone"),
+  );
+  view.unmount();
+  expect(revoke).toHaveBeenCalledWith("blob:standalone");
+});

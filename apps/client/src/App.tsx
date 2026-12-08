@@ -2521,15 +2521,6 @@ function ThreadLink({
   ) : (
     threadTitle
   );
-  const workerName = thread.workerSession?.name;
-  const leadRole = t("Тимлид");
-  const caption = teamLead && workerName && workerName !== title ? workerName : secondaryLabel;
-  const captionNamesLead =
-    teamLead &&
-    caption === workerName &&
-    Boolean(
-      caption?.toLocaleLowerCase(language).startsWith(`${leadRole.toLocaleLowerCase(language)} `),
-    );
   const disclosureLabel = teamLead
     ? t(
         subagentsExpanded
@@ -2743,14 +2734,11 @@ function ThreadLink({
             }
           }}
         >
-          {caption || teamLead ? (
+          {secondaryLabel ? (
             <span className="thread-link-copy">
               {titleWithWorkerIcon}
-              {teamLead && " "}
-              <span className="thread-link-project" title={teamLead ? caption : undefined}>
-                {teamLead && !captionNamesLead && leadRole}
-                {teamLead && !captionNamesLead && caption && " · "}
-                {caption}
+              <span className="thread-link-project" title={secondaryLabel}>
+                {secondaryLabel}
               </span>
             </span>
           ) : (

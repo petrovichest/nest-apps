@@ -2983,8 +2983,11 @@ describe("App routing and navigation", () => {
     await renderList("/threads/separate");
     fireEvent.click(screen.getByRole("button", { name: "Активные" }));
     const nav = within(screen.getByRole("navigation", { name: "Задачи" }));
-    const leadLink = nav.getByRole("link", { name: /Проверка релиза Тимлид · Мария/ });
+    const leadLink = nav.getByRole("link", { name: /Проверка релиза/u });
     expect(leadLink).toHaveAttribute("href", "/threads/lead");
+    expect(leadLink.querySelector(".thread-link-project")).toHaveTextContent("Проект");
+    expect(leadLink.querySelector(".thread-link-project")).toHaveAttribute("title", "Проект");
+    expect(leadLink).not.toHaveTextContent(/Тимлид|Мария/u);
     expect(nav.getByRole("link", { name: /Независимый диалог/ })).toBeInTheDocument();
     expect(nav.queryByRole("link", { name: /Ревью изменений/ })).toBeNull();
     expect(nav.queryByRole("link", { name: /Проверить сборку/ })).toBeNull();
@@ -2996,6 +2999,105 @@ describe("App routing and navigation", () => {
     expect(child.closest(".thread-branch-children")).toBeInTheDocument();
     fireEvent.click(leadLink);
     expect(leadLink).toHaveAttribute("aria-current", "page");
+  });
+
+  it("shows the project label instead of worker name or team lead prefix in Active and pinned lists", async () => {
+    const secondProject = {
+      ...defaultProject(),
+      id: "project-second",
+      displayName: "Второй",
+      path: "/work/second",
+    };
+    const pinnedLead: ThreadSummary = {
+      ...baseThread,
+      id: "pinned-lead",
+      title: "Закреплённый релиз",
+      projectId: defaultProject().id,
+      pinned: true,
+      teamLead: true,
+      state: "completed",
+      workerSession: { name: "Тимлид" },
+    };
+    const nestedWorker: ThreadSummary = {
+      ...baseThread,
+      id: "nested-worker",
+      title: "Подзадача бэкенда",
+      projectId: defaultProject().id,
+      state: "running",
+      workerSession: { name: "Бэкенд", parentThreadId: pinnedLead.id },
+    };
+    const solanaLead: ThreadSummary = {
+      ...baseThread,
+      id: "solana-lead",
+      title: "Анализ кошельков",
+      projectId: secondProject.id,
+      state: "running",
+      teamLead: true,
+      workerSession: { name: "Тимлид исследований Solana" },
+    };
+    const coordLead: ThreadSummary = {
+      ...baseThread,
+      id: "coord-lead",
+      title: "Сборка сцены",
+      projectId: null,
+      state: "running",
+      teamLead: true,
+      workerSession: { name: "Координатор 3D" },
+    };
+    const plainWorker: ThreadSummary = {
+      ...baseThread,
+      id: "plain-worker",
+      title: "Правка стилей",
+      projectId: secondProject.id,
+      state: "running",
+      workerSession: { name: "Фронтенд" },
+    };
+    mockConnection(
+      snapshot(
+        [pinnedLead, nestedWorker, solanaLead, coordLead, plainWorker],
+        [defaultProject(), secondProject],
+      ),
+    );
+    await renderList("/threads/solana-lead");
+    fireEvent.click(screen.getByRole("button", { name: "Активные" }));
+
+    const nav = within(screen.getByRole("navigation", { name: "Задачи" }));
+    const expectProjectCaption = (title: string, project: string, forbidden: RegExp) => {
+      const link = nav.getByRole("link", { name: new RegExp(`^${title}`, "u") });
+      const caption = link.querySelector(".thread-link-project");
+      expect(caption).toHaveTextContent(project);
+      expect(caption).toHaveAttribute("title", project);
+      expect(link).not.toHaveTextContent(forbidden);
+      expect(link.querySelector(".thread-link-worker-title svg")).toBeInTheDocument();
+      return link;
+    };
+
+    const pinnedLink = expectProjectCaption("Закреплённый релиз", "Проект", /Тимлид/u);
+    expect(pinnedLink.closest(".active-pinned-sessions")).toBeInTheDocument();
+    expect(pinnedLink.querySelector(".status")).toHaveClass("status-running");
+    expect(pinnedLink).toHaveAccessibleDescription("Сессия работника. Команда выполняет поручения");
+    expectProjectCaption("Анализ кошельков", "Второй", /Тимлид|Solana/u);
+    expectProjectCaption("Сборка сцены", "Без проекта", /Тимлид|Координатор 3D/u);
+    expectProjectCaption("Правка стилей", "Второй", /Тимлид|Фронтенд/u);
+
+    fireEvent.click(
+      nav.getByRole("button", { name: "Показать сессии команды «Закреплённый релиз»" }),
+    );
+    const childLink = nav.getByRole("link", { name: "Подзадача бэкенда" });
+    expect(childLink.querySelector(".thread-link-project")).toBeNull();
+    expect(childLink.querySelector(".thread-link-worker-title svg")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Проекты" }));
+    for (const title of [
+      "Закреплённый релиз",
+      "Анализ кошельков",
+      "Сборка сцены",
+      "Правка стилей",
+    ]) {
+      const link = nav.getByRole("link", { name: title });
+      expect(link.querySelector(".thread-link-project")).toBeNull();
+      expect(link.querySelector(".thread-link-worker-title svg")).toBeInTheDocument();
+    }
   });
 
   it.each(["projects", "active"])(
@@ -3065,7 +3167,12 @@ describe("App routing and navigation", () => {
       }
 
       const nav = within(screen.getByRole("navigation", { name: "Задачи" }));
-      const leadLink = nav.getByRole("link", { name: /План релиза Тимлид · Мария/u });
+      const leadLink = nav.getByRole("link", { name: /^План релиза/u });
+      if (mode === "active") {
+        expect(leadLink.querySelector(".thread-link-project")).toHaveTextContent("Проект");
+      } else {
+        expect(leadLink.querySelector(".thread-link-project")).toBeNull();
+      }
       const marker = () => leadLink.querySelector(".status");
       expect(marker()).toHaveClass("status-running");
       expect(marker()).not.toHaveClass("status-pulsing");
@@ -3076,7 +3183,7 @@ describe("App routing and navigation", () => {
       expect(nav.queryByRole("link", { name: build.title })).toBeNull();
 
       fireEvent.click(nav.getByRole("button", { name: "Показать сессии команды «План релиза»" }));
-      expect(statusFor(/Ревью Тимлид/u)).toHaveClass("status-running");
+      expect(statusFor("Ревью")).toHaveClass("status-running");
       fireEvent.click(nav.getByRole("button", { name: "Показать сессии команды «Ревью»" }));
       expect(statusFor(build.title)).toHaveClass("status-running");
       expect(statusFor(check.title)).toHaveClass("status-queued");
@@ -3088,7 +3195,7 @@ describe("App routing and navigation", () => {
       expect(pinnedLink.closest(".thread-branch-children")).toBeNull();
       expect(pinnedLink.querySelector(".thread-pinned-marker")).toBeInTheDocument();
       expect(marker()).toHaveClass("status-running");
-      expect(statusFor(/Ревью Тимлид/u)).toHaveClass("status-completed-unread");
+      expect(statusFor("Ревью")).toHaveClass("status-completed-unread");
       if (mode === "active") {
         fireEvent.click(screen.getByRole("button", { name: "Свернуть закрепленные (1)" }));
         expect(pinnedLink).not.toBeVisible();
@@ -3143,9 +3250,9 @@ describe("App routing and navigation", () => {
 
     expect(screen.queryByRole("link", { name: /Доработки клиента/u })).toBeNull();
     expect(screen.queryByRole("link", { name: running.title })).toBeNull();
-    expect(statusFor(/План релиза Тимлид/u)).toHaveClass("status-running");
+    expect(statusFor("План релиза")).toHaveClass("status-running");
     fireEvent.click(screen.getByRole("button", { name: "Показать ещё 1" }));
-    expect(statusFor(/Доработки клиента Тимлид/u)).toHaveClass("status-running");
+    expect(statusFor("Доработки клиента")).toHaveClass("status-running");
   });
 
   it("limits running markers to the same team's archive branch", async () => {
@@ -3208,7 +3315,7 @@ describe("App routing and navigation", () => {
 
     expect(statusFor(/Открытый тимлид/u)).toHaveClass("status-completed-unread");
     expect(statusFor(archivedLead.title)).toHaveClass("status-completed-unread");
-    expect(statusFor(/Команда в архиве Тимлид/u)).toHaveClass("status-running");
+    expect(statusFor("Команда в архиве")).toHaveClass("status-running");
   });
 
   it("collapses running and completed subagents by default and reveals them without navigating", async () => {

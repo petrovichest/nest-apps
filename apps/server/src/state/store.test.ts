@@ -1447,4 +1447,116 @@ describe("StateStore", () => {
       compressedMaterialization: { phase: "injecting", startedAt: 3 },
     });
   });
+
+  it("loads legacy workerMemorySaved notices without detail fields and validates optional details", async () => {
+    const { path } = await temporaryState();
+    await writeFile(
+      path,
+      JSON.stringify({
+        schemaVersion: 1,
+        auth: {},
+        projects: [],
+        threadMeta: {
+          "thread-1": {
+            pinned: false,
+            lastReadUpdatedAt: 0,
+            workerMemoryNotices: {
+              "turn-1": [
+                {
+                  type: "workerMemorySaved",
+                  id: "memory-saved:legacy",
+                  status: "completed",
+                  timestamp: 100,
+                  afterItemId: null,
+                },
+                {
+                  type: "workerMemorySaved",
+                  id: "memory-saved:detailed",
+                  status: "completed",
+                  timestamp: 200,
+                  afterItemId: "item-1",
+                  target: "notes",
+                  scope: "project",
+                  changes: [
+                    { action: "add", text: "Saved fact" },
+                    { action: "patch", text: "After", previousText: "Before" },
+                    { action: "remove", text: "Dropped" },
+                  ],
+                },
+              ],
+            },
+          },
+        },
+        uiLanguage: "en",
+      }),
+      "utf8",
+    );
+
+    const store = new StateStore(path);
+    await store.load();
+    expect(store.snapshot().threadMeta["thread-1"]?.workerMemoryNotices?.["turn-1"]).toEqual([
+      {
+        type: "workerMemorySaved",
+        id: "memory-saved:legacy",
+        status: "completed",
+        timestamp: 100,
+        afterItemId: null,
+      },
+      {
+        type: "workerMemorySaved",
+        id: "memory-saved:detailed",
+        status: "completed",
+        timestamp: 200,
+        afterItemId: "item-1",
+        target: "notes",
+        scope: "project",
+        changes: [
+          { action: "add", text: "Saved fact" },
+          { action: "patch", text: "After", previousText: "Before" },
+          { action: "remove", text: "Dropped" },
+        ],
+      },
+    ]);
+
+    for (const invalidNotice of [
+      { target: "memory" },
+      { scope: "global" },
+      { changes: "not-an-array" },
+      { changes: [{ action: "delete", text: "x" }] },
+      { changes: [{ action: "patch", text: "x", previousText: 123 }] },
+    ]) {
+      const invalid = await temporaryState();
+      await writeFile(
+        invalid.path,
+        JSON.stringify({
+          schemaVersion: 1,
+          auth: {},
+          projects: [],
+          threadMeta: {
+            "thread-1": {
+              pinned: false,
+              lastReadUpdatedAt: 0,
+              workerMemoryNotices: {
+                "turn-1": [
+                  {
+                    type: "workerMemorySaved",
+                    id: "memory-saved:invalid",
+                    status: "completed",
+                    timestamp: 100,
+                    afterItemId: null,
+                    ...invalidNotice,
+                  },
+                ],
+              },
+            },
+          },
+          uiLanguage: "en",
+        }),
+        "utf8",
+      );
+      await expect(new StateStore(invalid.path).load()).rejects.toThrow(
+        "Corrupt thread metadata in CodexNest state",
+      );
+    }
+  });
 });

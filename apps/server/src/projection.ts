@@ -3,8 +3,8 @@ import {
   appendUserInputRecordings,
   asyncQuestionReplyMessageId,
   canonicalServiceTier,
-  isWorkerMemorySave,
   modelServiceTier,
+  parseWorkerMemorySave,
   pastedText,
 } from "@codexnest/protocol";
 import type { WorkerCompletionObserver } from "@nest-apps/kanban";
@@ -3752,30 +3752,32 @@ export class AppProjection extends EventEmitter {
           : undefined;
         this.activity.set(key, item);
         this.publishActivityUpsert(notification.params.threadId, notification.params.turnId, item);
-        if (
-          notification.method === "item/completed" &&
-          item.type === "command" &&
-          isWorkerMemorySave({
+        if (notification.method === "item/completed" && item.type === "command") {
+          const memorySave = parseWorkerMemorySave({
             ...item,
             output: item.output || (previous?.type === "command" ? previous.output : ""),
-          })
-        ) {
-          const { threadId, turnId } = notification.params;
-          const id = `memory-saved:${item.id}`;
-          if (
-            !this.store
-              .view()
-              .threadMeta[threadId]?.workerMemoryNotices?.[turnId]?.some(
-                (notice) => notice.id === id,
-              )
-          ) {
-            await this.upsertTimelineArtifact(threadId, turnId, {
-              type: "workerMemorySaved",
-              id,
-              status: "completed",
-              timestamp: eventTimestamp ?? Date.now(),
-              afterItemId: this.latestConversationActivityId(threadId, turnId),
-            });
+          });
+          if (memorySave) {
+            const { threadId, turnId } = notification.params;
+            const id = `memory-saved:${item.id}`;
+            if (
+              !this.store
+                .view()
+                .threadMeta[threadId]?.workerMemoryNotices?.[turnId]?.some(
+                  (notice) => notice.id === id,
+                )
+            ) {
+              await this.upsertTimelineArtifact(threadId, turnId, {
+                type: "workerMemorySaved",
+                id,
+                status: "completed",
+                timestamp: eventTimestamp ?? Date.now(),
+                afterItemId: this.latestConversationActivityId(threadId, turnId),
+                ...(memorySave.target ? { target: memorySave.target } : {}),
+                ...(memorySave.scope ? { scope: memorySave.scope } : {}),
+                ...(memorySave.changes.length ? { changes: memorySave.changes } : {}),
+              });
+            }
           }
         }
         if (

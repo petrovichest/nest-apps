@@ -26,6 +26,7 @@ type WorkerMemorySuccess = {
   usage: string;
   entry_count: number;
   saved?: true;
+  added_entries?: Record<number, string>;
   patched_entries?: Record<number, string>;
   patched_entries_after?: Record<number, string>;
   removed_entries?: Record<number, string>;
@@ -144,6 +145,7 @@ export function curateMemory(
   const limit = memoryLimits[kind];
   const usage = `${memorySize(original)}/${limit}`;
   const draft = original.slice();
+  const added: Record<number, string> = {};
   const patched: Record<number, string> = {};
   const patchedAfter: Record<number, string> = {};
   const removed: Record<number, string> = {};
@@ -178,6 +180,7 @@ export function curateMemory(
       if (problem) return failure("memory_unsafe", problem);
       if (!draft.some((entry) => entry.text === text)) {
         draft.push({ id: randomUUID(), kind, projectKey, text });
+        added[opNumber] = text;
         grewOrEdited = true;
       }
       continue;
@@ -256,6 +259,7 @@ export function curateMemory(
       usage: `${size}/${limit}`,
       entry_count: draft.length,
       ...(saved ? { saved: true as const } : {}),
+      ...(Object.keys(added).length ? { added_entries: added } : {}),
       ...(Object.keys(patched).length
         ? { patched_entries: patched, patched_entries_after: patchedAfter }
         : {}),

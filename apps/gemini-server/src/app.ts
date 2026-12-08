@@ -4,7 +4,7 @@ import { randomUUID, timingSafeEqual } from "node:crypto";
 import { createReadStream } from "node:fs";
 import { mkdir, readdir, realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
-import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { Readable } from "node:stream";
 import Fastify from "fastify";
 import cors from "@fastify/cors";
@@ -939,22 +939,43 @@ export async function buildApp(engine: Engine, options: BuildAppOptions = {}) {
   );
   app.post<{ Params: { id: string } }>("/api/v1/threads/:id/downloads", async (req) => {
     const thread = engine.thread(req.params.id);
-    const path = await realpath(text(object(req.body).path, "path", 4096));
     const cwd = await realpath(thread.detail.summary.cwd);
-    const nested = relative(cwd, path);
+    const requested = text(object(req.body).path, "path", 4096);
+    if (requested.includes("\0")) throw new AppError("Некорректный путь к файлу.");
+    const candidate = resolve(cwd, requested);
+    const isOutside = (target: string) => {
+      const nested = relative(cwd, target);
+      return nested === ".." || nested.startsWith(`..${sep}`) || isAbsolute(nested);
+    };
+    let path: string;
+    try {
+      path = await realpath(candidate);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === "ENOENT" || code === "ENOTDIR") {
+        if (!isAbsolute(requested) && isOutside(candidate))
+          throw new AppError("Файл находится вне каталога задачи.", 403, "forbidden");
+        throw new AppError("Файл не найден.", 404, "not_found");
+      }
+      throw error;
+    }
     const attachment = await engine.attachments.resolveDownload(req.params.id, path);
     const brainArtifact = await isAuthorizedBrainArtifactPath(
       config.nativeDir,
       thread.nativeId,
       path,
     );
-    if (
-      !attachment &&
-      !brainArtifact &&
-      (nested === ".." || nested.startsWith(`..${sep}`) || isAbsolute(nested))
-    )
+    if (!attachment && !brainArtifact && isOutside(path))
       throw new AppError("Файл находится вне каталога задачи.", 403, "forbidden");
-    const info = await stat(path);
+    let info;
+    try {
+      info = await stat(path);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === "ENOENT" || code === "ENOTDIR")
+        throw new AppError("Файл не найден.", 404, "not_found");
+      throw error;
+    }
     if (!info.isFile()) throw new AppError("Выберите файл.");
     const ticket = randomUUID();
     downloads.set(ticket, { path, name: basename(path), expires: Date.now() + 60_000 });

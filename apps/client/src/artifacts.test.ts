@@ -4,6 +4,7 @@ import {
   artifactDescriptor,
   formatArtifactSize,
   localDownloadPath,
+  localImagePath,
   safeArtifactHtml,
   sessionArtifacts,
 } from "./artifacts";
@@ -81,6 +82,43 @@ describe("localDownloadPath", () => {
     expect(localDownloadPath("/work/../outside/report.pdf", "/work")).toBeNull();
     expect(localDownloadPath("/work/%2E%2E/outside/report.pdf", "/work")).toBeNull();
     expect(localDownloadPath("/work/%E0%A4%A", "/work")).toBeNull();
+  });
+});
+
+describe("localImagePath", () => {
+  it("resolves confined relative and absolute image paths while rejecting unsafe or non-image paths", () => {
+    expect(localImagePath("apps/client/a.png", "/work")).toBe("/work/apps/client/a.png");
+    expect(localImagePath("./apps/client/a.png", "/work/")).toBe("/work/apps/client/a.png");
+    expect(localImagePath("././docs/my%20shot.webp", "/work")).toBe("/work/docs/my shot.webp");
+    expect(localImagePath("a.png", "/")).toBe("/a.png");
+    expect(localImagePath("/work/apps/client/a.png", "/work")).toBe("/work/apps/client/a.png");
+    expect(localImagePath("/tmp/shot.png", "/work")).toBeNull();
+    expect(localImagePath("/tmp/shot.png", "/work", { allowExternal: true })).toBe("/tmp/shot.png");
+
+    for (const invalid of [
+      "",
+      "./",
+      ".",
+      "..",
+      "../secret.png",
+      "a/../b.png",
+      "a/./b.png",
+      "a/%2e%2e/b.png",
+      "a//b.png",
+      "a\\b.png",
+      "a%5cb.png",
+      "a.png?v=1",
+      "a.png#top",
+      "report.pdf",
+      "/work/report.pdf",
+      "javascript:alert(1)",
+      "https://example.test/a.png",
+      "//host/a.png",
+      "apps/%E0%A4%A.png",
+    ]) {
+      expect(localImagePath(invalid, "/work", { allowExternal: true }), invalid).toBeNull();
+    }
+    expect(localImagePath("apps/client/a.png", undefined)).toBeNull();
   });
 });
 

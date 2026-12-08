@@ -30,6 +30,7 @@ const PDF_PREVIEW_LIMIT = 50 * 1024 * 1024;
 
 const IMAGE_EXTENSIONS = new Set(["avif", "gif", "jpeg", "jpg", "png", "webp"]);
 const TEXT_EXTENSIONS = new Set(["csv", "json", "log", "text", "txt", "yaml", "yml"]);
+const URL_SCHEME = /^[a-zA-Z][a-zA-Z\d+.-]*:/;
 
 export function artifactDescriptor(path: string): ArtifactDescriptor | null {
   const fileName = path.split("/").at(-1) || path;
@@ -78,6 +79,34 @@ export function localDownloadPath(href: string | undefined, cwd: string): string
   const root = cwd.replace(/\/+$/, "") || "/";
   if (root === "/" || path === root || path.startsWith(`${root}/`)) return path;
   return null;
+}
+
+export function localImagePath(
+  src: string | undefined,
+  cwd: string | undefined,
+  options?: { allowExternal?: boolean },
+): string | null {
+  if (!src || !cwd) return null;
+  if (src.startsWith("/")) {
+    if (src.startsWith("//")) return null;
+    const confined = localDownloadPath(src, cwd);
+    const candidate = confined ?? (options?.allowExternal ? localDownloadPath(src, "/") : null);
+    return candidate && artifactDescriptor(candidate)?.kind === "image" ? candidate : null;
+  }
+  if (URL_SCHEME.test(src) || /[\\?#]/.test(src)) return null;
+  let decoded: string;
+  try {
+    decoded = decodeURI(src);
+  } catch {
+    return null;
+  }
+  if (decoded.startsWith("/") || URL_SCHEME.test(decoded) || /[\\?#]/.test(decoded)) return null;
+  const trimmed = decoded.replace(/^(?:\.\/)+/, "");
+  if (!trimmed) return null;
+  const segments = trimmed.split("/");
+  if (segments.some((segment) => !segment || segment === "." || segment === "..")) return null;
+  const resolved = `${cwd.replace(/\/+$/, "")}/${segments.join("/")}`;
+  return artifactDescriptor(resolved)?.kind === "image" ? resolved : null;
 }
 
 export function sessionArtifacts(response: ThreadArtifactsResponse | null): SessionArtifact[] {

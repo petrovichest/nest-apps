@@ -7302,17 +7302,31 @@ describe("AppProjection", () => {
       new AttentionManager(),
     );
     projection.upsertThread(thread("one", "/work", 10));
-    const notices: string[] = [];
+    const notices: Extract<ActivityItem, { type: "workerMemorySaved" }>[] = [];
     projection.on("event", (_sequence, event: ServerEvent) => {
       if (event.type === "activity.upserted" && event.item.type === "workerMemorySaved")
-        notices.push(event.item.id);
+        notices.push(event.item);
     });
     const command = "node '/work/agent.mjs' '/work/capabilities/worker-codex-abc.json'";
-    for (const [id, request, output, exitCode] of [
-      ["saved", "memory", `${WORKER_MEMORY_SAVED_MARKER}\n{"success":true}`, 0],
-      ["unchanged", "memory", '{"success":true}', 0],
-      ["read", "memory_read", WORKER_MEMORY_SAVED_MARKER, 0],
-      ["failed", "memory", WORKER_MEMORY_SAVED_MARKER, 1],
+    const richOutput = `${WORKER_MEMORY_SAVED_MARKER}\n${JSON.stringify({
+      success: true,
+      done: true,
+      target: "memory",
+      scope: "project",
+      usage: "64/2200",
+      entry_count: 2,
+      saved: true,
+      added_entries: { 1: "Run targeted vitest suites" },
+      patched_entries: { 2: "Old rule" },
+      patched_entries_after: { 2: "Updated rule" },
+      removed_entries: { 3: "Stale rule" },
+    })}`;
+    for (const [id, request, args, output, exitCode] of [
+      ["saved", "memory", "'{}'", `${WORKER_MEMORY_SAVED_MARKER}\n{"success":true}`, 0],
+      ["detailed", "memory", "'{}'", richOutput, 0],
+      ["unchanged", "memory", "'{}'", '{"success":true}', 0],
+      ["read", "memory_read", "'{}'", WORKER_MEMORY_SAVED_MARKER, 0],
+      ["failed", "memory", "'{}'", WORKER_MEMORY_SAVED_MARKER, 1],
     ] as const) {
       bridge.emit("notification", {
         method: "item/completed",
@@ -7322,7 +7336,7 @@ describe("AppProjection", () => {
           item: {
             type: "commandExecution",
             id,
-            command: `${command} ${request} '{}'`,
+            command: `${command} ${request} ${args}`,
             source: "agent",
             cwd: "/work",
             status: "completed",
@@ -7337,7 +7351,23 @@ describe("AppProjection", () => {
       } satisfies ServerNotification);
     }
 
-    await vi.waitFor(() => expect(notices).toEqual(["memory-saved:saved"]));
+    await vi.waitFor(() =>
+      expect(notices.map((notice) => notice.id)).toEqual([
+        "memory-saved:saved",
+        "memory-saved:detailed",
+      ]),
+    );
+    expect(notices[0]).not.toHaveProperty("changes");
+    expect(notices[1]).toMatchObject({
+      id: "memory-saved:detailed",
+      target: "notes",
+      scope: "project",
+      changes: [
+        { action: "add", text: "Run targeted vitest suites" },
+        { action: "patch", text: "Updated rule", previousText: "Old rule" },
+        { action: "remove", text: "Stale rule" },
+      ],
+    });
     const restoredStore = new StateStore(path);
     await restoredStore.load();
     const restored = new AppProjection(
@@ -7350,8 +7380,20 @@ describe("AppProjection", () => {
     expect(detail.turns[0]?.items.map(({ type }) => type)).toEqual([
       "userMessage",
       "workerMemorySaved",
+      "workerMemorySaved",
       "agentMessage",
     ]);
+    expect(detail.turns[0]?.items[2]).toMatchObject({
+      type: "workerMemorySaved",
+      id: "memory-saved:detailed",
+      target: "notes",
+      scope: "project",
+      changes: [
+        { action: "add", text: "Run targeted vitest suites" },
+        { action: "patch", text: "Updated rule", previousText: "Old rule" },
+        { action: "remove", text: "Stale rule" },
+      ],
+    });
     expect(detail.turns[0]?.itemsLoaded).toBe(false);
   });
 

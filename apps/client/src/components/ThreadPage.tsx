@@ -35,7 +35,7 @@ import { Link, matchPath, Navigate, useLocation, useNavigate, useParams } from "
 import {
   DEFAULT_SESSION_SETTINGS,
   WORKER_ARCHITECT_ID,
-  isWorkerMemorySave,
+  parseWorkerMemorySave,
   canonicalServiceTier,
   modelServiceTier,
 } from "@codexnest/protocol";
@@ -71,6 +71,7 @@ import {
   type ArtifactDescriptor,
   type SessionArtifact,
   localDownloadPath,
+  localImagePath,
   sessionArtifacts,
   type ThreadArtifactsResponse,
 } from "../artifacts";
@@ -1171,13 +1172,18 @@ export function ThreadPage({
           const entries = groupActivities(
             activitiesForThreadDisplay(turn.items, isSubagent)
               .map((item): ActivityItem => {
-                if (!showMemoryToolReceipts || !isWorkerMemorySave(item)) return item;
+                if (!showMemoryToolReceipts) return item;
+                const memorySave = parseWorkerMemorySave(item);
+                if (!memorySave) return item;
                 return {
                   type: "workerMemorySaved",
                   id: `memory-saved:${item.id}`,
                   status: "completed",
                   timestamp: turn.startedAt ?? 0,
                   afterItemId: item.id,
+                  ...(memorySave.target ? { target: memorySave.target } : {}),
+                  ...(memorySave.scope ? { scope: memorySave.scope } : {}),
+                  ...(memorySave.changes.length ? { changes: memorySave.changes } : {}),
                 };
               })
               .filter(
@@ -5829,9 +5835,8 @@ function MarkdownImage({
   onLoadImage?: LocalImageLoader;
 }) {
   const { t } = useI18n();
-  const path = cwd ? localDownloadPath(src, cwd) : null;
-  const descriptor = path ? artifactDescriptor(path) : null;
-  const localPath = descriptor?.kind === "image" ? path : null;
+  const localPath = localImagePath(src, cwd);
+  const descriptor = localPath ? artifactDescriptor(localPath) : null;
   const [attempt, setAttempt] = useState(0);
   const [loaded, setLoaded] = useState(false);
   const [state, setState] = useState<
@@ -6225,6 +6230,89 @@ export function SearchHistoryView({
   );
 }
 
+function WorkerMemorySavedNotice({
+  item,
+}: {
+  item: Extract<ActivityItem, { type: "workerMemorySaved" }>;
+}) {
+  const { t } = useI18n();
+  const [expanded, setExpanded] = useState(false);
+  const panelId = useId();
+  const changes = item.changes ?? [];
+
+  if (!changes.length) {
+    return (
+      <div className="message worker-memory-notice" role="status">
+        <CheckIcon aria-hidden="true" />
+        <span>{t("Сохранено в память")}</span>
+      </div>
+    );
+  }
+
+  const metaParts: string[] = [];
+  if (item.target === "notes") metaParts.push(t("Рабочие заметки"));
+  else if (item.target === "user") metaParts.push(t("Предпочтения пользователя"));
+  if (item.scope === "project") metaParts.push(t("проект"));
+  else if (item.scope === "worker") metaParts.push(t("общая память"));
+  const meta = metaParts.join(" · ");
+  const showActionLabels = changes.some((change) => change.action !== "add");
+
+  return (
+    <div className="message worker-memory-notice worker-memory-notice-expandable">
+      <button
+        type="button"
+        className="worker-memory-toggle"
+        aria-expanded={expanded}
+        aria-controls={panelId}
+        onClick={() => setExpanded((current) => !current)}
+      >
+        <CheckIcon className="worker-memory-check" aria-hidden="true" />
+        <span>{t("Сохранено в память")}</span>
+        <ChevronDownIcon className="worker-memory-chevron" aria-hidden="true" />
+      </button>
+      <div id={panelId} className="worker-memory-card" hidden={!expanded}>
+        {expanded && (
+          <>
+            {meta && <p className="worker-memory-meta">{meta}</p>}
+            <ul className="worker-memory-changes">
+              {changes.map((change, index) => {
+                const actionLabel =
+                  change.action === "patch"
+                    ? t("Обновлено")
+                    : change.action === "remove"
+                      ? t("Удалено")
+                      : t("Добавлено");
+                const previousText =
+                  change.action === "patch" &&
+                  change.previousText &&
+                  change.previousText !== change.text
+                    ? change.previousText
+                    : null;
+                return (
+                  <li
+                    key={`${index}:${change.action}:${change.text}`}
+                    className={`worker-memory-change worker-memory-change-${change.action}`}
+                  >
+                    {showActionLabels && (
+                      <span className="worker-memory-change-action">{actionLabel}</span>
+                    )}
+                    <span className="worker-memory-change-text">{change.text}</span>
+                    {previousText && (
+                      <span className="worker-memory-change-previous">
+                        {t("Было: {{text}}", { text: previousText })}
+                      </span>
+                    )}
+                  </li>
+                );
+              })}
+            </ul>
+          </>
+        )}
+      </div>
+    </div>
+  );
+}
+
 export function Activity({
   item,
   threadId,
@@ -6503,12 +6591,7 @@ export function Activity({
     );
   }
   if (item.type === "workerMemorySaved") {
-    return (
-      <div className="message worker-memory-notice" role="status">
-        <CheckIcon aria-hidden="true" />
-        <span>{t("Сохранено в память")}</span>
-      </div>
-    );
+    return <WorkerMemorySavedNotice item={item} />;
   }
   if (item.type === "orchestrationNotice") {
     return (

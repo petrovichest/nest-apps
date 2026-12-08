@@ -561,3 +561,73 @@ it("accepts namespaced OpenRouter refinement model ids", async () => {
     "Invalid Gemini refinement model",
   );
 });
+
+it("resolves relative and absolute thread download paths within cwd and rejects traversal", async () => {
+  const root = await mkdtemp(join(tmpdir(), "gemininest-downloads-"));
+  cleanups.push(() => rm(root, { recursive: true, force: true }));
+  const projectDir = join(root, "project");
+  const subDir = join(projectDir, "subdir");
+  await mkdir(subDir, { recursive: true });
+  const imageFile = join(subDir, "image.png");
+  const outsideFile = join(root, "outside.png");
+  await writeFile(imageFile, "png-bytes");
+  await writeFile(outsideFile, "secret-outside");
+
+  const config = {
+    ...paths({
+      GEMININEST_CONFIG_DIR: join(root, "config"),
+      GEMININEST_STATE_DIR: join(root, "state"),
+      GEMININEST_RUNTIME_DIR: join(root, "runtime"),
+      GEMININEST_AGY_BIN: "/bin/true",
+    }),
+    token: "t".repeat(48),
+  };
+  const engine = new Engine(config);
+  await engine.initialize();
+  cleanups.push(() => engine.close());
+  const app = await buildApp(engine);
+  cleanups.push(() => app.close());
+
+  const headers = { authorization: `Bearer ${config.token}`, "content-type": "application/json" };
+  const project = await engine.addProject(projectDir);
+  const { thread } = await engine.createThread(project.id, "downloads-thread");
+
+  for (const requestedPath of ["subdir/image.png", "./subdir/image.png", imageFile]) {
+    const res = await app.inject({
+      method: "POST",
+      url: `/api/v1/threads/${thread.id}/downloads`,
+      headers,
+      payload: { path: requestedPath },
+    });
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toMatchObject({
+      downloadUrl: expect.stringMatching(/^\/api\/v1\/downloads\//),
+      fileName: "image.png",
+      size: Buffer.byteLength("png-bytes"),
+      expiresAt: expect.any(Number),
+    });
+    const downloaded = await app.inject({ url: res.json().downloadUrl });
+    expect(downloaded.statusCode).toBe(200);
+    expect(downloaded.body).toBe("png-bytes");
+  }
+
+  for (const escapePath of ["../outside.png", "../missing-outside.png"]) {
+    const res = await app.inject({
+      method: "POST",
+      url: `/api/v1/threads/${thread.id}/downloads`,
+      headers,
+      payload: { path: escapePath },
+    });
+    expect(res.statusCode).toBe(403);
+    expect(res.json()).toMatchObject({ error: { code: "forbidden" } });
+  }
+
+  const missing = await app.inject({
+    method: "POST",
+    url: `/api/v1/threads/${thread.id}/downloads`,
+    headers,
+    payload: { path: "subdir/missing.png" },
+  });
+  expect(missing.statusCode).toBe(404);
+  expect(missing.json()).toMatchObject({ error: { code: "not_found" } });
+});
