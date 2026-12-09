@@ -6,7 +6,11 @@ import type { ReplyVerdict } from "@nest-apps/kanban";
 import { AcpClient } from "./acp";
 import type { NativeConfig } from "./native-process";
 
-export type TitleGenerator = (prompt: string, model?: string) => Promise<string | null>;
+export type TitleGenerator = (
+  prompt: string,
+  model?: string,
+  signal?: AbortSignal,
+) => Promise<string | null>;
 export type ReplyCheck = (reply: string, model?: string) => Promise<ReplyVerdict | null>;
 
 const DEFAULT_HELPER_MODEL = "gemini-3.8-flash";
@@ -179,13 +183,14 @@ export function sessionTitlePrompt(text: string): string {
 export function geminiTitleGenerator(
   runPrompt: (options: GeminiPrompt) => Promise<string>,
 ): TitleGenerator {
-  return async (prompt: string, model = DEFAULT_HELPER_MODEL) => {
+  return async (prompt: string, model = DEFAULT_HELPER_MODEL, signal?: AbortSignal) => {
     if (!prompt.trim()) return null;
     try {
       const output = await runPrompt({
         model,
         prompt: sessionTitlePrompt(prompt),
         timeoutMs: 20_000,
+        signal,
       });
       return cleanTitle(output);
     } catch {

@@ -57,7 +57,7 @@ const cleanups: Array<() => Promise<unknown>> = [];
 afterEach(async () => {
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
 });
-async function setup(options?: EngineOptions) {
+async function setup(options?: EngineOptions, envOverrides?: NodeJS.ProcessEnv) {
   const root = await mkdtemp(join(tmpdir(), "gemininest-test-"));
   cleanups.push(() => rm(root, { recursive: true, force: true }));
   const config = {
@@ -66,6 +66,7 @@ async function setup(options?: EngineOptions) {
       GEMININEST_STATE_DIR: join(root, "state"),
       GEMININEST_RUNTIME_DIR: join(root, "run"),
       GEMININEST_AGY_BIN: "/bin/true",
+      ...envOverrides,
     }),
     token: "t".repeat(48),
   };
@@ -248,6 +249,108 @@ it("keeps the long paste-only fallback when the title generator fails", async ()
   expect(fake.calls.filter(({ method }) => method === "session/prompt")).toHaveLength(1);
   expect(generateTitle).toHaveBeenCalledExactlyOnceWith(pasted, undefined);
   expect(engine.summary(thread.id).title).toBe(pasted.slice(0, 100));
+});
+
+it("keeps a generated title when ACP sends a later session_info_update", async () => {
+  const generateTitle = vi.fn(async () => "Домашняя чиабатта");
+  const { engine, fake, thread } = await setup({ generateTitle });
+  await engine.send(thread.id, { input: "Хочу печь домашнюю чиабатту", clientMessageId: "m1" });
+  await vi.waitFor(() => expect(engine.summary(thread.id).title).toBe("Домашняя чиабатта"));
+  fake.update({ sessionUpdate: "session_info_update", title: "Simple Homemade Ciabatta Recipe" });
+  expect(engine.summary(thread.id).title).toBe("Домашняя чиабатта");
+});
+
+describe("rootWorkingAcp title generation", () => {
+  it("defers worker and standard title generation until the root working ACP client closes", async () => {
+    const generateTitle = vi.fn(async (prompt: string) =>
+      prompt.includes("копитрейд") ? "Исследование копитрейдинга" : "Домашняя чиабатта",
+    );
+    const { engine, fake, thread, project } = await setup(
+      { generateTitle },
+      { GEMININEST_ROOT_WORKING_ACP: "1" },
+    );
+    const { thread: workerThread } = await engine.createThread(project.id, "worker-creation", {
+      workerContext: "Ты работаешь как Тимлид исследований.",
+    });
+    engine.setWorkerSummaryProvider((id) =>
+      id === workerThread.id
+        ? { workerSession: { workerId: "lead", name: "Тимлид исследований" } }
+        : {},
+    );
+
+    const workerInput = "Давай исследуем копитрейдинг свежих кошельков инсайдеров";
+    await engine.send(workerThread.id, { input: workerInput, clientMessageId: "w1" });
+    fake.update({ sessionUpdate: "session_info_update", title: "Worker system prompt title" });
+    expect(generateTitle).not.toHaveBeenCalled();
+    expect(engine.summary(workerThread.id).title).toBe(workerInput);
+
+    fake.pending.shift()!.resolve({ stopReason: "end_turn" });
+    await vi.waitFor(() =>
+      expect(engine.summary(workerThread.id).title).toBe("Исследование копитрейдинга"),
+    );
+    expect(generateTitle).toHaveBeenCalledWith(workerInput, undefined, expect.any(AbortSignal));
+
+    // Standard session: interim ACP title during active turn is upgraded once idle.
+    await engine.send(thread.id, { input: "Хочу печь домашнюю чиабатту", clientMessageId: "s1" });
+    fake.update({ sessionUpdate: "session_info_update", title: "Simple Homemade Ciabatta Recipe" });
+    expect(engine.summary(thread.id).title).toBe("Simple Homemade Ciabatta Recipe");
+    expect(generateTitle).toHaveBeenCalledTimes(1);
+
+    fake.pending.shift()!.resolve({ stopReason: "end_turn" });
+    await vi.waitFor(() => expect(engine.summary(thread.id).title).toBe("Домашняя чиабатта"));
+    fake.update({ sessionUpdate: "session_info_update", title: "Late English ACP Title" });
+    expect(engine.summary(thread.id).title).toBe("Домашняя чиабатта");
+  });
+
+  it("preempts in-flight deferred title generation when a new root turn starts and retries after it finishes", async () => {
+    let firstSignal: AbortSignal | undefined;
+    let resolveFirst!: (value: string | null) => void;
+    const generateTitle = vi.fn(async (_prompt: string, _model?: string, signal?: AbortSignal) => {
+      if (!firstSignal) {
+        firstSignal = signal;
+        return new Promise<string | null>((resolve) => {
+          resolveFirst = resolve;
+          signal?.addEventListener("abort", () => resolve(null), { once: true });
+        });
+      }
+      return "Анализ стратегий";
+    });
+    const { engine, fake, thread } = await setup(
+      { generateTitle },
+      { GEMININEST_ROOT_WORKING_ACP: "1" },
+    );
+
+    await engine.send(thread.id, { input: "Проанализируй стратегии", clientMessageId: "m1" });
+    expect(generateTitle).not.toHaveBeenCalled();
+    fake.pending.shift()!.resolve({ stopReason: "end_turn" });
+    await vi.waitFor(() => expect(generateTitle).toHaveBeenCalledTimes(1));
+    expect(firstSignal?.aborted).toBe(false);
+
+    // Starting the next turn aborts the helper prompt before launching the root working client.
+    await engine.send(thread.id, { input: "Продолжай анализ", clientMessageId: "m2" });
+    expect(firstSignal?.aborted).toBe(true);
+    resolveFirst(null);
+
+    fake.pending.shift()!.resolve({ stopReason: "end_turn" });
+    await vi.waitFor(() => expect(engine.summary(thread.id).title).toBe("Анализ стратегий"));
+    expect(generateTitle).toHaveBeenCalledTimes(2);
+  });
+
+  it("cancels deferred title generation if the user renames the thread during the turn", async () => {
+    const generateTitle = vi.fn(async () => "Should not apply");
+    const { engine, fake, thread } = await setup(
+      { generateTitle },
+      { GEMININEST_ROOT_WORKING_ACP: "1" },
+    );
+
+    await engine.send(thread.id, { input: "Первое сообщение", clientMessageId: "m1" });
+    await engine.patchThread(thread.id, { title: "Своё название" });
+    fake.pending.shift()!.resolve({ stopReason: "end_turn" });
+    await vi.waitFor(() => expect(engine.summary(thread.id).state).toBe("completed"));
+    await delay(30);
+    expect(generateTitle).not.toHaveBeenCalled();
+    expect(engine.summary(thread.id).title).toBe("Своё название");
+  });
 });
 
 describe("Gemini send timing", () => {

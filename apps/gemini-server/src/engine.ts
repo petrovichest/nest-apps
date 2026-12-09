@@ -178,6 +178,7 @@ export type StoredThread = {
   browserBinding?: BrowserBindingState;
   artifacts?: StoredArtifactRecord[];
   customTitle?: boolean;
+  generatedTitle?: boolean;
   /** Highest native transcript step_index already reflected in detail.turns. */
   transcriptStepIndex?: number;
   /** Null after delivery. The raw ACP transcript may still contain this private context. */
@@ -378,6 +379,17 @@ export class Engine extends EventEmitter {
   private settingThreads = new Set<string>();
   private changingAccounts = new Set<string>();
   private rootQuotaWaiters = new Set<string>();
+  private pendingTitles = new Map<
+    string,
+    { titleText: string; model?: string; accountId?: string }
+  >();
+  private activeTitleGeneration?: {
+    accountId?: string;
+    controller: AbortController;
+    done: Promise<void>;
+  };
+  private flushingTitles = false;
+  private flushTitlesAgain = false;
   private changingConnection = false;
   private closing = false;
   private outcomes = new Map<
@@ -434,10 +446,13 @@ export class Engine extends EventEmitter {
     this.pollModelsEnabled = options.pollModels ?? !isTestFake;
     this.accounts = new GeminiAccounts(config, {
       poll: this.pollRateLimitsEnabled && !this.customReadRateLimits,
-      canWarm: (accountId) => !this.isAccountBusy(accountId),
+      canWarm: (accountId) =>
+        !this.isAccountBusy(accountId) && this.activeTitleGeneration?.accountId !== accountId,
       replaceCredential: (accountId, commit) => this.replaceWorkingCredential(accountId, commit),
       canRefresh: config.rootWorkingAcp
-        ? (accountId) => !this.clients.has(accountId) || !this.isAccountBusy(accountId)
+        ? (accountId) =>
+            (!this.clients.has(accountId) || !this.isAccountBusy(accountId)) &&
+            this.activeTitleGeneration?.accountId !== accountId
         : undefined,
       warmupModel: () => this.chooseWarmupModel(),
       ...options.accounts,
@@ -523,6 +538,9 @@ export class Engine extends EventEmitter {
       }
       if (!this.changingConnection && this.pollModelsEnabled && !this.data.models.length) {
         this.pollModels();
+      }
+      if (this.config.rootWorkingAcp && this.pendingTitles.size) {
+        void this.flushPendingTitles();
       }
     }
   }
@@ -762,6 +780,7 @@ export class Engine extends EventEmitter {
     if (patch.title !== undefined) {
       summary.title = text(patch.title, "title", 200);
       thread.customTitle = true;
+      this.pendingTitles.delete(id);
     }
     if (typeof patch.pinned === "boolean") summary.pinned = patch.pinned;
     if (typeof patch.archived === "boolean") summary.archived = patch.archived;
@@ -769,6 +788,7 @@ export class Engine extends EventEmitter {
       this.transcriptWatches.delete(id);
       this.backgroundTurnIds.delete(id);
       this.rootQuotaWaiters.delete(id);
+      this.pendingTitles.delete(id);
       if (
         thread.quotaRecovery &&
         ["pending", "waiting", "resuming"].includes(thread.quotaRecovery.state)
@@ -1348,15 +1368,134 @@ export class Engine extends EventEmitter {
 
   private releaseIdleRootClients() {
     if (!this.config.rootWorkingAcp || this.loading.size || this.clientStarts.size) return;
+    const resets: Promise<void>[] = [];
     for (const accountId of this.clients.keys()) {
       if (!this.isAccountBusy(accountId))
-        void this.resetAccountClient(accountId).catch(() => undefined);
+        resets.push(this.resetAccountClient(accountId).catch(() => undefined));
     }
     for (const threadId of [...this.rootQuotaWaiters]) {
       this.rootQuotaWaiters.delete(threadId);
       this.recoverQuota(threadId);
     }
     this.accounts.accountActivityChanged();
+    if (this.pendingTitles.size) {
+      const flush = () => void this.flushPendingTitles();
+      if (resets.length) void Promise.all(resets).then(flush);
+      else flush();
+    }
+  }
+
+  private titleTargetAccountId(accountId?: string): string | undefined {
+    return this.accounts.currentAccount()?.id ?? accountId;
+  }
+
+  private isRootTitleBlocked(accountId?: string): boolean {
+    if (!this.config.rootWorkingAcp) return false;
+    if (this.loading.size || this.clientStarts.size || this.changingConnection) return true;
+    const targetId = this.titleTargetAccountId(accountId);
+    if (!targetId) return false;
+    return (
+      this.changingAccounts.has(targetId) ||
+      this.clients.has(targetId) ||
+      this.isAccountBusy(targetId)
+    );
+  }
+
+  private async preemptActiveTitleGeneration(accountId?: string): Promise<void> {
+    const active = this.activeTitleGeneration;
+    if (!active) return;
+    if (accountId && active.accountId && active.accountId !== accountId) return;
+    active.controller.abort();
+    await active.done.catch(() => undefined);
+  }
+
+  private async applyGeneratedTitle(id: string, generated: string | null): Promise<void> {
+    const current = this.data.threads[id];
+    if (!generated || !current || current.customTitle || current.generatedTitle) return;
+    current.detail.summary.title = generated;
+    current.generatedTitle = true;
+    await this.saveThread(id);
+    this.changed(id);
+  }
+
+  private scheduleTitleGeneration(
+    id: string,
+    titleText: string,
+    model: string | undefined,
+    accountId: string | undefined,
+  ) {
+    if (!this.generateTitle) return;
+    if (this.config.rootWorkingAcp) {
+      this.pendingTitles.set(id, { titleText, model, accountId });
+      if (!this.isRootTitleBlocked(accountId)) void this.flushPendingTitles();
+      return;
+    }
+    void this.generateTitle(titleText, model)
+      .then((generated) => this.applyGeneratedTitle(id, generated))
+      .catch(() => undefined);
+  }
+
+  private async flushPendingTitles(): Promise<void> {
+    if (!this.generateTitle || this.closing || !this.pendingTitles.size) return;
+    if (this.flushingTitles) {
+      this.flushTitlesAgain = true;
+      return;
+    }
+    this.flushingTitles = true;
+    let ranAny = false;
+    try {
+      do {
+        this.flushTitlesAgain = false;
+        for (const [id, pending] of [...this.pendingTitles]) {
+          if (this.closing) return;
+          const current = this.data.threads[id];
+          if (
+            !current ||
+            current.customTitle ||
+            current.generatedTitle ||
+            current.detail.summary.archived
+          ) {
+            this.pendingTitles.delete(id);
+            continue;
+          }
+          const targetId = this.titleTargetAccountId(pending.accountId);
+          if (this.isRootTitleBlocked(targetId)) continue;
+          ranAny = true;
+          const controller = new AbortController();
+          let generated: string | null = null;
+          const run = (async () => {
+            try {
+              generated = await this.generateTitle!(
+                pending.titleText,
+                pending.model,
+                controller.signal,
+              );
+            } catch {
+              generated = null;
+            }
+          })();
+          const active = { accountId: targetId, controller, done: run };
+          this.activeTitleGeneration = active;
+          try {
+            await run;
+          } finally {
+            if (this.activeTitleGeneration === active) this.activeTitleGeneration = undefined;
+          }
+          if (controller.signal.aborted) {
+            if (this.closing) return;
+            break;
+          }
+          if (!generated && this.isRootTitleBlocked(targetId)) {
+            break;
+          }
+          this.pendingTitles.delete(id);
+          await this.applyGeneratedTitle(id, generated).catch(() => undefined);
+        }
+      } while (this.flushTitlesAgain && !this.closing && this.pendingTitles.size);
+    } finally {
+      this.flushingTitles = false;
+      if (ranAny && !this.closing) this.accounts.accountActivityChanged();
+    }
   }
 
   async resetConnection() {
@@ -1372,6 +1511,7 @@ export class Engine extends EventEmitter {
     this.changingConnection = true;
     let changed = false;
     try {
+      await this.preemptActiveTitleGeneration();
       await this.resetConnection();
       await this.accounts.disconnectAll();
       await Promise.all([
@@ -1384,6 +1524,7 @@ export class Engine extends EventEmitter {
     } finally {
       this.changingConnection = false;
       if (changed) this.pollAccount();
+      if (this.config.rootWorkingAcp && this.pendingTitles.size) void this.flushPendingTitles();
     }
   }
 
@@ -1403,10 +1544,12 @@ export class Engine extends EventEmitter {
     }
     this.changingAccounts.add(accountId);
     try {
+      await this.preemptActiveTitleGeneration(accountId);
       await this.resetAccountClient(accountId);
       return await this.accounts.updateProxy(accountId, proxy);
     } finally {
       this.changingAccounts.delete(accountId);
+      if (this.config.rootWorkingAcp && this.pendingTitles.size) void this.flushPendingTitles();
     }
   }
 
@@ -1420,10 +1563,12 @@ export class Engine extends EventEmitter {
     }
     this.changingAccounts.add(accountId);
     try {
+      await this.preemptActiveTitleGeneration(accountId);
       await this.resetAccountClient(accountId);
       return await commit();
     } finally {
       this.changingAccounts.delete(accountId);
+      if (this.config.rootWorkingAcp && this.pendingTitles.size) void this.flushPendingTitles();
     }
   }
 
@@ -1452,6 +1597,9 @@ export class Engine extends EventEmitter {
     if (timing) timing.client = "cold";
 
     const task = (async () => {
+      if (this.config.rootWorkingAcp) {
+        await this.preemptActiveTitleGeneration(accountId);
+      }
       let connection: AccountNativeConnection;
       try {
         connection = await sendPhase(timing, "acquisition", () =>
@@ -1530,6 +1678,7 @@ export class Engine extends EventEmitter {
             this.publish({ type: "attention.removed", attentionId: key });
           }
         }
+        if (this.config.rootWorkingAcp && !this.closing) this.releaseIdleRootClients();
       });
       try {
         await sendPhase(timing, "initialize", () => client.start());
@@ -1542,6 +1691,9 @@ export class Engine extends EventEmitter {
       }
     })().finally(() => {
       this.clientStarts.delete(accountId);
+      if (this.config.rootWorkingAcp && !this.closing && !this.clients.has(accountId)) {
+        this.releaseIdleRootClients();
+      }
     });
     this.clientStarts.set(accountId, task);
     return task;
@@ -2296,26 +2448,11 @@ export class Engine extends EventEmitter {
     }
     this.changed(id);
     if (titleText && this.generateTitle && !options.isContinuation) {
-      const fallbackTitle = thread.detail.summary.title;
       const model =
         this.data.taskDefaults.titleModel ??
         thread.detail.summary.settings.model ??
         this.data.taskDefaults.model;
-      void this.generateTitle(titleText, model)
-        .then(async (generated) => {
-          const current = this.data.threads[id];
-          if (
-            !generated ||
-            !current ||
-            current.customTitle ||
-            current.detail.summary.title !== fallbackTitle
-          )
-            return;
-          current.detail.summary.title = generated;
-          await this.save();
-          this.changed(id);
-        })
-        .catch(() => undefined);
+      this.scheduleTitleGeneration(id, titleText, model, entry.accountId);
     }
     if ((!queue && !queueBehindCommandWait) || !this.active.has(id))
       await this.dispatch(id, message, entry, timing, options.commandWait);
@@ -3579,6 +3716,7 @@ export class Engine extends EventEmitter {
       update.sessionUpdate === "session_info_update" &&
       update.title &&
       !thread.customTitle &&
+      !thread.generatedTitle &&
       !this.workerSummaryProvider?.(id).workerSession
     ) {
       thread.detail.summary.title = String(update.title).slice(0, 200);
@@ -3876,6 +4014,8 @@ export class Engine extends EventEmitter {
 
   async close() {
     this.closing = true;
+    this.pendingTitles.clear();
+    this.activeTitleGeneration?.controller.abort();
     if (this.commandWaitTimer) clearTimeout(this.commandWaitTimer);
     if (this.transcriptWatchTimer) clearTimeout(this.transcriptWatchTimer);
     this.transcriptWatchTimer = undefined;
@@ -3893,6 +4033,7 @@ export class Engine extends EventEmitter {
       ...this.recoveries.values(),
       ...this.manualRecoveries.values(),
       ...this.accountFailureTasks,
+      this.activeTitleGeneration?.done,
       this.rateLimitsRequest,
       this.modelsRequest,
     ]);
