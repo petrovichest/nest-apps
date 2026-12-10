@@ -2946,7 +2946,37 @@ export class Engine extends EventEmitter {
         if (this.backgroundDispatches.get(id) === state) {
           this.backgroundDispatches.delete(id);
         }
-        if (!this.closing) void this.releaseIdleRootClients();
+        let startedNext = false;
+        if (
+          !this.closing &&
+          !state.cancelled &&
+          !this.active.has(id) &&
+          !this.commandWaitPrompts.has(id) &&
+          !this.backgroundDispatches.has(id)
+        ) {
+          const thread = this.data.threads[id];
+          if (thread && !thread.detail.summary.archived && !thread.commandWait) {
+            const next = thread.detail.queuedMessages.find(
+              (queued) =>
+                queued.status === "queued" &&
+                !queued.deliveryError &&
+                !isInternalContinuationMessageId(queued.id),
+            );
+            const previousStillAhead =
+              thread.detail.queuedMessages.includes(message) && message.status === "queued";
+            if (next && next !== message && !previousStillAhead) {
+              try {
+                const nextAccountId = this.resolveTargetAccountId(thread);
+                this.validateLaunchAccount(nextAccountId);
+                this.startBackgroundDispatch(id, next, nextAccountId);
+                startedNext = true;
+              } catch {
+                // Leave next queued if no launchable account is currently available.
+              }
+            }
+          }
+        }
+        if (!this.closing && !startedNext) void this.releaseIdleRootClients();
       }
     })();
     state.promise = run;

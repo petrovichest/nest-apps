@@ -1995,6 +1995,61 @@ describe("Non-blocking POST /api/v1/threads/:id/queue on cold start", () => {
     });
     expect(noAcc.statusCode).toBe(503);
   });
+
+  it("automatically dispatches M2 when M1 is deleted during blocked cold session/load and M2 is queued", async () => {
+    const { engine, fake, config, thread } = await setup();
+    const app = await buildApp(engine);
+    cleanups.push(() => app.close());
+    const headers = { authorization: `Bearer ${config.token}` };
+
+    // Establish nativeId on turn 1, then reset connection so the next send hits cold session/load.
+    await engine.send(thread.id, { input: "seed", clientMessageId: "seed-m2" });
+    fake.pending.shift()!.resolve({ stopReason: "end_turn" });
+    await vi.waitFor(() => expect(engine.summary(thread.id).state).toBe("completed"));
+    await engine.resetConnection();
+
+    const loadGate = Promise.withResolvers<void>();
+    const origRequest = fake.request.bind(fake);
+    fake.request = async (method: string, params: any) => {
+      if (method === "session/load") await loadGate.promise;
+      return origRequest(method, params);
+    };
+
+    // 1. Send M1 on cold start -> starts background dispatch blocked on session/load.
+    const r1 = await app.inject({
+      method: "POST",
+      url: `/api/v1/threads/${thread.id}/queue`,
+      headers,
+      payload: { input: "message one", clientMessageId: "m1-del" },
+    });
+    expect(r1.statusCode).toBe(200);
+
+    // 2. While session/load is still pending, delete M1 and send M2!
+    const del = await app.inject({
+      method: "DELETE",
+      url: `/api/v1/threads/${thread.id}/queue/m1-del`,
+      headers,
+    });
+    expect(del.statusCode).toBe(200);
+
+    const r2 = await app.inject({
+      method: "POST",
+      url: `/api/v1/threads/${thread.id}/queue`,
+      headers,
+      payload: { input: "message two", clientMessageId: "m2-next" },
+    });
+    expect(r2.statusCode).toBe(200);
+
+    // 3. Unblock session/load -> M1 must NOT be prompted, M2 must be dispatched automatically!
+    loadGate.resolve();
+    await vi.waitFor(() => expect(fake.pending).toHaveLength(1));
+    const prompts = fake.calls.filter((c) => c.method === "session/prompt");
+    expect(prompts.map((p) => p.params.prompt[0].text)).toEqual(["seed", "message two"]);
+    expect(engine.detail(thread.id).queuedMessages).toEqual([]);
+
+    fake.pending.shift()!.resolve({ stopReason: "end_turn" });
+    await vi.waitFor(() => expect(engine.summary(thread.id).state).toBe("completed"));
+  });
 });
 
 describe("Checkpoint minimization in commitDelivery", () => {
