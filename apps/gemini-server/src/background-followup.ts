@@ -17,8 +17,7 @@ const EXIT_CODE_OUTPUT_PATTERN = /\bCommand exited with code\s+-?\d+/i;
 const MANAGED_TERMINAL_STATUS_PATTERN =
   /\bStatus\s*:\s*(?:DONE|COMPLETED|FAILED|KILLED|CANCELLED|CANCELED|ERROR|STOPPED|EXITED)\b/i;
 
-const MANAGED_RUNNING_STATUS_PATTERN =
-  /\bStatus\s*:\s*(?:RUNNING|PENDING|IN_PROGRESS|QUEUED)\b/i;
+const MANAGED_RUNNING_STATUS_PATTERN = /\bStatus\s*:\s*(?:RUNNING|PENDING|IN_PROGRESS|QUEUED)\b/i;
 
 const SUBAGENT_TERMINAL_PATTERN = /\b(?:subagent\s+(?:finished|completed)|final result)\b/i;
 

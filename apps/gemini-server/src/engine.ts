@@ -118,6 +118,7 @@ const TRANSCRIPT_WATCH_DEFAULT_MS = 15 * 60_000;
 const TRANSCRIPT_WATCH_BACKGROUND_MS = 60 * 60_000;
 const BACKGROUND_FOLLOW_UP_DELAYS_MS = [15_000, 30_000, 60_000];
 const BACKGROUND_FOLLOW_UP_TTL_MS = 10 * 60_000;
+const BACKGROUND_IDLE_SETTLE_MS = 1_500;
 
 export const capabilities: AppCapabilities = {
   codexManagement: false,
@@ -317,6 +318,7 @@ export interface EngineOptions {
   transcriptPollMs?: number;
   backgroundFollowUpDelaysMs?: number[];
   backgroundFollowUpTtlMs?: number;
+  backgroundIdleSettleMs?: number;
 }
 
 type CommandWaitOutcome = Omit<NonNullable<TurnView["backgroundCommand"]>, "startedAt">;
@@ -338,6 +340,7 @@ type BackgroundFollowUp = {
   expiresAt: number;
   expireOnly?: boolean;
   timer?: NodeJS.Timeout;
+  settleTimer?: NodeJS.Timeout;
   dispatching?: boolean;
 };
 
@@ -403,6 +406,7 @@ export class Engine extends EventEmitter {
   private readonly backgroundFollowUpChains = new Map<string, BackgroundFollowUpChain>();
   private readonly backgroundFollowUpDelaysMs: number[];
   private readonly backgroundFollowUpTtlMs: number;
+  private readonly backgroundIdleSettleMs: number;
   private readonly declinedToolCalls = new Map<string, Set<string>>();
   private readonly journalPrompts = new Map<string, Set<QueuedMessage>>();
   private readonly deliverySnapshot = new DeliverySnapshot();
@@ -479,6 +483,7 @@ export class Engine extends EventEmitter {
       ? [...options.backgroundFollowUpDelaysMs]
       : [...BACKGROUND_FOLLOW_UP_DELAYS_MS];
     this.backgroundFollowUpTtlMs = options.backgroundFollowUpTtlMs ?? BACKGROUND_FOLLOW_UP_TTL_MS;
+    this.backgroundIdleSettleMs = options.backgroundIdleSettleMs ?? BACKGROUND_IDLE_SETTLE_MS;
     const isTestFake = config.agyBin === "/bin/true";
     this.customReadRateLimits = options.readRateLimits;
     this.pollRateLimitsEnabled = options.pollRateLimits ?? !isTestFake;
@@ -1944,7 +1949,8 @@ export class Engine extends EventEmitter {
       detail.queuedMessages = detail.queuedMessages.filter((message) => message.id !== messageId);
       delete thread.receipts[messageId];
       detail.summary.queuedMessageCount = detail.queuedMessages.filter(
-        (message) => message.deliveryMode !== "steer" && !isInternalContinuationMessageId(message.id),
+        (message) =>
+          message.deliveryMode !== "steer" && !isInternalContinuationMessageId(message.id),
       ).length;
     }
     if (
@@ -2045,12 +2051,59 @@ export class Engine extends EventEmitter {
       clearTimeout(followUp.timer);
       followUp.timer = undefined;
     }
+    if (followUp.settleTimer) {
+      clearTimeout(followUp.settleTimer);
+      followUp.settleTimer = undefined;
+    }
   }
 
-  private discardBackgroundFollowUp(
-    id: string,
-    finalState?: "completed" | "interrupted",
-  ): boolean {
+  private deferBackgroundFollowUp(id: string) {
+    const followUp = this.backgroundFollowUps.get(id);
+    if (!followUp || followUp.dispatching) return;
+    this.clearBackgroundFollowUpTimer(followUp);
+    const now = Date.now();
+    const remainingMs = Math.max(0, followUp.expiresAt - now);
+    const rawDelay =
+      this.backgroundFollowUpDelaysMs[followUp.attempt] ??
+      this.backgroundFollowUpDelaysMs.at(-1) ??
+      BACKGROUND_FOLLOW_UP_DELAYS_MS[0]!;
+    const expireOnly = rawDelay >= remainingMs;
+    followUp.expireOnly = expireOnly || undefined;
+    const delayMs = expireOnly ? remainingMs : Math.max(0, rawDelay);
+    followUp.timer = setTimeout(() => {
+      followUp.timer = undefined;
+      void this.runBackgroundFollowUp(id, followUp);
+    }, delayMs);
+    followUp.timer.unref?.();
+  }
+
+  private scheduleBackgroundIdleSettle(id: string) {
+    const followUp = this.backgroundFollowUps.get(id);
+    if (!followUp || followUp.dispatching) return;
+    this.clearBackgroundFollowUpTimer(followUp);
+    const remainingMs = Math.max(0, followUp.expiresAt - Date.now());
+    const delayMs = Math.min(Math.max(0, this.backgroundIdleSettleMs), remainingMs);
+    followUp.settleTimer = setTimeout(() => {
+      followUp.settleTimer = undefined;
+      if (this.closing || this.backgroundFollowUps.get(id) !== followUp || followUp.dispatching) {
+        return;
+      }
+      const thread = this.data.threads[id];
+      const bgTurnId = this.backgroundTurnIds.get(id);
+      const bgTurn =
+        thread && bgTurnId
+          ? thread.detail.turns.find((candidate) => candidate.id === bgTurnId)
+          : undefined;
+      const completion = this.completeBackgroundFollowUp(id, bgTurn);
+      this.changed(id);
+      void (completion ? completion.then(() => this.saveThread(id)) : this.saveThread(id)).catch(
+        () => this.emit("storageError"),
+      );
+    }, delayMs);
+    followUp.settleTimer.unref?.();
+  }
+
+  private discardBackgroundFollowUp(id: string, finalState?: "completed" | "interrupted"): boolean {
     const followUp = this.backgroundFollowUps.get(id);
     this.backgroundFollowUpChains.delete(id);
     if (!followUp) return false;
@@ -2183,10 +2236,13 @@ export class Engine extends EventEmitter {
     if (this.active.has(id) || this.admissions.has(id) || this.settingThreads.has(id)) {
       const remaining = followUp.expiresAt - Date.now();
       if (remaining > 0) {
-        followUp.timer = setTimeout(() => {
-          followUp.timer = undefined;
-          void this.runBackgroundFollowUp(id, followUp);
-        }, Math.min(250, remaining));
+        followUp.timer = setTimeout(
+          () => {
+            followUp.timer = undefined;
+            void this.runBackgroundFollowUp(id, followUp);
+          },
+          Math.min(250, remaining),
+        );
         followUp.timer.unref?.();
         return;
       }
@@ -2228,25 +2284,20 @@ export class Engine extends EventEmitter {
           expiresAt: followUp.expiresAt,
           accountId: followUp.accountId,
         });
-        await this.admit(
-          id,
-          { clientMessageId, input: prompt },
-          true,
-          {
-            forcedAccountId: followUp.accountId,
-            isContinuation: true,
-            backgroundFollowUp: true,
-          },
-        );
+        await this.admit(id, { clientMessageId, input: prompt }, true, {
+          forcedAccountId: followUp.accountId,
+          isContinuation: true,
+          backgroundFollowUp: true,
+        });
       });
     } catch {
       this.backgroundFollowUpChains.delete(id);
       if (this.backgroundFollowUps.get(id) === followUp) {
         const completion = this.completeBackgroundFollowUp(id);
         this.changed(id);
-        await (
-          completion ? completion.then(() => this.saveThread(id)) : this.saveThread(id)
-        ).catch(() => this.emit("storageError"));
+        await (completion ? completion.then(() => this.saveThread(id)) : this.saveThread(id)).catch(
+          () => this.emit("storageError"),
+        );
       } else if (
         !this.closing &&
         !this.active.has(id) &&
@@ -3605,7 +3656,13 @@ export class Engine extends EventEmitter {
     ) {
       const pendingTasks = detectUnfinishedBackgroundTasks(threadTools, { declinedToolCallIds });
       if (pendingTasks.length > 0) {
-        this.scheduleBackgroundFollowUp(id, turn.id, ownerAccountId, pendingTasks, prevFollowUpChain);
+        this.scheduleBackgroundFollowUp(
+          id,
+          turn.id,
+          ownerAccountId,
+          pendingTasks,
+          prevFollowUpChain,
+        );
       }
     }
     const waiting = commandWaiting || this.backgroundFollowUps.has(id);
@@ -3718,7 +3775,8 @@ export class Engine extends EventEmitter {
       .then(async () => {
         if (status !== "completed" || this.closing) return;
         const next = detail.queuedMessages.find(
-          (m) => m.status === "queued" && !m.deliveryError && !isInternalContinuationMessageId(m.id),
+          (m) =>
+            m.status === "queued" && !m.deliveryError && !isInternalContinuationMessageId(m.id),
         );
         if (next && !this.active.has(id)) await this.sendQueued(id, next.id, true);
       })
@@ -3797,7 +3855,7 @@ export class Engine extends EventEmitter {
     return turn;
   }
 
-  private finalizeBackgroundTurnSummary(thread: StoredThread, turn: TurnView) {
+  private finalizeBackgroundTurnSummary(thread: StoredThread, turn: TurnView, markUnread = true) {
     let lastAgentIndex = -1;
     for (let i = 0; i < turn.items.length; i++) {
       if (turn.items[i]!.type === "agentMessage") lastAgentIndex = i;
@@ -3815,8 +3873,10 @@ export class Engine extends EventEmitter {
       }
     }
     thread.detail.summary.updatedAt = Date.now();
-    thread.detail.summary.unread = true;
-    thread.detail.summary.unseen = true;
+    if (markUnread) {
+      thread.detail.summary.unread = true;
+      thread.detail.summary.unseen = true;
+    }
   }
 
   private applyIdleUpdate(thread: StoredThread, update: any) {
@@ -3856,20 +3916,17 @@ export class Engine extends EventEmitter {
       updated = true;
     }
     if (updated) {
-      this.finalizeBackgroundTurnSummary(thread, turn);
-      if (
-        (update.sessionUpdate === "agent_message_chunk" ||
-          update.sessionUpdate === "agent_thought_chunk") &&
-        this.backgroundFollowUps.has(id)
-      ) {
-        const completion = this.completeBackgroundFollowUp(id, turn);
-        this.changed(id);
-        void (completion ? completion.then(() => this.saveThread(id)) : this.saveThread(id)).catch(
-          () => this.emit("storageError"),
-        );
+      if (this.backgroundFollowUps.has(id)) {
+        this.finalizeBackgroundTurnSummary(thread, turn, false);
+        if (update.sessionUpdate === "agent_message_chunk") {
+          this.scheduleBackgroundIdleSettle(id);
+        } else {
+          this.deferBackgroundFollowUp(id);
+        }
       } else {
-        this.schedule(id);
+        this.finalizeBackgroundTurnSummary(thread, turn, true);
       }
+      this.schedule(id);
     }
   }
 
@@ -4083,10 +4140,22 @@ export class Engine extends EventEmitter {
     }
     if (!syncedForReplay.length) return;
     this.replayGuard(id).recordSyncedPostTurnItems(syncedForReplay);
-    this.finalizeBackgroundTurnSummary(thread, turn);
-    const completion = this.backgroundFollowUps.has(id)
-      ? this.completeBackgroundFollowUp(id, turn)
-      : undefined;
+    const lastStep = plannerSteps.at(-1);
+    const hasFinalTranscriptAnswer = Boolean(
+      lastStep && lastStep.content.trim().length > 0 && lastStep.toolCalls.length === 0,
+    );
+    let completion: Promise<void> | undefined;
+    if (this.backgroundFollowUps.has(id)) {
+      if (hasFinalTranscriptAnswer) {
+        this.finalizeBackgroundTurnSummary(thread, turn, true);
+        completion = this.completeBackgroundFollowUp(id, turn);
+      } else {
+        this.finalizeBackgroundTurnSummary(thread, turn, false);
+        this.deferBackgroundFollowUp(id);
+      }
+    } else {
+      this.finalizeBackgroundTurnSummary(thread, turn, true);
+    }
     this.changed(id);
     await (completion ? completion.then(() => this.saveThread(id)) : this.saveThread(id)).catch(
       () => this.emit("storageError"),

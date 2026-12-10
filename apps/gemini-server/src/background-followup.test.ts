@@ -1,6 +1,6 @@
 import { EventEmitter } from "node:events";
 import { existsSync } from "node:fs";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -9,10 +9,7 @@ import type { ServerFrame } from "@codexnest/protocol";
 import { writeJsonAtomic } from "../../claude-server/src/io";
 import type { AcpClient } from "./acp";
 import { buildApp } from "./app";
-import {
-  backgroundFollowUpMessage,
-  detectUnfinishedBackgroundTasks,
-} from "./background-followup";
+import { backgroundFollowUpMessage, detectUnfinishedBackgroundTasks } from "./background-followup";
 import { commandWaitHint, isWaitCommand } from "./command-wait";
 import { paths } from "./config";
 import { Engine, type EngineOptions } from "./engine";
@@ -85,11 +82,13 @@ afterEach(async () => {
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
 });
 
-async function setupEngine(options: {
-  rootWorkingAcp?: boolean;
-  engineOptions?: EngineOptions;
-  withApp?: boolean;
-} = {}) {
+async function setupEngine(
+  options: {
+    rootWorkingAcp?: boolean;
+    engineOptions?: EngineOptions;
+    withApp?: boolean;
+  } = {},
+) {
   const root = await mkdtemp(join(tmpdir(), "gemininest-bg-followup-"));
   cleanups.push(() => rm(root, { recursive: true, force: true }));
   const config = {
@@ -156,9 +155,9 @@ describe("Layer 1: strengthened commandWaitHint", () => {
     expect(hint).toContain("Tool is running as a background task");
     expect(hint).toContain("manage_task");
     const lastLine = hint.split("\n").at(-1)!;
-    expect(isWaitCommand("/tmp/gemininest-state", turnId, lastLine.replace("YOUR_COMMAND", "npm test"))).toBe(
-      true,
-    );
+    expect(
+      isWaitCommand("/tmp/gemininest-state", turnId, lastLine.replace("YOUR_COMMAND", "npm test")),
+    ).toBe(true);
   });
 });
 
@@ -292,7 +291,9 @@ describe("Layer 3: flexible & safe isWaitCommand", () => {
     // Command 2 exits with status 7 -> triggers continuation
     await writeFile(markerPath, "7\n");
     await vi.waitFor(() => expect(fake.pending).toHaveLength(1), { timeout: 3_000 });
-    expect(fake.pending[0]!.promptText).toContain('Background command "Slow" exited with status 7.');
+    expect(fake.pending[0]!.promptText).toContain(
+      'Background command "Slow" exited with status 7.',
+    );
     fake.pending.shift()!.resolve({ stopReason: "end_turn" });
     await vi.waitFor(() => expect(engine.summary(thread.id).state).toBe("completed"));
   });
@@ -324,7 +325,9 @@ describe("Layer 2: detectUnfinishedBackgroundTasks unit rules", () => {
         name: "invoke_subagent",
         status: "completed",
         rawInput: { Role: "Researcher", TypeName: "research" },
-        content: [{ type: "content", content: { text: "Launched subagent conversationId: sub-9" } }],
+        content: [
+          { type: "content", content: { text: "Launched subagent conversationId: sub-9" } },
+        ],
       },
       {
         toolCallId: "c4",
@@ -385,7 +388,10 @@ describe("Layer 2: detectUnfinishedBackgroundTasks unit rules", () => {
           toolCallId: "with-exit",
           name: "run_command",
           status: "completed",
-          rawOutput: { exit_code: 0, output: "Tool is running as a background task\nCommand exited with code 0" },
+          rawOutput: {
+            exit_code: 0,
+            output: "Tool is running as a background task\nCommand exited with code 0",
+          },
         },
         // Daemon run_command
         {
@@ -423,7 +429,9 @@ describe("Layer 2: detectUnfinishedBackgroundTasks unit rules", () => {
           content: [
             {
               type: "content",
-              content: { text: "Tool is running as a background task with task id: sess/task-kill" },
+              content: {
+                text: "Tool is running as a background task with task id: sess/task-kill",
+              },
             },
           ],
         },
@@ -441,7 +449,9 @@ describe("Layer 2: detectUnfinishedBackgroundTasks unit rules", () => {
           content: [
             {
               type: "content",
-              content: { text: "Tool is running as a background task with task id: sess/task-done" },
+              content: {
+                text: "Tool is running as a background task with task id: sess/task-done",
+              },
             },
           ],
         },
@@ -643,7 +653,9 @@ describe("Layer 2: server-side safety net for unwrapped background tasks", () =>
         name: "manage_task",
         status: "completed",
         rawInput: { Action: "status", TaskId: "native/task-long" },
-        content: [{ type: "content", content: { text: "Task: native/task-long\nStatus: RUNNING" } }],
+        content: [
+          { type: "content", content: { text: "Task: native/task-long\nStatus: RUNNING" } },
+        ],
       });
       fake.pending.shift()!.resolve({ stopReason: "end_turn" });
       if (attempt < 3) {
@@ -727,7 +739,10 @@ describe("Layer 2: server-side safety net for unwrapped background tasks", () =>
       toolCallId: "wrapped-handoff",
       name: "run_command",
       status: "in_progress",
-      rawInput: { CommandLine: wrapper.replace("YOUR_COMMAND", "deploy.sh"), toolSummary: "Deploy" },
+      rawInput: {
+        CommandLine: wrapper.replace("YOUR_COMMAND", "deploy.sh"),
+        toolSummary: "Deploy",
+      },
     });
     fake.pending.shift()!.resolve({ stopReason: "end_turn" });
 
@@ -738,18 +753,21 @@ describe("Layer 2: server-side safety net for unwrapped background tasks", () =>
 
     await writeFile(markerPath, "0\n");
     await vi.waitFor(() => expect(fake.pending).toHaveLength(1), { timeout: 3_000 });
-    expect(fake.pending[0]!.promptText).toContain('Background command "Deploy" exited with status 0.');
+    expect(fake.pending[0]!.promptText).toContain(
+      'Background command "Deploy" exited with status 0.',
+    );
     fake.pending.shift()!.resolve({ stopReason: "end_turn" });
     await vi.waitFor(() => expect(engine.summary(thread.id).state).toBe("completed"));
     await vi.waitFor(() => expect(fake.closed).toBe(true));
   });
 
-  it("cancels background follow-up and completes immediately when Antigravity self-wakes via idle session/update", async () => {
+  it("cancels background follow-up after settle when Antigravity self-wakes via idle session/update", async () => {
     const { engine, thread, currentClient } = await setupEngine({
       rootWorkingAcp: false,
       engineOptions: {
         backgroundFollowUpDelaysMs: [300, 500, 700],
         backgroundFollowUpTtlMs: 5_000,
+        backgroundIdleSettleMs: 60,
       },
     });
     const completions: Array<{ id: string; completed: boolean }> = [];
@@ -770,7 +788,12 @@ describe("Layer 2: server-side safety net for unwrapped background tasks", () =>
       toolCallId: "bg-idle",
       name: "run_command",
       status: "completed",
-      content: [{ type: "content", content: { text: "Tool is running as a background task with task id: sess/t1" } }],
+      content: [
+        {
+          type: "content",
+          content: { text: "Tool is running as a background task with task id: sess/t1" },
+        },
+      ],
     });
     fake.pending.shift()!.resolve({ stopReason: "end_turn" });
 
@@ -790,6 +813,236 @@ describe("Layer 2: server-side safety net for unwrapped background tasks", () =>
 
     // Wait past the original 300ms delay -> no continuation prompt is sent!
     await delay(380);
+    expect(fake.calls.filter((c) => c.method === "session/prompt")).toHaveLength(1);
+  });
+
+  it("keeps rootWorkingAcp alive through a multi-chunk idle stream (thought -> chunks -> tool -> final chunks) and releases only after settle", async () => {
+    const { engine, thread, currentClient } = await setupEngine({
+      rootWorkingAcp: true,
+      engineOptions: {
+        backgroundFollowUpDelaysMs: [400, 600, 800],
+        backgroundFollowUpTtlMs: 5_000,
+        backgroundIdleSettleMs: 120,
+      },
+    });
+    const completions: Array<{ id: string; completed: boolean }> = [];
+    engine.setWorkerSummaryProvider(
+      () => ({
+        workerSession: { workerId: "w1", name: "Backend", role: "Backend" },
+        workerCompletionNotification: null,
+      }),
+      async (_threadId, turn) => {
+        completions.push({ id: turn.id, completed: turn.completed });
+      },
+    );
+
+    await engine.send(thread.id, { input: "Build and summarize", clientMessageId: "m-stream" });
+    const fake = currentClient();
+    fake.update({
+      sessionUpdate: "tool_call",
+      toolCallId: "bg-stream",
+      name: "run_command",
+      status: "completed",
+      content: [
+        {
+          type: "content",
+          content: { text: "Tool is running as a background task with task id: sess/stream-1" },
+        },
+      ],
+    });
+    fake.pending.shift()!.resolve({ stopReason: "end_turn" });
+
+    await vi.waitFor(() => expect(engine.hasPendingBackgroundFollowUps).toBe(true));
+    expect(fake.closed).toBe(false);
+
+    // Step 1: idle thought chunk must NOT complete or close rootWorkingAcp, and defers follow-up timer.
+    await delay(150);
+    fake.update({
+      sessionUpdate: "agent_thought_chunk",
+      content: { type: "text", text: "Анализирую результат сборки..." },
+    });
+    expect(fake.closed).toBe(false);
+    expect(engine.summary(thread.id).state).toBe("running");
+    expect(completions.some((c) => c.completed)).toBe(false);
+
+    // Step 2: first message chunk starts settle timer, client stays alive.
+    await delay(100);
+    fake.update({
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: "Сборка завершена. " },
+    });
+    expect(fake.closed).toBe(false);
+    expect(engine.summary(thread.id).state).toBe("running");
+
+    // Step 3: mid-stream tool call cancels pending 120ms settle and defers follow-up timer.
+    await delay(60);
+    fake.update({
+      sessionUpdate: "tool_call",
+      toolCallId: "idle-check-log",
+      name: "read_file",
+      title: "build.log",
+      status: "completed",
+      content: [{ type: "content", content: { text: "0 warnings" } }],
+    });
+    // Wait longer than settle (120ms) and past the original 400ms follow-up timer:
+    // neither premature completion nor continuation should fire!
+    await delay(160);
+    expect(fake.closed).toBe(false);
+    expect(engine.summary(thread.id).state).toBe("running");
+    expect(completions.some((c) => c.completed)).toBe(false);
+    expect(fake.calls.filter((c) => c.method === "session/prompt")).toHaveLength(1);
+
+    // Step 4: final message chunks arrive and debounce settle timer.
+    fake.update({
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: "Предупреждений нет, " },
+    });
+    await delay(60);
+    expect(fake.closed).toBe(false);
+    expect(engine.summary(thread.id).state).toBe("running");
+
+    fake.update({
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: "артефакт готов." },
+    });
+    expect(fake.closed).toBe(false);
+    expect(engine.summary(thread.id).state).toBe("running");
+
+    // After settle elapses with no more chunks, thread completes with ALL chunks and root ACP closes.
+    await vi.waitFor(() => expect(engine.summary(thread.id).state).toBe("completed"), {
+      timeout: 2_000,
+    });
+    await vi.waitFor(() => expect(fake.closed).toBe(true));
+    expect(engine.hasPendingBackgroundFollowUps).toBe(false);
+    expect(completions.at(-1)?.completed).toBe(true);
+    const bgTurn = engine.detail(thread.id).turns[1]!;
+    expect(
+      bgTurn.items
+        .filter((item) => item.type === "agentMessage")
+        .map((item) => (item as { text: string }).text),
+    ).toEqual(["Сборка завершена. ", "Предупреждений нет, артефакт готов."]);
+    expect(fake.calls.filter((c) => c.method === "session/prompt")).toHaveLength(1);
+  });
+
+  it("defers background follow-up on intermediate transcript thinking/toolCalls steps and completes only on a final text step without toolCalls", async () => {
+    const { engine, config, thread, currentClient } = await setupEngine({
+      rootWorkingAcp: false,
+      engineOptions: {
+        transcriptPollMs: 25,
+        backgroundFollowUpDelaysMs: [300, 500, 700],
+        backgroundFollowUpTtlMs: 5_000,
+      },
+    });
+    const completions: Array<{ id: string; completed: boolean }> = [];
+    engine.setWorkerSummaryProvider(
+      () => ({
+        workerSession: { workerId: "w1", name: "Backend", role: "Backend" },
+        workerCompletionNotification: null,
+      }),
+      async (_threadId, turn) => {
+        completions.push({ id: turn.id, completed: turn.completed });
+      },
+    );
+
+    const writeSteps = async (steps: Array<Record<string, unknown>>) => {
+      const logsDir = join(
+        config.nativeDir,
+        "gemininest",
+        "brain",
+        "native-bg-session",
+        ".system_generated",
+        "logs",
+      );
+      await mkdir(logsDir, { recursive: true });
+      await writeFile(
+        join(logsDir, "transcript_full.jsonl"),
+        steps.map((step) => JSON.stringify(step)).join("\n") + "\n",
+      );
+    };
+
+    await engine.send(thread.id, { input: "Собери и проверь", clientMessageId: "m-tr" });
+    const fake = currentClient();
+    fake.update({
+      sessionUpdate: "tool_call",
+      toolCallId: "bg-tr",
+      name: "run_command",
+      status: "completed",
+      content: [
+        {
+          type: "content",
+          content: { text: "Tool is running as a background task with task id: sess/tr-1" },
+        },
+      ],
+    });
+    fake.update({
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: "Запустил сборку..." },
+    });
+    const baseSteps: Array<Record<string, unknown>> = [
+      {
+        step_index: 1,
+        source: "USER_EXPLICIT",
+        type: "USER_INPUT",
+        status: "DONE",
+        created_at: "2026-12-10T08:00:00Z",
+        content: "Собери и проверь",
+      },
+      {
+        step_index: 2,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        created_at: "2026-12-10T08:00:01Z",
+        content: "Запустил сборку...",
+      },
+    ];
+    await writeSteps(baseSteps);
+    fake.pending.shift()!.resolve({ stopReason: "end_turn" });
+
+    await vi.waitFor(() => expect(engine.thread(thread.id).transcriptStepIndex).toBe(2));
+    expect(engine.hasPendingBackgroundFollowUps).toBe(true);
+    expect(engine.summary(thread.id).state).toBe("running");
+
+    // Intermediate post-turn step with thinking + toolCalls (even with commentary text) must NOT complete!
+    await delay(120);
+    const intermediateStep = {
+      step_index: 3,
+      source: "MODEL",
+      type: "PLANNER_RESPONSE",
+      status: "DONE",
+      created_at: "2026-12-10T08:00:10Z",
+      thinking: "Сборка завершилась, теперь прочитаю артефакт.",
+      content: "Проверяю лог...",
+      tool_calls: [{ name: "read_file", args: { Path: "/tmp/build.log" } }],
+    };
+    await writeSteps([...baseSteps, intermediateStep]);
+
+    await vi.waitFor(() => expect(engine.thread(thread.id).transcriptStepIndex).toBe(3));
+    expect(engine.summary(thread.id).state).toBe("running");
+    expect(engine.hasPendingBackgroundFollowUps).toBe(true);
+    expect(completions.some((c) => c.completed)).toBe(false);
+
+    // Wait past the original 300ms timer (deferral pushed it forward by another 300ms) -> still no continuation!
+    await delay(200);
+    expect(fake.calls.filter((c) => c.method === "session/prompt")).toHaveLength(1);
+    expect(engine.summary(thread.id).state).toBe("running");
+
+    // Final post-turn step with text and no tool_calls -> completes immediately!
+    const finalStep = {
+      step_index: 4,
+      source: "MODEL",
+      type: "PLANNER_RESPONSE",
+      status: "DONE",
+      created_at: "2026-12-10T08:00:12Z",
+      content: "Сборка и проверка полностью успешны.",
+      tool_calls: [],
+    };
+    await writeSteps([...baseSteps, intermediateStep, finalStep]);
+
+    await vi.waitFor(() => expect(engine.summary(thread.id).state).toBe("completed"));
+    expect(engine.hasPendingBackgroundFollowUps).toBe(false);
+    expect(engine.summary(thread.id).unread).toBe(true);
+    expect(completions.at(-1)?.completed).toBe(true);
     expect(fake.calls.filter((c) => c.method === "session/prompt")).toHaveLength(1);
   });
 
@@ -833,7 +1086,10 @@ describe("Layer 2: server-side safety net for unwrapped background tasks", () =>
         expect(engine.summary(thread.id).state).toBe("interrupted");
         await vi.waitFor(() => expect(fake.closed).toBe(true));
       } else if (action === "userSend") {
-        await engine.send(thread.id, { input: "Nevermind, check git status", clientMessageId: "u-override" });
+        await engine.send(thread.id, {
+          input: "Nevermind, check git status",
+          clientMessageId: "u-override",
+        });
         expect(engine.hasPendingBackgroundFollowUps).toBe(false);
         expect(fake.pending).toHaveLength(1);
         expect(fake.pending[0]!.promptText).toContain("Nevermind, check git status");
