@@ -372,7 +372,8 @@ export class GeminiCliManager {
     if (
       this.engine.accounts.loggingIn ||
       this.engine.activeCount > 0 ||
-      this.engine.hasPendingCommandWaits
+      this.engine.hasPendingCommandWaits ||
+      this.engine.hasPendingBackgroundFollowUps
     ) {
       throw new AppError(
         "conflict",

@@ -1,5 +1,5 @@
 import type { QueuedMessage, TurnView } from "@codexnest/protocol";
-import { constants, mkdirSync } from "node:fs";
+import { constants, mkdirSync, rmdirSync, unlinkSync } from "node:fs";
 import { open, rmdir, unlink } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import type { ServiceInvocation } from "./systemd-command-wait";
@@ -16,28 +16,41 @@ export type CommandWait = {
 };
 
 export const commandWaitDurationMs = 24 * 60 * 60_000;
+const uuidPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const messagePrefix = "gemini-command-exit:";
+const backgroundFollowUpPrefix = "gemini-bg-followup:";
 export const waitMessageId = (wait: CommandWait) => messagePrefix + wait.turnId;
 export const isWaitMessageId = (id: string) =>
-  id.startsWith(messagePrefix) &&
-  /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(id.slice(messagePrefix.length));
+  id.startsWith(messagePrefix) && uuidPattern.test(id.slice(messagePrefix.length));
+
+export const backgroundFollowUpMessageId = (id: string) => backgroundFollowUpPrefix + id;
+export const isBackgroundFollowUpMessageId = (id: string) =>
+  id.startsWith(backgroundFollowUpPrefix) &&
+  uuidPattern.test(id.slice(backgroundFollowUpPrefix.length));
+
+export const isInternalContinuationMessageId = (id: string) =>
+  isWaitMessageId(id) || isBackgroundFollowUpMessageId(id);
 
 export const waitOriginTurnId = (id: string) =>
   isWaitMessageId(id) ? id.slice(messagePrefix.length) : undefined;
 
 export function publicTurn(turn: TurnView): TurnView {
   const items = turn.items.filter(
-    (item) => item.type !== "userMessage" || !isWaitMessageId(item.id),
+    (item) => item.type !== "userMessage" || !isInternalContinuationMessageId(item.id),
   );
   return items.length === turn.items.length ? turn : { ...turn, items };
 }
 
 export function publicQueue(messages: QueuedMessage[]): QueuedMessage[] {
-  return messages.filter((message) => !isWaitMessageId(message.id));
+  return messages.filter((message) => !isInternalContinuationMessageId(message.id));
 }
 
 function marker(stateDir: string, turnId: string) {
   return join(stateDir, "command-waits", turnId, "exit");
+}
+
+function escapeRegExp(value: string) {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
 const prefix = "if ( ";
@@ -48,11 +61,15 @@ function wrapperEnd(stateDir: string, turnId: string) {
 
 export function commandWaitHint(stateDir: string, turnId: string) {
   return (
-    "GeminiNest: For a long local command whose result is needed after this turn, " +
-    "use run_command with WaitMsBeforeAsync=500 and the wrapper below verbatim except for YOUR_COMMAND. " +
-    "Run it once through normal approval, keep the work inside the wrapper, and save output separately if needed. " +
-    "After it starts in the background, end the turn. GeminiNest resumes this session with its exit status. " +
-    "Use at most one wrapper per turn. For other work, use your usual tools.\n" +
+    "GeminiNest ACP override (important): Reactive Wakeup after end_turn does NOT work here " +
+    "(including built-in schedule), and ending a turn with an unregistered background task may terminate it. " +
+    "Never end a turn promising to return after a build, test, SSH, or deploy unless you used the wrapper below " +
+    "(or a transient systemd service). " +
+    "For any command that may take >10s (build, tests, SSH, deploy), immediately use run_command with " +
+    "WaitMsBeforeAsync=500 and the wrapper below verbatim except for YOUR_COMMAND (save output separately if needed, " +
+    "at most one wrapper per turn), then end the turn — GeminiNest will resume this session with its exit status. " +
+    'If a plain run_command still goes to background ("Tool is running as a background task"), do NOT end the turn: ' +
+    "wait for its result via manage_task/logs or restart it with the wrapper.\n" +
     prefix +
     "YOUR_COMMAND" +
     wrapperEnd(stateDir, turnId)
@@ -60,15 +77,35 @@ export function commandWaitHint(stateDir: string, turnId: string) {
 }
 
 export function isWaitCommand(stateDir: string, turnId: string, command: unknown) {
-  return (
-    typeof command === "string" &&
-    command.startsWith(prefix) &&
-    command.trimEnd().endsWith(wrapperEnd(stateDir, turnId))
+  if (typeof command !== "string") return false;
+  const trimmed = command.trim();
+  const prefixMatch = /^if\s*\(/.exec(trimmed);
+  if (!prefixMatch) return false;
+  const markerPath = marker(stateDir, turnId);
+  const singleQuoted = "'" + markerPath.replaceAll("'", "'\\''") + "'";
+  const markerPatterns = [escapeRegExp(singleQuoted)];
+  if (!/["$`\\!\r\n]/.test(markerPath)) {
+    markerPatterns.push(escapeRegExp(`"${markerPath}"`));
+  }
+  const suffixRegex = new RegExp(
+    `\\)\\s*;\\s*then\\s+status=0\\s*;\\s*else\\s+status=\\$\\?\\s*;\\s*fi\\s*;\\s*` +
+      `\\(\\s*umask\\s+022\\s*;\\s*set\\s+-C\\s*;\\s*` +
+      `printf\\s+(?:'%s\\\\n'|"%s\\\\n")\\s+(?:"\\$status"|\\$status)\\s*>\\s*(?:${markerPatterns.join("|")})\\s*\\)\\s*;\\s*` +
+      `exit\\s+(?:"\\$status"|\\$status)$`,
   );
+  const suffixMatch = suffixRegex.exec(trimmed);
+  if (!suffixMatch || suffixMatch.index <= prefixMatch[0].length) return false;
+  return trimmed.slice(prefixMatch[0].length, suffixMatch.index).trim().length > 0;
 }
 
 export function createCommandMarkerDirectory(stateDir: string, wait: CommandWait) {
-  mkdirSync(dirname(marker(stateDir, wait.turnId)), { recursive: true, mode: 0o700 });
+  const path = marker(stateDir, wait.turnId);
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  try {
+    unlinkSync(path);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
 }
 
 export async function readCommandExit(stateDir: string, wait: CommandWait) {
@@ -91,6 +128,20 @@ export async function readCommandExit(stateDir: string, wait: CommandWait) {
     return Number(value);
   } finally {
     await file.close();
+  }
+}
+
+export function removeCommandMarkerSync(stateDir: string, wait: CommandWait) {
+  const path = marker(stateDir, wait.turnId);
+  try {
+    unlinkSync(path);
+  } catch {
+    // Ignore missing or already-removed marker files.
+  }
+  try {
+    rmdirSync(dirname(path));
+  } catch {
+    // Ignore missing or non-empty marker directories.
   }
 }
 

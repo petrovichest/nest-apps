@@ -35,7 +35,7 @@ import {
 import { readGitChanges } from "../../claude-server/src/git-changes";
 import { AppManager } from "./app-management";
 import { GeminiCliManager } from "./cli-management";
-import { isWaitMessageId } from "./command-wait";
+import { isInternalContinuationMessageId } from "./command-wait";
 import { isAuthorizedBrainArtifactPath, resolveGeminiSessionArtifacts } from "./artifacts";
 import {
   BrowserExtensionError,
@@ -547,13 +547,7 @@ export async function buildApp(engine: Engine, options: BuildAppOptions = {}) {
   });
   app.delete<{ Params: { id: string } }>("/api/v1/projects/:id", async (req) => {
     engine.project(req.params.id);
-    if (
-      Object.values(engine.data.threads).some(
-        (t) =>
-          t.detail.summary.projectId === req.params.id &&
-          (t.detail.summary.currentTurnId || t.commandWait),
-      )
-    )
+    if (engine.hasActiveRuns(req.params.id))
       throw new AppError("В проекте выполняются задачи.", 409, "conflict");
     engine.data.projects = engine.data.projects.filter((p) => p.id !== req.params.id);
     for (const thread of Object.values(engine.data.threads))
@@ -849,7 +843,7 @@ export async function buildApp(engine: Engine, options: BuildAppOptions = {}) {
     async (req) => {
       const detail = engine.thread(req.params.id).detail;
       const message = detail.queuedMessages.find((m) => m.id === req.params.messageId);
-      if (isWaitMessageId(req.params.messageId))
+      if (isInternalContinuationMessageId(req.params.messageId))
         throw new AppError("not_found", "Queued message not found", 404);
       if (message?.status === "dispatching" && !message.deliveryError)
         throw new AppError("Сообщение уже отправляется.", 409, "conflict");
@@ -866,7 +860,7 @@ export async function buildApp(engine: Engine, options: BuildAppOptions = {}) {
       const message = engine
         .thread(req.params.id)
         .detail.queuedMessages.find((m) => m.id === req.params.messageId);
-      if (!message || message.status !== "queued" || isWaitMessageId(message.id))
+      if (!message || message.status !== "queued" || isInternalContinuationMessageId(message.id))
         throw new AppError("Сообщение уже отправлено.", 409, "conflict");
       const body = object(req.body);
       const input = text(body.input);

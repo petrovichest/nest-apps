@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { createInterface } from "node:readline";
 import type { ActivityItem, ThreadSearchOccurrence, TurnView } from "@codexnest/protocol";
 
-import { isWaitMessageId } from "./command-wait";
+import { isInternalContinuationMessageId } from "./command-wait";
 
 const BEFORE = 60;
 const AFTER = 120;
@@ -99,7 +99,7 @@ export async function threadMessageMatch(
   const internalPrompts: string[] = [];
   for (const turn of turns) {
     for (const item of turn.items) {
-      if (item.type === "userMessage" && isWaitMessageId(item.id)) {
+      if (item.type === "userMessage" && isInternalContinuationMessageId(item.id)) {
         internalPrompts.push(item.text);
         continue;
       }

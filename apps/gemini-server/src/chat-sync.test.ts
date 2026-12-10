@@ -503,7 +503,8 @@ describe("Scenario 2: post-end_turn background agent messages and warm-client de
     ]);
 
     currentClient().pending.shift()!.resolve({ stopReason: "end_turn" });
-    await vi.waitFor(() => expect(engine.summary(thread.id).state).toBe("completed"));
+    await vi.waitFor(() => expect(engine.detail(thread.id).turns[0]?.status).toBe("completed"));
+    expect(engine.summary(thread.id).state).toBe("running");
     await vi.waitFor(() => expect(engine.thread(thread.id).transcriptStepIndex).toBe(12));
 
     // Background command finishes 35s later while ACP stays idle -> Antigravity appends reactive wakeup steps.
@@ -553,6 +554,7 @@ describe("Scenario 2: post-end_turn background agent messages and warm-client de
 
     // Real agent message must appear automatically WITHOUT user sending anything!
     await vi.waitFor(() => expect(engine.detail(thread.id).turns).toHaveLength(2));
+    expect(engine.summary(thread.id).state).toBe("completed");
     const bgTurn = engine.detail(thread.id).turns[1]!;
     expect(bgTurn.items.map((i) => ({ type: i.type, text: (i as any).text }))).toEqual([
       { type: "reasoning", text: "Сборка завершилась успешно, сообщаю пользователю." },
@@ -645,7 +647,8 @@ describe("Scenario 2: post-end_turn background agent messages and warm-client de
       },
     ]);
     currentClient().pending.shift()!.resolve({ stopReason: "end_turn" });
-    await vi.waitFor(() => expect(engine.summary(thread.id).state).toBe("completed"));
+    await vi.waitFor(() => expect(engine.detail(thread.id).turns[0]?.status).toBe("completed"));
+    expect(engine.summary(thread.id).state).toBe("running");
     await vi.waitFor(() => expect(engine.thread(thread.id).transcriptStepIndex).toBe(59));
 
     // Late flush of Turn 6's own message (step 60) must NOT duplicate into a new turn!
@@ -876,7 +879,8 @@ describe("Scenario 2: post-end_turn background agent messages and warm-client de
       },
     ]);
     currentClient().pending.shift()!.resolve({ stopReason: "end_turn" });
-    await vi.waitFor(() => expect(engine.summary(thread.id).state).toBe("completed"));
+    await vi.waitFor(() => expect(engine.detail(thread.id).turns[0]?.status).toBe("completed"));
+    expect(engine.summary(thread.id).state).toBe("running");
     await vi.waitFor(() => expect(engine.thread(thread.id).transcriptStepIndex).toBe(2));
 
     // Step 3 arrives first, then Step 4 appends to the same background turn.
@@ -907,6 +911,7 @@ describe("Scenario 2: post-end_turn background agent messages and warm-client de
       },
     ]);
     await vi.waitFor(() => expect(engine.detail(thread.id).turns).toHaveLength(2));
+    expect(engine.summary(thread.id).state).toBe("completed");
 
     await writeTranscript(config.nativeDir, "native-session", [
       {

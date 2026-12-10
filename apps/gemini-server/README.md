@@ -172,12 +172,16 @@ in the wrapper and submits it through Antigravity's regular `run_command` with
 the command once, captures its numeric exit status, and writes it to a private
 GeminiNest directory. Save stdout/stderr separately when the next step needs them.
 
-GeminiNest recognizes the wrapper in the same turn's ACP `run_command` update.
+GeminiNest recognizes the wrapper in the same turn's ACP `run_command` update
+(tolerating whitespace/newline variations, safe double-quoted marker paths, and
+`exit $status` while strictly enforcing the exact marker path, `umask 022`,
+`set -C`, and no trailing commands).
 When the shell writes the exit status and the session is idle, GeminiNest queues
 one continuation in the original native session. Exit status zero and nonzero
 both trigger delivery. If ACP reports a terminal exit code in the originating
 turn, Gemini already receives that result in the turn and the server clears the
-wait. An update that reports background launch without an exit code keeps the
+wait and removes the marker synchronously so a subsequent wrapped command in the
+same turn starts cleanly. An update that reports background launch without an exit code keeps the
 registration. Antigravity 1.5.9 reports `in_progress` before approval and again
 on launch, including for commands that finish within the same turn. GeminiNest
 reserves the marker directory and saves the registration before forwarding
@@ -189,18 +193,27 @@ running and can be stopped from chat or Kanban. The originating turn exposes
 `backgroundCommand` over HTTP and realtime with the start of waiting and the
 state, exit code, or reason. Preparation failures carry the failure time if
 waiting never began. The continuation input stays in ACP and delivery storage.
-The server watches only registered waits. Both ACP modes use the same wrapper
-and queue. A registered wait keeps the root ACP process open while the command
-runs.
+Both ACP modes use the same wrapper and queue. A registered wait keeps the root
+ACP process open while the command runs.
 
-The wrapper is opt-in, supports one waiting command per session, and requires
-the command to return control to its shell. Commands launched without the wrapper,
-indefinite processes, and shells killed before writing the marker cannot trigger
-a continuation. The wait expires after 24 hours. Interrupting or archiving
-the session cancels the wait. A background process can remain alive depending on
-the ACP mode and how the command was launched. Restarting the GeminiNest daemon
-drops unresolved waits and shows a diagnostic in the originating turn. GeminiNest
-does not repeat the command or replay an uncertain ACP prompt.
+The wrapper supports one waiting command per session and requires the command to
+return control to its shell. Its wait expires after 24 hours. Interrupting or
+archiving the session cancels the wait. A background process can remain alive
+depending on the ACP mode and how the command was launched. Restarting the
+GeminiNest daemon drops unresolved waits and shows a diagnostic in the
+originating turn. GeminiNest does not repeat the command or replay an uncertain
+ACP prompt.
+
+If an agent still ends a turn with an unwrapped non-daemon background task
+(`run_command` running in the background, `invoke_subagent`, background
+`run_workflow`, or non-daemon `schedule`), GeminiNest keeps an in-memory
+follow-up guard active: the session stays `running` (keeping the live root ACP
+process open so the background child is not terminated on idle release) and
+sends up to three hidden continuation checks with backoff (15s, 30s, 60s; 10m
+total TTL) into the same ACP process so the agent can report the final result or
+move the wait onto the command-wait wrapper. Self-waking replies from
+Antigravity (`transcript_full.jsonl` or idle ACP updates), Stop/archive, new
+user input, disconnect, or daemon shutdown cancel the guard immediately.
 
 Antigravity 1.5.9 was exercised with synthetic OAuth and model responses in a
 network namespace. For a controlled foreground-to-background transition,

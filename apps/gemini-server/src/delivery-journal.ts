@@ -9,7 +9,7 @@ import {
   type QueuedMessage,
   type TurnView,
 } from "@codexnest/protocol";
-import { isWaitMessageId } from "./command-wait";
+import { isInternalContinuationMessageId } from "./command-wait";
 import { messageTitleText } from "./title";
 import type { State, StoredThread } from "./engine";
 
@@ -206,7 +206,7 @@ function applyRecord(state: State, entry: DeliveryRecord) {
       };
     }
     if (
-      !isWaitMessageId(message.id) &&
+      !isInternalContinuationMessageId(message.id) &&
       !thread.customTitle &&
       detail.summary.title === "Новая сессия"
     )
