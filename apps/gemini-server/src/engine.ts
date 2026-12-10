@@ -119,6 +119,7 @@ const TRANSCRIPT_WATCH_BACKGROUND_MS = 60 * 60_000;
 const BACKGROUND_FOLLOW_UP_DELAYS_MS = [15_000, 30_000, 60_000];
 const BACKGROUND_FOLLOW_UP_TTL_MS = 10 * 60_000;
 const BACKGROUND_IDLE_SETTLE_MS = 1_500;
+const DEFAULT_ROOT_IDLE_RELEASE_MS = 120_000;
 
 export const capabilities: AppCapabilities = {
   codexManagement: false,
@@ -319,6 +320,7 @@ export interface EngineOptions {
   backgroundFollowUpDelaysMs?: number[];
   backgroundFollowUpTtlMs?: number;
   backgroundIdleSettleMs?: number;
+  rootIdleReleaseMs?: number;
 }
 
 type CommandWaitOutcome = Omit<NonNullable<TurnView["backgroundCommand"]>, "startedAt">;
@@ -390,7 +392,14 @@ export class Engine extends EventEmitter {
   private clients = new Map<string, AccountClientEntry>();
   private clientStarts = new Map<string, Promise<AccountClientEntry>>();
   private loading = new Map<string, Promise<void>>();
+  private readonly loadingAccount = new Map<string, string>();
   private admissions = new Map<string, Promise<unknown>>();
+  private readonly backgroundDispatches = new Map<
+    string,
+    { accountId: string; messageId: string; cancelled: boolean; promise: Promise<void> }
+  >();
+  private readonly rootIdleTimers = new Map<string, NodeJS.Timeout>();
+  private readonly rootIdleReleaseMs: number;
   private readonly unsavedAdmissions = new WeakSet<QueuedMessage>();
   private readonly deliveryBindings = new Set<string>();
   private readonly checkpointThreads = new Map<string, symbol>();
@@ -484,6 +493,7 @@ export class Engine extends EventEmitter {
       : [...BACKGROUND_FOLLOW_UP_DELAYS_MS];
     this.backgroundFollowUpTtlMs = options.backgroundFollowUpTtlMs ?? BACKGROUND_FOLLOW_UP_TTL_MS;
     this.backgroundIdleSettleMs = options.backgroundIdleSettleMs ?? BACKGROUND_IDLE_SETTLE_MS;
+    this.rootIdleReleaseMs = Math.max(0, options.rootIdleReleaseMs ?? DEFAULT_ROOT_IDLE_RELEASE_MS);
     const isTestFake = config.agyBin === "/bin/true";
     this.customReadRateLimits = options.readRateLimits;
     this.pollRateLimitsEnabled = options.pollRateLimits ?? !isTestFake;
@@ -493,6 +503,17 @@ export class Engine extends EventEmitter {
       poll: this.pollRateLimitsEnabled && !this.customReadRateLimits,
       canWarm: (accountId) =>
         !this.isAccountBusy(accountId) && this.activeTitleGeneration?.accountId !== accountId,
+      beforeOrdinaryCli: config.rootWorkingAcp
+        ? async (accountId) => {
+            if (!this.isAccountBusy(accountId)) {
+              await this.releaseIdleRootClients({
+                immediate: true,
+                accountId,
+                forOrdinaryCli: true,
+              });
+            }
+          }
+        : undefined,
       replaceCredential: (accountId, commit) => this.replaceWorkingCredential(accountId, commit),
       canRefresh: config.rootWorkingAcp
         ? (accountId) =>
@@ -526,6 +547,12 @@ export class Engine extends EventEmitter {
     this.emit("account");
     if (!this.closing) {
       this.publish({ type: "geminiAccounts.changed", geminiAccounts: status });
+      if (this.config.rootWorkingAcp) {
+        void this.releaseIdleRootClients({
+          immediate: true,
+          ...(status.currentAccountId ? { excludeAccountId: status.currentAccountId } : {}),
+        });
+      }
       if (!this.customReadRateLimits) {
         const nextLimits = this.accounts.currentRateLimits();
         if (JSON.stringify(this.rateLimits) !== JSON.stringify(nextLimits)) {
@@ -598,8 +625,15 @@ export class Engine extends EventEmitter {
   }
 
   isAccountBusy(accountId: string): boolean {
+    if (this.clientStarts.has(accountId)) return true;
     for (const [threadId, owner] of this.activeAccount) {
       if (owner === accountId && this.active.has(threadId)) return true;
+    }
+    for (const owner of this.loadingAccount.values()) {
+      if (owner === accountId) return true;
+    }
+    for (const dispatch of this.backgroundDispatches.values()) {
+      if (dispatch.accountId === accountId) return true;
     }
     for (const threadId of [
       ...this.loading.keys(),
@@ -618,6 +652,14 @@ export class Engine extends EventEmitter {
     return this.changingAccounts.has(accountId);
   }
 
+  async selectAccount(accountId: string): Promise<GeminiAccountsStatus> {
+    const status = await this.accounts.select(accountId);
+    if (this.config.rootWorkingAcp) {
+      await this.releaseIdleRootClients({ immediate: true, excludeAccountId: accountId });
+    }
+    return status;
+  }
+
   private pollAccount() {
     if (this.changingConnection) return;
     if (this.pollRateLimitsEnabled) this.pollRateLimits();
@@ -633,7 +675,15 @@ export class Engine extends EventEmitter {
     const targetId = accountId ?? this.accounts.currentAccount()?.id;
     if (targetId && this.changingAccounts.has(targetId))
       throw new AppError("Настройки подключения меняются. Повторите попытку.", 409, "conflict");
-    const existing = targetId ? this.clients.get(targetId) : undefined;
+    if (this.config.rootWorkingAcp && targetId) {
+      await this.releaseIdleRootClients({
+        immediate: true,
+        accountId: targetId,
+        forOrdinaryCli: true,
+      });
+    }
+    const existing =
+      !this.config.rootWorkingAcp && targetId ? this.clients.get(targetId) : undefined;
     if (existing) return action(existing.connection);
     let connection: AccountNativeConnection;
     try {
@@ -740,7 +790,13 @@ export class Engine extends EventEmitter {
   }
 
   get activeCount() {
-    return this.active.size + this.loading.size + this.admissions.size + this.settingThreads.size;
+    return (
+      this.active.size +
+      this.loading.size +
+      this.admissions.size +
+      this.settingThreads.size +
+      this.backgroundDispatches.size
+    );
   }
 
   get hasPendingCommandWaits() {
@@ -757,7 +813,8 @@ export class Engine extends EventEmitter {
       if (
         thread.detail.summary.currentTurnId ||
         thread.commandWait ||
-        this.backgroundFollowUps.has(id)
+        this.backgroundFollowUps.has(id) ||
+        this.backgroundDispatches.has(id)
       ) {
         return true;
       }
@@ -861,6 +918,8 @@ export class Engine extends EventEmitter {
       this.backgroundTurnIds.delete(id);
       this.rootQuotaWaiters.delete(id);
       this.pendingTitles.delete(id);
+      const pendingDispatch = this.backgroundDispatches.get(id);
+      if (pendingDispatch) pendingDispatch.cancelled = true;
       if (
         thread.quotaRecovery &&
         ["pending", "waiting", "resuming"].includes(thread.quotaRecovery.state)
@@ -1101,6 +1160,13 @@ export class Engine extends EventEmitter {
       threadId: id,
       messages: publicQueue(detail.queuedMessages),
     });
+  }
+
+  private clearSchedule(id: string) {
+    const timer = this.timers.get(id);
+    if (!timer) return;
+    clearTimeout(timer);
+    this.timers.delete(id);
   }
 
   private schedule(id: string) {
@@ -1439,7 +1505,36 @@ export class Engine extends EventEmitter {
     return { thread: summary, draft: draft ?? null };
   }
 
+  private clearRootIdleTimer(accountId?: string): void {
+    if (accountId !== undefined) {
+      const timer = this.rootIdleTimers.get(accountId);
+      if (timer) {
+        clearTimeout(timer);
+        this.rootIdleTimers.delete(accountId);
+      }
+      return;
+    }
+    for (const timer of this.rootIdleTimers.values()) clearTimeout(timer);
+    this.rootIdleTimers.clear();
+  }
+
+  private scheduleRootIdleRelease(accountId: string): void {
+    if (this.closing || !this.clients.has(accountId) || this.isAccountBusy(accountId)) {
+      this.clearRootIdleTimer(accountId);
+      return;
+    }
+    this.clearRootIdleTimer(accountId);
+    const timer = setTimeout(() => {
+      this.rootIdleTimers.delete(accountId);
+      if (this.closing || this.isAccountBusy(accountId)) return;
+      void this.releaseIdleRootClients({ immediate: true, accountId });
+    }, this.rootIdleReleaseMs);
+    timer.unref?.();
+    this.rootIdleTimers.set(accountId, timer);
+  }
+
   private async resetAccountClient(accountId: string) {
+    this.clearRootIdleTimer(accountId);
     const entry = this.clients.get(accountId);
     if (!entry) return;
     this.clients.delete(accountId);
@@ -1456,22 +1551,48 @@ export class Engine extends EventEmitter {
     await entry.connection.close().catch(() => undefined);
   }
 
-  private releaseIdleRootClients() {
-    if (!this.config.rootWorkingAcp || this.loading.size || this.clientStarts.size) return;
+  async releaseIdleRootClients(
+    options: {
+      immediate?: boolean;
+      accountId?: string;
+      excludeAccountId?: string;
+      forOrdinaryCli?: boolean;
+    } = {},
+  ): Promise<void> {
+    if (!this.config.rootWorkingAcp) return;
+    const { immediate = false, accountId, excludeAccountId, forOrdinaryCli = false } = options;
+    const candidates = accountId
+      ? this.clients.has(accountId)
+        ? [accountId]
+        : []
+      : [...this.clients.keys()].filter((id) => id !== excludeAccountId);
+    const currentAccountId = this.accounts.currentAccount()?.id;
     const resets: Promise<void>[] = [];
-    for (const accountId of this.clients.keys()) {
-      if (!this.isAccountBusy(accountId))
-        resets.push(this.resetAccountClient(accountId).catch(() => undefined));
+    for (const id of candidates) {
+      if (this.isAccountBusy(id)) {
+        this.clearRootIdleTimer(id);
+        continue;
+      }
+      const isNonSelected = Boolean(currentAccountId && id !== currentAccountId);
+      if (immediate || this.rootIdleReleaseMs <= 0 || isNonSelected) {
+        this.clearRootIdleTimer(id);
+        resets.push(this.resetAccountClient(id).catch(() => undefined));
+      } else {
+        this.scheduleRootIdleRelease(id);
+      }
     }
+    if (resets.length) await Promise.all(resets);
+    if (this.closing || forOrdinaryCli) return;
     for (const threadId of [...this.rootQuotaWaiters]) {
-      this.rootQuotaWaiters.delete(threadId);
-      this.recoverQuota(threadId);
+      const recovery = this.data.threads[threadId]?.quotaRecovery;
+      if (!recovery || !this.isAccountBusy(recovery.failedAccountId)) {
+        this.rootQuotaWaiters.delete(threadId);
+        if (recovery) this.recoverQuota(threadId);
+      }
     }
     this.accounts.accountActivityChanged();
     if (this.pendingTitles.size) {
-      const flush = () => void this.flushPendingTitles();
-      if (resets.length) void Promise.all(resets).then(flush);
-      else flush();
+      void this.flushPendingTitles();
     }
   }
 
@@ -1674,6 +1795,7 @@ export class Engine extends EventEmitter {
     if (this.changingAccounts.has(accountId)) {
       throw new AppError("Настройки подключения меняются. Повторите попытку.", 409, "conflict");
     }
+    this.clearRootIdleTimer(accountId);
     const existing = this.clients.get(accountId);
     if (existing) {
       if (timing) timing.client = "warm";
@@ -1722,6 +1844,7 @@ export class Engine extends EventEmitter {
         }
       });
       client.once("disconnected", () => {
+        this.clearRootIdleTimer(accountId);
         if (this.clients.get(accountId) === entry) {
           this.clients.delete(accountId);
           if (!this.closing) {
@@ -1777,7 +1900,7 @@ export class Engine extends EventEmitter {
             this.publish({ type: "attention.removed", attentionId: key });
           }
         }
-        if (this.config.rootWorkingAcp && !this.closing) this.releaseIdleRootClients();
+        if (this.config.rootWorkingAcp && !this.closing) void this.releaseIdleRootClients();
       });
       try {
         await sendPhase(timing, "initialize", () => client.start());
@@ -1791,7 +1914,7 @@ export class Engine extends EventEmitter {
     })().finally(() => {
       this.clientStarts.delete(accountId);
       if (this.config.rootWorkingAcp && !this.closing && !this.clients.has(accountId)) {
-        this.releaseIdleRootClients();
+        void this.releaseIdleRootClients();
       }
     });
     this.clientStarts.set(accountId, task);
@@ -1968,7 +2091,7 @@ export class Engine extends EventEmitter {
   }
 
   private accountActivityChanged() {
-    if (this.config.rootWorkingAcp) this.releaseIdleRootClients();
+    if (this.config.rootWorkingAcp) void this.releaseIdleRootClients();
     else this.accounts.accountActivityChanged();
   }
 
@@ -2348,6 +2471,7 @@ export class Engine extends EventEmitter {
   ): Promise<AccountClientEntry> {
     const thread = this.thread(id);
     const targetAccountId = this.resolveTargetAccountId(thread, forcedAccountId);
+    this.clearRootIdleTimer(targetAccountId);
     const existingClient = this.clients.get(targetAccountId);
     if (existingClient?.loaded.has(id) && thread.accountId === targetAccountId) {
       if (timing) timing.client = "warm";
@@ -2365,6 +2489,7 @@ export class Engine extends EventEmitter {
       }
     }
     let resolvedEntry!: AccountClientEntry;
+    this.loadingAccount.set(id, targetAccountId);
     const task = (async () => {
       const entry = await sendPhase(timing, "clientWait", () =>
         this.getClient(targetAccountId, timing),
@@ -2445,20 +2570,23 @@ export class Engine extends EventEmitter {
       // Reopening an unchanged session only changes the in-memory loaded set.
       if (
         bindingChanged ||
-        defaults !== thread.defaults ||
+        !isDeepStrictEqual(defaults, thread.defaults) ||
         models !== this.data.models ||
         !isDeepStrictEqual(options, thread.options)
       ) {
         if (this.deliveryWriter) this.deliveryBindings.add(id);
         if (!bindingInAdmission) await sendPhase(timing, "sessionSave", () => this.save());
       }
-    })().finally(() => this.loading.delete(id));
+    })().finally(() => {
+      this.loading.delete(id);
+      this.loadingAccount.delete(id);
+    });
     this.loading.set(id, task);
     await task;
     return resolvedEntry;
   }
 
-  private configure(thread: StoredThread, result: any) {
+  private configure(thread: StoredThread, result: any): boolean {
     const { options: oldOptions, defaults: oldDefaults } = thread;
     if (Array.isArray(result.configOptions)) thread.options = result.configOptions;
     const options = thread.options ?? [];
@@ -2470,11 +2598,10 @@ export class Engine extends EventEmitter {
       model: model?.currentValue ?? result.models?.currentModelId,
       reasoningEffort: effort?.currentValue,
     };
-    if (
-      this.deliveryWriter &&
-      (!isDeepStrictEqual(oldOptions, thread.options) || oldDefaults !== thread.defaults)
-    )
-      this.deliveryBindings.add(thread.detail.summary.id);
+    const bindingChanged =
+      !isDeepStrictEqual(oldOptions, thread.options) ||
+      !isDeepStrictEqual(oldDefaults, thread.defaults);
+    if (this.deliveryWriter && bindingChanged) this.deliveryBindings.add(thread.detail.summary.id);
     const values = (option: any): any[] =>
       (option?.options ?? []).flatMap((o: any) => o.options ?? [o]);
     const existingById = new Map(this.data.models.map((item) => [item.id, item]));
@@ -2522,6 +2649,7 @@ export class Engine extends EventEmitter {
             supportsPersonality: existing?.supportsPersonality ?? false,
           };
         });
+    let modelsChanged = false;
     if (models.length) {
       const preferredId =
         existingDefaultId && models.some((item) => item.id === existingDefaultId)
@@ -2532,8 +2660,10 @@ export class Engine extends EventEmitter {
       if (JSON.stringify(this.data.models) !== JSON.stringify(models)) {
         this.data.models = models;
         this.publish({ type: "models.changed", models });
+        modelsChanged = true;
       }
     }
+    return bindingChanged || modelsChanged;
   }
 
   async settings(id: string, patch: Record<string, any>) {
@@ -2542,7 +2672,8 @@ export class Engine extends EventEmitter {
       this.changingConnection ||
       this.settingThreads.has(id) ||
       this.active.has(id) ||
-      this.admissions.has(id)
+      this.admissions.has(id) ||
+      this.backgroundDispatches.has(id)
     )
       throw new AppError("Измените модель после завершения текущего ответа.", 409, "conflict");
     this.settingThreads.add(id);
@@ -2567,6 +2698,7 @@ export class Engine extends EventEmitter {
       }
       const loadedEntry = thread.accountId ? this.clients.get(thread.accountId) : undefined;
       if (loadedEntry?.loaded.has(id)) {
+        this.clearRootIdleTimer(loadedEntry.accountId);
         await this.applySettings(thread, loadedEntry.client, next, strictEffort);
       }
       thread.detail.summary.settings = next;
@@ -2575,8 +2707,36 @@ export class Engine extends EventEmitter {
       return thread.detail.summary;
     } finally {
       this.settingThreads.delete(id);
-      this.releaseIdleRootClients();
+      void this.releaseIdleRootClients();
     }
+  }
+
+  private needsApplySettings(thread: StoredThread, settings: SessionSettings): boolean {
+    for (const [key, category] of [
+      ["model", "model"],
+      ["reasoningEffort", "thought_level"],
+    ] as const) {
+      const value =
+        key === "reasoningEffort"
+          ? (settings.reasoningEffort ??
+            (settings.model && settings.model !== thread.defaults?.model
+              ? undefined
+              : thread.defaults?.reasoningEffort))
+          : (settings.model ?? thread.defaults?.model);
+      if (!value) continue;
+      const option = thread.options?.find((o) => o.category === category || o.id === category);
+      if (option) {
+        if (option.currentValue === value) continue;
+        if (key === "reasoningEffort") {
+          const allowed = (option.options ?? []).flatMap((o: any) => o.options ?? [o]);
+          if (allowed.length > 0 && !allowed.some((o: any) => o.value === value)) continue;
+        }
+        return true;
+      } else if (key === "model") {
+        return true;
+      }
+    }
+    return false;
   }
 
   private async applySettings(
@@ -2617,13 +2777,62 @@ export class Engine extends EventEmitter {
     }
   }
 
+  private validateLaunchAccount(targetAccountId: string): void {
+    if (this.changingAccounts.has(targetAccountId)) {
+      throw new AppError("Настройки подключения меняются. Повторите попытку.", 409, "conflict");
+    }
+    try {
+      this.accounts.resolveLaunchAccount(targetAccountId);
+    } catch (error) {
+      if (error instanceof GeminiAccountError)
+        throw new AppError(error.code, error.message, error.statusCode);
+      throw error;
+    }
+  }
+
+  private async loadAndApplySettings(
+    id: string,
+    forcedAccountId: string | undefined,
+    timing: SendTiming | undefined,
+    bindingInAdmission: boolean,
+  ): Promise<AccountClientEntry> {
+    const thread = this.thread(id);
+    const hadBinding = this.deliveryBindings.has(id);
+    const savedNativeId = thread.nativeId;
+    const savedAccountId = thread.accountId;
+    const savedOptions = thread.options;
+    const savedDefaults = thread.defaults;
+    const savedModels = this.data.models;
+    const entry = await this.load(id, forcedAccountId, timing, bindingInAdmission);
+    if (!this.active.has(id)) {
+      await sendPhase(timing, "settings", () =>
+        this.applySettings(thread, entry.client, thread.detail.summary.settings),
+      );
+    }
+    if (
+      this.deliveryWriter &&
+      !hadBinding &&
+      savedNativeId === thread.nativeId &&
+      savedAccountId === thread.accountId &&
+      savedModels === this.data.models &&
+      isDeepStrictEqual(savedOptions, thread.options) &&
+      isDeepStrictEqual(savedDefaults, thread.defaults)
+    ) {
+      this.deliveryBindings.delete(id);
+    }
+    return entry;
+  }
+
   send(
     id: string,
     input: QueueMessageRequest,
     queue = false,
     timing?: SendTiming,
+    options?: { nonBlocking?: boolean },
   ): Promise<QueuedMessage> {
-    return this.admission(id, () => this.admit(id, input, queue, { timing }));
+    return this.admission(id, () =>
+      this.admit(id, input, queue, { timing, nonBlocking: options?.nonBlocking }),
+    );
   }
 
   private admission<T>(id: string, action: () => Promise<T>): Promise<T> {
@@ -2638,7 +2847,7 @@ export class Engine extends EventEmitter {
     void task
       .finally(() => {
         if (this.admissions.get(id) === task) this.admissions.delete(id);
-        this.releaseIdleRootClients();
+        void this.releaseIdleRootClients();
       })
       .catch(() => undefined);
     return task;
@@ -2651,6 +2860,99 @@ export class Engine extends EventEmitter {
     this.unsavedAdmissions.delete(message);
   }
 
+  private startBackgroundDispatch(
+    id: string,
+    message: QueuedMessage,
+    targetAccountId: string,
+    timing?: SendTiming,
+  ) {
+    const state = {
+      accountId: targetAccountId,
+      messageId: message.id,
+      cancelled: false,
+      promise: Promise.resolve(),
+    };
+    const run = (async () => {
+      try {
+        if (this.closing || state.cancelled) return;
+        const thread = this.data.threads[id];
+        if (
+          !thread ||
+          thread.detail.summary.archived ||
+          message.status !== "queued" ||
+          !thread.detail.queuedMessages.includes(message)
+        ) {
+          return;
+        }
+        const effectiveAccountId = this.resolveTargetAccountId(thread);
+        state.accountId = effectiveAccountId;
+        const entry = await this.loadAndApplySettings(
+          id,
+          effectiveAccountId,
+          timing,
+          Boolean(this.deliveryWriter),
+        );
+        if (
+          this.closing ||
+          state.cancelled ||
+          thread.detail.summary.archived ||
+          message.status !== "queued" ||
+          !thread.detail.queuedMessages.includes(message)
+        ) {
+          if (this.deliveryBindings.has(id) && !this.closing) {
+            void this.saveThread(id).catch(() => this.emit("storageError"));
+          }
+          return;
+        }
+        await this.admission(id, async () => {
+          if (
+            this.closing ||
+            state.cancelled ||
+            this.active.has(id) ||
+            this.commandWaitPrompts.has(id) ||
+            thread.detail.summary.archived ||
+            message.status !== "queued" ||
+            !thread.detail.queuedMessages.includes(message)
+          ) {
+            if (this.deliveryBindings.has(id) && !this.closing) {
+              void this.saveThread(id).catch(() => this.emit("storageError"));
+            }
+            return;
+          }
+          await this.dispatch(id, message, entry, timing);
+        });
+      } catch (error) {
+        if (this.closing || state.cancelled) return;
+        const thread = this.data.threads[id];
+        if (
+          thread &&
+          message.status === "queued" &&
+          thread.detail.queuedMessages.includes(message)
+        ) {
+          message.deliveryError = {
+            message:
+              error instanceof AppError || error instanceof GeminiAccountError
+                ? error.message
+                : "Не удалось запустить сессию Gemini. Повторите отправку из очереди.",
+            retryable: true,
+          };
+          const receipt = thread.receipts[message.id];
+          if (receipt) receipt.message.deliveryError = message.deliveryError;
+          this.changed(id);
+          await this.saveThread(id).catch(() => this.emit("storageError"));
+        }
+      } finally {
+        timing?.dispatchFinished();
+        if (this.backgroundDispatches.get(id) === state) {
+          this.backgroundDispatches.delete(id);
+        }
+        if (!this.closing) void this.releaseIdleRootClients();
+      }
+    })();
+    state.promise = run;
+    this.backgroundDispatches.set(id, state);
+  }
+
   private async admit(
     id: string,
     input: QueueMessageRequest,
@@ -2661,6 +2963,7 @@ export class Engine extends EventEmitter {
       commandWait?: { wait: CommandWait; exitCode?: number };
       backgroundFollowUp?: boolean;
       timing?: SendTiming;
+      nonBlocking?: boolean;
     } = {},
   ) {
     const thread = this.thread(id);
@@ -2719,8 +3022,13 @@ export class Engine extends EventEmitter {
         503,
         "unavailable",
       );
+    const targetAccountId = options.nonBlocking
+      ? this.resolveTargetAccountId(thread, options.forcedAccountId)
+      : undefined;
+    if (targetAccountId) this.validateLaunchAccount(targetAccountId);
     timing?.validate();
     let cancelledFollowUpForUser = false;
+    let quotaRecoveryCancelled = false;
     if (!options.isContinuation) {
       this.accounts.markUserWork();
       if (this.discardBackgroundFollowUp(id)) {
@@ -2739,23 +3047,26 @@ export class Engine extends EventEmitter {
       ) {
         thread.quotaRecovery.state = "cancelled";
         this.rootQuotaWaiters.delete(id);
+        quotaRecoveryCancelled = true;
       }
     }
     const journalAdmission = Boolean(this.deliveryWriter) && !receipt;
-    let entry: AccountClientEntry;
-    try {
-      entry = await this.load(id, options.forcedAccountId, timing, journalAdmission);
-      if (!this.active.has(id)) {
-        await sendPhase(timing, "settings", () =>
-          this.applySettings(thread, entry.client, thread.detail.summary.settings),
+    let entry: AccountClientEntry | undefined;
+    if (!options.nonBlocking) {
+      try {
+        entry = await this.loadAndApplySettings(
+          id,
+          options.forcedAccountId,
+          timing,
+          journalAdmission,
         );
+      } catch (error) {
+        if (cancelledFollowUpForUser) {
+          this.changed(id);
+          this.accountActivityChanged();
+        }
+        throw error;
       }
-    } catch (error) {
-      if (cancelledFollowUpForUser) {
-        this.changed(id);
-        this.accountActivityChanged();
-      }
-      throw error;
     }
     if (options.commandWait && thread.commandWait !== options.commandWait.wait)
       throw new Error("Command wait was cancelled");
@@ -2803,16 +3114,21 @@ export class Engine extends EventEmitter {
         titleText = messageTitleText(message.text, message);
         thread.detail.summary.title = titleText.slice(0, 100) || "Вложения";
       }
+      const hasBinding = Boolean(thread.nativeId && thread.accountId);
       return {
         kind: "enqueue" as const,
         message: message as Extract<DeliveryEntry, { kind: "enqueue" }>["message"],
         fingerprint: hash,
-        binding: {
-          nativeId: thread.nativeId!,
-          accountId: thread.accountId!,
-          options: thread.options,
-          defaults: thread.defaults,
-        },
+        ...(hasBinding
+          ? {
+              binding: {
+                nativeId: thread.nativeId!,
+                accountId: thread.accountId!,
+                options: thread.options,
+                defaults: thread.defaults,
+              },
+            }
+          : {}),
         models: this.data.models,
         draftUpdatedAt: input.draftUpdatedAt === draftUpdatedAt ? draftUpdatedAt : undefined,
         projectDraft: clearedProject,
@@ -2822,13 +3138,14 @@ export class Engine extends EventEmitter {
       await sendPhase(timing, "queueSave", () =>
         this.commitDelivery(id, () => {
           if (options.commandWait && thread.commandWait !== options.commandWait.wait) return;
-          const entry = admitMessage()!;
+          const deliveryEntry = admitMessage()!;
           thread.detail.summary.queuedMessageCount = thread.detail.queuedMessages.filter(
             (queued) => queued.deliveryMode !== "steer",
           ).length;
-          this.deliveryBindings.delete(id);
-          // Quota recovery state is outside the delivery record.
-          return { entry, checkpoint: Boolean(thread.quotaRecovery) };
+          const hasBinding = Boolean(deliveryEntry.binding);
+          if (hasBinding) this.deliveryBindings.delete(id);
+          // Quota recovery state and unbound first-turn admissions are outside the format-1 record.
+          return { entry: deliveryEntry, checkpoint: quotaRecoveryCancelled || !hasBinding };
         }),
       );
     } else {
@@ -2843,15 +3160,40 @@ export class Engine extends EventEmitter {
       });
     }
     this.changed(id);
-    if (titleText && this.generateTitle && !options.isContinuation) {
-      const model =
-        this.data.taskDefaults.titleModel ??
-        thread.detail.summary.settings.model ??
-        this.data.taskDefaults.model;
-      this.scheduleTitleGeneration(id, titleText, model, entry.accountId);
+    const scheduleTitle = (ownerAccountId: string | undefined) => {
+      if (titleText && this.generateTitle && !options.isContinuation) {
+        const model =
+          this.data.taskDefaults.titleModel ??
+          thread.detail.summary.settings.model ??
+          this.data.taskDefaults.model;
+        this.scheduleTitleGeneration(id, titleText, model, ownerAccountId);
+      }
+    };
+    if (options.nonBlocking) {
+      const effectiveAccountId = targetAccountId!;
+      if (!this.active.has(id) && !queueBehindCommandWait && !this.backgroundDispatches.has(id)) {
+        const warmEntry = this.clients.get(effectiveAccountId);
+        const isWarmReady =
+          Boolean(warmEntry?.loaded.has(id) && thread.accountId === effectiveAccountId) &&
+          !this.needsApplySettings(thread, thread.detail.summary.settings);
+        this.clearRootIdleTimer(effectiveAccountId);
+        if (isWarmReady) {
+          if (timing) timing.client = "warm";
+          scheduleTitle(effectiveAccountId);
+          await this.dispatch(id, message, warmEntry!, timing, options.commandWait);
+        } else {
+          timing?.deferDispatch();
+          this.startBackgroundDispatch(id, message, effectiveAccountId, timing);
+          scheduleTitle(effectiveAccountId);
+        }
+      } else {
+        scheduleTitle(effectiveAccountId);
+      }
+      return message;
     }
+    scheduleTitle(entry!.accountId);
     if ((!queue && !queueBehindCommandWait) || !this.active.has(id))
-      await this.dispatch(id, message, entry, timing, options.commandWait);
+      await this.dispatch(id, message, entry!, timing, options.commandWait);
     return message;
   }
 
@@ -2940,6 +3282,7 @@ export class Engine extends EventEmitter {
         this.clearBackgroundFollowUpTimer(pendingFollowUp);
         this.backgroundFollowUps.delete(id);
       }
+      this.clearRootIdleTimer(entry.accountId);
       this.activeAccount.set(id, entry.accountId);
       this.activeCredentialPath.set(id, entry.connection.credentialPath);
       this.transcriptWatches.delete(id);
@@ -3225,6 +3568,13 @@ export class Engine extends EventEmitter {
           return;
         }
         if (failure.confirmed) {
+          if (this.config.rootWorkingAcp && !this.isAccountBusy(failure.failedAccountId)) {
+            await this.releaseIdleRootClients({
+              immediate: true,
+              accountId: failure.failedAccountId,
+              forOrdinaryCli: true,
+            });
+          }
           const check = await this.accounts
             .confirmQuotaExhausted(failure.failedAccountId, model)
             .catch(() => undefined);
@@ -3240,6 +3590,13 @@ export class Engine extends EventEmitter {
             await this.accounts.rotate(failure.failedAccountId, model);
           }
         } else if (rotate && this.accounts.status().autoSwitch) {
+          if (this.config.rootWorkingAcp && !this.isAccountBusy(failure.failedAccountId)) {
+            await this.releaseIdleRootClients({
+              immediate: true,
+              accountId: failure.failedAccountId,
+              forOrdinaryCli: true,
+            });
+          }
           const check = await this.accounts
             .confirmQuotaExhausted(failure.failedAccountId, model)
             .catch(() => undefined);
@@ -3431,6 +3788,13 @@ export class Engine extends EventEmitter {
               recovery.failedResetAt,
             );
             if (!this.isAccountBusy(recovery.failedAccountId)) {
+              if (this.config.rootWorkingAcp) {
+                await this.releaseIdleRootClients({
+                  immediate: true,
+                  accountId: recovery.failedAccountId,
+                  forOrdinaryCli: true,
+                });
+              }
               const check = await this.accounts
                 .confirmQuotaExhausted(recovery.failedAccountId, recovery.model)
                 .catch(() => undefined);
@@ -3451,6 +3815,13 @@ export class Engine extends EventEmitter {
               }
             }
           } else {
+            if (this.config.rootWorkingAcp && !this.isAccountBusy(recovery.failedAccountId)) {
+              await this.releaseIdleRootClients({
+                immediate: true,
+                accountId: recovery.failedAccountId,
+                forOrdinaryCli: true,
+              });
+            }
             const check = await this.accounts.confirmQuotaExhausted(
               recovery.failedAccountId,
               recovery.model,
@@ -3715,6 +4086,7 @@ export class Engine extends EventEmitter {
           : {}),
       };
     }
+    this.clearSchedule(id);
     this.clearRequests(id);
     this.changed(id);
     this.accountActivityChanged();
@@ -3975,7 +4347,12 @@ export class Engine extends EventEmitter {
         const watermark = computeTurnWatermark(steps, originTurn, thread.transcriptStepIndex);
         if (watermark !== undefined && watermark !== thread.transcriptStepIndex) {
           thread.transcriptStepIndex = watermark;
-          void this.saveThread(id).catch(() => this.emit("storageError"));
+          const saveWatermark = () => {
+            if (!this.closing) void this.saveThread(id).catch(() => this.emit("storageError"));
+          };
+          if (this.stagingCheckpoint)
+            void this.stagingCheckpoint.done.then(saveWatermark, () => undefined);
+          else saveWatermark();
         }
         // Immediately sync if a fast background completion already landed after end_turn.
         if (thread.transcriptStepIndex !== undefined) {
@@ -4181,7 +4558,10 @@ export class Engine extends EventEmitter {
     if (!isActivityUpdate && observation?.client === client) {
       observation.timing.update(false);
     }
-    if (update.sessionUpdate === "config_option_update") this.configure(thread, update);
+    let metaChanged = false;
+    if (update.sessionUpdate === "config_option_update") {
+      metaChanged = this.configure(thread, update) || metaChanged;
+    }
     // ACP sees worker startup instructions as part of the prompt. Worker titles
     // come from the original composer message at admission.
     if (
@@ -4191,8 +4571,12 @@ export class Engine extends EventEmitter {
       !thread.generatedTitle &&
       !this.workerSummaryProvider?.(id).workerSession
     ) {
-      thread.detail.summary.title = String(update.title).slice(0, 200);
-      if (this.deliveryWriter) this.checkpointThreads.set(id, Symbol());
+      const nextTitle = String(update.title).slice(0, 200);
+      if (thread.detail.summary.title !== nextTitle) {
+        thread.detail.summary.title = nextTitle;
+        if (this.deliveryWriter) this.checkpointThreads.set(id, Symbol());
+        metaChanged = true;
+      }
     }
     const turn = thread.detail.turns.find((t) => t.id === thread.detail.summary.currentTurnId);
     if (isActivityUpdate) {
@@ -4234,7 +4618,7 @@ export class Engine extends EventEmitter {
         }
       }
     } else if (!turn) {
-      this.schedule(id);
+      if (metaChanged) this.schedule(id);
       return;
     }
     if (["agent_message_chunk", "agent_thought_chunk"].includes(update.sessionUpdate)) {
@@ -4433,6 +4817,8 @@ export class Engine extends EventEmitter {
 
   async cancel(id: string) {
     const thread = this.thread(id);
+    const pendingDispatch = this.backgroundDispatches.get(id);
+    if (pendingDispatch) pendingDispatch.cancelled = true;
     if (
       thread.quotaRecovery &&
       ["pending", "waiting", "resuming"].includes(thread.quotaRecovery.state)
@@ -4495,15 +4881,12 @@ export class Engine extends EventEmitter {
       timing?.validate();
       let entry: AccountClientEntry;
       try {
-        entry = await this.load(id, undefined, timing);
-        if (!this.active.has(id))
-          await sendPhase(timing, "settings", () =>
-            this.applySettings(
-              this.thread(id),
-              entry.client,
-              this.thread(id).detail.summary.settings,
-            ),
-          );
+        entry = await this.loadAndApplySettings(
+          id,
+          undefined,
+          timing,
+          Boolean(this.deliveryWriter),
+        );
       } catch (error) {
         if (cancelledFollowUpForUser) {
           this.changed(id);
@@ -4518,6 +4901,8 @@ export class Engine extends EventEmitter {
 
   async close() {
     this.closing = true;
+    this.clearRootIdleTimer();
+    for (const bg of this.backgroundDispatches.values()) bg.cancelled = true;
     this.pendingTitles.clear();
     this.activeTitleGeneration?.controller.abort();
     if (this.commandWaitTimer) clearTimeout(this.commandWaitTimer);
@@ -4542,6 +4927,7 @@ export class Engine extends EventEmitter {
       ...this.recoveries.values(),
       ...this.manualRecoveries.values(),
       ...this.accountFailureTasks,
+      ...Array.from(this.backgroundDispatches.values(), (entry) => entry.promise),
       this.activeTitleGeneration?.done,
       this.rateLimitsRequest,
       this.modelsRequest,

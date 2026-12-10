@@ -266,7 +266,7 @@ describe("rootWorkingAcp title generation", () => {
       prompt.includes("копитрейд") ? "Исследование копитрейдинга" : "Домашняя чиабатта",
     );
     const { engine, fake, thread, project } = await setup(
-      { generateTitle },
+      { generateTitle, rootIdleReleaseMs: 0 },
       { GEMININEST_ROOT_WORKING_ACP: "1" },
     );
     const { thread: workerThread } = await engine.createThread(project.id, "worker-creation", {
@@ -316,7 +316,7 @@ describe("rootWorkingAcp title generation", () => {
       return "Анализ стратегий";
     });
     const { engine, fake, thread } = await setup(
-      { generateTitle },
+      { generateTitle, rootIdleReleaseMs: 0 },
       { GEMININEST_ROOT_WORKING_ACP: "1" },
     );
 
@@ -339,7 +339,7 @@ describe("rootWorkingAcp title generation", () => {
   it("cancels deferred title generation if the user renames the thread during the turn", async () => {
     const generateTitle = vi.fn(async () => "Should not apply");
     const { engine, fake, thread } = await setup(
-      { generateTitle },
+      { generateTitle, rootIdleReleaseMs: 0 },
       { GEMININEST_ROOT_WORKING_ACP: "1" },
     );
 
@@ -1530,5 +1530,550 @@ describe("Gemini delivery writer", () => {
     await expect(recovered.sendQueued(thread.id, "cold")).rejects.toThrow();
     expect(recoveredAcp.calls).toHaveLength(0);
     await expect(readFile(join(recoveryDir, journal))).rejects.toMatchObject({ code: "ENOENT" });
+  });
+});
+
+describe("rootWorkingAcp warm keep-alive and release-on-demand", () => {
+  it("keeps the root working ACP client warm across consecutive turns and closes only after rootIdleReleaseMs (then runs deferred titles)", async () => {
+    const root = await mkdtemp(join(tmpdir(), "gemininest-warm-keepalive-"));
+    cleanups.push(() => rm(root, { recursive: true, force: true }));
+    const config = {
+      ...paths({
+        GEMININEST_CONFIG_DIR: join(root, "config"),
+        GEMININEST_STATE_DIR: join(root, "state"),
+        GEMININEST_RUNTIME_DIR: join(root, "run"),
+        GEMININEST_AGY_BIN: "/bin/true",
+        GEMININEST_ROOT_WORKING_ACP: "1",
+      }),
+      token: "t".repeat(48),
+    };
+    await writeJsonAtomic(join(config.configDir, "connection.json"), {
+      proxy: "http://unused.example:3128",
+      authenticated: true,
+    });
+    const clients: Array<{ fake: FakeAcp; closed: boolean }> = [];
+    const generateTitle = vi.fn(async () => "Тёплый клиент");
+    const engine = new Engine(
+      config,
+      () => {
+        const fake = new FakeAcp();
+        const record = { fake, closed: false };
+        const origClose = fake.close.bind(fake);
+        fake.close = () => {
+          record.closed = true;
+          origClose();
+        };
+        clients.push(record);
+        return fake as unknown as AcpClient;
+      },
+      { rootIdleReleaseMs: 140, generateTitle },
+    );
+    await engine.initialize();
+    cleanups.push(() => engine.close());
+    const project = await engine.addProject(root);
+    const { thread } = await engine.createThread(project.id, "warm-thread");
+
+    await engine.send(thread.id, { input: "Первый ход", clientMessageId: "m1" });
+    expect(clients).toHaveLength(1);
+    const first = clients[0]!;
+    first.fake.pending.shift()!.resolve({ stopReason: "end_turn" });
+    await vi.waitFor(() => expect(engine.summary(thread.id).state).toBe("completed"));
+
+    // Client stays warm after end_turn and title generation does not kill it prematurely.
+    await delay(50);
+    expect(first.closed).toBe(false);
+    expect(generateTitle).not.toHaveBeenCalled();
+
+    // Second turn within rootIdleReleaseMs reuses the same warm ACP client without session/load!
+    await engine.send(thread.id, { input: "Второй ход", clientMessageId: "m2" });
+    expect(clients).toHaveLength(1);
+    expect(first.fake.calls.filter((c) => c.method === "session/load")).toHaveLength(0);
+    expect(first.fake.calls.filter((c) => c.method === "session/new")).toHaveLength(1);
+    first.fake.pending.shift()!.resolve({ stopReason: "end_turn" });
+    await vi.waitFor(() => expect(engine.summary(thread.id).state).toBe("completed"));
+    expect(first.closed).toBe(false);
+
+    // After rootIdleReleaseMs elapses with no activity, the client closes and deferred title runs.
+    await vi.waitFor(() => expect(first.closed).toBe(true), { timeout: 2_000 });
+    await vi.waitFor(() => expect(engine.summary(thread.id).title).toBe("Тёплый клиент"));
+    expect(generateTitle).toHaveBeenCalledTimes(1);
+  });
+
+  it("releases idle rootWorkingAcp client on demand for ordinary CLI (readUsage, warm, readModels), selectAccount, and relogin without killing busy clients", async () => {
+    const root = await mkdtemp(join(tmpdir(), "gemininest-release-demand-"));
+    cleanups.push(() => rm(root, { recursive: true, force: true }));
+    const config = {
+      ...paths({
+        GEMININEST_CONFIG_DIR: join(root, "config"),
+        GEMININEST_STATE_DIR: join(root, "state"),
+        GEMININEST_RUNTIME_DIR: join(root, "run"),
+        GEMININEST_AGY_BIN: "/bin/true",
+        GEMININEST_ROOT_WORKING_ACP: "1",
+      }),
+      token: "t".repeat(48),
+    };
+
+    const clientsByAccount = new Map<string, Array<{ fake: FakeAcp; closed: boolean }>>();
+    const latest = (accountId: string) => clientsByAccount.get(accountId)?.at(-1);
+    const now = 1_800_000_000_000;
+    const events: string[] = [];
+
+    const engine = new Engine(
+      config,
+      (connection) => {
+        const fake = new FakeAcp();
+        const record = { fake, closed: false };
+        const origClose = fake.close.bind(fake);
+        fake.close = () => {
+          record.closed = true;
+          origClose();
+        };
+        const list = clientsByAccount.get(connection.accountId) ?? [];
+        list.push(record);
+        clientsByAccount.set(connection.accountId, list);
+        return fake as unknown as AcpClient;
+      },
+      {
+        rootIdleReleaseMs: 60_000,
+        pollRateLimits: false,
+        pollModels: false,
+        accounts: {
+          poll: false,
+          now: () => now,
+          readVersion: async () => "1.5.9",
+          verifyToken: async (token) => ({
+            auth_method: "consumer",
+            email: `${token.split("-")[0]}@example.test`,
+            token: { access_token: `a-${token}`, refresh_token: token },
+          }),
+          readUsage: async (profile) => {
+            events.push(`readUsage:${profile.id}:closed=${latest(profile.id)?.closed ?? true}`);
+            return {
+              primary: { usedPercent: 0, windowDurationMins: 300, resetsAt: now + 5 * 3600_000 },
+              secondary: {
+                usedPercent: 10,
+                windowDurationMins: 10_080,
+                resetsAt: now + 5 * 86400_000,
+              },
+            };
+          },
+          warmAccount: async (profile) => {
+            events.push(`warm:${profile.id}:closed=${latest(profile.id)?.closed ?? true}`);
+          },
+        },
+      },
+    );
+    await engine.initialize();
+    cleanups.push(() => engine.close());
+
+    const add = (token: string, accountId?: string) =>
+      engine.accounts.importRefreshToken({
+        refreshToken: token,
+        proxy: { enabled: false, protocol: "http", value: "" },
+        accountId,
+      });
+    const acc1 = (await add("first-tok")).accounts[0]!.id;
+    const acc2 = (await add("second-tok")).accounts[1]!.id;
+    const project = await engine.addProject(root);
+    const { thread } = await engine.createThread(project.id, "demand-thread");
+
+    // 1. Start and finish a turn on acc1 -> acc1 stays warm.
+    await engine.send(thread.id, { input: "one", clientMessageId: "m1" });
+    const c1 = latest(acc1)!;
+    c1.fake.pending.shift()!.resolve({ stopReason: "end_turn" });
+    await vi.waitFor(() => expect(engine.summary(thread.id).state).toBe("completed"));
+    expect(c1.closed).toBe(false);
+
+    // 2. accounts.refresh(acc1) releases idle acc1 BEFORE readUsage runs.
+    events.length = 0;
+    await engine.accounts.refresh(acc1);
+    expect(c1.closed).toBe(true);
+    expect(events).toEqual([`readUsage:${acc1}:closed=true`]);
+
+    // 3. Re-warm acc1, then selectAccount(acc2) closes idle acc1 immediately!
+    await engine.send(thread.id, { input: "two", clientMessageId: "m2" });
+    const c2 = latest(acc1)!;
+    expect(c2).not.toBe(c1);
+    c2.fake.pending.shift()!.resolve({ stopReason: "end_turn" });
+    await vi.waitFor(() => expect(engine.summary(thread.id).state).toBe("completed"));
+    expect(c2.closed).toBe(false);
+
+    await engine.selectAccount(acc2);
+    expect(c2.closed).toBe(true);
+
+    // 4. Warm acc2, then relogin on acc2 releases idle acc2 before credential replacement!
+    await engine.send(thread.id, { input: "three", clientMessageId: "m3" });
+    const c3 = latest(acc2)!;
+    c3.fake.pending.shift()!.resolve({ stopReason: "end_turn" });
+    await vi.waitFor(() => expect(engine.summary(thread.id).state).toBe("completed"));
+    expect(c3.closed).toBe(false);
+
+    await add("second-renewed", acc2);
+    expect(c3.closed).toBe(true);
+
+    // 5. Warm acc1 (slot 0 in warm schedule), then setWarmLimits + refresh releases idle acc1 before warm!
+    await engine.selectAccount(acc1);
+    await engine.send(thread.id, { input: "four", clientMessageId: "m4" });
+    const c4 = latest(acc1)!;
+    c4.fake.pending.shift()!.resolve({ stopReason: "end_turn" });
+    await vi.waitFor(() => expect(engine.summary(thread.id).state).toBe("completed"));
+    expect(c4.closed).toBe(false);
+
+    events.length = 0;
+    await engine.accounts.setWarmLimits(true);
+    await engine.accounts.refresh(acc1);
+    expect(c4.closed).toBe(true);
+    expect(events).toContain(`warm:${acc1}:closed=true`);
+
+    // 6. While acc1 is BUSY, releaseIdleRootClients({ immediate: true }) does NOT close it!
+    await engine.send(thread.id, { input: "busy", clientMessageId: "m5" });
+    const c5 = latest(acc1)!;
+    await engine.releaseIdleRootClients({ immediate: true, accountId: acc1 });
+    expect(c5.closed).toBe(false);
+    c5.fake.pending.shift()!.resolve({ stopReason: "end_turn" });
+    await vi.waitFor(() => expect(engine.summary(thread.id).state).toBe("completed"));
+    expect(c5.closed).toBe(false);
+
+    // 7. withNativeConnection (readModels) releases idle acc1 immediately before ordinary CLI.
+    await engine.readModels().catch(() => undefined);
+    expect(c5.closed).toBe(true);
+  });
+});
+
+describe("Non-blocking POST /api/v1/threads/:id/queue on cold start", () => {
+  it("returns HTTP 200 immediately before slow cold load(), deduplicates retries, emits timing, and dispatches once load resolves", async () => {
+    const root = await mkdtemp(join(tmpdir(), "gemininest-fast-queue-"));
+    cleanups.push(() => rm(root, { recursive: true, force: true }));
+    const config = {
+      ...paths({
+        GEMININEST_CONFIG_DIR: join(root, "config"),
+        GEMININEST_STATE_DIR: join(root, "state"),
+        GEMININEST_RUNTIME_DIR: join(root, "run"),
+        GEMININEST_AGY_BIN: "/bin/true",
+        GEMININEST_ROOT_WORKING_ACP: "1",
+      }),
+      token: "t".repeat(48),
+    };
+    await writeJsonAtomic(join(config.configDir, "connection.json"), {
+      proxy: "http://unused.example:3128",
+      authenticated: true,
+    });
+
+    const loadGate = Promise.withResolvers<void>();
+    const clients: FakeAcp[] = [];
+    const engine = new Engine(
+      config,
+      () => {
+        const fake = new FakeAcp();
+        const origRequest = fake.request.bind(fake);
+        fake.request = async (method: string, params: any) => {
+          if (method === "session/load") {
+            await loadGate.promise;
+          }
+          return origRequest(method, params);
+        };
+        clients.push(fake);
+        return fake as unknown as AcpClient;
+      },
+      { rootIdleReleaseMs: 60_000 },
+    );
+    await engine.initialize();
+    cleanups.push(() => engine.close());
+    const project = await engine.addProject(root);
+    const { thread } = await engine.createThread(project.id, "fast-queue-thread");
+    await engine.enableDeliveryJournal();
+    const app = await buildApp(engine);
+    cleanups.push(() => app.close());
+
+    const headers = { authorization: `Bearer ${config.token}` };
+
+    // Establish nativeId on turn 1, then release the client to simulate a cold start.
+    await engine.send(thread.id, { input: "seed", clientMessageId: "seed" });
+    clients[0]!.pending.shift()!.resolve({ stopReason: "end_turn" });
+    await vi.waitFor(() => expect(engine.summary(thread.id).state).toBe("completed"));
+    await engine.releaseIdleRootClients({ immediate: true });
+    expect(clients).toHaveLength(1);
+
+    // Cold start session/load is blocked on loadGate!
+    const timings: Array<Record<string, unknown>> = [];
+    engine.on("sendTiming", (event) => timings.push(event));
+
+    const startedAt = performance.now();
+    const res = await app.inject({
+      method: "POST",
+      url: `/api/v1/threads/${thread.id}/queue`,
+      headers,
+      payload: { input: "cold fast message", clientMessageId: "cold-1" },
+    });
+    const elapsedMs = performance.now() - startedAt;
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toMatchObject({ id: "cold-1", status: "queued", text: "cold fast message" });
+    expect(elapsedMs).toBeLessThan(500);
+
+    // Background load() is in flight while HTTP already returned!
+    await vi.waitFor(() => expect(clients).toHaveLength(2));
+    expect(clients[1]!.pending).toHaveLength(0);
+    expect(engine.activeCount).toBeGreaterThan(0);
+
+    // Idempotent retry with the same clientMessageId returns immediately without double-sending.
+    const retry = await app.inject({
+      method: "POST",
+      url: `/api/v1/threads/${thread.id}/queue`,
+      headers,
+      payload: { input: "cold fast message", clientMessageId: "cold-1" },
+    });
+    expect(retry.statusCode).toBe(200);
+    expect(retry.json()).toMatchObject({ id: "cold-1", status: "queued" });
+
+    // Conflicting clientMessageId still fails synchronously with 409.
+    const conflict = await app.inject({
+      method: "POST",
+      url: `/api/v1/threads/${thread.id}/queue`,
+      headers,
+      payload: { input: "different text", clientMessageId: "cold-1" },
+    });
+    expect(conflict.statusCode).toBe(409);
+
+    // Unblock session/load after >1s so SendTiming captures both fast httpMs and slow dispatchMs!
+    await delay(1_050);
+    loadGate.resolve();
+    await vi.waitFor(() => expect(clients[1]!.pending).toHaveLength(1));
+    expect(engine.detail(thread.id).queuedMessages).toEqual([]);
+    expect(clients[1]!.calls.filter((c) => c.method === "session/prompt")).toHaveLength(1);
+
+    clients[1]!.update({
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: "ok" },
+    });
+    await vi.waitFor(() => expect(timings).toHaveLength(1));
+    expect(timings[0]).toMatchObject({
+      event: "gemini.send.timing",
+      route: "queue",
+      status: 200,
+      client: "cold",
+      session: "load",
+      observation: "activity",
+    });
+    expect(timings[0]!.httpMs as number).toBeLessThan(500);
+    expect(timings[0]!.dispatchMs as number).toBeGreaterThanOrEqual(1_000);
+
+    clients[1]!.pending.shift()!.resolve({ stopReason: "end_turn" });
+    await vi.waitFor(() => expect(engine.summary(thread.id).state).toBe("completed"));
+
+    // Next POST /queue on the now-warm client dispatches inline immediately without queue delay!
+    const warmRes = await app.inject({
+      method: "POST",
+      url: `/api/v1/threads/${thread.id}/queue`,
+      headers,
+      payload: { input: "warm follow-up", clientMessageId: "warm-2" },
+    });
+    expect(warmRes.statusCode).toBe(200);
+    expect(clients).toHaveLength(2);
+    expect(clients[1]!.pending).toHaveLength(1);
+    expect(engine.detail(thread.id).queuedMessages).toEqual([]);
+    clients[1]!.pending.shift()!.resolve({ stopReason: "end_turn" });
+    await vi.waitFor(() => expect(engine.summary(thread.id).state).toBe("completed"));
+  });
+
+  it("rolls back safely to queued with retryable deliveryError when cold load() fails and allows clean retry without double-send", async () => {
+    const root = await mkdtemp(join(tmpdir(), "gemininest-fast-queue-fail-"));
+    cleanups.push(() => rm(root, { recursive: true, force: true }));
+    const config = {
+      ...paths({
+        GEMININEST_CONFIG_DIR: join(root, "config"),
+        GEMININEST_STATE_DIR: join(root, "state"),
+        GEMININEST_RUNTIME_DIR: join(root, "run"),
+        GEMININEST_AGY_BIN: "/bin/true",
+      }),
+      token: "t".repeat(48),
+    };
+    await writeJsonAtomic(join(config.configDir, "connection.json"), {
+      proxy: "http://unused.example:3128",
+      authenticated: true,
+    });
+
+    let failLoad = true;
+    const fake = new FakeAcp();
+    const origRequest = fake.request.bind(fake);
+    fake.request = async (method: string, params: any) => {
+      if ((method === "session/new" || method === "session/load") && failLoad) {
+        throw new Error("Simulated cold load failure");
+      }
+      return origRequest(method, params);
+    };
+    const engine = new Engine(config, () => fake as unknown as AcpClient);
+    await engine.initialize();
+    cleanups.push(() => engine.close());
+    const app = await buildApp(engine);
+    cleanups.push(() => app.close());
+
+    const project = await engine.addProject(root);
+    const { thread } = await engine.createThread(project.id, "fail-queue-thread");
+    const headers = { authorization: `Bearer ${config.token}` };
+
+    const res = await app.inject({
+      method: "POST",
+      url: `/api/v1/threads/${thread.id}/queue`,
+      headers,
+      payload: { input: "retry me", clientMessageId: "fail-1" },
+    });
+    expect(res.statusCode).toBe(200);
+
+    // Wait for background load() failure to mark message queued with retryable deliveryError.
+    await vi.waitFor(() => {
+      const queued = engine.detail(thread.id).queuedMessages;
+      expect(queued).toHaveLength(1);
+      expect(queued[0]).toMatchObject({
+        id: "fail-1",
+        status: "queued",
+        deliveryError: { retryable: true },
+      });
+    });
+    // No orphan/stuck inProgress turn was created!
+    expect(engine.detail(thread.id).turns).toEqual([]);
+    expect(engine.summary(thread.id).currentTurnId).toBeNull();
+    expect(fake.calls.filter((c) => c.method === "session/prompt")).toHaveLength(0);
+
+    // Manual retry via POST /queue/:messageId/send succeeds cleanly once load works.
+    failLoad = false;
+    const retryRes = await app.inject({
+      method: "POST",
+      url: `/api/v1/threads/${thread.id}/queue/fail-1/send`,
+      headers,
+    });
+    expect(retryRes.statusCode).toBe(200);
+    expect(fake.pending).toHaveLength(1);
+    expect(fake.calls.filter((c) => c.method === "session/prompt")).toHaveLength(1);
+    expect(engine.detail(thread.id).queuedMessages).toEqual([]);
+    fake.pending.shift()!.resolve({ stopReason: "end_turn" });
+    await vi.waitFor(() => expect(engine.summary(thread.id).state).toBe("completed"));
+  });
+
+  it("rejects POST /queue synchronously with 503 when no authenticated account exists and cancels pending cold load on delete", async () => {
+    const { engine, fake, config, thread } = await setup();
+    const app = await buildApp(engine);
+    cleanups.push(() => app.close());
+    const headers = { authorization: `Bearer ${config.token}` };
+
+    // Delete during blocked cold load prevents session/prompt from ever being sent.
+    const loadGate = Promise.withResolvers<void>();
+    const origRequest = fake.request.bind(fake);
+    fake.request = async (method: string, params: any) => {
+      if (method === "session/new") await loadGate.promise;
+      return origRequest(method, params);
+    };
+
+    const res = await app.inject({
+      method: "POST",
+      url: `/api/v1/threads/${thread.id}/queue`,
+      headers,
+      payload: { input: "delete before load", clientMessageId: "del-1" },
+    });
+    expect(res.statusCode).toBe(200);
+    const del = await app.inject({
+      method: "DELETE",
+      url: `/api/v1/threads/${thread.id}/queue/del-1`,
+      headers,
+    });
+    expect(del.statusCode).toBe(200);
+    loadGate.resolve();
+    await vi.waitFor(() => expect(engine.activeCount).toBe(0));
+    expect(fake.calls.filter((c) => c.method === "session/prompt")).toHaveLength(0);
+
+    // Removing the account causes synchronous 503 validation failure on POST /queue for a new thread.
+    const { thread: freshThread } = await engine.createThread(
+      engine.data.projects[0]!.id,
+      "no-account-thread",
+    );
+    const accountId = engine.accounts.status().accounts[0]!.id;
+    await engine.removeAccount(accountId);
+    const noAcc = await app.inject({
+      method: "POST",
+      url: `/api/v1/threads/${freshThread.id}/queue`,
+      headers,
+      payload: { input: "no account", clientMessageId: "no-acc" },
+    });
+    expect(noAcc.statusCode).toBe(503);
+  });
+});
+
+describe("Checkpoint minimization in commitDelivery", () => {
+  it("avoids full state.json checkpoints on sends with historical quotaRecovery, unchanged session_info_update, or unchanged cold session/load", async () => {
+    const { engine, fake, config, thread } = await setup();
+    const app = await buildApp(engine);
+    cleanups.push(() => app.close());
+    await engine.enableDeliveryJournal();
+    const headers = { authorization: `Bearer ${config.token}` };
+
+    // Turn 1 establishes nativeId & completes, then flush checkpoint.
+    await engine.send(thread.id, { input: "initial", clientMessageId: "init-1" });
+    fake.update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "done" } });
+    fake.pending.shift()!.resolve({ stopReason: "end_turn" });
+    await vi.waitFor(() => expect(engine.summary(thread.id).state).toBe("completed"));
+    await engine.save();
+
+    // Simulate historical completed quotaRecovery on this thread (must NOT force checkpoint!).
+    engine.thread(thread.id).quotaRecovery = {
+      continuationId: "old-cont",
+      failedAccountId: engine.thread(thread.id).accountId!,
+      failedTurnId: engine.detail(thread.id).turns[0]!.id,
+      reason: "quota",
+      state: "continued",
+    };
+    await engine.save();
+
+    const writeSpy = vi.spyOn(DeliverySnapshot.prototype, "write");
+    const stageSpy = vi.spyOn(DeliverySnapshot.prototype, "stage");
+    try {
+      // Unchanged session_info_update while idle must NOT dirty checkpointThreads or schedule a save!
+      const currentTitle = engine.summary(thread.id).title;
+      fake.update({ sessionUpdate: "session_info_update", title: currentTitle });
+      await delay(140);
+      expect(writeSpy).not.toHaveBeenCalled();
+      expect(stageSpy).not.toHaveBeenCalled();
+
+      // Warm POST /queue must use delivery.journal only (ZERO full state.json checkpoints!).
+      const res1 = await app.inject({
+        method: "POST",
+        url: `/api/v1/threads/${thread.id}/queue`,
+        headers,
+        payload: { input: "warm journal only", clientMessageId: "j-1" },
+      });
+      expect(res1.statusCode).toBe(200);
+      expect(fake.pending).toHaveLength(1);
+      expect(writeSpy).not.toHaveBeenCalled();
+      expect(stageSpy).not.toHaveBeenCalled();
+
+      // Finish turn 2: finish() must clear the pending 100ms schedule timer so only 1 saveThread runs!
+      fake.update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "r2" } });
+      fake.pending.shift()!.resolve({ stopReason: "end_turn" });
+      await vi.waitFor(() => expect(engine.summary(thread.id).state).toBe("completed"));
+      await delay(150);
+      // Only finish()'s single non-blocking stage() ran; no fallback full write()!
+      expect(stageSpy).toHaveBeenCalledTimes(1);
+      expect(writeSpy).not.toHaveBeenCalled();
+
+      // Reset connection to simulate cold session/load with identical configOptions.
+      await engine.resetConnection();
+      stageSpy.mockClear();
+      writeSpy.mockClear();
+
+      const res2 = await app.inject({
+        method: "POST",
+        url: `/api/v1/threads/${thread.id}/queue`,
+        headers,
+        payload: { input: "cold journal only", clientMessageId: "j-2" },
+      });
+      expect(res2.statusCode).toBe(200);
+      await vi.waitFor(() => expect(fake.pending).toHaveLength(1));
+      expect(writeSpy).not.toHaveBeenCalled();
+      expect(stageSpy).not.toHaveBeenCalled();
+
+      fake.pending.shift()!.resolve({ stopReason: "end_turn" });
+      await vi.waitFor(() => expect(engine.summary(thread.id).state).toBe("completed"));
+    } finally {
+      writeSpy.mockRestore();
+      stageSpy.mockRestore();
+    }
   });
 });

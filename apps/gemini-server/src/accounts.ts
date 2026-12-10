@@ -136,6 +136,7 @@ export type GeminiAccountsOptions = {
   warmArmed?: boolean;
   canWarm?: (accountId: string) => boolean;
   canRefresh?: (accountId: string) => boolean;
+  beforeOrdinaryCli?: (accountId: string) => Promise<void>;
   replaceCredential?: <T>(accountId: string, action: () => Promise<T>) => Promise<T>;
   warmupModel?: () => string | undefined;
   readVersion?: () => Promise<string | null>;
@@ -1380,6 +1381,7 @@ export class GeminiAccounts extends EventEmitter {
   }
 
   private async readUsageForAccount(account: SavedAccount): Promise<GeminiUsageDetails> {
+    await this.options.beforeOrdinaryCli?.(account.id);
     const profile: GeminiAccountProfile = {
       id: account.id,
       email: account.email,
@@ -1509,6 +1511,8 @@ export class GeminiAccounts extends EventEmitter {
             proxyFingerprint(account) === fingerprint &&
             this.options.canWarm?.(account.id) !== false;
 
+          if (!canProceed()) continue;
+          await this.options.beforeOrdinaryCli?.(account.id);
           if (!canProceed()) continue;
           const profile: GeminiAccountProfile = {
             id: account.id,

@@ -118,6 +118,7 @@ async function setupEngine(
       {
         pollRateLimits: false,
         pollModels: false,
+        rootIdleReleaseMs: 0,
         ...options.engineOptions,
       },
     );

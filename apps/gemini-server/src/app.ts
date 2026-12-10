@@ -321,7 +321,7 @@ export async function buildApp(engine: Engine, options: BuildAppOptions = {}) {
     engine.removeAccount(req.params.id),
   );
   app.post<{ Params: { id: string } }>(`${accountsPrefix}/:id/select`, (req) =>
-    engine.accounts.select(req.params.id),
+    engine.selectAccount(req.params.id),
   );
   app.post(`${accountsPrefix}/proxy/test`, (req) => {
     const body = object(req.body);
@@ -822,6 +822,7 @@ export async function buildApp(engine: Engine, options: BuildAppOptions = {}) {
           object(req.body) as QueueMessageRequest,
           action === "queue",
           timing,
+          action === "queue" ? { nonBlocking: true } : undefined,
         ),
       ),
     );

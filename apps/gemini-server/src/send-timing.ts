@@ -26,6 +26,8 @@ export class SendTiming {
   private httpMs?: number;
   private status: number | null = null;
   private handlerDone = false;
+  private dispatchPending = false;
+  private dispatchDoneAt?: number;
   private promptAt?: number;
   private handoffMs?: number;
   private firstUpdateMs?: number;
@@ -59,6 +61,17 @@ export class SendTiming {
 
   handlerFinished() {
     this.handlerDone = true;
+    this.report();
+  }
+
+  deferDispatch() {
+    this.dispatchPending = true;
+  }
+
+  dispatchFinished() {
+    if (!this.dispatchPending) return;
+    this.dispatchPending = false;
+    this.dispatchDoneAt = performance.now();
     this.report();
   }
 
@@ -102,16 +115,22 @@ export class SendTiming {
 
   private report() {
     if (!this.id || this.httpMs === undefined || !this.handlerDone) return;
+    if (this.dispatchPending) return;
     if (this.promptAt !== undefined && !this.observation) return;
     const id = this.id;
     this.id = undefined;
-    if (Math.max(this.httpMs, this.observedMs ?? 0) < SLOW_MS) return;
+    const dispatchMs =
+      this.dispatchDoneAt === undefined
+        ? undefined
+        : Math.round(this.dispatchDoneAt - this.started);
+    if (Math.max(this.httpMs, dispatchMs ?? 0, this.observedMs ?? 0) < SLOW_MS) return;
     this.emit({
       event: "gemini.send.timing",
       id,
       route: this.route,
       startedAtMs: Math.round(performance.timeOrigin + this.started),
       httpMs: this.httpMs,
+      ...(dispatchMs !== undefined ? { dispatchMs } : {}),
       status: this.status,
       validatedAtMs: this.validatedAtMs,
       client: this.client,

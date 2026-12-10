@@ -88,6 +88,7 @@ async function setupMultiAccount(
   options: {
     now?: number;
     rootWorkingAcp?: boolean;
+    rootIdleReleaseMs?: number;
     readUsage?: (profileId: string, email: string | null) => Promise<GeminiUsageDetails>;
     canRefresh?: (accountId: string) => boolean;
   } = {},
@@ -112,6 +113,9 @@ async function setupMultiAccount(
   const engineOptions: EngineOptions = {
     pollRateLimits: false,
     pollModels: false,
+    ...(options.rootIdleReleaseMs !== undefined
+      ? { rootIdleReleaseMs: options.rootIdleReleaseMs }
+      : {}),
     accounts: {
       now: () => now,
       poll: false,
@@ -360,6 +364,7 @@ describe("Gemini account switch and quota recovery", () => {
   it("decouples target account from commandWait while keeping old root ACP alive until completion and scoping disconnect to owner", async () => {
     const { engine, thread, acc1, acc2, latestFake } = await setupMultiAccount({
       rootWorkingAcp: true,
+      rootIdleReleaseMs: 0,
     });
     await engine.accounts.setAutoSwitch(false);
     await engine.send(thread.id, { input: "Start bg task", clientMessageId: "m-bg" });

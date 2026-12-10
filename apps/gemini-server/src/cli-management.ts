@@ -386,6 +386,7 @@ export class GeminiCliManager {
     const runtimeRoot = join(this.config.dataDir, "runtime");
     const stagingDir = join(runtimeRoot, `.staging-${randomUUID()}`);
     try {
+      await this.engine.releaseIdleRootClients({ immediate: true });
       connection = await this.engine.accounts.cliConnection();
       const manifest = await this.fetchManifest(connection.env);
       const currentVersion = await this.engine.accounts.refreshCliVersion();
