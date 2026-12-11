@@ -42,6 +42,7 @@ type HistorySnapshot = {
   longTexts: Record<TextKind, Set<string>>;
   shortCounts: Record<TextKind, Map<string, number>>;
   mergedReasonings: string[];
+  reasoningParagraphs: Set<string>;
 };
 
 type PendingPrefixBuffer =
@@ -119,6 +120,10 @@ function stripTrailingNewlines(text: string): string {
   return text.replace(/(?:\r?\n)+$/, "");
 }
 
+function stripEdgeNewlines(text: string): string {
+  return text.replace(/^(?:\r?\n)+/, "").replace(/(?:\r?\n)+$/, "");
+}
+
 function emptyHistorySnapshot(): HistorySnapshot {
   return {
     hasHistory: false,
@@ -126,16 +131,123 @@ function emptyHistorySnapshot(): HistorySnapshot {
     longTexts: { reasoning: new Set(), agentMessage: new Set() },
     shortCounts: { reasoning: new Map(), agentMessage: new Map() },
     mergedReasonings: [],
+    reasoningParagraphs: new Set(),
   };
+}
+
+function indexReasoningLongAndParagraphs(snapshot: HistorySnapshot, text: string) {
+  const trimmed = stripTrailingNewlines(text);
+  const edgeTrimmed = stripEdgeNewlines(text);
+  if (text.length >= PASSIVE_REASONING_MIN_LEN) {
+    snapshot.longTexts.reasoning.add(text);
+    if (trimmed.length >= PASSIVE_REASONING_MIN_LEN) {
+      snapshot.longTexts.reasoning.add(trimmed);
+      snapshot.longTexts.reasoning.add(`${trimmed}\n\n`);
+    }
+    if (edgeTrimmed.length >= PASSIVE_REASONING_MIN_LEN) {
+      snapshot.longTexts.reasoning.add(edgeTrimmed);
+      snapshot.longTexts.reasoning.add(`${edgeTrimmed}\n\n`);
+    }
+  }
+  if (edgeTrimmed && !/(?:\r?\n){2,}/.test(edgeTrimmed)) {
+    snapshot.reasoningParagraphs.add(edgeTrimmed);
+  }
+  if (/(?:\r?\n){2,}/.test(text)) {
+    snapshot.mergedReasonings.push(text);
+    for (const rawSeg of text.split(/(?:\r?\n){2,}/)) {
+      if (!rawSeg) continue;
+      const seg = stripEdgeNewlines(rawSeg);
+      if (seg) {
+        snapshot.reasoningParagraphs.add(seg);
+      }
+      if (rawSeg.length >= PASSIVE_REASONING_MIN_LEN) {
+        snapshot.longTexts.reasoning.add(rawSeg);
+      }
+      if (seg.length >= PASSIVE_REASONING_MIN_LEN) {
+        snapshot.longTexts.reasoning.add(seg);
+        snapshot.longTexts.reasoning.add(`${seg}\n\n`);
+      }
+    }
+  }
+}
+
+function indexReasoningItem(snapshot: HistorySnapshot, text: string) {
+  indexReasoningLongAndParagraphs(snapshot, text);
+  if (text.length < PASSIVE_REASONING_MIN_LEN) {
+    snapshot.shortCounts.reasoning.set(text, (snapshot.shortCounts.reasoning.get(text) ?? 0) + 1);
+  }
+}
+
+function indexAgentMessageItem(snapshot: HistorySnapshot, text: string) {
+  if (text.length >= PASSIVE_MESSAGE_MIN_LEN) {
+    snapshot.longTexts.agentMessage.add(text);
+  } else {
+    snapshot.shortCounts.agentMessage.set(
+      text,
+      (snapshot.shortCounts.agentMessage.get(text) ?? 0) + 1,
+    );
+  }
+}
+
+function indexSteerConcatenations(snapshot: HistorySnapshot, kind: TextKind, runTexts: string[]) {
+  const maxWindow = Math.min(runTexts.length, 8);
+  const seen = new Set<string>();
+  const addConcat = (combined: string) => {
+    if (!combined || seen.has(combined)) return;
+    seen.add(combined);
+    if (kind === "reasoning") {
+      indexReasoningLongAndParagraphs(snapshot, combined);
+      if (combined.length < PASSIVE_REASONING_MIN_LEN) {
+        snapshot.shortCounts.reasoning.set(
+          combined,
+          (snapshot.shortCounts.reasoning.get(combined) ?? 0) + 1,
+        );
+      }
+    } else {
+      if (combined.length >= PASSIVE_MESSAGE_MIN_LEN) {
+        snapshot.longTexts.agentMessage.add(combined);
+      } else {
+        snapshot.shortCounts.agentMessage.set(
+          combined,
+          (snapshot.shortCounts.agentMessage.get(combined) ?? 0) + 1,
+        );
+      }
+    }
+  };
+  for (let start = 0; start < runTexts.length; start++) {
+    let acc = runTexts[start]!;
+    const endLimit = Math.min(runTexts.length, start + maxWindow);
+    for (let end = start + 1; end < endLimit; end++) {
+      acc += runTexts[end]!;
+      addConcat(acc);
+    }
+  }
+  if (runTexts.length > maxWindow) {
+    addConcat(runTexts.join(""));
+  }
 }
 
 function buildHistorySnapshot(turns: TurnView[]): HistorySnapshot {
   const snapshot = emptyHistorySnapshot();
   for (let turnIndex = 0; turnIndex < turns.length; turnIndex++) {
     const items = turns[turnIndex]!.items;
+    let runKind: TextKind | null = null;
+    let runTexts: string[] = [];
+    const flushRun = () => {
+      if (runKind && runTexts.length >= 2) {
+        indexSteerConcatenations(snapshot, runKind, runTexts);
+      }
+      runKind = null;
+      runTexts = [];
+    };
     for (let itemIndex = 0; itemIndex < items.length; itemIndex++) {
       const item = items[itemIndex]!;
+      if (item.type === "userMessage") {
+        // Steer inserts a userMessage mid-stream; keep concatenating surrounding chunks of the same kind.
+        continue;
+      }
       if (item.type === "tool") {
+        flushRun();
         snapshot.hasHistory = true;
         // Keep the latest occurrence for update_prior_tool targeting.
         snapshot.priorTools.set(item.id, {
@@ -147,48 +259,26 @@ function buildHistorySnapshot(turns: TurnView[]): HistorySnapshot {
           detail: item.detail,
         });
       } else if (item.type === "reasoning" && item.text) {
+        if (runKind !== "reasoning") {
+          flushRun();
+          runKind = "reasoning";
+        }
+        runTexts.push(item.text);
         snapshot.hasHistory = true;
-        const text = item.text;
-        const trimmed = stripTrailingNewlines(text);
-        if (text.length >= PASSIVE_REASONING_MIN_LEN) {
-          snapshot.longTexts.reasoning.add(text);
-          if (trimmed.length >= PASSIVE_REASONING_MIN_LEN) {
-            snapshot.longTexts.reasoning.add(trimmed);
-            snapshot.longTexts.reasoning.add(`${trimmed}\n\n`);
-          }
-        } else {
-          snapshot.shortCounts.reasoning.set(
-            text,
-            (snapshot.shortCounts.reasoning.get(text) ?? 0) + 1,
-          );
-        }
-        if (text.includes("\n\n")) {
-          snapshot.mergedReasonings.push(text);
-          for (const rawSeg of text.split(/\n{2,}/)) {
-            if (!rawSeg) continue;
-            const seg = stripTrailingNewlines(rawSeg.replace(/^\n+/, ""));
-            if (rawSeg.length >= PASSIVE_REASONING_MIN_LEN) {
-              snapshot.longTexts.reasoning.add(rawSeg);
-            }
-            if (seg.length >= PASSIVE_REASONING_MIN_LEN) {
-              snapshot.longTexts.reasoning.add(seg);
-              snapshot.longTexts.reasoning.add(`${seg}\n\n`);
-            }
-          }
-        }
+        indexReasoningItem(snapshot, item.text);
       } else if (item.type === "agentMessage" && item.text) {
-        snapshot.hasHistory = true;
-        const text = item.text;
-        if (text.length >= PASSIVE_MESSAGE_MIN_LEN) {
-          snapshot.longTexts.agentMessage.add(text);
-        } else {
-          snapshot.shortCounts.agentMessage.set(
-            text,
-            (snapshot.shortCounts.agentMessage.get(text) ?? 0) + 1,
-          );
+        if (runKind !== "agentMessage") {
+          flushRun();
+          runKind = "agentMessage";
         }
+        runTexts.push(item.text);
+        snapshot.hasHistory = true;
+        indexAgentMessageItem(snapshot, item.text);
+      } else {
+        flushRun();
       }
     }
+    flushRun();
   }
   return snapshot;
 }
@@ -229,6 +319,8 @@ export class SessionReplayGuard {
   private pendingBuffer: PendingPrefixBuffer | null = null;
   private accumulatedReplayTools = new Map<string, any>();
   private droppedSyncedToolIds = new Set<string>();
+  private observedLoadToolIds = new Set<string>();
+  private acceptedTurnToolIds = new Set<string>();
 
   beginLoad(priorTurns: TurnView[], method: "session/load" | "session/resume") {
     this.snapshot = buildHistorySnapshot(priorTurns);
@@ -288,22 +380,27 @@ export class SessionReplayGuard {
 
   /** Arm the guard for a brand-new turn (not steer). */
   beginTurn(priorTurns: TurnView[]) {
-    this.snapshot = buildHistorySnapshot(priorTurns);
-    this.accumulatedReplayTools.clear();
-    this.droppedSyncedToolIds.clear();
-    this.disarm();
-
     const loadMethod = this.pendingLoadMethod;
     const sawTruncation = this.sawTruncation;
     const observedShortCounts = this.observedShortCounts;
     const replayPartial = this.replayPartial;
+    const observedLoadToolIds = new Set(this.observedLoadToolIds);
+
+    this.snapshot = buildHistorySnapshot(priorTurns);
+    this.accumulatedReplayTools.clear();
+    this.droppedSyncedToolIds.clear();
+    this.disarm();
 
     this.pendingLoadMethod = null;
     this.sawTruncation = false;
     this.observedShortCounts = { reasoning: new Map(), agentMessage: new Map() };
     this.replayPartial = null;
 
-    if (loadMethod === "session/load" && this.snapshot.hasHistory) {
+    if (
+      loadMethod === "session/load" &&
+      (this.snapshot.hasHistory || observedLoadToolIds.size > 0)
+    ) {
+      this.syncedItems = [];
       const shortBudgets: Record<TextKind, Map<string, number>> = {
         reasoning: new Map(),
         agentMessage: new Map(),
@@ -322,6 +419,7 @@ export class SessionReplayGuard {
       this.syncedOnly = false;
       this.shortBudgets = shortBudgets;
       this.carryover = carryover;
+      this.observedLoadToolIds = observedLoadToolIds;
       this.replayConfirmed = sawTruncation || Boolean(carryover);
       return;
     }
@@ -375,6 +473,8 @@ export class SessionReplayGuard {
     this.shortBudgets = { reasoning: new Map(), agentMessage: new Map() };
     this.carryover = null;
     this.pendingBuffer = null;
+    this.observedLoadToolIds.clear();
+    this.acceptedTurnToolIds.clear();
   }
 
   private isReasoningSegmentSpan(text: string): boolean {
@@ -418,12 +518,82 @@ export class SessionReplayGuard {
     return false;
   }
 
+  private isHistoricalReasoningParagraphPrefix(tail: string, longOnly: boolean): boolean {
+    if (!tail) return false;
+    const source = longOnly ? this.snapshot.longTexts.reasoning : this.snapshot.reasoningParagraphs;
+    for (const para of source) {
+      if (para.length > tail.length && para.startsWith(tail)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private matchesMultiParagraphReasoning(text: string): boolean {
+    if (!this.snapshot.reasoningParagraphs.size || !/(?:\r?\n){2,}/.test(text)) return false;
+    const trimmed = stripEdgeNewlines(text);
+    if (trimmed.length < PASSIVE_REASONING_MIN_LEN) return false;
+    const rawSegments = trimmed.split(/(?:\r?\n){2,}/);
+    if (rawSegments.length < 2) return false;
+    let hasLongParagraph = false;
+    for (const rawSeg of rawSegments) {
+      const para = stripEdgeNewlines(rawSeg);
+      if (!para) continue;
+      if (!this.snapshot.reasoningParagraphs.has(para)) return false;
+      if (para.length >= PASSIVE_REASONING_MIN_LEN) {
+        hasLongParagraph = true;
+      }
+    }
+    return hasLongParagraph;
+  }
+
+  private splitLastParagraphBoundary(text: string): { head: string; tail: string } | null {
+    const sepRegex = /(?:\r?\n){2,}/g;
+    let lastSepStart = -1;
+    let lastSepEnd = -1;
+    for (const match of text.matchAll(sepRegex)) {
+      lastSepStart = match.index!;
+      lastSepEnd = lastSepStart + match[0].length;
+    }
+    if (lastSepStart < 0) return null;
+    return { head: text.slice(0, lastSepStart), tail: text.slice(lastSepEnd) };
+  }
+
+  private hasMultiParagraphReasoningPrefix(prefix: string): boolean {
+    if (!this.snapshot.reasoningParagraphs.size) return false;
+    if (!prefix.includes("\n\n") && !prefix.includes("\r\n\r\n")) return false;
+    const split = this.splitLastParagraphBoundary(prefix);
+    if (!split) return false;
+    const { head, tail } = split;
+    const headParas = head
+      .split(/(?:\r?\n){2,}/)
+      .map((seg) => stripEdgeNewlines(seg))
+      .filter((seg) => seg.length > 0);
+    if (!headParas.length) {
+      if (!tail) return false;
+      return this.isHistoricalReasoningParagraphPrefix(tail, true);
+    }
+    let hasLongHead = false;
+    for (const para of headParas) {
+      if (!this.snapshot.reasoningParagraphs.has(para)) return false;
+      if (para.length >= PASSIVE_REASONING_MIN_LEN) hasLongHead = true;
+    }
+    if (!tail) {
+      return hasLongHead || this.snapshot.longTexts.reasoning.size > 0;
+    }
+    const normalizedTail = stripTrailingNewlines(tail);
+    if (normalizedTail && this.snapshot.reasoningParagraphs.has(normalizedTail)) {
+      return true;
+    }
+    return this.isHistoricalReasoningParagraphPrefix(tail, false);
+  }
+
   private matchesLongHistory(type: TextKind, text: string): boolean {
     const minLen = type === "reasoning" ? PASSIVE_REASONING_MIN_LEN : PASSIVE_MESSAGE_MIN_LEN;
     if (text.length < minLen) return false;
     if (this.snapshot.longTexts[type].has(text)) return true;
     if (type === "reasoning") {
-      const trimmed = stripTrailingNewlines(text);
+      const trimmed = stripEdgeNewlines(text);
       if (
         trimmed.length >= PASSIVE_REASONING_MIN_LEN &&
         this.snapshot.longTexts.reasoning.has(trimmed)
@@ -431,6 +601,7 @@ export class SessionReplayGuard {
         return true;
       }
       if (this.isReasoningSegmentSpan(text)) return true;
+      if (this.matchesMultiParagraphReasoning(text)) return true;
     }
     return false;
   }
@@ -441,8 +612,22 @@ export class SessionReplayGuard {
         return true;
       }
     }
-    if (type === "reasoning" && this.hasReasoningSegmentSpanPrefix(prefix)) {
-      return true;
+    if (type === "reasoning") {
+      if (/^(?:\r?\n)+/.test(prefix)) {
+        const strippedLeading = prefix.replace(/^(?:\r?\n)+/, "");
+        if (
+          strippedLeading.length > 0 &&
+          this.isHistoricalReasoningParagraphPrefix(strippedLeading, true)
+        ) {
+          return true;
+        }
+      }
+      if (this.hasReasoningSegmentSpanPrefix(prefix)) {
+        return true;
+      }
+      if (this.hasMultiParagraphReasoningPrefix(prefix)) {
+        return true;
+      }
     }
     return false;
   }
@@ -472,9 +657,10 @@ export class SessionReplayGuard {
     const kind = update?.sessionUpdate;
     if (kind === "tool_call" || kind === "tool_call_update") {
       const id = update.toolCallId;
-      if (typeof id !== "string" || !this.snapshot.priorTools.has(id)) return false;
+      if (typeof id !== "string" || !id) return false;
+      this.observedLoadToolIds.add(id);
       this.replayPartial = null;
-      return true;
+      return this.snapshot.priorTools.has(id);
     }
     if (
       (kind === "agent_message_chunk" || kind === "agent_thought_chunk") &&
@@ -553,12 +739,47 @@ export class SessionReplayGuard {
         }
       }
     }
+    if (type === "reasoning" && this.hasMultiParagraphReasoningPrefix(prefix)) {
+      const split = this.splitLastParagraphBoundary(prefix);
+      if (split?.tail) {
+        for (const para of this.snapshot.reasoningParagraphs) {
+          if (para.length > split.tail.length && para.startsWith(split.tail)) {
+            const suffix = para.slice(split.tail.length);
+            if (!suffixes.has(suffix)) suffixes.set(suffix, null);
+            const withSep = `${suffix}\n\n`;
+            if (!suffixes.has(withSep)) suffixes.set(withSep, null);
+          }
+        }
+      }
+    }
     return suffixes.size > 0 ? { type, suffixes } : null;
   }
 
   private matchExactHistory(type: TextKind, text: string): "carryover" | "long" | "short" | null {
-    if (this.carryover && this.carryover.type === type && this.carryover.suffixes.has(text)) {
-      return "carryover";
+    if (this.carryover && this.carryover.type === type) {
+      if (this.carryover.suffixes.has(text)) {
+        return "carryover";
+      }
+      if (type === "reasoning" && /(?:\r?\n){2,}/.test(text)) {
+        const sep = /(?:\r?\n){2,}/.exec(text);
+        if (sep && sep.index !== undefined) {
+          const first = text.slice(0, sep.index);
+          const rest = text.slice(sep.index + sep[0].length);
+          if (this.carryover.suffixes.has(first)) {
+            if (
+              !rest ||
+              this.matchesLongHistory("reasoning", rest) ||
+              rest
+                .split(/(?:\r?\n){2,}/)
+                .map((seg) => stripEdgeNewlines(seg))
+                .filter((seg) => seg.length > 0)
+                .every((para) => this.snapshot.reasoningParagraphs.has(para))
+            ) {
+              return "carryover";
+            }
+          }
+        }
+      }
     }
     if (this.matchesLongHistory(type, text)) {
       return "long";
@@ -605,7 +826,13 @@ export class SessionReplayGuard {
     matchKind: "carryover" | "long" | "short",
   ) {
     if (matchKind === "carryover") {
-      const shortFullText = this.carryover?.suffixes.get(text) ?? null;
+      let shortFullText = this.carryover?.suffixes.get(text) ?? null;
+      if (!shortFullText && type === "reasoning" && this.carryover) {
+        const sep = /(?:\r?\n){2,}/.exec(text);
+        if (sep && sep.index !== undefined) {
+          shortFullText = this.carryover.suffixes.get(text.slice(0, sep.index)) ?? null;
+        }
+      }
       this.carryover = null;
       if (shortFullText) {
         this.decrementShortBudget(type, shortFullText);
@@ -689,8 +916,53 @@ export class SessionReplayGuard {
       return { action: "drop_replay" };
     }
 
-    // Brand-new toolCallId: flush any tentative text prefix and disarm.
-    if (!inActiveTurn) return { action: "accept" };
+    // Any toolCallId already observed during session/load replay is guaranteed replay even if absent
+    // from state.json (e.g. a failed/post-end_turn historical step never persisted to priorTools).
+    if (toolCallId && this.observedLoadToolIds.has(toolCallId)) {
+      if (inActiveTurn && this.active && !this.syncedOnly) {
+        this.replayConfirmed = true;
+        this.pendingBuffer = null;
+        this.carryover = null;
+      }
+      return { action: "drop_replay" };
+    }
+
+    if (!inActiveTurn) {
+      // Straggler tool updates arriving between session/load and the first session/prompt are
+      // always historical replay; drop them and remember their IDs instead of creating phantom turns.
+      if (this.pendingLoadMethod === "session/load") {
+        if (toolCallId) this.observedLoadToolIds.add(toolCallId);
+        this.replayPartial = null;
+        return { action: "drop_replay" };
+      }
+      return { action: "accept" };
+    }
+
+    if (this.active && !this.syncedOnly) {
+      // An orphan tool_call_update without a preceding tool_call in this turn comes from a
+      // truncated/unrecorded historical tool step, never from a brand-new live tool call.
+      if (
+        update.sessionUpdate === "tool_call_update" &&
+        (!toolCallId || !this.acceptedTurnToolIds.has(toolCallId))
+      ) {
+        if (toolCallId) this.observedLoadToolIds.add(toolCallId);
+        this.replayConfirmed = true;
+        this.pendingBuffer = null;
+        this.carryover = null;
+        return { action: "drop_replay" };
+      }
+      if (toolCallId && update.sessionUpdate === "tool_call") {
+        this.acceptedTurnToolIds.add(toolCallId);
+      }
+      // Keep the history replay guard armed until end_turn so an unrecorded historical
+      // tool_call mid-tail cannot disarm long-text and prior-tool filtering for the rest of replay.
+      const flush = this.takePendingBuffer();
+      this.carryover = null;
+      this.replayConfirmed = false;
+      return flush.length ? { action: "accept", flush } : { action: "accept" };
+    }
+
+    // Brand-new toolCallId in warm syncedOnly mode (or inactive): flush and disarm.
     const flush = this.flushPending();
     return flush.length ? { action: "accept", flush } : { action: "accept" };
   }
