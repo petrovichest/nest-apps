@@ -2,6 +2,7 @@ import { Capacitor } from "@capacitor/core";
 import { onBeforeAppReload } from "../app-reload";
 import { application } from "../application";
 import { commandLabel } from "../activity-command";
+import { subtractSubmittedDraft } from "../composer-draft";
 import { useTypography } from "../typography";
 import { PasteBlocks } from "./PasteBlocks";
 import { isNativeSubagentLaunch, NativeSubagentLaunchCard } from "./NativeSubagentLaunchCard";
@@ -229,9 +230,11 @@ type EarlySubmission = {
   input: string;
   attachmentScope: number;
   claimedRevision: number;
+  originalDraft: UpdateThreadDraftRequest;
   draft: UpdateThreadDraftRequest;
   editRevision: number;
   staged?: boolean;
+  composerCleared?: boolean;
 };
 
 type PendingSettingsField = keyof UpdateThreadSettingsRequest;
@@ -1408,19 +1411,28 @@ export function ThreadPage({
     const current = preparationRef.current;
     const claimed = earlySubmissionRef.current;
     const claimedDraft = claimed?.draft;
+    let value: UpdateThreadDraftRequest;
+    if (claimed?.staged) {
+      value = claimed.composerCleared
+        ? current.value
+        : composerEditRevisionRef.current === claimed.editRevision
+          ? emptyComposerDraft()
+          : subtractSubmittedDraft(current.value, claimed.originalDraft, claimedDraft);
+    } else if (claimed && claimedDraft) {
+      const remaining = claimed.composerCleared
+        ? current.value
+        : composerEditRevisionRef.current === claimed.editRevision
+          ? emptyComposerDraft()
+          : subtractSubmittedDraft(current.value, claimed.originalDraft, claimedDraft);
+      value = composerDraftHasContent(remaining)
+        ? mergeComposerDrafts(claimedDraft, remaining)
+        : claimedDraft;
+    } else {
+      value = current.value;
+    }
     return {
       ...current,
-      value: structuredClone(
-        claimed?.staged
-          ? composerEditRevisionRef.current === claimed.editRevision
-            ? emptyComposerDraft()
-            : current.value
-          : claimedDraft
-            ? composerDraftHasContent(current.value)
-              ? mergeComposerDrafts(claimedDraft, current.value)
-              : claimedDraft
-            : current.value,
-      ),
+      value: structuredClone(value),
       settings: structuredClone(current.settings),
       submission: earlySubmissionRef.current
         ? structuredClone({
@@ -3152,12 +3164,16 @@ export function ThreadPage({
 
   async function cleanupAcceptedDraft(
     targetThreadId: string,
-    submittedEditRevision: number,
+    clearedEditRevision: number,
   ): Promise<void> {
-    if (composerEditRevisionRef.current !== submittedEditRevision) {
+    const hasPendingLocalDraft = () =>
+      activeThreadIdRef.current === targetThreadId &&
+      (composerEditRevisionRef.current !== clearedEditRevision ||
+        composerDraftHasContent(currentComposerDraft(targetThreadId)));
+    if (hasPendingLocalDraft()) {
       persistDraftAfterAcceptedSend(
         targetThreadId,
-        structuredClone(composerDraftRef.current.value),
+        structuredClone(currentComposerDraft(targetThreadId)),
       );
       return;
     }
@@ -3166,10 +3182,10 @@ export function ThreadPage({
     } catch {
       // Delivery is authoritative; local cleanup is best-effort.
     }
-    if (composerEditRevisionRef.current !== submittedEditRevision) {
+    if (hasPendingLocalDraft()) {
       persistDraftAfterAcceptedSend(
         targetThreadId,
-        structuredClone(composerDraftRef.current.value),
+        structuredClone(currentComposerDraft(targetThreadId)),
       );
       return;
     }
@@ -3295,12 +3311,27 @@ export function ThreadPage({
       ...(dismissUserInput ? { dismissUserInput } : {}),
     };
     let deliveryCommitted = false;
+    let clearedEditRevision = submittedEditRevision;
     const commitDelivery = () => {
       if (deliveryCommitted) return;
       deliveryCommitted = true;
       dispatch({ type: "optimistic.add", message: optimisticMessage });
-      if (composerEditRevisionRef.current === submittedEditRevision) {
-        replaceComposerDraft(emptyComposerDraft(), false);
+      if (activeThreadIdRef.current === targetThreadId) {
+        const remaining =
+          composerEditRevisionRef.current === submittedEditRevision
+            ? emptyComposerDraft()
+            : subtractSubmittedDraft(currentComposerDraft(targetThreadId), submittedDraft);
+        if (composerDraftHasContent(remaining)) {
+          replaceComposerDraft(remaining, "debounced");
+        } else {
+          if (draftTimerRef.current?.threadId === targetThreadId) {
+            window.clearTimeout(draftTimerRef.current.timer);
+            draftTimerRef.current = null;
+          }
+          pendingDraftsRef.current.delete(targetThreadId);
+          replaceComposerDraft(emptyComposerDraft(), false);
+        }
+        clearedEditRevision = composerEditRevisionRef.current;
       }
       setBusy(false);
     };
@@ -3349,12 +3380,15 @@ export function ThreadPage({
           messageId: clientMessageId,
         });
       }
-      const restore = !deliveryCommitted
-        ? structuredClone(currentComposerDraft(targetThreadId))
-        : composerEditRevisionRef.current === submittedEditRevision
-          ? submittedDraft
-          : mergeComposerDrafts(submittedDraft, currentComposerDraft(targetThreadId));
-      replaceComposerDraft(restore, "immediate");
+      if (activeThreadIdRef.current === targetThreadId) {
+        const current = structuredClone(currentComposerDraft(targetThreadId));
+        const restore = !deliveryCommitted
+          ? current
+          : composerDraftHasContent(current)
+            ? mergeComposerDrafts(submittedDraft, current)
+            : submittedDraft;
+        replaceComposerDraft(restore, "immediate");
+      }
       setError(
         caught instanceof Error
           ? localizeKnownServerText(language, caught.message)
@@ -3364,7 +3398,7 @@ export function ThreadPage({
       return;
     }
     try {
-      await cleanupAcceptedDraft(targetThreadId, submittedEditRevision);
+      await cleanupAcceptedDraft(targetThreadId, clearedEditRevision);
     } finally {
       setBusy(false);
     }
@@ -3459,6 +3493,7 @@ export function ThreadPage({
       input: submittedInput,
       attachmentScope: submittedAttachmentScope,
       claimedRevision: preparationRef.current.revision,
+      originalDraft: structuredClone(submittedDraft),
       draft: submittedDraft,
       editRevision:
         recoveredSubmission &&
@@ -3466,6 +3501,7 @@ export function ThreadPage({
           ? -1
           : composerEditRevisionRef.current,
       staged: recoveredSubmission?.staged,
+      composerCleared: recoveredSubmission?.staged === true,
     };
     preparationRef.current.submission = {
       id: clientMessageId,
@@ -3510,10 +3546,25 @@ export function ThreadPage({
           destination: "queue",
           turnId: null,
         });
-        if (submission && composerEditRevisionRef.current === submission.editRevision) {
-          const value = emptyComposerDraft();
-          preparationRef.current.value = value;
-          commitComposerDraft({ threadId, value });
+        if (submission && !submission.composerCleared) {
+          const remaining =
+            composerEditRevisionRef.current === submission.editRevision
+              ? emptyComposerDraft()
+              : subtractSubmittedDraft(
+                  preparationRef.current.value,
+                  submission.originalDraft,
+                  completeDraft,
+                );
+          submission.composerCleared = true;
+          submission.editRevision = composerEditRevisionRef.current;
+          if (composerDraftHasContent(remaining)) {
+            replacePreparationDraft(remaining);
+            schedulePreparationDraftSave();
+          } else {
+            preparationRef.current.value = remaining;
+            submission.claimedRevision = preparationRef.current.revision;
+            commitComposerDraft({ threadId, value: remaining });
+          }
         }
       } else if (submission) submission.staged = stagedInPreparation;
       let thread = await ensureCreatedThread(activeProject, generation);
@@ -3556,12 +3607,24 @@ export function ThreadPage({
         setPendingOptimisticMessage(null);
         setBusy(false);
         const claimed = earlySubmissionRef.current;
-        if (
-          claimed &&
-          composerEditRevisionRef.current === claimed.editRevision &&
-          preparationRef.current.revision === claimed.claimedRevision
-        ) {
-          replaceComposerDraft(emptyComposerDraft(), false);
+        if (claimed && !claimed.composerCleared) {
+          const remaining =
+            composerEditRevisionRef.current === claimed.editRevision &&
+            preparationRef.current.revision === claimed.claimedRevision
+              ? emptyComposerDraft()
+              : subtractSubmittedDraft(
+                  composerDraftRef.current.value,
+                  claimed.originalDraft,
+                  completeDraft,
+                );
+          claimed.composerCleared = true;
+          claimed.editRevision = composerEditRevisionRef.current;
+          if (composerDraftHasContent(remaining)) {
+            replaceComposerDraft(remaining, "debounced");
+          } else {
+            claimed.claimedRevision = preparationRef.current.revision;
+            replaceComposerDraft(emptyComposerDraft(), false);
+          }
         }
       };
       // Include edits made while creation/settings were pending in the atomic
@@ -3612,15 +3675,9 @@ export function ThreadPage({
         }
       }
       await waitForPendingAttachments();
-      const settledSubmission = earlySubmissionRef.current;
-      const submittedEditRevision =
-        settledSubmission?.editRevision ?? composerEditRevisionRef.current;
-      const hasNewerDraft =
-        composerEditRevisionRef.current !== submittedEditRevision ||
-        (settledSubmission !== null &&
-          preparationRef.current.revision !== settledSubmission.claimedRevision);
       const remainingDraft = structuredClone(composerDraftRef.current.value);
       const remainingEditRevision = composerEditRevisionRef.current;
+      const hasNewerDraft = composerDraftHasContent(remainingDraft);
       earlySubmissionRef.current = null;
       earlySubmitRef.current = false;
       let newerDraftStored = true;
@@ -3631,7 +3688,7 @@ export function ThreadPage({
           remainingEditRevision,
         );
       } else {
-        await cleanupAcceptedDraft(thread.id, submittedEditRevision);
+        await cleanupAcceptedDraft(thread.id, remainingEditRevision);
       }
       if (!hasNewerDraft || newerDraftStored) {
         await deletePreparationPersistence(activeProject.id);
@@ -3652,14 +3709,10 @@ export function ThreadPage({
       if (!stagedInPreparation) setPendingOptimisticMessage(null);
       const submission = earlySubmissionRef.current;
       const submitted = submission?.draft ?? submittedDraft;
-      const hasNewerDraft =
-        composerEditRevisionRef.current !==
-          (submission?.editRevision ?? composerEditRevisionRef.current) ||
-        (submission !== null && preparationRef.current.revision !== submission.claimedRevision);
       const current = structuredClone(composerDraftRef.current.value);
       const restore = !deliveryCommitted
         ? current
-        : hasNewerDraft
+        : composerDraftHasContent(current)
           ? mergeComposerDrafts(submitted, current)
           : submitted;
       const retryable = isRetryableApiError(caught);

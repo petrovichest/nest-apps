@@ -32,11 +32,13 @@ import {
   copyPastedMessage,
   KANBAN_IMAGE_LIMIT,
   KANBAN_IMAGE_MAX_BYTES,
+  pastedText,
   rebasePastedText,
 } from "@codexnest/protocol";
 import { MessageImageGallery, MessageImageProvider } from "./MessageImageGallery";
 import { onBeforeAppReload } from "../app-reload";
 import { application } from "../application";
+import { subtractSubmittedText } from "../composer-draft";
 import { useConnection } from "../connection";
 import { loadBoardTaskDraft, saveBoardTaskDraft, type BoardTaskDraft } from "../offline-store";
 import { Composer, type ComposerImage, type ComposerRecording } from "./Composer";
@@ -611,6 +613,32 @@ function ProjectKanbanBoard({
       editTaskDraft(EMPTY_TASK_DRAFT);
       void flushTaskDraft();
       setDialog(null);
+    } else {
+      const current = taskDraftRef.current;
+      const submittedImageKeys = new Set(draft.images.map((image) => image.id || image.url));
+      const text = subtractSubmittedText(current, draft);
+      const images = current.images.filter(
+        (image) => !submittedImageKeys.has(image.id || image.url),
+      );
+      const nextWorkerId = current.workerId !== draft.workerId ? current.workerId : undefined;
+      const hasRemaining =
+        Boolean(text.input) ||
+        Boolean(text.pasteBlocks?.length) ||
+        images.length > 0 ||
+        Boolean(nextWorkerId);
+      if (hasRemaining) {
+        editTaskDraft({
+          input: text.input,
+          ...pastedText(text),
+          images,
+          ...(nextWorkerId ? { workerId: nextWorkerId } : {}),
+        });
+        void flushTaskDraft();
+      } else {
+        editTaskDraft(EMPTY_TASK_DRAFT);
+        void flushTaskDraft();
+        setDialog(null);
+      }
     }
     return true;
   }

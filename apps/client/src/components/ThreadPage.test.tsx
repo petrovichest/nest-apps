@@ -5346,6 +5346,111 @@ describe("Activity", () => {
     await act(async () => resolveDelivery?.("delivered"));
   });
 
+  it("strips submitted text, pastes and annotations while keeping a character typed before durable commit", async () => {
+    const api = threadApi();
+    const pasteBlocks = [{ id: "log", text: "# Log\n42" }];
+    const inlinePastes = [{ id: "short", start: 0, end: 6 }];
+    const annotation = pendingAnnotation();
+    const context = mockThreadConnection(api, summary, {
+      turns: [completedAgentTurn()],
+      draft: {
+        input: "помоги пожалуйста",
+        inlinePastes,
+        pasteBlocks,
+        images: [],
+        goalMode: false,
+        annotations: [annotation],
+        updatedAt: 10,
+      },
+    });
+    let commit: (() => void) | undefined;
+    let resolveDelivery: ((delivery: "delivered") => void) | undefined;
+    context.sendReliable.mockImplementation(
+      (_threadId, _body, onCommitted?: () => void) =>
+        new Promise<"delivered">((resolve) => {
+          commit = onCommitted;
+          resolveDelivery = resolve;
+        }),
+    );
+    renderThread();
+    const textarea = screen.getByRole("textbox", { name: "Сообщение для Codex" });
+    expect(document.querySelectorAll(".composer .paste-blocks .paste-card")).toHaveLength(1);
+
+    fireEvent.keyDown(textarea, { key: "Enter" });
+    await waitFor(() => expect(context.sendReliable).toHaveBeenCalledOnce());
+    expect(textarea).toHaveValue("помоги пожалуйста");
+
+    fireEvent.change(textarea, { target: { value: "помоги пожалуйстав" } });
+    expect(textarea).toHaveValue("помоги пожалуйстав");
+
+    act(() => commit?.());
+
+    expect(textarea).toHaveValue("в");
+    expect(document.querySelectorAll(".composer .paste-blocks .paste-card")).toHaveLength(0);
+    expect(document.querySelector(".composer mark")).toBeNull();
+    expect(context.dispatch).toHaveBeenCalledWith({
+      type: "optimistic.add",
+      message: expect.objectContaining({
+        text: expect.stringContaining("помоги пожалуйста"),
+        pasteBlocks,
+      }),
+    });
+
+    await act(async () => resolveDelivery?.("delivered"));
+    expect(textarea).toHaveValue("в");
+    await waitFor(() =>
+      expect(api.updateThreadDraft).toHaveBeenCalledWith(
+        "thread",
+        expect.objectContaining({ input: "в", images: [], annotations: [] }),
+        expect.anything(),
+      ),
+    );
+  });
+
+  it("restores draft accurately after a pre-commit keystroke when delivery fails before or after commit", async () => {
+    const api = threadApi();
+    const context = mockThreadConnection(api, summary);
+    let rejectFirst: ((error: Error) => void) | undefined;
+    let commitSecond: (() => void) | undefined;
+    let rejectSecond: ((error: Error) => void) | undefined;
+    context.sendReliable
+      .mockImplementationOnce(
+        () =>
+          new Promise<"delivered">((_resolve, reject) => {
+            rejectFirst = reject;
+          }),
+      )
+      .mockImplementationOnce(
+        (_threadId, _body, onCommitted?: () => void) =>
+          new Promise<"delivered">((_resolve, reject) => {
+            commitSecond = onCommitted;
+            rejectSecond = reject;
+          }),
+      );
+    renderThread();
+    const textarea = screen.getByRole("textbox", { name: "Сообщение для Codex" });
+
+    fireEvent.change(textarea, { target: { value: "помоги пожалуйста" } });
+    fireEvent.keyDown(textarea, { key: "Enter" });
+    await waitFor(() => expect(context.sendReliable).toHaveBeenCalledTimes(1));
+    fireEvent.change(textarea, { target: { value: "помоги пожалуйстав" } });
+
+    await act(async () => rejectFirst?.(new Error("Rejected before commit")));
+    await screen.findByText("Rejected before commit");
+    expect(textarea).toHaveValue("помоги пожалуйстав");
+
+    fireEvent.change(textarea, { target: { value: "помоги пожалуйста" } });
+    fireEvent.keyDown(textarea, { key: "Enter" });
+    await waitFor(() => expect(context.sendReliable).toHaveBeenCalledTimes(2));
+    fireEvent.change(textarea, { target: { value: "помоги пожалуйстав" } });
+    act(() => commitSecond?.());
+    expect(textarea).toHaveValue("в");
+
+    await act(async () => rejectSecond?.(new Error("Rejected after commit")));
+    await screen.findByText("Rejected after commit");
+    expect(textarea).toHaveValue("помоги пожалуйста\n\nв");
+  });
+
   it.each([
     { modifier: "Meta", keys: { metaKey: true } },
     { modifier: "Control", keys: { ctrlKey: true } },

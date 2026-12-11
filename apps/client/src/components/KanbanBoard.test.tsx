@@ -555,6 +555,34 @@ describe("KanbanBoard", () => {
     await waitFor(() => expect(drafts.get("project")).toMatchObject({ input: "", images: [] }));
   });
 
+  it("strips submitted task text when an extra character is typed while creation is pending", async () => {
+    let resolveCreate: ((value: unknown) => void) | undefined;
+    api.createKanbanCard.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveCreate = resolve;
+        }),
+    );
+    show();
+    await screen.findByRole("button", { name: "Task one" });
+    fireEvent.click(screen.getAllByRole("button", { name: "Добавить задачу" })[0]);
+    const dialog = screen.getByRole("dialog", { name: "Добавить задачу" });
+    const field = within(dialog).getByRole("textbox", { name: "Сообщение для Codex" });
+    fireEvent.change(field, { target: { value: "Сделай фичу" } });
+    fireEvent.keyDown(field, { key: "Enter" });
+    await waitFor(() => expect(api.createKanbanCard).toHaveBeenCalledOnce());
+    fireEvent.change(field, { target: { value: "Сделай фичув" } });
+    expect(field).toHaveValue("Сделай фичув");
+
+    resolveCreate?.(board());
+    await waitFor(() => expect(field).toHaveValue("в"));
+    expect(screen.getByRole("dialog", { name: "Добавить задачу" })).toBeInTheDocument();
+    expect(api.createKanbanCard).toHaveBeenCalledWith("project", {
+      description: "Сделай фичу",
+      clientCreationId: expect.any(String),
+    });
+  });
+
   it("sends the selected worker with the task", async () => {
     show();
     await screen.findByRole("button", { name: "Task one" });

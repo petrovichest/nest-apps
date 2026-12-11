@@ -1249,6 +1249,154 @@ describe("NewSession", () => {
     fireEvent.click(await screen.findByRole("button", { name: "Показать сведения" }));
     expect(await screen.findByLabelText("Сведения о новой задаче")).toBeInTheDocument();
   });
+
+  it("strips the submitted message and keeps only a trailing character typed before staging completes", async () => {
+    const projectDraftSave = deferred<ThreadDraft>();
+    const updateProjectDraft = vi.fn().mockReturnValue(projectDraftSave.promise);
+    const updateThreadDraft = vi.fn().mockResolvedValue(null);
+    const delivery = deferred<"delivered">();
+    let commit: (() => void) | undefined;
+    const sendReliable = vi.fn((_id, _body, onCommitted) => {
+      commit = onCommitted;
+      return delivery.promise;
+    });
+    connection.mockReturnValue(
+      mockConnection({
+        updateProjectDraft,
+        updateThreadDraft,
+        createProjectThread: vi.fn().mockResolvedValue({ thread }),
+        sendReliable,
+      }),
+    );
+
+    const view = renderNewSession();
+    const textbox = await screen.findByRole("textbox", { name: "Сообщение для Codex" });
+    fireEvent.change(textbox, { target: { value: "Я вообще не знаю, помоги пожалуйста" } });
+    fireEvent.change(view.container.querySelector('input[type="file"]')!, {
+      target: { files: [new File(["image"], "gift.png", { type: "image/png" })] },
+    });
+    expect(await screen.findByAltText("gift.png")).toBeInTheDocument();
+
+    fireEvent.keyDown(textbox, { key: "Enter" });
+    await waitFor(() => expect(updateProjectDraft).toHaveBeenCalledOnce());
+    expect(textbox).toHaveValue("Я вообще не знаю, помоги пожалуйста");
+
+    fireEvent.change(textbox, { target: { value: "Я вообще не знаю, помоги пожалуйстав" } });
+    expect(textbox).toHaveValue("Я вообще не знаю, помоги пожалуйстав");
+
+    await act(async () => {
+      projectDraftSave.resolve({
+        input: "Я вообще не знаю, помоги пожалуйста",
+        images: [
+          {
+            id: "gift",
+            name: "gift.png",
+            url: "data:image/png;base64,aW1hZ2U=",
+          },
+        ],
+        goalMode: false,
+        annotations: [],
+        updatedAt: 1,
+      });
+    });
+
+    await waitFor(() => expect(textbox).toHaveValue("в"));
+    expect(screen.queryByAltText("gift.png")).not.toBeInTheDocument();
+    expect(drafts.save).toHaveBeenCalledWith(
+      connectionSettings,
+      project.id,
+      expect.objectContaining({ input: "в", images: [] }),
+      expect.objectContaining({
+        submission: expect.objectContaining({
+          input: "Я вообще не знаю, помоги пожалуйста",
+          staged: true,
+        }),
+      }),
+    );
+
+    await waitFor(() => expect(sendReliable).toHaveBeenCalledOnce());
+    expect(sendReliable.mock.calls[0]?.[1]).toMatchObject({
+      input: "Я вообще не знаю, помоги пожалуйста",
+      images: [expect.stringMatching(/^data:image\/png/)],
+    });
+    act(() => commit?.());
+    await act(async () => delivery.resolve("delivered"));
+    expect(textbox).toHaveValue("в");
+    await waitFor(() =>
+      expect(updateThreadDraft).toHaveBeenCalledWith(
+        thread.id,
+        expect.objectContaining({ input: "в", images: [] }),
+        expect.anything(),
+      ),
+    );
+  });
+
+  it("retains submitted text and a fast extra character when local persistence fails", async () => {
+    const firstSave = deferred<boolean>();
+    drafts.save.mockReturnValueOnce(firstSave.promise).mockResolvedValue(false);
+    const createProjectThread = vi.fn();
+    const sendReliable = vi.fn();
+    connection.mockReturnValue(mockConnection({ createProjectThread, sendReliable }));
+
+    renderNewSession();
+    const textbox = await screen.findByRole("textbox", { name: "Сообщение для Codex" });
+    fireEvent.change(textbox, { target: { value: "Я вообще не знаю, помоги пожалуйста" } });
+    fireEvent.keyDown(textbox, { key: "Enter" });
+
+    await waitFor(() => expect(drafts.save).toHaveBeenCalledOnce());
+    fireEvent.change(textbox, { target: { value: "Я вообще не знаю, помоги пожалуйстав" } });
+    await act(async () => firstSave.resolve(false));
+
+    await waitFor(() =>
+      expect(screen.getByText("Не удалось сохранить черновик на устройстве")).toBeInTheDocument(),
+    );
+    expect(textbox).toHaveValue("Я вообще не знаю, помоги пожалуйстав");
+    expect(createProjectThread).not.toHaveBeenCalled();
+    expect(sendReliable).not.toHaveBeenCalled();
+  });
+
+  it("restores submitted text merged with a pre-staging keystroke when delivery rejects after commit", async () => {
+    const projectDraftSave = deferred<ThreadDraft>();
+    const updateProjectDraft = vi.fn().mockReturnValue(projectDraftSave.promise);
+    const delivery = deferred<"delivered">();
+    let commit: (() => void) | undefined;
+    const sendReliable = vi.fn((_id, _body, onCommitted) => {
+      commit = onCommitted;
+      return delivery.promise;
+    });
+    connection.mockReturnValue(
+      mockConnection({
+        updateProjectDraft,
+        createProjectThread: vi.fn().mockResolvedValue({ thread }),
+        sendReliable,
+      }),
+    );
+
+    renderNewSession();
+    const textbox = await screen.findByRole("textbox", { name: "Сообщение для Codex" });
+    fireEvent.change(textbox, { target: { value: "Я вообще не знаю, помоги пожалуйста" } });
+    fireEvent.keyDown(textbox, { key: "Enter" });
+    await waitFor(() => expect(updateProjectDraft).toHaveBeenCalledOnce());
+    fireEvent.change(textbox, { target: { value: "Я вообще не знаю, помоги пожалуйстав" } });
+
+    await act(async () => {
+      projectDraftSave.resolve({
+        input: "Я вообще не знаю, помоги пожалуйста",
+        images: [],
+        goalMode: false,
+        annotations: [],
+        updatedAt: 1,
+      });
+    });
+
+    await waitFor(() => expect(textbox).toHaveValue("в"));
+    await waitFor(() => expect(sendReliable).toHaveBeenCalledOnce());
+    act(() => commit?.());
+    await act(async () => delivery.reject(new Error("Delivery rejected")));
+
+    await screen.findByText("Delivery rejected");
+    expect(textbox).toHaveValue("Я вообще не знаю, помоги пожалуйста\n\nв");
+  });
 });
 
 function renderNewSession(transcriptionConfig?: TranscriptionConfigResponse, workerId?: string) {
