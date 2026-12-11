@@ -1260,6 +1260,7 @@ const MCP_TOOLS = SERVER_BROWSER_TOOL_NAMES.map((name) => ({
   name,
   description: browserToolDescription(name),
   inputSchema: browserToolInputSchema(name),
+  _meta: { "antigravity/alwaysLoad": true },
 }));
 
 function browserToolDescription(name: ServerBrowserToolName): string {

@@ -43,8 +43,9 @@ for line in sys.stdin:
     method = req["method"]
     if method == "initialize":
         result = {"uid": os.geteuid(), "home": os.environ["HOME"], "protocolVersion": 1,
-                  "userNamespace": os.readlink("/proc/self/ns/user")}
-    elif method == "session/new":
+                  "userNamespace": os.readlink("/proc/self/ns/user"),
+                  "agentCapabilities": {"loadSession": True, "sessionCapabilities": {"resume": {}, "load": {}}}}
+    elif method in ("session/new", "session/load", "session/resume"):
         result = req["params"]
     elif method == "session/prompt":
         assert os.geteuid() == 0
@@ -65,22 +66,25 @@ for line in sys.stdin:
                 capture_output=True, text=True)
             user_route = "systemd-run"
         token = app / "antigravity-oauth-token"
-        inode = token.stat().st_ino
-        token.write_text("synthetic-rotated")
-        assert token.stat().st_ino == inode
-        with tempfile.NamedTemporaryFile(dir=app) as candidate:
-            try:
-                os.replace(candidate.name, token)
-            except OSError as error:
-                rename_errno = error.errno
-            else:
-                raise AssertionError("bind target unexpectedly allowed replacement")
+        assert not token.is_symlink()
+        rotated_payload = json.dumps({
+            "auth_method": "consumer",
+            "token": {"access_token": "synthetic-access", "refresh_token": "synthetic-rotated"},
+        })
+        # Exercise atomic rename (antigravity 1.5.29+) — must succeed without EBUSY.
+        with tempfile.NamedTemporaryFile(dir=app, delete=False) as candidate:
+            candidate.write(rotated_payload.encode())
+            candidate_path = candidate.name
+        os.replace(candidate_path, token)
+        # Verify shared conversation_summaries.db symlink and shared brain mount.
+        assert (app / "conversation_summaries.db").is_symlink()
+        (app / "brain" / "fixture-marker").write_text("shared-brain-ok")
         descendant = subprocess.Popen(
             [sys.executable, "-c", "import signal,time; signal.signal(signal.SIGTERM,signal.SIG_IGN); print('ready',flush=True); time.sleep(600)"],
             stdout=subprocess.PIPE, text=True,
         )
         assert descendant.stdout.readline().strip() == "ready"
-        result = {"pid": descendant.pid, "renameErrno": rename_errno,
+        result = {"pid": descendant.pid, "renameOk": True,
                   "userRoute": user_route, "userStatus": user_command.returncode,
                   "userError": user_command.stderr.strip()}
     else:
@@ -215,6 +219,8 @@ def main():
         print("PASS: unsafe path, old generation, inode replacement, symlink, hardlink, UID", flush=True)
         for stop, account, generation in (("eof", ACCOUNT, GEN_NEXT), ("signal", ACCOUNT_B, GEN_B)):
             private.write_text("root-only")
+            cred_path = credential(account, generation)
+            before_stat = cred_path.stat()
             child = subprocess.Popen(
                 ("/usr/bin/sudo", "-n", "--", *launcher_args(account, generation)),
                 user=OWNER, group=OWNER, extra_groups=[], cwd="/tmp",
@@ -224,21 +230,32 @@ def main():
             assert rpc(child, 1, "initialize", {}) == {
                 "uid": 0, "home": str(STATE / "home"), "protocolVersion": 1,
                 "userNamespace": os.readlink("/proc/1/ns/user"),
+                "agentCapabilities": {"loadSession": True, "sessionCapabilities": {"resume": {}, "load": {}}},
             }
             assert rpc(child, 2, "session/new", {
                 "cwd": "/tmp/untrusted", "mcpServers": [],
             }) == {"cwd": str(STATE / "workspace"), "mcpServers": []}
-            result = rpc(child, 3, "session/prompt", {})
+            assert rpc(child, 3, "session/resume", {
+                "sessionId": "native-fixture-1", "cwd": "/tmp/untrusted", "mcpServers": [],
+            }) == {"sessionId": "native-fixture-1", "cwd": str(STATE / "workspace"), "mcpServers": []}
+            result = rpc(child, 4, "session/prompt", {})
             assert private.read_text() == "root-updated"
             run("systemctl", "is-active", "--quiet", SYSTEM_UNIT.name)
-            assert result["renameErrno"] == 16, result  # EBUSY on a bind mount.
-            written = run(*ordinary, "cat", str(credential(account, generation)), capture_output=True)
-            assert written.stdout == "synthetic-rotated"
+            assert result["renameOk"] is True, result
+            assert (STATE / "native/gemininest/brain/fixture-marker").read_text() == "shared-brain-ok"
+            # Wait briefly for periodic in-place sync while the worker is still running.
+            sync_deadline = time.monotonic() + 3
+            while time.monotonic() < sync_deadline:
+                written = run(*ordinary, "cat", str(cred_path), capture_output=True)
+                if "synthetic-rotated" in written.stdout:
+                    break
+                time.sleep(0.05)
+            assert json.loads(written.stdout)["token"]["refresh_token"] == "synthetic-rotated"
             ordinary_bwrap = run(*ordinary, "/usr/bin/bwrap", "--bind", "/", "/",
                                  "--proc", "/proc", "--", "/usr/bin/cat",
-                                 str(credential(account, generation)), capture_output=True)
-            assert ordinary_bwrap.stdout == "synthetic-rotated"
-            blocked = subprocess.run((*ordinary, "flock", "-n", str(credential(account, generation)), "/bin/true"))
+                                 str(cred_path), capture_output=True)
+            assert json.loads(ordinary_bwrap.stdout)["token"]["refresh_token"] == "synthetic-rotated"
+            blocked = subprocess.run((*ordinary, "flock", "-n", str(cred_path), "/bin/true"))
             assert blocked.returncode == 1
             descendant = result["pid"]
             assert alive(descendant)
@@ -253,16 +270,23 @@ def main():
             while alive(descendant) and time.monotonic() < deadline:
                 time.sleep(0.05)
             assert not alive(descendant), f"ACP descendant survived {stop}"
-            run(*ordinary, "flock", "-n", str(credential(account, generation)), "/bin/true")
+            after_stat = cred_path.stat()
+            assert (before_stat.st_dev, before_stat.st_ino) == (after_stat.st_dev, after_stat.st_ino)
+            assert (before_stat.st_mode & 0o777) == (after_stat.st_mode & 0o777)
+            assert not list((STATE / "home/tmp").glob("acp-oauth-*"))
+            run(*ordinary, "flock", "-n", str(cred_path), "/bin/true")
             assert result["userStatus"] == 0, result["userError"]
             owner_userctl(uid, "is-active", "--quiet", USER_UNIT.name)
             print(f"PASS: {stop}, host user namespace, user unit via {result['userRoute']}", flush=True)
-        print("PASS: sudo host UID 0, ordinary bwrap, system/user units, bind inode/rename, EOF, SIGTERM and lock")
+        print("PASS: sudo host UID 0, ordinary bwrap, system/user units, copy+sync rename/inode, session/resume, EOF, SIGTERM and lock")
         if len(sys.argv) == 3 and sys.argv[1] == "--cli":
             vendor = Path(sys.argv[2])
             with vendor.open("rb") as binary:
                 digest = hashlib.file_digest(binary, "sha256").hexdigest()
-            assert digest == "39816d49d5ab92229952987225c23ea3fed7580699dcb4a444e0388e0ac1ce43"
+            assert digest in {
+                "39816d49d5ab92229952987225c23ea3fed7580699dcb4a444e0388e0ac1ce43",  # 1.5.9
+                "1cb441ddb6f4dd38e8c3a1e1bf1e11b9509da7a2deac5d1e9bba9de27111a608",  # 1.5.29
+            }, digest
             run("install", "-m", "0755", str(vendor), str(BIN_DIR / "agy"))
             probe = runpy.run_path(str(Path(__file__).with_name("qualify-antigravity-oauth.py")))
             credential_file = credential(ACCOUNT, GEN_NEXT)
@@ -274,13 +298,13 @@ def main():
                 cert, _ = probe["make_ca"](cert_dir)
                 try:
                     system_ca.write_bytes(original_ca + b"\n" + cert.read_bytes())
-                    code = probe["run_fixture"](True, True, True, True, guest={
+                    code = probe["run_fixture"]("sudo-launcher", True, True, True, guest={
                         "token": credential_file, "binary": str(BIN_DIR / "agy"),
                         "workspace": str(STATE / "workspace"), "native": STATE / "native",
                         "owner": OWNER, "args": launcher_args(ACCOUNT, GEN_NEXT)[:-1],
                         "certDir": cert_dir,
                     })
-                    assert code == 0, "real launcher model turn or history reload failed"
+                    assert code == 0, "real launcher model turn or history reload/resume failed"
                 finally:
                     system_ca.write_bytes(original_ca)
     finally:

@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import select
 import shutil
+import socket
 import socketserver
 import ssl
 import subprocess
@@ -16,6 +17,7 @@ import time
 
 APP = "native/gemininest"
 TOKEN = "antigravity-oauth-token"
+SUPPORTED_VERSIONS = {"1.5.9", "1.5.29"}
 START = {
     "auth_method": "consumer",
     "token": {
@@ -26,9 +28,18 @@ START = {
 }
 
 
+def supports_session_resume(init_result):
+    caps = (init_result or {}).get("agentCapabilities") or {}
+    session_caps = caps.get("sessionCapabilities") or caps.get("session_capabilities") or {}
+    resume = session_caps.get("resume")
+    return resume is not None and resume is not False
+
+
 def acp_session(command, env, turn=False, cwd="/fixture", owner=None, reload=None):
     identity = {"user": owner, "group": owner, "extra_groups": []} if owner else {}
     session = reload
+    reopen_method = None
+    reopen_updates = []
     with subprocess.Popen(command, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=subprocess.DEVNULL, **identity) as child:
         pending = b""
@@ -37,16 +48,17 @@ def acp_session(command, env, turn=False, cwd="/fixture", owner=None, reload=Non
                 (1, "initialize", {"protocolVersion": 1, "clientInfo": {"name": "fixture", "version": "1"}}),
             ]
             workspace = {"cwd": cwd, "mcpServers": []}
-            commands.append((2, "session/new", workspace) if not reload else
-                            (2, "session/load", dict(workspace, sessionId=reload)))
             transcript = []
             last_updates = []
-            for ident, method, params in commands:
+            idx = 0
+            while idx < len(commands):
+                ident, method, params = commands[idx]
+                idx += 1
                 child.stdin.write(json.dumps({
                     "jsonrpc": "2.0", "id": ident, "method": method, "params": params,
                 }).encode() + b"\n")
                 child.stdin.flush()
-                deadline = time.monotonic() + 12
+                deadline = time.monotonic() + 15
                 matched = False
                 while time.monotonic() < deadline:
                     if b"\n" not in pending:
@@ -61,11 +73,28 @@ def acp_session(command, env, turn=False, cwd="/fixture", owner=None, reload=Non
                     if reply.get("method") == "session/update":
                         update = reply["params"]["update"]
                         last_updates.append(str(update)[:250])
+                        if method in ("session/load", "session/resume"):
+                            reopen_updates.append(update.get("sessionUpdate"))
                         if update.get("sessionUpdate") == "agent_message_chunk":
                             transcript.append(update.get("content", {}).get("text", ""))
                     if reply.get("id") == ident and "method" not in reply:
                         if "error" in reply:
-                            return f"{method}:error:{reply['error'].get('code')}:{reply['error'].get('message', '')[:200]}", session
+                            return (
+                                f"{method}:error:{reply['error'].get('code')}:{reply['error'].get('message', '')[:200]}",
+                                session,
+                                reopen_method,
+                                reopen_updates,
+                            )
+                        if method == "initialize":
+                            if not reload:
+                                commands.append((2, "session/new", workspace))
+                            else:
+                                reopen_method = (
+                                    "session/resume"
+                                    if supports_session_resume(reply.get("result"))
+                                    else "session/load"
+                                )
+                                commands.append((2, reopen_method, dict(workspace, sessionId=reload)))
                         if turn and method == "session/new":
                             session = reply["result"]["sessionId"]
                             commands.append((3, "session/set_model", {
@@ -77,13 +106,20 @@ def acp_session(command, env, turn=False, cwd="/fixture", owner=None, reload=Non
                             }))
                         if method == "session/prompt":
                             if "fixture-model-turn" not in "".join(transcript):
-                                return f"session/prompt:missing fixture text:{reply['result'].get('stopReason')}:{last_updates[-3:]}", session
+                                return (
+                                    f"session/prompt:missing fixture text:{reply['result'].get('stopReason')}:{last_updates[-3:]}",
+                                    session,
+                                    reopen_method,
+                                    reopen_updates,
+                                )
                         matched = True
                         break
                 if not matched:
-                    return f"{method}:transport closed or timed out", session
-            operation = "session/load:ok" if reload else "session/prompt:ok" if turn else "session/new:ok"
-            return operation, session
+                    return f"{method}:transport closed or timed out", session, reopen_method, reopen_updates
+            operation = (
+                f"{reopen_method}:ok" if reload else "session/prompt:ok" if turn else "session/new:ok"
+            )
+            return operation, session, reopen_method, reopen_updates
         finally:
             child.stdin.close()
             try:
@@ -92,10 +128,84 @@ def acp_session(command, env, turn=False, cwd="/fixture", owner=None, reload=Non
                 child.kill()
 
 
-def run_fixture(bound, acp, single_use, turn, guest=None):
-    profile = Path("/fixture")
-    token = guest["token"] if guest else profile / APP / TOKEN
-    log_dir = guest["native"] / "gemininest/log" if guest else profile / APP / "log"
+def start_unix_proxy_bridge(sock_path, tcp_port):
+    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    server.bind(str(sock_path))
+    server.listen(64)
+    server.settimeout(0.2)
+    stop = threading.Event()
+    sockets = []
+
+    def pipe(src, dst):
+        try:
+            while data := src.recv(65536):
+                dst.sendall(data)
+        except OSError:
+            pass
+        finally:
+            for sock in (src, dst):
+                try:
+                    sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+
+    def accept_loop():
+        while not stop.is_set():
+            try:
+                client, _ = server.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            try:
+                upstream = socket.create_connection(("127.0.0.1", tcp_port), timeout=5)
+            except OSError:
+                client.close()
+                continue
+            sockets.extend((client, upstream))
+            threading.Thread(target=pipe, args=(client, upstream), daemon=True).start()
+            threading.Thread(target=pipe, args=(upstream, client), daemon=True).start()
+
+    thread = threading.Thread(target=accept_loop, daemon=True)
+    thread.start()
+
+    def close():
+        stop.set()
+        try:
+            server.close()
+        except OSError:
+            pass
+        for sock in sockets:
+            try:
+                sock.close()
+            except OSError:
+                pass
+        thread.join(timeout=2)
+
+    return close
+
+
+def run_fixture(mode, acp, single_use, turn, guest=None, host_bwrap=None):
+    profile = Path(host_bwrap["profile"]) if host_bwrap else Path("/fixture")
+    token = (
+        guest["token"]
+        if guest
+        else host_bwrap["credential"]
+        if host_bwrap
+        else profile / "credential"
+    )
+    native_dir = (
+        guest["native"]
+        if guest
+        else host_bwrap["native"]
+        if host_bwrap
+        else profile / "native"
+    )
+    log_dir = native_dir / "gemininest/log"
     before = token.stat()
     seen = []
     exchanges = 0
@@ -204,46 +314,105 @@ def run_fixture(bound, acp, single_use, turn, guest=None):
                 f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode() + body
             )
 
+    reopen_method = None
+    reopen_updates = []
+    close_bridge = None
     with socketserver.ThreadingTCPServer(("127.0.0.1", 0), Proxy) as proxy:
         proxy.daemon_threads = True
         relay = threading.Thread(target=proxy.serve_forever, daemon=True)
         relay.start()
-        url = f"http://127.0.0.1:{proxy.server_address[1]}"
+        proxy_port = proxy.server_address[1]
+        url = f"http://127.0.0.1:{proxy_port}"
         env = {
-            **os.environ, "HTTP_PROXY": url, "HTTPS_PROXY": url, "http_proxy": url,
-            "https_proxy": url, "SSL_CERT_FILE": "/fixture/cert.pem",
-            "SSL_CERT_DIR": "/fixture/empty-ca", "AGY_CLI_DISABLE_AUTO_UPDATE": "true",
+            **os.environ,
+            "HTTP_PROXY": url, "HTTPS_PROXY": url, "http_proxy": url, "https_proxy": url,
+            "SSL_CERT_FILE": str(cert_dir / "cert.pem"),
+            "SSL_CERT_DIR": str(profile / "empty-ca"),
+            "AGY_CLI_DISABLE_AUTO_UPDATE": "true",
+            "DBUS_SESSION_BUS_ADDRESS": "unix:path=/dev/null",
         }
-        binary = guest["binary"] if guest else "/agy"
+        if host_bwrap:
+            env.update({
+                "HOME": str(profile / "home"),
+                "XDG_RUNTIME_DIR": str(profile / "run"),
+                "TMPDIR": str(profile / "tmp"),
+                "PATH": "/usr/bin:/bin",
+            })
+            sock_path = profile / "proxy.sock"
+            close_bridge = start_unix_proxy_bridge(sock_path, proxy_port)
+        binary = guest["binary"] if guest else host_bwrap["binary"] if host_bwrap else "/agy"
         version = subprocess.run([binary, "--version"], env=env, check=True, text=True, capture_output=True)
-        assert version.stdout.strip() == "1.5.9", version.stdout
-        if acp:
-            cwd, owner = (guest["workspace"], guest["owner"]) if guest else ("/fixture", None)
-            if guest:
-                command = ["/usr/bin/sudo", "-n", "--", *guest["args"], str(proxy.server_address[1])]
-                acp_env = {"PATH": "/usr/bin:/bin", "HOME": "/tmp/untrusted-home", "LANG": "C.UTF-8"}
+        cli_version = version.stdout.strip()
+        assert cli_version in SUPPORTED_VERSIONS, cli_version
+
+        def build_supervised_command(inner_cmd):
+            if host_bwrap:
+                return [
+                    "/usr/bin/python3", "-I", str(host_bwrap["supervisor"]),
+                    "--mode", "bwrap",
+                    "--credential", str(token),
+                    "--native-dir", str(native_dir),
+                    "--hold-lock", "--unshare-net", "--disable-dbus",
+                    "--",
+                    str(host_bwrap["node"]), str(host_bwrap["proxyRelay"]),
+                    str(profile / "proxy.sock"), str(proxy_port),
+                    *inner_cmd,
+                ]
+            return [
+                "/usr/bin/python3", "-I", "/fixture/native-oauth-supervisor.py",
+                "--mode", "direct",
+                "--credential", str(token),
+                "--native-dir", str(native_dir),
+                "--hold-lock", "--disable-dbus",
+                "--",
+                *inner_cmd,
+            ]
+
+        try:
+            if acp:
+                cwd, owner = (
+                    (guest["workspace"], guest["owner"])
+                    if guest
+                    else (str(profile), None)
+                )
+                if guest:
+                    command = ["/usr/bin/sudo", "-n", "--", *guest["args"], str(proxy_port)]
+                    acp_env = {"PATH": "/usr/bin:/bin", "HOME": "/tmp/untrusted-home", "LANG": "C.UTF-8"}
+                else:
+                    command = build_supervised_command([
+                        binary, "acp", "--gemini-dir", str(native_dir),
+                        "--app-data-dir", "gemininest", "--disable-telemetry",
+                    ])
+                    acp_env = env
+                operation, session_id, _, _ = acp_session(command, acp_env, turn, cwd, owner)
+                if operation == "session/prompt:ok":
+                    operation, _, reopen_method, reopen_updates = acp_session(
+                        command, acp_env, cwd=cwd, owner=owner, reload=session_id,
+                    )
             else:
-                command = [binary, "acp", "--gemini-dir", "/fixture/native",
-                           "--app-data-dir", "gemininest", "--disable-telemetry"]
-                acp_env = env
-            operation, session_id = acp_session(command, acp_env, turn, cwd, owner)
-            if operation == "session/prompt:ok":
-                operation, _ = acp_session(command, acp_env, cwd=cwd, owner=owner, reload=session_id)
-        else:
-            result = subprocess.run(
-                [binary, "--gemini_dir", "/fixture/native", "--app_data_dir", "gemininest", "models"],
-                env=env, capture_output=True, text=True, timeout=35,
-            )
-            operation = f"models:exit:{result.returncode}"
-        proxy.shutdown()
+                command = build_supervised_command([
+                    binary, "--gemini_dir", str(native_dir), "--app_data_dir", "gemininest", "models",
+                ])
+                result = subprocess.run(
+                    command, env=env, capture_output=True, text=True, timeout=35,
+                )
+                operation = f"models:exit:{result.returncode}"
+        finally:
+            if close_bridge:
+                close_bridge()
+            proxy.shutdown()
     after = token.stat()
     value = json.loads(token.read_text())["token"]
     rotated = value["refresh_token"] == "synthetic-rotated"
+    expected_reopen = f"{reopen_method}:ok" if reopen_method in ("session/load", "session/resume") else "session/load:ok"
+    replay_ok = (reopen_method != "session/resume") or (len(reopen_updates) == 0)
     evidence = {
-        "mode": "sudo-launcher" if guest else "file-bind" if bound else "regular-file",
-        "cli": version.stdout.strip(),
+        "mode": "sudo-launcher" if guest else mode,
+        "cli": cli_version,
         "requests": seen,
         "operation": operation,
+        "reopenedWith": reopen_method,
+        "replayUpdatesOnReopen": len(reopen_updates),
         "duplicateRefreshDenials": denied,
         "inodeChanged": (before.st_dev, before.st_ino) != (after.st_dev, after.st_ino),
         "modeBefore": oct(before.st_mode & 0o777),
@@ -252,7 +421,7 @@ def run_fixture(bound, acp, single_use, turn, guest=None):
         "persistedAccess": value.get("access_token") == "synthetic-access",
     }
     print(json.dumps(evidence), flush=True)
-    if turn and operation != "session/load:ok":
+    if turn and operation != expected_reopen:
         for log in log_dir.glob("*"):
             if not log.is_file():
                 continue
@@ -263,8 +432,13 @@ def run_fixture(bound, acp, single_use, turn, guest=None):
         print("OAuth endpoint not reached.", file=sys.stderr)
         return 1
     return int(not (
-        rotated and evidence["persistedAccess"] and not evidence["inodeChanged"] and
-        evidence["modeBefore"] == evidence["modeAfter"] and (not acp or operation == ("session/load:ok" if turn else "session/new:ok"))
+        rotated
+        and evidence["persistedAccess"]
+        and not evidence["inodeChanged"]
+        and evidence["modeBefore"] == evidence["modeAfter"]
+        and (denied == 0 or cli_version == "1.5.9")
+        and replay_ok
+        and (not acp or operation == (expected_reopen if turn else "session/new:ok"))
     ))
 
 
@@ -280,54 +454,95 @@ def make_ca(root):
     return cert, key
 
 
+def find_node():
+    for candidate in (
+        os.environ.get("NODE_BIN"),
+        shutil.which("node"),
+        str(Path.home() / ".local/node-v24/bin/node"),
+    ):
+        if candidate and Path(candidate).is_file():
+            return candidate
+    raise SystemExit("Could not find node binary for bwrap proxy relay.")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("cli", nargs="?")
     parser.add_argument("--acp", action="store_true", help="probe the actual working ACP entrypoint")
-    parser.add_argument("--turn", action="store_true", help="attempt a model turn and native reload")
+    parser.add_argument("--turn", action="store_true", help="attempt a model turn and native reload/resume")
     parser.add_argument("--single-use", action="store_true", help="invalidate the old token after one exchange")
-    parser.add_argument("--inside", choices=("regular", "bound"), help=argparse.SUPPRESS)
+    parser.add_argument("--inside", choices=("copy-sync-direct",), help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.inside:
-        return run_fixture(args.inside == "bound", args.acp or args.turn, args.single_use, args.turn)
+        return run_fixture(args.inside, args.acp or args.turn, args.single_use, args.turn)
     cli = Path(args.cli or "/not-present").resolve(strict=True)
     if os.geteuid() == 0:
         raise SystemExit("Run this probe as a non-root user.")
+    repo_root = Path(__file__).resolve().parents[2]
+    supervisor = repo_root / "apps/gemini-server/scripts/native-oauth-supervisor.py"
+    proxy_relay = repo_root / "apps/gemini-server/scripts/native-proxy.mjs"
+    if not supervisor.is_file() or not proxy_relay.is_file():
+        raise SystemExit("Missing apps/gemini-server/scripts/native-oauth-supervisor.py or native-proxy.mjs")
+    node_bin = find_node()
     outcomes = []
     with tempfile.TemporaryDirectory(prefix="gemini-native-oauth-") as tmp:
         root = Path(tmp)
         cert, key = make_ca(root)
-        for bound in (False, True):
-            profile = root / ("bound" if bound else "regular")
-            for name in (APP, "home", "run", "tmp", "empty-ca"):
-                (profile / name).mkdir(parents=True)
-            shutil.copyfile(__file__, profile / "probe.py")
-            shutil.copyfile(cert, profile / "cert.pem")
-            shutil.copyfile(key, profile / "key.pem")
-            mount_target = profile / APP / TOKEN
-            source = profile / "credential" if bound else mount_target
-            source.write_text(json.dumps(START))
-            source.chmod(0o660)
-            mount_target.touch(exist_ok=True)
-            base = [
-                "/usr/bin/bwrap", "--unshare-all", "--die-with-parent", "--clearenv",
-                "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin",
-                "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
-                "--dev", "/dev", "--proc", "/proc", "--bind", str(profile), "/fixture",
-                "--ro-bind", str(cli), "/agy", "--symlink", "fixture/tmp", "/tmp",
-                "--chdir", "/fixture", "--setenv", "HOME", "/fixture/home",
-                "--setenv", "XDG_RUNTIME_DIR", "/fixture/run", "--setenv", "PATH", "/usr/bin:/bin",
-                "--setenv", "DBUS_SESSION_BUS_ADDRESS", "unix:path=/dev/null",
-            ]
-            if bound:
-                base += ["--bind", str(source), f"/fixture/{APP}/{TOKEN}"]
-            outcomes.append(subprocess.run(
-                [*base, "--", "/usr/bin/python3", "-I", "/fixture/probe.py",
-                 "--inside", "bound" if bound else "regular",
-                 *(["--acp"] if args.acp else []), *(["--single-use"] if args.single_use else []),
-                 *(["--turn"] if args.turn else [])],
-                env={}, timeout=55,
-            ).returncode)
+
+        # 1. Non-bwrap direct copy+sync inside a fully unshared network/FS sandbox.
+        direct_profile = root / "direct"
+        for name in (APP, "home", "run", "tmp", "empty-ca"):
+            (direct_profile / name).mkdir(parents=True)
+        shutil.copyfile(__file__, direct_profile / "probe.py")
+        shutil.copyfile(supervisor, direct_profile / "native-oauth-supervisor.py")
+        shutil.copyfile(cert, direct_profile / "cert.pem")
+        shutil.copyfile(key, direct_profile / "key.pem")
+        direct_cred = direct_profile / "credential"
+        direct_cred.write_text(json.dumps(START))
+        direct_cred.chmod(0o660)
+        base = [
+            "/usr/bin/bwrap", "--unshare-all", "--die-with-parent", "--clearenv",
+            "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin",
+            "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
+            "--dev", "/dev", "--proc", "/proc", "--bind", str(direct_profile), "/fixture",
+            "--ro-bind", str(cli), "/agy", "--symlink", "fixture/tmp", "/tmp",
+            "--chdir", "/fixture", "--setenv", "HOME", "/fixture/home",
+            "--setenv", "XDG_RUNTIME_DIR", "/fixture/run", "--setenv", "TMPDIR", "/fixture/tmp",
+            "--setenv", "PATH", "/usr/bin:/bin",
+            "--setenv", "DBUS_SESSION_BUS_ADDRESS", "unix:path=/dev/null",
+        ]
+        outcomes.append(subprocess.run(
+            [*base, "--", "/usr/bin/python3", "-I", "/fixture/probe.py",
+             "--inside", "copy-sync-direct",
+             *(["--acp"] if args.acp else []), *(["--single-use"] if args.single_use else []),
+             *(["--turn"] if args.turn else [])],
+            env={}, timeout=65,
+        ).returncode)
+
+        # 2. Production bwrap + copy+sync + --unshare-net Unix-socket relay.
+        bwrap_profile = root / "bwrap"
+        for name in (APP, "home", "run", "tmp", "empty-ca"):
+            (bwrap_profile / name).mkdir(parents=True)
+        shutil.copyfile(cert, bwrap_profile / "cert.pem")
+        shutil.copyfile(key, bwrap_profile / "key.pem")
+        bwrap_cred = bwrap_profile / "credential"
+        bwrap_cred.write_text(json.dumps(START))
+        bwrap_cred.chmod(0o660)
+        outcomes.append(run_fixture(
+            "copy-sync-bwrap",
+            args.acp or args.turn,
+            args.single_use,
+            args.turn,
+            host_bwrap={
+                "profile": bwrap_profile,
+                "credential": bwrap_cred,
+                "native": bwrap_profile / "native",
+                "binary": str(cli),
+                "supervisor": supervisor,
+                "proxyRelay": proxy_relay,
+                "node": node_bin,
+            },
+        ))
     return max(outcomes)
 
 

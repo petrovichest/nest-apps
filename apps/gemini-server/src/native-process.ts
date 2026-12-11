@@ -1,6 +1,5 @@
 import { spawn, spawnSync } from "node:child_process";
-import { createHash, randomUUID } from "node:crypto";
-import { access, lstat, mkdir, mkdtemp, rename, rm, symlink, unlink } from "node:fs/promises";
+import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { connect, createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -16,6 +15,8 @@ export type NativeConfig = Pick<Config, "agyBin" | "nativeDir"> & {
     credential?: string;
     socket?: string;
     disableDbus?: boolean;
+    /** Fallback copy+sync isolation when bubblewrap mount namespaces are unavailable. */
+    direct?: boolean;
   };
 };
 
@@ -46,77 +47,18 @@ export function bwrapSupport(): { net: boolean; mount: boolean } {
   return cachedBwrapSupport;
 }
 
-const SHARED_NATIVE_ENTRIES = [
-  "annotations",
-  "bin",
-  "brain",
-  "builtin",
-  "cache",
-  "conversations",
-  "conversation_summaries.db",
-  "implicit",
-  "installation_id",
-  "jetbox_summaries_proto.pb",
-  "jetski_state.pbtxt",
-] as const;
-
-/**
- * Fallback credential isolation when bubblewrap user namespaces are unavailable in the host
- * environment: shares conversation history/artifacts via symlinks while isolating the OAuth token.
- */
-async function prepareSymlinkedNativeDir(
-  sharedNativeDir: string,
-  credential: string,
-): Promise<string> {
-  const hash = createHash("sha256").update(credential).digest("hex").slice(0, 16);
-  const isolatedRoot = join(dirname(sharedNativeDir), "account-native", hash);
-  const sharedAppDir = join(sharedNativeDir, "gemininest");
-  const isolatedAppDir = join(isolatedRoot, "gemininest");
-  await mkdir(sharedAppDir, { recursive: true, mode: 0o700 });
-  await mkdir(isolatedAppDir, { recursive: true, mode: 0o700 });
-
-  // Share top-level config directory if present (e.g. skills/settings).
-  const sharedConfigDir = join(sharedNativeDir, "config");
-  const isolatedConfigDir = join(isolatedRoot, "config");
-  await mkdir(sharedConfigDir, { recursive: true, mode: 0o700 });
-  const hasConfigLink = await lstat(isolatedConfigDir).then(
-    () => true,
-    () => false,
-  );
-  if (!hasConfigLink) {
-    await symlink(sharedConfigDir, isolatedConfigDir).catch(() => undefined);
+function buildIsolatedChildCommand(
+  config: NativeConfig & { isolation: NonNullable<NativeConfig["isolation"]> },
+  args: string[],
+  env: NodeJS.ProcessEnv,
+): string[] {
+  const { isolation } = config;
+  if (isolation.socket) {
+    const port = new URL(env.HTTPS_PROXY!).port;
+    const relay = fileURLToPath(new URL("../scripts/native-proxy.mjs", import.meta.url));
+    return [process.execPath, relay, isolation.socket, port, config.agyBin, ...args];
   }
-
-  for (const name of SHARED_NATIVE_ENTRIES) {
-    const target = join(sharedAppDir, name);
-    if (["brain", "conversations", "annotations", "implicit"].includes(name)) {
-      await mkdir(target, { recursive: true, mode: 0o700 });
-    }
-    const exists = await access(target).then(
-      () => true,
-      () => false,
-    );
-    if (!exists) continue;
-    const linkPath = join(isolatedAppDir, name);
-    const linkExists = await lstat(linkPath).then(
-      () => true,
-      () => false,
-    );
-    if (!linkExists) {
-      await symlink(target, linkPath).catch(() => undefined);
-    }
-  }
-
-  const tokenLink = join(isolatedAppDir, "antigravity-oauth-token");
-  const tempLink = `${tokenLink}.${randomUUID()}.tmp`;
-  await symlink(credential, tempLink);
-  try {
-    await rename(tempLink, tokenLink);
-  } catch (error) {
-    await unlink(tempLink).catch(() => undefined);
-    throw error;
-  }
-  return isolatedRoot;
+  return [config.agyBin, ...args];
 }
 
 export function buildBwrapArgs(
@@ -141,19 +83,10 @@ export function buildBwrapArgs(
   if (isolation.credential || isolation.disableDbus) {
     bwrapArgs.push("--setenv", "DBUS_SESSION_BUS_ADDRESS", "unix:path=/dev/null");
   }
-  if (isolation.credential) {
-    // Mount the account's credential over the native cache inside the namespace.
-    // The CLI updates the mounted file when it refreshes OAuth.
-    bwrapArgs.push("--bind", isolation.credential, nativeCredentialPath(config.nativeDir));
-  }
-  bwrapArgs.push("--");
-  if (isolation.socket) {
-    const port = new URL(env.HTTPS_PROXY!).port;
-    const relay = fileURLToPath(new URL("../scripts/native-proxy.mjs", import.meta.url));
-    bwrapArgs.push(process.execPath, relay, isolation.socket, port, config.agyBin, ...args);
-  } else {
-    bwrapArgs.push(config.agyBin, ...args);
-  }
+  // Credential isolation uses a private directory mount + in-place sync in
+  // native-oauth-supervisor.py rather than a single-file bind mount over
+  // antigravity-oauth-token (which fails with EBUSY on atomic rename in 1.5.29+).
+  bwrapArgs.push("--", ...buildIsolatedChildCommand(config, args, env));
   return bwrapArgs;
 }
 
@@ -162,41 +95,45 @@ export function spawnNative(config: NativeConfig, args: string[], env: NodeJS.Pr
   const isolation = config.isolation;
   if (!isolation) return spawn(config.agyBin, args, options);
 
-  const bwrapArgs = buildBwrapArgs(
-    {
-      ...config,
-      isolation: config.credentialLock
-        ? { ...isolation, credential: "/proc/self/fd/3" }
-        : isolation,
-    },
-    args,
-    env,
-  );
-
-  // Give bubblewrap the lock descriptor so it holds the lease through native shutdown.
-  const child = config.credentialLock
-    ? spawn(
-        "/bin/sh",
-        [
-          "-c",
-          'exec 3<"$1"; /usr/bin/flock --timeout 10 3 || exit; test "$1" -ef /proc/self/fd/3 || exit; ' +
-            'if [ -n "$2" ]; then /usr/bin/python3 -I -c "$5" "$2" "$3" "$4" || exit; fi; ' +
-            'shift 5; exec /usr/bin/bwrap --sync-fd 3 "$@"',
-          "gemininest-native",
-          config.credentialLock,
-          config.credentialRegistry?.path ?? "",
-          config.credentialRegistry?.accountId ?? "",
-          JSON.stringify(config.credentialRegistry?.savedPath ?? null),
-          "import json,sys; registry=json.load(open(sys.argv[1])); path=json.loads(sys.argv[3]); " +
-            "sys.exit(not any(a.get('id')==sys.argv[2] and a.get('authenticated') is True " +
-            "and a.get('credentialPath')==path for a in registry['accounts']))",
-          ...bwrapArgs,
-        ],
-        { ...options, detached: true },
-      )
-    : spawn("/usr/bin/bwrap", bwrapArgs, { ...options, detached: true });
+  const credential = config.credentialLock ?? isolation.credential;
+  const child = credential
+    ? (() => {
+        const supervisor = fileURLToPath(
+          new URL("../scripts/native-oauth-supervisor.py", import.meta.url),
+        );
+        const childCommand = buildIsolatedChildCommand({ ...config, isolation }, args, env);
+        const supervisorArgs = [
+          "-I",
+          supervisor,
+          "--mode",
+          isolation.direct ? "direct" : "bwrap",
+          "--credential",
+          credential,
+          "--native-dir",
+          config.nativeDir,
+        ];
+        if (config.credentialLock) supervisorArgs.push("--hold-lock");
+        if (isolation.socket && !isolation.direct) supervisorArgs.push("--unshare-net");
+        if (isolation.credential || isolation.disableDbus) supervisorArgs.push("--disable-dbus");
+        if (config.credentialRegistry) {
+          supervisorArgs.push(
+            "--registry-path",
+            config.credentialRegistry.path,
+            "--account-id",
+            config.credentialRegistry.accountId,
+            "--saved-path-json",
+            JSON.stringify(config.credentialRegistry.savedPath ?? null),
+          );
+        }
+        supervisorArgs.push("--", ...childCommand);
+        return spawn("/usr/bin/python3", supervisorArgs, { ...options, detached: true });
+      })()
+    : spawn("/usr/bin/bwrap", buildBwrapArgs({ ...config, isolation }, args, env), {
+        ...options,
+        detached: true,
+      });
   // systemctl --user needs the host PID of the manager. Clean up the
-  // dedicated process group when bubblewrap exits.
+  // dedicated process group when the supervisor or bubblewrap exits.
   child.once("exit", () => {
     if (child.pid === undefined) return;
     try {
@@ -242,8 +179,18 @@ export async function nativeConnection(
         ? { ...bridge.env, DBUS_SESSION_BUS_ADDRESS: "unix:path=/dev/null" }
         : bridge.env;
     if (credential) {
-      const nativeDir = await prepareSymlinkedNativeDir(config.nativeDir, credential);
-      return { ...bridge, env, native: { agyBin: config.agyBin, nativeDir } };
+      return {
+        ...bridge,
+        env,
+        native: {
+          ...config,
+          isolation: {
+            credential,
+            disableDbus: true,
+            direct: true,
+          },
+        },
+      };
     }
     return { ...bridge, env, native: config };
   }

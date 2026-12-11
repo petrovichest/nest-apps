@@ -1,10 +1,68 @@
 import { spawn } from "node:child_process";
-import { lstatSync } from "node:fs";
+import { lstatSync, readFileSync, statSync } from "node:fs";
 import { basename, join } from "node:path";
 import type { AccountNativeConnection } from "./accounts";
 
 export const ROOT_ACP_WORKSPACE = "/var/lib/gemininest-root/workspace";
+export const ROOT_WORKING_ACP_LAUNCHER = "/usr/local/libexec/gemininest-working-acp";
+const MAX_LAUNCHER_BYTES = 256 * 1024;
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+
+let cachedResumeSupport:
+  | {
+      path: string;
+      dev: number;
+      ino: number;
+      size: number;
+      mtimeMs: number;
+      supported: boolean;
+    }
+  | undefined;
+
+/**
+ * Safely inspect the installed host launcher before sending `session/resume`.
+ * Older launchers reject unknown ACP methods by killing the child process instead
+ * of returning JSON-RPC -32601, so fail closed unless the launcher explicitly
+ * allows and sanitizes `session/resume`.
+ */
+export function rootWorkingAcpSupportsSessionResume(
+  launcherPath = ROOT_WORKING_ACP_LAUNCHER,
+): boolean {
+  try {
+    const info = statSync(launcherPath);
+    if (!info.isFile() || info.size > MAX_LAUNCHER_BYTES) return false;
+    if (
+      cachedResumeSupport &&
+      cachedResumeSupport.path === launcherPath &&
+      cachedResumeSupport.dev === info.dev &&
+      cachedResumeSupport.ino === info.ino &&
+      cachedResumeSupport.size === info.size &&
+      cachedResumeSupport.mtimeMs === info.mtimeMs
+    ) {
+      return cachedResumeSupport.supported;
+    }
+    const source = readFileSync(launcherPath, "utf8");
+    const methodsMatch = /METHODS\s*=\s*\{([^}]*)\}/s.exec(source);
+    const acpFrameIndex = source.indexOf("def acp_frame");
+    const supported = Boolean(
+      methodsMatch &&
+      /["']session\/resume["']/.test(methodsMatch[1]!) &&
+      acpFrameIndex >= 0 &&
+      /["']session\/resume["']/.test(source.slice(acpFrameIndex)),
+    );
+    cachedResumeSupport = {
+      path: launcherPath,
+      dev: info.dev,
+      ino: info.ino,
+      size: info.size,
+      mtimeMs: info.mtimeMs,
+      supported,
+    };
+    return supported;
+  } catch {
+    return false;
+  }
+}
 
 export function rootAcpCredential(
   config: { configDir: string; nativeDir: string },
@@ -40,7 +98,7 @@ export function rootWorkingAcpArgs(connection: AccountNativeConnection) {
   return [
     "-n",
     "--",
-    "/usr/local/libexec/gemininest-working-acp",
+    ROOT_WORKING_ACP_LAUNCHER,
     connection.accountId,
     credential.generation,
     String(identity.dev),

@@ -1,6 +1,6 @@
 import { EventEmitter, once } from "node:events";
 import { existsSync } from "node:fs";
-import { mkdtemp, readFile, readlink, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, readFile, readlink, rm, stat, writeFile } from "node:fs/promises";
 import { createServer, request as httpRequest } from "node:http";
 import { connect as tcpConnect, createServer as createTcpServer } from "node:net";
 import { tmpdir } from "node:os";
@@ -1105,8 +1105,8 @@ describe("Gemini split network traffic, isolation, and bridge lifecycle", () => 
     expect(workBwrapArgs).toContain("--setenv");
     expect(workBwrapArgs).toContain("DBUS_SESSION_BUS_ADDRESS");
     expect(workBwrapArgs).toContain("unix:path=/dev/null");
-    expect(workBwrapArgs).toContain(credPath);
-    expect(workBwrapArgs).toContain(nativeCredentialPath(config.nativeDir));
+    expect(workBwrapArgs).not.toContain(credPath);
+    expect(workBwrapArgs).not.toContain(nativeCredentialPath(config.nativeDir));
     expect(workBwrapArgs.join(" ")).not.toContain("native-proxy.mjs");
 
     // 2. importRefreshToken mode: isolateNetwork=true, disableDbus=true, routeMode="all"
@@ -1127,7 +1127,7 @@ describe("Gemini split network traffic, isolation, and bridge lifecycle", () => 
       importConn.env,
     );
     expect(importBwrapArgs).toContain("--unshare-net");
-    expect(importBwrapArgs).toContain(credPath);
+    expect(importBwrapArgs).not.toContain(credPath);
     expect(importBwrapArgs.join(" ")).toContain("native-proxy.mjs");
 
     // 3. startLogin mode: isolateNetwork=true, disableDbus=true, routeMode="all", no credential
@@ -1458,4 +1458,114 @@ if (process.argv.includes("--login")) {
     expect(conn3.env.ALL_PROXY).toBeUndefined();
     expect(conn3.fingerprint).not.toBe(conn2.fingerprint);
   });
+
+  it.each([
+    { mode: "bwrap" as const, strategy: "rename" as const },
+    { mode: "bwrap" as const, strategy: "inplace" as const },
+    { mode: "direct" as const, strategy: "rename" as const },
+    { mode: "direct" as const, strategy: "inplace" as const },
+  ])(
+    "syncs OAuth token updates in-place ($mode, $strategy) during a long session and on exit while preserving inode and mode",
+    async ({ mode, strategy }) => {
+      if (mode === "bwrap" && !bwrapSupport().mount) return;
+      const { root, config } = await makeConfig(`gemininest-oauth-sync-${mode}-${strategy}-`);
+      const credPath = join(root, "canonical-token.json");
+      await writeJsonAtomic(credPath, {
+        auth_method: "consumer",
+        token: { access_token: "initial-access", refresh_token: "initial-refresh" },
+      });
+      await chmod(credPath, 0o640);
+      const before = await stat(credPath);
+      const childScript = join(root, "rotator.mjs");
+      await writeFile(
+        childScript,
+        `#!${process.execPath}
+import { renameSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+
+const nativeDir = process.argv[2];
+const strategy = process.argv[3];
+const tokenPath = join(nativeDir, "gemininest", "antigravity-oauth-token");
+const writeToken = (payload) => {
+  if (strategy === "rename") {
+    const tmp = tokenPath + ".tmp-" + Math.random().toString(16).slice(2);
+    writeFileSync(tmp, payload, { mode: 0o600 });
+    renameSync(tmp, tokenPath);
+  } else {
+    writeFileSync(tokenPath, payload);
+  }
+};
+// Write invalid partial JSON first — must NOT corrupt canonical file.
+writeFileSync(tokenPath, "{truncated");
+setTimeout(() => {
+  writeToken(JSON.stringify({
+    auth_method: "consumer",
+    token: { access_token: "mid-access", refresh_token: "mid-refresh" },
+  }));
+  process.stdout.write("MID_WRITTEN\\n");
+}, 80);
+process.stdin.once("data", () => {
+  writeToken(JSON.stringify({
+    auth_method: "consumer",
+    token: { access_token: "final-access", refresh_token: "final-refresh" },
+  }));
+  process.exit(0);
+});
+`,
+        { mode: 0o700 },
+      );
+
+      const child = spawnNative(
+        {
+          agyBin: childScript,
+          nativeDir: config.nativeDir,
+          credentialLock: credPath,
+          isolation: {
+            credential: credPath,
+            disableDbus: true,
+            ...(mode === "direct" ? { direct: true } : {}),
+          },
+        },
+        [config.nativeDir, strategy],
+        process.env,
+      );
+      let stdout = "";
+      let stderr = "";
+      child.stdout.on("data", (chunk) => (stdout += chunk.toString("utf8")));
+      child.stderr.on("data", (chunk) => (stderr += chunk.toString("utf8")));
+      try {
+        await vi.waitFor(() => expect(stdout).toContain("MID_WRITTEN"), { timeout: 5_000 });
+        // Mid-session periodic sync must persist the rotated token while child is still alive.
+        await vi.waitFor(
+          async () => {
+            const current = JSON.parse(await readFile(credPath, "utf8"));
+            expect(current.token.refresh_token).toBe("mid-refresh");
+            expect(current.token.access_token).toBe("mid-access");
+          },
+          { timeout: 5_000 },
+        );
+        const midStat = await stat(credPath);
+        expect(midStat.ino).toBe(before.ino);
+        expect(midStat.mode & 0o777).toBe(0o640);
+
+        // Trigger final write and exit -> final sync must complete before child closes.
+        child.stdin.write("finish\n");
+        const code = await new Promise<number | null>((resolveExit) =>
+          child.once("close", resolveExit),
+        );
+        expect(code, stderr).toBe(0);
+        const finalData = JSON.parse(await readFile(credPath, "utf8"));
+        expect(finalData.token).toEqual({
+          access_token: "final-access",
+          refresh_token: "final-refresh",
+        });
+        const after = await stat(credPath);
+        expect(after.dev).toBe(before.dev);
+        expect(after.ino).toBe(before.ino);
+        expect(after.mode & 0o777).toBe(0o640);
+      } finally {
+        child.kill();
+      }
+    },
+  );
 });

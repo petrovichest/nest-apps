@@ -7,10 +7,12 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import signal
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
@@ -20,12 +22,32 @@ STATE = Path("/var/lib/gemininest-root")
 AGY = Path("/usr/local/libexec/gemininest-root/agy")
 WORKSPACE = STATE / "workspace"
 MAX_FRAME = 32 * 1024 * 1024
+TOKEN_NAME = "antigravity-oauth-token"
+SUMMARY_DB = "conversation_summaries.db"
+INSTALL_ID = "installation_id"
+PRIVATE_COPY_FILES = ("jetski_state.pbtxt", "jetbox_summaries_proto.pb")
+SHARED_SUBDIRS = (
+    "annotations",
+    "bin",
+    "brain",
+    "builtin",
+    "cache",
+    "conversations",
+    "crashes",
+    "implicit",
+    "log",
+    "mcp",
+)
+MAX_TOKEN_BYTES = 1024 * 1024
+MAX_COPY_BYTES = 64 * 1024 * 1024
+SYNC_INTERVAL_S = 0.25
 
 # Only the operations GeminiNest uses for an interactive working session.
 METHODS = {
     "initialize",
     "session/new",
     "session/load",
+    "session/resume",
     "session/set_config_option",
     "session/set_model",
     "session/prompt",
@@ -95,10 +117,10 @@ def acp_frame(raw, gateway_port):
             raise ValueError("invalid ACP response")
     elif method not in METHODS:
         raise ValueError("unsupported ACP method")
-    elif method in ("session/new", "session/load"):
+    elif method in ("session/new", "session/load", "session/resume"):
         params = frame["params"]
         workspace = {"cwd": str(WORKSPACE), "mcpServers": approved_mcp(params, gateway_port)}
-        if method == "session/load":
+        if method in ("session/load", "session/resume"):
             session = params["sessionId"]
             if not isinstance(session, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", session):
                 raise ValueError("invalid native session ID")
@@ -218,10 +240,199 @@ def same_inode(file, device, inode):
     return (entry.st_dev, entry.st_ino) == (device, inode)
 
 
-def private_credential_mount(source_fd, target, supervisor):
+def valid_oauth_payload(raw):
+    if not raw or len(raw) > MAX_TOKEN_BYTES:
+        return False
+    try:
+        parsed = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return False
+    if not isinstance(parsed, dict):
+        return False
+    token = parsed.get("token")
+    if not isinstance(token, dict) or not token:
+        return False
+    return any(
+        isinstance(token.get(key), str) and bool(token[key].strip())
+        for key in ("refresh_token", "access_token")
+    )
+
+
+def read_regular_file(path, max_bytes):
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > max_bytes:
+            return None
+        chunks = []
+        total = 0
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                return None
+            chunks.append(chunk)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
+def write_new_private_file(path, data):
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        view = memoryview(data)
+        written = 0
+        while written < len(data):
+            count = os.write(fd, view[written:])
+            if count <= 0:
+                raise OSError("short write creating private file")
+            written += count
+    finally:
+        os.close(fd)
+
+
+def write_in_place(file_obj, data):
+    fd = file_obj.fileno()
+    os.lseek(fd, 0, os.SEEK_SET)
+    view = memoryview(data)
+    written = 0
+    while written < len(data):
+        count = os.write(fd, view[written:])
+        if count <= 0:
+            raise OSError("short write syncing OAuth credential")
+        written += count
+    os.ftruncate(fd, len(data))
+    os.fsync(fd)
+
+
+class CredentialSyncer:
+    def __init__(self, canonical_file, private_token, initial_bytes):
+        self.canonical_file = canonical_file
+        self.private_token = private_token
+        self.last_synced = initial_bytes
+        self.last_stat = self._stat_sig()
+        self.lock = threading.Lock()
+        self.stop_event = threading.Event()
+
+    def _stat_sig(self):
+        try:
+            info = os.lstat(self.private_token)
+        except OSError:
+            return None
+        if not stat.S_ISREG(info.st_mode):
+            return None
+        return (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size)
+
+    def sync_once(self, force=False):
+        with self.lock:
+            sig = self._stat_sig()
+            if sig is None:
+                return False
+            if not force and sig == self.last_stat:
+                return False
+            raw = read_regular_file(self.private_token, MAX_TOKEN_BYTES)
+            if raw is None:
+                return False
+            if raw == self.last_synced:
+                self.last_stat = sig
+                return False
+            if not valid_oauth_payload(raw):
+                return False
+            write_in_place(self.canonical_file, raw)
+            self.last_synced = raw
+            self.last_stat = sig
+            return True
+
+    def run_loop(self):
+        while not self.stop_event.wait(SYNC_INTERVAL_S):
+            try:
+                self.sync_once(force=False)
+            except OSError:
+                pass
+
+
+def prepare_private_app_dir(shared_app, tmp_parent, initial_token):
+    for name in SHARED_SUBDIRS:
+        subdir = shared_app / name
+        try:
+            os.mkdir(subdir, 0o700)
+        except FileExistsError:
+            pass
+    summary_db = shared_app / SUMMARY_DB
+    db_fd = os.open(summary_db, os.O_RDONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    try:
+        db_info = os.fstat(db_fd)
+        if not stat.S_ISREG(db_info.st_mode) or db_info.st_uid != 0 or db_info.st_mode & 0o022:
+            raise ValueError("untrusted conversation summary database")
+    finally:
+        os.close(db_fd)
+
+    priv_root = Path(tempfile.mkdtemp(prefix="acp-oauth-", dir=str(tmp_parent)))
+    try:
+        os.chmod(priv_root, 0o700)
+        priv_app = priv_root / "app"
+        priv_shared = priv_root / "shared"
+        priv_app.mkdir(mode=0o700)
+        priv_shared.mkdir(mode=0o700)
+        mount_subdirs = []
+        for entry in sorted(shared_app.iterdir()):
+            info = entry.lstat()
+            if info.st_uid != 0 or info.st_mode & 0o022:
+                continue
+            if stat.S_ISDIR(info.st_mode):
+                (priv_app / entry.name).mkdir(mode=0o700)
+                mount_subdirs.append(entry.name)
+        os.symlink(priv_shared / SUMMARY_DB, priv_app / SUMMARY_DB)
+        install_id = shared_app / INSTALL_ID
+        try:
+            install_info = install_id.lstat()
+        except FileNotFoundError:
+            install_info = None
+        if (install_info is not None and stat.S_ISREG(install_info.st_mode)
+                and install_info.st_uid == 0 and not (install_info.st_mode & 0o022)):
+            os.symlink(priv_shared / INSTALL_ID, priv_app / INSTALL_ID)
+        for name in PRIVATE_COPY_FILES:
+            source = shared_app / name
+            try:
+                src_info = source.lstat()
+            except FileNotFoundError:
+                continue
+            if (stat.S_ISREG(src_info.st_mode) and src_info.st_uid == 0
+                    and not (src_info.st_mode & 0o022)):
+                payload = read_regular_file(source, MAX_COPY_BYTES)
+                if payload is not None:
+                    write_new_private_file(priv_app / name, payload)
+        write_new_private_file(priv_app / TOKEN_NAME, initial_token)
+        return priv_root, priv_app, priv_shared, mount_subdirs
+    except BaseException:
+        shutil.rmtree(priv_root, ignore_errors=True)
+        raise
+
+
+def persist_installation_id(priv_app, shared_app):
+    target = shared_app / INSTALL_ID
+    source = priv_app / INSTALL_ID
+    try:
+        if source.is_symlink() or target.exists() or target.is_symlink():
+            return
+        data = read_regular_file(source, 256)
+        if not data:
+            return
+        write_new_private_file(target, data)
+    except OSError:
+        pass
+
+
+def private_app_mount(shared_app, priv_app, priv_shared, mount_subdirs, supervisor):
     # The root child needs its inherited host capabilities. Unlike the ordinary
-    # bwrap path, this only creates a private mount namespace, with no new UID
-    # map or capability manipulation.
+    # bwrap path, this only creates a private mount namespace for the app dir
+    # (so atomic renames of antigravity-oauth-token never hit EBUSY), with no
+    # new UID map or capability manipulation.
     libc = ctypes.CDLL(None, use_errno=True)
     prctl = libc.prctl
     prctl.argtypes = [ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong]
@@ -232,34 +443,24 @@ def private_credential_mount(source_fd, target, supervisor):
     mount = libc.mount
     mount.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p,
                       ctypes.c_ulong, ctypes.c_char_p]
-    # Clone the mount before unshare. The source FD refers to the mount
-    # in the original namespace, which cannot be cloned after unshare.
-    open_tree = libc.open_tree
-    open_tree.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
-    move_mount = libc.move_mount
-    move_mount.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
-    at_empty_path, open_tree_clone = 0x1000, 1
-    at_fdcwd, move_mount_f_empty_path = -100, 4
-    tree = open_tree(source_fd, b"", at_empty_path | open_tree_clone | os.O_CLOEXEC)
-    if tree < 0:
-        raise OSError(ctypes.get_errno(), "clone the pinned OAuth inode mount")
-    try:
-        os.unshare(os.CLONE_NEWNS)
-        ms_rec, ms_private = 1 << 14, 1 << 18
-        if mount(None, b"/", None, ms_rec | ms_private, None):
-            raise OSError(ctypes.get_errno(), "private mount propagation")
-        if move_mount(tree, b"", at_fdcwd, os.fsencode(target), move_mount_f_empty_path):
-            raise OSError(ctypes.get_errno(), "attach the pinned OAuth inode mount")
-    finally:
-        os.close(tree)
-    os.set_inheritable(source_fd, False)
+    os.unshare(os.CLONE_NEWNS)
+    ms_bind, ms_rec, ms_private = 1 << 12, 1 << 14, 1 << 18
+    if mount(None, b"/", None, ms_rec | ms_private, None):
+        raise OSError(ctypes.get_errno(), "private mount propagation")
+    if mount(os.fsencode(shared_app), os.fsencode(priv_shared), None, ms_bind, None):
+        raise OSError(ctypes.get_errno(), "bind shared app directory")
+    if mount(os.fsencode(priv_app), os.fsencode(shared_app), None, ms_bind, None):
+        raise OSError(ctypes.get_errno(), "mount private app directory")
+    for name in mount_subdirs:
+        if mount(os.fsencode(priv_shared / name), os.fsencode(shared_app / name), None, ms_bind, None):
+            raise OSError(ctypes.get_errno(), f"bind shared subdirectory {name}")
     if prctl(38, 1, 0, 0, 0):  # PR_SET_NO_NEW_PRIVS, also used by bubblewrap.
         raise OSError(ctypes.get_errno(), "disable privilege gain on exec")
 
 
-def mount_credential(source_fd, target, supervisor):
+def mount_private_app(shared_app, priv_app, priv_shared, mount_subdirs, supervisor):
     try:
-        private_credential_mount(source_fd, target, supervisor)
+        private_app_mount(shared_app, priv_app, priv_shared, mount_subdirs, supervisor)
     except (OSError, RuntimeError) as error:
         os.write(2, f"GeminiNest mount setup failed: {error}\n".encode())
         raise
@@ -286,17 +487,10 @@ def main(account_id, generation, device, inode, port):
     user_native = Path(settings["nativeDir"])
     home = STATE / "home"
     native = STATE / "native"
-    token = native / "gemininest" / "antigravity-oauth-token"
+    shared_app = native / "gemininest"
     check_path(AGY)
-    for directory in (home / "tmp", native / "gemininest", WORKSPACE):
+    for directory in (home / "tmp", shared_app, WORKSPACE):
         check_path(directory, directory=True)
-    target = os.open(token, os.O_RDONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
-    try:
-        metadata = os.fstat(target)
-        if not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != 0 or metadata.st_mode & 0o077:
-            raise ValueError("untrusted OAuth mount target")
-    finally:
-        os.close(target)
 
     environment = {
         "HOME": str(home),
@@ -321,24 +515,57 @@ def main(account_id, generation, device, inode, port):
         with open_current(config, user_native, account_id, generation, uid) as current:
             if not same_inode(current, device, inode):
                 raise ValueError("credential changed while waiting for the lock")
+        file.seek(0)
+        initial_token = file.read(MAX_TOKEN_BYTES + 1)
+        if len(initial_token) > MAX_TOKEN_BYTES:
+            raise ValueError("credential file is too large")
+        priv_root, priv_app, priv_shared, mount_subdirs = prepare_private_app_dir(
+            shared_app, home / "tmp", initial_token,
+        )
+        syncer = CredentialSyncer(file, priv_app / TOKEN_NAME, initial_token)
         command = [str(AGY), "acp", "--disable-telemetry", "--gemini-dir",
                    str(native), "--app-data-dir", "gemininest"]
-        # There are no threads until after Popen. Only the verified source FD
-        # crosses fork and it closes on exec after the mount has been created.
+        # There are no threads until after Popen. The canonical credential FD
+        # stays closed-on-exec in the supervisor and is never inherited by agy.
         supervisor = os.getpid()
-        with subprocess.Popen(command, env=environment, stdin=subprocess.PIPE,
-                              start_new_session=True, cwd=WORKSPACE, pass_fds=(file.fileno(),),
-                              preexec_fn=lambda: mount_credential(file.fileno(), token, supervisor)) as child:
-            threading.Thread(target=relay, args=(child, gateway), daemon=True).start()
-            try:
-                return child.wait()
-            finally:
-                stop_group(child, signal.SIGTERM)
+        sync_thread = None
+        try:
+            with subprocess.Popen(
+                command, env=environment, stdin=subprocess.PIPE,
+                start_new_session=True, cwd=WORKSPACE,
+                preexec_fn=lambda: mount_private_app(
+                    shared_app, priv_app, priv_shared, mount_subdirs, supervisor,
+                ),
+            ) as child:
+                threading.Thread(target=relay, args=(child, gateway), daemon=True).start()
+                sync_thread = threading.Thread(target=syncer.run_loop, daemon=True)
+                sync_thread.start()
                 try:
-                    child.wait(timeout=1)
-                except subprocess.TimeoutExpired:
-                    pass
-                stop_group(child, signal.SIGKILL)
+                    return child.wait()
+                finally:
+                    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+                    signal.signal(signal.SIGINT, signal.SIG_IGN)
+                    stop_group(child, signal.SIGTERM)
+                    try:
+                        child.wait(timeout=1)
+                    except subprocess.TimeoutExpired:
+                        stop_group(child, signal.SIGKILL)
+                        try:
+                            child.wait(timeout=2)
+                        except subprocess.TimeoutExpired:
+                            pass
+        finally:
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            signal.signal(signal.SIGINT, signal.SIG_IGN)
+            syncer.stop_event.set()
+            if sync_thread is not None:
+                sync_thread.join(timeout=2)
+            try:
+                syncer.sync_once(force=True)
+            except OSError:
+                pass
+            persist_installation_id(priv_app, shared_app)
+            shutil.rmtree(priv_root, ignore_errors=True)
 
 
 def terminate(signum, _frame):

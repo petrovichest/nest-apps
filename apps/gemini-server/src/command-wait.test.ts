@@ -627,6 +627,45 @@ it("does not begin waiting when ACP ends the originating prompt with max_tokens"
   }
 });
 
+it.each([0, 7])(
+  "skips duplicate continuation when a wrapped background command exits while its originating turn is still active (antigravity 1.5.15+, exit %i)",
+  async (exitCode) => {
+    const f = await setup(false);
+    try {
+      await f.useFullAccess();
+      await f.release("hold-end-turn");
+      await f.sendCommand(exitCode);
+      await waitFor(() => expect(existsSync(join(f.root, "runs"))).toBe(true));
+      const markerPath = await readFile(join(f.root, "marker-path"), "utf8");
+      // The originating turn stays active while the background command finishes
+      // (as in antigravity 1.5.15+ which keeps session/prompt open and delivers <SYSTEM_MESSAGE>).
+      expect(f.engine.activeCount).toBe(1);
+      await f.release("release");
+      await waitFor(async () => expect(await f.trace()).toContainEqual({ exitCode }));
+      await waitFor(() => expect(existsSync(markerPath)).toBe(true));
+      expect(f.engine.activeCount).toBe(1);
+
+      // Now let the originating turn end normally after handling the native wakeup.
+      await f.release("release-end-turn");
+      await waitFor(() =>
+        expect(boardThreadState(f.engine.summary(f.thread.id))).toBe("completed"),
+      );
+      expect(f.engine.thread(f.thread.id).commandWait).toBeUndefined();
+      expect(existsSync(markerPath)).toBe(false);
+      expect((await f.get(`threads/${f.thread.id}`)).turns[0].backgroundCommand).toBeUndefined();
+      expect(f.backgroundEvents()).toEqual([]);
+
+      // Wait longer than the 500ms command-wait poll interval: no duplicate continuation may fire.
+      await delay(650);
+      expect(existsSync(join(f.root, "next-step"))).toBe(false);
+      const prompts = (await f.trace()).filter((event) => event.method === "session/prompt");
+      expect(prompts).toHaveLength(1);
+    } finally {
+      await f.close();
+    }
+  },
+);
+
 const invoke = promisify(execFile);
 const running = "ActiveState=active\nSubState=running\nResult=success\n";
 const serviceName = "fixture-s2-run.service";

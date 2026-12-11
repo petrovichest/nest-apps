@@ -373,10 +373,16 @@ export function registerSessionMessaging(app: FastifyInstance, options: Options)
           return result({});
         case "tools/list": {
           const artifact = options.artifactTool;
+          const withMeta = <T extends Record<string, unknown>>(tool: T) =>
+            options.provider === "gemini"
+              ? { ...tool, _meta: { "antigravity/alwaysLoad": true } }
+              : tool;
           return result({
             tools: [
-              SESSION_SEND_TOOL,
-              ...(artifact && (await artifact.available(id)) ? [artifact.definition] : []),
+              withMeta(SESSION_SEND_TOOL),
+              ...(artifact && (await artifact.available(id))
+                ? [withMeta(artifact.definition)]
+                : []),
             ],
           });
         }

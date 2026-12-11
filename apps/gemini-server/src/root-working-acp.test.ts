@@ -9,7 +9,7 @@ import { buildApp } from "./app";
 import { paths } from "./config";
 import { Engine } from "./engine";
 import { bwrapSupport, spawnNative } from "./native-process";
-import { ROOT_ACP_WORKSPACE } from "./root-working-acp";
+import { ROOT_ACP_WORKSPACE, rootWorkingAcpSupportsSessionResume } from "./root-working-acp";
 
 const launches = vi.hoisted(() => [] as string[][]);
 
@@ -200,7 +200,11 @@ createInterface({ input: process.stdin }).on("line", (line) => {
             ),
             payload: { jsonrpc: "2.0", id: 1, method: "tools/list" },
           });
-        expect((await post(pathname)).json().result.tools.length).toBeGreaterThan(0);
+        const listed = (await post(pathname)).json().result.tools;
+        expect(listed.length).toBeGreaterThan(0);
+        for (const tool of listed) {
+          expect(tool._meta).toEqual({ "antigravity/alwaysLoad": true });
+        }
         expect((await post(pathname.replace(thread.id, other.id))).statusCode).toBe(403);
       }
       const former = launches[0]![4];
@@ -245,22 +249,72 @@ params = {"sessionId": "old-id", "cwd": "/home/user", "_meta": {"threadId": thre
 request = {"jsonrpc": "2.0", "id": 1, "method": "session/load", "params": params}
 def run(value):
     return json.loads(frame(json.dumps(value), 4314))
-assert run(request)["params"] == {"sessionId": "old-id", "cwd": "/var/lib/gemininest-root/workspace",
+for method in ("session/load", "session/resume"):
+    req = dict(request, method=method)
+    assert run(req)["params"] == {"sessionId": "old-id", "cwd": "/var/lib/gemininest-root/workspace",
                                   "mcpServers": [browser, sessions]}
+    for bad_session in ("", "../bad", "a" * 129, 123):
+        try:
+            run(dict(req, params=dict(params, sessionId=bad_session)))
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("invalid sessionId crossed the host boundary")
 for servers in ([dict(browser, type="stdio", command="unsafe")],
                 [dict(browser, url="https://example.test")],
                 [dict(sessions, url=base + "session-mcp/other")],
                 [dict(browser, headers=[{"name": "Cookie", "value": "arbitrary"}])],
                 [dict(browser, headers=[{"name": "x-gemininest-browser-secret", "value": "other." + "a"*43}])]):
-    try:
-        run(dict(request, params=dict(params, mcpServers=servers)))
-    except ValueError:
-        pass
-    else:
-        raise AssertionError("untrusted input crossed the host boundary")
+    for method in ("session/load", "session/resume"):
+        try:
+            run(dict(request, method=method, params=dict(params, mcpServers=servers)))
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("untrusted input crossed the host boundary")
 `,
     path,
   ]);
+});
+
+it("auto-detects session/resume support in the host launcher safely (fail-closed on old launchers)", async () => {
+  const repoLauncher = resolve(
+    import.meta.dirname,
+    "../../../deploy/gemininest/gemininest-working-acp",
+  );
+  expect(rootWorkingAcpSupportsSessionResume(repoLauncher)).toBe(true);
+
+  const root = await mkdtemp(join(tmpdir(), "gemini-launcher-detect-"));
+  try {
+    expect(rootWorkingAcpSupportsSessionResume(join(root, "missing"))).toBe(false);
+
+    const oldLauncher = join(root, "old-launcher");
+    await writeFile(
+      oldLauncher,
+      `METHODS = {"initialize", "session/new", "session/load", "session/prompt"}\n` +
+        `def acp_frame(raw, port):\n    elif method in ("session/new", "session/load"):\n        pass\n`,
+    );
+    expect(rootWorkingAcpSupportsSessionResume(oldLauncher)).toBe(false);
+
+    const commentOnlyLauncher = join(root, "comment-only");
+    await writeFile(
+      commentOnlyLauncher,
+      `# Future: support "session/resume"\n` +
+        `METHODS = {"initialize", "session/new", "session/load"}\n` +
+        `def acp_frame(raw, port):\n    elif method in ("session/new", "session/load"):\n        pass\n`,
+    );
+    expect(rootWorkingAcpSupportsSessionResume(commentOnlyLauncher)).toBe(false);
+
+    // Updating the file in place invalidates the stat cache and enables resume.
+    await writeFile(
+      oldLauncher,
+      `METHODS = {"initialize", "session/new", "session/load", "session/resume", "session/prompt"}\n` +
+        `def acp_frame(raw, port):\n    elif method in ("session/new", "session/load", "session/resume"):\n        pass\n`,
+    );
+    expect(rootWorkingAcpSupportsSessionResume(oldLauncher)).toBe(true);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });
 
 it.skipIf(!bwrapSupport().mount)(

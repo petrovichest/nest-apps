@@ -184,6 +184,80 @@ describe("Scenario 1: session/load replay leak protection and session/resume", (
     await vi.waitFor(() => expect(engine.summary(thread.id).state).toBe("completed"));
   });
 
+  it("stays on session/load on old rootWorkingAcp launchers and uses session/resume (with -32601 fallback) on updated launchers", async () => {
+    // 1. Old host launcher without session/resume -> MUST stay on session/load even when agy advertises resume.
+    const oldHarness = await setupHarness({
+      advertiseResume: true,
+      rootWorkingAcp: true,
+      engineOptions: {
+        rootIdleReleaseMs: 0,
+        rootWorkingAcpSupportsResume: false,
+      },
+    });
+    await oldHarness.engine.send(oldHarness.thread.id, { input: "Turn 1", clientMessageId: "r1" });
+    oldHarness.currentClient().pending.shift()!.resolve({ stopReason: "end_turn" });
+    await vi.waitFor(() =>
+      expect(oldHarness.engine.summary(oldHarness.thread.id).state).toBe("completed"),
+    );
+    oldHarness.currentClient().close();
+
+    await oldHarness.engine.send(oldHarness.thread.id, { input: "Turn 2", clientMessageId: "r2" });
+    expect(oldHarness.currentClient().calls.map((c) => c.method)).toEqual([
+      "session/load",
+      "session/prompt",
+    ]);
+    oldHarness.currentClient().pending.shift()!.resolve({ stopReason: "end_turn" });
+    await vi.waitFor(() =>
+      expect(oldHarness.engine.summary(oldHarness.thread.id).state).toBe("completed"),
+    );
+
+    // 2. Updated host launcher with session/resume -> uses session/resume and falls back on -32601.
+    const newHarness = await setupHarness({
+      advertiseResume: true,
+      rootWorkingAcp: true,
+      engineOptions: {
+        rootIdleReleaseMs: 0,
+        rootWorkingAcpSupportsResume: true,
+      },
+    });
+    await newHarness.engine.send(newHarness.thread.id, { input: "Turn 1", clientMessageId: "u1" });
+    newHarness.currentClient().pending.shift()!.resolve({ stopReason: "end_turn" });
+    await vi.waitFor(() =>
+      expect(newHarness.engine.summary(newHarness.thread.id).state).toBe("completed"),
+    );
+    newHarness.currentClient().close();
+
+    await newHarness.engine.send(newHarness.thread.id, { input: "Turn 2", clientMessageId: "u2" });
+    expect(newHarness.currentClient().calls.map((c) => c.method)).toEqual([
+      "session/resume",
+      "session/prompt",
+    ]);
+    newHarness.currentClient().pending.shift()!.resolve({ stopReason: "end_turn" });
+    await vi.waitFor(() =>
+      expect(newHarness.engine.summary(newHarness.thread.id).state).toBe("completed"),
+    );
+
+    newHarness.currentClient().close();
+    const fallbackClient = new ReplayFakeAcp(true);
+    fallbackClient.failResumeWithMethodNotFound = true;
+    const origFactory = (newHarness.engine as any).clientFactory;
+    (newHarness.engine as any).clientFactory = () => {
+      newHarness.clients.push(fallbackClient);
+      return fallbackClient as unknown as AcpClient;
+    };
+    await newHarness.engine.send(newHarness.thread.id, { input: "Turn 3", clientMessageId: "u3" });
+    (newHarness.engine as any).clientFactory = origFactory;
+    expect(fallbackClient.calls.map((c) => c.method)).toEqual([
+      "session/resume",
+      "session/load",
+      "session/prompt",
+    ]);
+    fallbackClient.pending.shift()!.resolve({ stopReason: "end_turn" });
+    await vi.waitFor(() =>
+      expect(newHarness.engine.summary(newHarness.thread.id).state).toBe("completed"),
+    );
+  });
+
   it("drops un-replayed historical tail (including 285KB tool + reasoning + messages) dumped at the start of session/prompt after session/load cutoff", async () => {
     const { engine, clients, currentClient, thread } = await setupHarness({
       advertiseResume: false,

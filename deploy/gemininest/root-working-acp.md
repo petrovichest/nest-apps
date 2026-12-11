@@ -20,11 +20,22 @@ verified Antigravity binary and its trusted dependencies into root-owned paths.
 The launcher expects the executable at `/usr/local/libexec/gemininest-root/agy`.
 Keep the executables, their parent directories and loaded dependencies outside
 the ordinary CLI updater's writable tree. The launch requires the system Python
-3.12 or later, Linux with `open_tree` and `move_mount` (Linux 5.2+ and glibc
-2.36+), sudo, flock and a working `/usr/bin/bwrap` for the ordinary CLI.
-The privileged child creates only a private mount namespace for the OAuth
-inode, retains its existing host capabilities, and applies no-new-privileges
-before executing the pinned CLI.
+3.12 or later, Linux mount namespaces (`CLONE_NEWNS` + `MS_BIND`), sudo, flock
+and a working `/usr/bin/bwrap` for the ordinary CLI. The privileged child
+creates a private mount namespace that mounts a per-process 0700 app directory
+(containing a private copy of `antigravity-oauth-token`) over
+`/var/lib/gemininest-root/native/gemininest`, bind-mounts all shared
+subdirectories (`annotations`, `bin`, `brain`, `builtin`, `cache`,
+`conversations`, `crashes`, `implicit`, `log`, `mcp`) back from the host app
+directory, and symlinks `conversation_summaries.db` into the shared host app
+directory so SQLite `-wal`/`-shm` files stay shared. The supervisor holds the
+exclusive `flock` on the verified canonical credential FD and syncs valid
+rotated OAuth JSON back in-place (`lseek` + write + `ftruncate` + `fsync`) both
+periodically during the session and on shutdown before releasing the lock. This
+preserves the canonical file's inode and permissions for both in-place writes
+(Antigravity 1.5.9) and atomic temp-file renames (Antigravity 1.5.29+). The
+child retains its existing host capabilities and applies `PR_SET_PDEATHSIG` and
+`PR_SET_NO_NEW_PRIVS` before executing the pinned CLI.
 
 Drain and stop the user services to prepare the separate native working
 history. Record the configured GeminiNest directory, native state directory
@@ -71,7 +82,12 @@ symlinks, credentials, settings, hooks, MCP definitions, plugins and executable
 caches. Keep the workspace empty and under owner administration. Original
 project paths remain in GeminiNest and are supplied to the agent as text.
 
-The launcher accepts only `gemininest_browser` and `nest_sessions` as HTTP MCP,
+The launcher accepts `initialize`, `session/new`, `session/load`,
+`session/resume`, `session/set_config_option`, `session/set_model`,
+`session/prompt` and `session/cancel`. GeminiNest inspects the installed host
+launcher before sending `session/resume`, staying on `session/load` on older
+launchers until the host launcher is updated. The launcher accepts only
+`gemininest_browser` and `nest_sessions` as HTTP MCP,
 at the two existing capability routes on the pinned loopback gateway. Browser
 tokens in root mode are scoped to the browser binding and thread. Session tokens
 retain the daemon's existing per-thread HMAC checks. Arbitrary addresses,
@@ -115,13 +131,12 @@ system service and separately targeted owner user service. Confirm child cleanup
 on cancel, daemon stop, EOF and launch error. Verify same-thread reload and both
 manual and quota-driven account switching. Force OAuth rotation with overlapping
 ordinary usage and working sessions, and verify both consume the same authoritative
-file, permissions survive renewal, and rollback uses the latest credential. The
-native credential bind relies on Antigravity's supported write behavior at the
-mounted file. A CLI that replaces this mount by rename or changes its group
-access fails acceptance. Check the same behavior with the actual pinned CLI,
-because the synthetic ACP launch test cannot qualify Google's refresh or history
-behavior. Verify the ordinary bearer policy, the existing permissions preset and
-the absence of a new listener. Test disabling before any rollout.
+file, permissions and inode survive renewal (for both in-place writes and atomic
+renames), and rollback uses the latest credential. Check the same behavior with
+the actual pinned CLI, because the synthetic ACP launch test cannot qualify
+Google's refresh, `session/resume`, or history behavior. Verify the ordinary
+bearer policy, the existing permissions preset and the absence of a new
+listener. Test disabling before any rollout.
 
 ### Reproducible probes
 
@@ -137,9 +152,11 @@ The harness inserts a deterministic ACP fixture behind the real launcher and
 its actual sudo rule. It uses only an ephemeral VM account and synthetic state.
 It exercises the effective UID, root-owned file access, system and user unit
 starts, a child that ignores SIGTERM, cleanup on input EOF and SIGTERM,
-credential locking, and replacement of a file mount. With `--cli`, a second phase sends a model turn through the actual
-privileged launcher and reopens its native ID from a fresh worker. That phase
-pins the tested 1.5.9 digest and temporarily trusts a fixture CA inside the VM.
+credential locking, `session/resume`, and atomic rename + in-place OAuth sync.
+With `--cli`, a second phase sends a model turn through the actual privileged
+launcher and reopens its native ID from a fresh worker (`session/load` on 1.5.9
+or `session/resume` without history replay on 1.5.29). That phase pins the
+tested 1.5.9 or 1.5.29 digest and temporarily trusts a fixture CA inside the VM.
 Use restricted guest networking with no external route. QEMU in TCG mode is
 sufficient. An offline VM can get the checkout and a
 matching bubblewrap package from read-only installation media.
@@ -153,16 +170,19 @@ python3 deploy/gemininest/qualify-antigravity-oauth.py --acp --single-use /path/
 python3 deploy/gemininest/qualify-antigravity-oauth.py --turn /path/to/verified/agy
 ```
 
-The probe creates a temporary CA and a loopback TLS OAuth fixture inside an
-unprivileged bubblewrap network namespace. It does not use an installed
-profile or let the CLI reach Google. It prints request paths and the results
-of the inode, permissions and refresh checks for a regular file and a file
-mount. The model catalog fixture intentionally stops after the OAuth-related
-requests, so a nonzero exit from `agy models` may coexist with a successful
-refresh/storage check. For ACP the probe also requires a successful
-`session/new`. The optional turn fixture also supplies the model catalog and an
-SSE prediction response, then attempts native history reload from a fresh
-process.
+The probe creates a temporary CA and a loopback TLS OAuth fixture with no
+external network access. It does not use an installed profile or let the CLI
+reach Google. It runs both the non-bwrap `copy-sync-direct` supervisor mode
+(inside an unprivileged `--unshare-all` bubblewrap sandbox) and the production
+`copy-sync-bwrap` supervisor mode (with `--unshare-net` and Unix-socket proxy
+relay), printing request paths and the results of the inode, permissions,
+refresh, and reopen checks. The model catalog fixture intentionally stops after
+the OAuth-related requests, so a nonzero exit from `agy models` may coexist
+with a successful refresh/storage check. For ACP the probe also requires a
+successful `session/new`. The optional turn fixture also supplies the model
+catalog and an SSE prediction response, then reopens the conversation from a
+fresh process (`session/load` on 1.5.9, `session/resume` with zero replay
+updates on 1.5.29).
 
 ### Observed results
 
@@ -173,25 +193,21 @@ namespace. It started the system unit and reached the owner's user unit via
 `systemctl --user --machine=<owner>@.host`. It rejected unsafe paths, a stale
 credential generation, a replaced inode, a symlink, a hardlink and a file
 owned by a different UID. It verified cleanup after EOF and supervisor
-termination, lock sharing with the ordinary user, in-place persistence and
-`EBUSY` when it tried to replace the file mount by rename.
+termination, lock sharing with the ordinary user, and in-place persistence.
 
-Binding the ordinary user's 0600 file through the earlier privileged bwrap
-path failed in the VM. The qualified launcher instead clones a detached mount
-from the verified open FD before unsharing, then attaches it inside the
-private namespace. This avoids resolving a mutable source path and keeps the
-credential's ownership and mode. The ordinary CLI still uses bubblewrap.
+The qualified builds are:
 
-The tested Antigravity 1.5.9 build had SHA-256
-`39816d49d5ab92229952987225c23ea3fed7580699dcb4a444e0388e0ac1ce43`.
-In the independent unprivileged probe, both the catalog command and the ACP
-entrypoint persisted the synthetic access and rotated refresh tokens without
-changing inode or mode 0660, for ordinary files and file binds. The single-use
-OAuth fixture rejected a duplicate exchange of the old token with
-`invalid_grant`. `session/new` still completed and the new refresh token remained
-on disk. In the same VM the actual pinned binary then ran through sudo and the
-privileged launcher using the synthetic TLS/OAuth/model endpoints. It emitted
-the fixture model response, persisted the rotated token at mode 0600 on the
-same inode, and loaded the same native session in a fresh launcher process.
+- Antigravity `1.5.9` (SHA-256 `39816d49d5ab92229952987225c23ea3fed7580699dcb4a444e0388e0ac1ce43`)
+- Antigravity `1.5.29` (SHA-256 `1cb441ddb6f4dd38e8c3a1e1bf1e11b9509da7a2deac5d1e9bba9de27111a608`)
+
+In the independent unprivileged copy+sync probes (`copy-sync-direct` and
+`copy-sync-bwrap`), both `1.5.9` (in-place OAuth write) and `1.5.29` (atomic
+temp-file rename) persisted the synthetic access and rotated refresh tokens
+in-place on the canonical credential file without changing inode or mode
+(`0o660`). Under `--single-use`, `1.5.29` had `duplicateRefreshDenials=0`
+(eliminating the duplicate startup refresh seen in `1.5.9`, where
+`duplicateRefreshDenials=1` still completed `session/new` and kept the rotated
+token). In `--turn --single-use` mode, both `1.5.9` and `1.5.29` reopened the session
+via `session/resume` with `replayUpdatesOnReopen=0`.
 This exercises a newly generated native history. It does not read or migrate
 an existing user's history or use a real Google profile.

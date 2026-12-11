@@ -141,7 +141,22 @@ it("rejects forged sender credentials, unknown references and unavailable peers"
     (await app.inject({ ...request, url: new URL(messaging.mcp(otherCodexId).url).pathname }))
       .statusCode,
   ).toBe(403);
-  expect((await app.inject(request)).json().result.tools[0].name).toBe("send_message");
+  const codexTools = (await app.inject(request)).json().result.tools;
+  expect(codexTools[0].name).toBe("send_message");
+  expect(codexTools[0]._meta).toBeUndefined();
+
+  const gemini = await start("gemini");
+  const geminiMcp = gemini.messaging.mcp(ids.gemini);
+  const geminiTools = (
+    await gemini.app.inject({
+      method: "POST",
+      url: new URL(geminiMcp.url).pathname,
+      headers: geminiMcp.headers,
+      payload,
+    })
+  ).json().result.tools;
+  expect(geminiTools[0].name).toBe("send_message");
+  expect(geminiTools[0]._meta).toEqual({ "antigravity/alwaysLoad": true });
   await expect(
     messaging.send(ids.codex, { session: ids.codex, message: "x" }, "self"),
   ).rejects.toThrow("Choose another session");

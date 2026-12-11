@@ -1,5 +1,14 @@
 import type { QueuedMessage, TurnView } from "@codexnest/protocol";
-import { constants, mkdirSync, rmdirSync, unlinkSync } from "node:fs";
+import {
+  closeSync,
+  constants,
+  fstatSync,
+  mkdirSync,
+  openSync,
+  readSync,
+  rmdirSync,
+  unlinkSync,
+} from "node:fs";
 import { open, rmdir, unlink } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import type { ServiceInvocation } from "./systemd-command-wait";
@@ -105,6 +114,31 @@ export function createCommandMarkerDirectory(stateDir: string, wait: CommandWait
     unlinkSync(path);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+}
+
+export function readCommandExitSync(stateDir: string, wait: CommandWait): number | undefined {
+  let fd: number;
+  try {
+    fd = openSync(
+      marker(stateDir, wait.turnId),
+      constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+    );
+  } catch {
+    return undefined;
+  }
+  try {
+    if (!fstatSync(fd).isFile()) return undefined;
+    const buffer = Buffer.alloc(5);
+    const bytesRead = readSync(fd, buffer, 0, buffer.length, 0);
+    if (!bytesRead) return undefined;
+    const value = buffer.toString("utf8", 0, bytesRead);
+    if (!/^(0|[1-9][0-9]{0,2})\n$/.test(value) || Number(value) > 255) return undefined;
+    return Number(value);
+  } catch {
+    return undefined;
+  } finally {
+    closeSync(fd);
   }
 }
 

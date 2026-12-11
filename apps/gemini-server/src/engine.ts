@@ -61,6 +61,7 @@ import {
   publicQueue,
   publicTurn,
   readCommandExit,
+  readCommandExitSync,
   removeCommandMarkerSync,
   waitMessageId,
   waitOriginTurnId,
@@ -91,7 +92,11 @@ import {
   type CommandExit,
   type ServiceObservation,
 } from "./systemd-command-wait";
-import { ROOT_ACP_WORKSPACE, spawnRootWorkingAcp } from "./root-working-acp";
+import {
+  ROOT_ACP_WORKSPACE,
+  rootWorkingAcpSupportsSessionResume,
+  spawnRootWorkingAcp,
+} from "./root-working-acp";
 import {
   geminiReplyCheck,
   geminiTitleGenerator,
@@ -321,6 +326,7 @@ export interface EngineOptions {
   backgroundFollowUpTtlMs?: number;
   backgroundIdleSettleMs?: number;
   rootIdleReleaseMs?: number;
+  rootWorkingAcpSupportsResume?: boolean | (() => boolean);
 }
 
 type CommandWaitOutcome = Omit<NonNullable<TurnView["backgroundCommand"]>, "startedAt">;
@@ -400,6 +406,7 @@ export class Engine extends EventEmitter {
   >();
   private readonly rootIdleTimers = new Map<string, NodeJS.Timeout>();
   private readonly rootIdleReleaseMs: number;
+  private readonly rootWorkingAcpResumeCheck: () => boolean;
   private readonly unsavedAdmissions = new WeakSet<QueuedMessage>();
   private readonly deliveryBindings = new Set<string>();
   private readonly checkpointThreads = new Map<string, symbol>();
@@ -494,6 +501,12 @@ export class Engine extends EventEmitter {
     this.backgroundFollowUpTtlMs = options.backgroundFollowUpTtlMs ?? BACKGROUND_FOLLOW_UP_TTL_MS;
     this.backgroundIdleSettleMs = options.backgroundIdleSettleMs ?? BACKGROUND_IDLE_SETTLE_MS;
     this.rootIdleReleaseMs = Math.max(0, options.rootIdleReleaseMs ?? DEFAULT_ROOT_IDLE_RELEASE_MS);
+    this.rootWorkingAcpResumeCheck =
+      typeof options.rootWorkingAcpSupportsResume === "function"
+        ? options.rootWorkingAcpSupportsResume
+        : typeof options.rootWorkingAcpSupportsResume === "boolean"
+          ? () => options.rootWorkingAcpSupportsResume as boolean
+          : () => rootWorkingAcpSupportsSessionResume();
     const isTestFake = config.agyBin === "/bin/true";
     this.customReadRateLimits = options.readRateLimits;
     this.pollRateLimitsEnabled = options.pollRateLimits ?? !isTestFake;
@@ -2518,7 +2531,8 @@ export class Engine extends EventEmitter {
         }
         const guard = this.replayGuard(id);
         const canResume =
-          !this.config.rootWorkingAcp && clientSupportsSessionResume(entry.client.initializeResult);
+          (!this.config.rootWorkingAcp || this.rootWorkingAcpResumeCheck()) &&
+          clientSupportsSessionResume(entry.client.initializeResult);
         let resumed = false;
         if (canResume) {
           try {
@@ -3981,6 +3995,7 @@ export class Engine extends EventEmitter {
         this.appendTextToTurn(turn, flushed.type, flushed.text);
       }
     }
+    let resolvedCommandWaitToolCallId: string | undefined;
     if (!this.closing && commandWait && commandWait.turnId === turnId) {
       const awaitingApproval = [...this.requests.values()].some(
         ({ attention }) =>
@@ -3989,13 +4004,25 @@ export class Engine extends EventEmitter {
           attention.itemId === commandWait.toolCallId,
       );
       if (status === "completed" && endedNormally && !awaitingApproval) {
-        // Antigravity reports the same in_progress state before approval and
-        // when a command has only just started. A successful end_turn without
-        // a terminal tool result is where Nest takes over waiting.
-        const startedAt = Date.now();
-        commandWait.expiresAt = startedAt + commandWaitDurationMs;
-        this.setBackgroundCommand(thread, commandWait.turnId, { state: "waiting" }, startedAt);
-        this.scheduleCommandWaits();
+        // In antigravity 1.5.15+, session/prompt stays open until non-daemon
+        // background tasks finish and delivers <SYSTEM_MESSAGE> inside the same
+        // turn. If the exit marker already exists before end_turn, the command
+        // already finished during the active turn — avoid duplicate continuation.
+        const exitedDuringTurn =
+          !commandWait.service &&
+          readCommandExitSync(this.config.stateDir, commandWait) !== undefined;
+        if (exitedDuringTurn) {
+          resolvedCommandWaitToolCallId = commandWait.toolCallId;
+          this.discardCommandWait(id);
+        } else {
+          // Antigravity reports the same in_progress state before approval and
+          // when a command has only just started. A successful end_turn without
+          // a terminal tool result is where Nest takes over waiting.
+          const startedAt = Date.now();
+          commandWait.expiresAt = startedAt + commandWaitDurationMs;
+          this.setBackgroundCommand(thread, commandWait.turnId, { state: "waiting" }, startedAt);
+          this.scheduleCommandWaits();
+        }
       } else {
         this.discardCommandWait(id, { state: "cancelled" });
       }
@@ -4055,7 +4082,12 @@ export class Engine extends EventEmitter {
       ownerAccountId &&
       this.clients.get(ownerAccountId)?.loaded.has(id)
     ) {
-      const pendingTasks = detectUnfinishedBackgroundTasks(threadTools, { declinedToolCallIds });
+      const pendingTasks = detectUnfinishedBackgroundTasks(
+        resolvedCommandWaitToolCallId
+          ? threadTools.filter((tool) => tool?.toolCallId !== resolvedCommandWaitToolCallId)
+          : threadTools,
+        { declinedToolCallIds },
+      );
       if (pendingTasks.length > 0) {
         this.scheduleBackgroundFollowUp(
           id,
