@@ -30,11 +30,18 @@ export type WebSocketFactory = (url: string) => WebSocketClient;
 // Codex's receiver limits individual frames to 16 MiB. Fragment large image
 // inputs into smaller frames while keeping each JSON-RPC envelope one message.
 const WEBSOCKET_FRAME_BYTES = 8 * 1024 * 1024;
+// Local Unix socket responses from Codex app-server can legitimately exceed
+// ws's 100 MiB default cap (for example large unpaginated rollouts or tool outputs).
+const UNIX_WEBSOCKET_MAX_PAYLOAD_BYTES = 512 * 1024 * 1024;
 
 export function connectUnixWebSocket(
   socketPath: string,
   createSocket: WebSocketFactory = (url) =>
-    new WebSocket(url, { handshakeTimeout: 10_000, perMessageDeflate: false }),
+    new WebSocket(url, {
+      handshakeTimeout: 10_000,
+      perMessageDeflate: false,
+      maxPayload: UNIX_WEBSOCKET_MAX_PAYLOAD_BYTES,
+    }),
 ): JsonlProcess {
   return new WebSocketJsonlProcess(createSocket(`ws+unix://${socketPath}:/`));
 }

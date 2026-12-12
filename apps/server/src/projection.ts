@@ -2775,8 +2775,9 @@ export class AppProjection extends EventEmitter {
       const hasKnownTurn =
         thread.status.type === "active" || this.threads.get(thread.id)?.currentTurnId != null;
       const subscriptionOnly = hasKnownTurn || (duringUpdate && recoverLoaded);
+      const excludeTurns = duringUpdate || thread.historyMode === "paginated";
       const recentPage = { limit: THREAD_TURN_PAGE_SIZE, sortDirection: "desc", itemsView: "full" };
-      const useInitialPage = duringUpdate && hasKnownTurn && thread.historyMode === "paginated";
+      const useInitialPage = excludeTurns && hasKnownTurn && thread.historyMode === "paginated";
       const resumed = parseThreadResume(
         await this.bridge.request<unknown>(
           "thread/resume",
@@ -2788,17 +2789,17 @@ export class AppProjection extends EventEmitter {
                   ...this.threadResumeConfigProvider(thread.id),
                   serviceTier: modelServiceTier(model, serviceTier),
                 }),
-            ...(duringUpdate ? { excludeTurns: true } : {}),
+            ...(excludeTurns ? { excludeTurns: true } : {}),
             ...(useInitialPage ? { initialTurnsPage: recentPage } : {}),
           },
           30_000,
         ),
       );
       let turns = resumed.thread.turns;
-      if (duringUpdate && resumed.initialTurnsPage) {
+      if (excludeTurns && resumed.initialTurnsPage) {
         turns = [...parseTurnsList(resumed.initialTurnsPage).data].reverse();
       } else if (
-        duringUpdate &&
+        excludeTurns &&
         !turns.length &&
         (hasKnownTurn || resumed.thread.status.type === "active")
       ) {

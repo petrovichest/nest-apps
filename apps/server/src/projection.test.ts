@@ -4202,6 +4202,74 @@ describe("AppProjection", () => {
     expect(projection.summary("one")).toBeDefined();
   });
 
+  it("avoids full-history hydration when rejoining paginated threads outside updates", async () => {
+    const { bridge, projection, store } = await fastSettingsHarness([]);
+    const live = {
+      ...thread("paginated-live", "/work", 5, { type: "active", activeFlags: [] }),
+      historyMode: "paginated" as const,
+    };
+    const privateLive = {
+      ...thread("paginated-private-live", "/work", 6, { type: "notLoaded" }),
+      historyMode: "paginated" as const,
+    };
+    const idleLoaded = {
+      ...thread("paginated-idle", "/work", 7, { type: "notLoaded" }),
+      historyMode: "paginated" as const,
+    };
+    const page = (id: string) => ({
+      data: [testTurn(`${id}-turn`, "inProgress")],
+      nextCursor: null,
+      backwardsCursor: null,
+    });
+    await store.update((state) => {
+      state.threadMeta[idleLoaded.id] = {
+        pinned: false,
+        lastReadUpdatedAt: 0,
+        outcomeUpdatedAt: 7_000,
+        lastResult: null,
+        awaitingPlanResponse: false,
+      };
+    });
+    bridge.request.mockImplementation(async (method, params) => {
+      if (method === "thread/list")
+        return { data: params.archived ? [] : [live, privateLive, idleLoaded], nextCursor: null };
+      if (method === "thread/loaded/list")
+        return { data: [privateLive.id, idleLoaded.id], nextCursor: null };
+      if (method === "model/list") return { data: [], nextCursor: null };
+      if (method === "thread/goal/get") return { goal: null };
+      if (method === "thread/resume") {
+        expect(params.excludeTurns).toBe(true);
+        if (params.threadId === live.id) {
+          expect(params.initialTurnsPage).toMatchObject({ limit: 20, itemsView: "full" });
+          return { thread: live, initialTurnsPage: page(live.id) };
+        }
+        if (params.threadId === privateLive.id) {
+          expect(params).not.toHaveProperty("initialTurnsPage");
+          return { thread: { ...privateLive, status: { type: "active", activeFlags: [] } } };
+        }
+        expect(params).not.toHaveProperty("initialTurnsPage");
+        return { thread: { ...idleLoaded, status: { type: "idle" } } };
+      }
+      if (method === "thread/turns/list" && params.threadId === privateLive.id)
+        return page(privateLive.id);
+      throw new Error(`Unexpected ${method}`);
+    });
+
+    await projection.sync();
+
+    expect(projection.recoveryComplete).toBe(true);
+    expect(projection.summary(live.id)?.currentTurnId).toBe("paginated-live-turn");
+    expect(projection.summary(privateLive.id)?.currentTurnId).toBe("paginated-private-live-turn");
+    expect(projection.summary(idleLoaded.id)?.currentTurnId).toBeNull();
+    expect(bridge.request.mock.calls.filter(([method]) => method === "thread/turns/list")).toEqual([
+      [
+        "thread/turns/list",
+        { threadId: privateLive.id, limit: 20, sortDirection: "desc", itemsView: "full" },
+        30_000,
+      ],
+    ]);
+  });
+
   it.each(["thread not loaded", "no rollout found for thread id one"])(
     "preserves pending messages during sync when history returns %s",
     async (historyError) => {
