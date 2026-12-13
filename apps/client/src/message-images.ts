@@ -4,7 +4,7 @@ import remarkGfm from "remark-gfm";
 import remarkParse from "remark-parse";
 import { unified } from "unified";
 
-import { artifactDescriptor, localImagePath } from "./artifacts";
+import { artifactDescriptor, localImagePath, markdownFileUrl } from "./artifacts";
 
 export type MessageImage = { key: string; src: string; localPath: string | null; label: string };
 
@@ -15,9 +15,13 @@ export function messageImage(
   cwd?: string,
   explicit = false,
 ): MessageImage | null {
-  if (!src || !defaultUrlTransform(src)) return null;
+  if (!src) return null;
   // The download API authorizes external images against this session's tool history.
   const localPath = localImagePath(src, cwd, { allowExternal: true });
+  if (!defaultUrlTransform(src)) {
+    if (!localPath) return null;
+    src = markdownFileUrl({ path: localPath });
+  }
   let fileName = localPath ?? src;
   let url: URL | undefined;
   if (/^https?:\/\//i.test(src)) {

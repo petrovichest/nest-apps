@@ -2,8 +2,10 @@ import { describe, expect, it } from "vitest";
 
 import {
   artifactDescriptor,
+  fileArtifact,
   formatArtifactSize,
   localDownloadPath,
+  localFileReference,
   localImagePath,
   safeArtifactHtml,
   sessionArtifacts,
@@ -31,6 +33,15 @@ describe("artifactDescriptor", () => {
     expect(formatArtifactSize(12)).toBe("12 B");
     expect(formatArtifactSize(1_025)).toBe("2 KB");
     expect(formatArtifactSize(2 * 1024 * 1024)).toBe("2.0 MB");
+  });
+
+  it("uses source view for Markdown with an explicit line range", () => {
+    for (const extension of ["md", "markdown"]) {
+      const path = `/work/review.${extension}`;
+      const lines = { start: 119, end: 120 };
+      expect(fileArtifact(path)).toMatchObject({ kind: "markdown" });
+      expect(fileArtifact(path, lines)).toMatchObject({ kind: "text", format: "Markdown", lines });
+    }
   });
 });
 
@@ -82,6 +93,76 @@ describe("localDownloadPath", () => {
     expect(localDownloadPath("/work/../outside/report.pdf", "/work")).toBeNull();
     expect(localDownloadPath("/work/%2E%2E/outside/report.pdf", "/work")).toBeNull();
     expect(localDownloadPath("/work/%E0%A4%A", "/work")).toBeNull();
+  });
+});
+
+describe("localFileReference", () => {
+  it("keeps source positions separate from the decoded path", () => {
+    expect(localFileReference("src/check%20report.ts:12:4", "/work")).toEqual({
+      path: "/work/src/check report.ts",
+      lines: { start: 12, end: 12 },
+    });
+    expect(localFileReference("/work/src/check.ts#L12-L14", "/work")).toEqual({
+      path: "/work/src/check.ts",
+      lines: { start: 12, end: 14 },
+    });
+    expect(localFileReference("file:///work/.env", "/work")).toEqual({ path: "/work/.env" });
+  });
+
+  it("recognizes explicit inline paths and leaves ordinary code alone", () => {
+    expect(localFileReference("src/check.ts#L12", "/work", { inlineCode: true })?.path).toBe(
+      "/work/src/check.ts",
+    );
+    expect(localFileReference("./.env", "/work", { inlineCode: true })?.path).toBe("/work/.env");
+    expect(localFileReference("package.json", "/work", { inlineCode: true })?.path).toBe(
+      "/work/package.json",
+    );
+    for (const code of [
+      "user.name",
+      "console.log",
+      "example.com",
+      "run --help",
+      "check.ts",
+      "cat src/check.ts",
+      "src/check.ts#todo",
+    ]) {
+      expect(localFileReference(code, "/work", { inlineCode: true })).toBeNull();
+    }
+  });
+
+  it("rejects paths outside the session and keeps web references out of the loader", () => {
+    for (const href of [
+      "../secret.txt",
+      "src/%2e%2e/check.txt",
+      "src%2fcheck.txt",
+      "x%00.txt",
+      "/workspace/report.txt",
+      "file:///tmp/artifact.zip",
+      "//example.com/report.md",
+      "https://example.com/report.md",
+      "#L20",
+      "/workers?proposal=1",
+      "/work/",
+    ]) {
+      expect(localFileReference(href, "/work")).toBeNull();
+    }
+  });
+
+  it("recognizes only explicit Gemini brain paths outside cwd", () => {
+    const url = "file:///native/gemininest/brain/session.1/implementation_plan.md";
+    const options = { allowGeminiBrain: true };
+    expect(localFileReference(url, "/work", options)?.path).toBe(url.slice("file://".length));
+    expect(localFileReference(url, "/work")).toBeNull();
+    expect(localFileReference(url, "/work", { ...options, inlineCode: true })).toBeNull();
+    for (const path of [
+      "/native/private.md",
+      "/native/gemininest/brain/session.1/scratch/private.md",
+      "/native/gemininest/brain/session.1/.system_generated/logs/output.json",
+      "/native/gemininest/brain/session.1/implementation_plan.md.metadata.json",
+      "/native/gemininest/brain/session.1/%2e%2e/other/implementation_plan.md",
+    ]) {
+      expect(localFileReference(path, "/work", options)).toBeNull();
+    }
   });
 });
 
@@ -158,7 +239,7 @@ describe("sessionArtifacts", () => {
       expect.objectContaining({
         id: "artifact-2",
         format: "PPTX",
-        preview: null,
+        preview: expect.objectContaining({ kind: "unsupported" }),
       }),
     ]);
   });

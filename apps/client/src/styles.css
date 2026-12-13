@@ -2704,11 +2704,21 @@
   display: inline-block;
 }
 
-.preview-link-row {
-  display: inline-flex;
-  align-items: baseline;
-  gap: var(--space-1-5);
-  max-width: 100%;
+.download-link-container.preview-link-container {
+  display: inline;
+}
+
+/* Reserve room for the button in the text run, so the final word and punctuation
+   can break together with it. The native button sits over this inline space. */
+.preview-link-tail {
+  position: relative;
+  padding-inline: var(--space-5) calc(var(--space-4) + var(--space-0-5));
+  line-height: var(--space-8);
+  vertical-align: middle;
+}
+
+.preview-link-tail::before {
+  content: "\2060";
 }
 
 .download-link[aria-disabled="true"] {
@@ -2742,15 +2752,45 @@
 }
 
 .preview-link-open {
-  cursor: pointer;
+  display: inline;
+  overflow-wrap: anywhere;
+  text-align: start;
+  font-weight: var(--weight-regular);
+  -webkit-tap-highlight-color: transparent;
+}
+
+.preview-link-open:focus-visible {
+  outline: 2px solid var(--color-lapis);
+  outline-offset: 2px;
+}
+
+.preview-link-open:active {
+  opacity: 0.72;
 }
 
 .preview-link-download {
-  flex: 0 0 auto;
+  position: absolute;
+  inset-inline-start: var(--space-1);
+  top: 50%;
+  display: inline-grid;
+  place-items: center;
+  min-width: var(--space-8);
+  min-height: var(--space-8);
+  border-radius: 50%;
   text-decoration: none;
+  transform: translateY(-50%);
 }
 
-.preview-link-download:disabled {
+.preview-link-download:focus-visible {
+  outline-offset: -2px;
+}
+
+.preview-link-download svg {
+  width: var(--space-4);
+  height: var(--space-4);
+}
+
+.preview-link-download[aria-disabled="true"] {
   cursor: default;
 }
 
@@ -2784,7 +2824,7 @@
   overflow: hidden;
   color: var(--text-strong);
   font-size: var(--text-ui);
-  font-weight: var(--weight-action);
+  font-weight: var(--weight-regular);
   line-height: var(--leading-copy);
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -2856,6 +2896,16 @@
   padding: 0;
 }
 
+.artifact-viewer button[aria-busy="true"] {
+  cursor: default;
+}
+
+.artifact-viewer .spinner.artifact-download-spinner {
+  /* Match the arrow's box in both icon and text buttons. */
+  width: 18px;
+  height: 18px;
+}
+
 @media (pointer: coarse) {
   .artifact-viewer-actions .icon-button {
     width: 44px;
@@ -2905,6 +2955,11 @@
 .artifact-viewer-state strong {
   color: var(--text-strong);
   font-size: var(--text-ui);
+}
+
+.artifact-viewer-unsupported .artifact-viewer-state strong {
+  font-size: var(--text-message);
+  font-weight: var(--weight-regular);
 }
 
 .artifact-viewer-state > span:not(.spinner) {
@@ -3012,6 +3067,16 @@
   font-family: var(--font-mono);
   font-size: var(--text-code);
   line-height: var(--leading-message);
+}
+
+.artifact-text mark {
+  background: var(--color-warning);
+  color: var(--color-warning-text);
+}
+
+.artifact-text:focus-visible {
+  outline: 2px solid var(--color-lapis);
+  outline-offset: 2px;
 }
 
 .artifact-html-frame {
@@ -7365,6 +7430,10 @@ button.composer-card-filter:active {
     box-shadow: var(--elevation-overlay);
   }
 
+  .artifact-html-focus-end {
+    display: block;
+  }
+
   .session-inspector {
     position: fixed;
     top: 0;
@@ -7472,10 +7541,6 @@ button.composer-card-filter:active {
 
   .artifact-viewer-backdrop {
     display: none;
-  }
-
-  .artifact-html-focus-end {
-    display: block;
   }
 
   .sidebar.open {

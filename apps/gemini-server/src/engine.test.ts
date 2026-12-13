@@ -1128,6 +1128,82 @@ describe("Gemini session ownership", () => {
     await expect(question).resolves.toEqual({ action: "cancel" });
     expect(fake.calls.at(-1)!.method).toBe("session/cancel");
   });
+  it.each([
+    { action: "accept", content: { q1: "2", q2: ["2", "1"], q2_other: "Basil" } },
+    { action: "decline", content: null },
+  ])("round-trips Antigravity question forms through the API ($action)", async (response) => {
+    const { engine, fake, thread, config } = await setup();
+    const app = await buildApp(engine);
+    cleanups.push(() => app.close());
+    const headers = { authorization: `Bearer ${config.token}` };
+    await engine.send(thread.id, { input: "Ask questions", clientMessageId: "questions" });
+    // ACP field shapes emitted by the Antigravity 1.5.29 ask_question tool.
+    const properties = {
+      q1: {
+        type: "string",
+        title: "Which color?",
+        oneOf: [
+          { const: "1", title: "Warm red" },
+          { const: "2", title: "Cool blue" },
+        ],
+      },
+      q1_other: {
+        type: "string",
+        title: "Other",
+        description: "Optional free-form answer to: Which color?",
+      },
+      q2: {
+        type: "array",
+        title: "Which toppings?",
+        items: {
+          anyOf: [
+            { const: "1", title: "Green olives" },
+            { const: "2", title: "Mushrooms" },
+          ],
+        },
+      },
+      q2_other: {
+        type: "string",
+        title: "Other",
+        description: "Optional free-form answer to: Which toppings?",
+      },
+    };
+    const message = "The agent has 2 questions.";
+    const question = fake.onRequest(
+      "elicitation/create",
+      {
+        sessionId: "native-session",
+        toolCallId: "ask-question",
+        mode: "form",
+        message,
+        requestedSchema: { type: "object", properties },
+      },
+      1,
+    );
+    const refresh = await app.inject({
+      method: "POST",
+      url: `/api/v1/threads/${thread.id}/refresh`,
+      headers,
+    });
+    expect(refresh.statusCode).toBe(200);
+    const [attention] = refresh.json().snapshot.attention;
+    expect(attention).toMatchObject({
+      kind: "elicitation",
+      mode: "form",
+      message,
+      itemId: "ask-question",
+    });
+    expect(attention.schema).toEqual({ properties, required: [] });
+    const result = await app.inject({
+      method: "POST",
+      url: `/api/v1/attention/${attention.id}/respond`,
+      headers,
+      payload: { kind: "elicitation", ...response },
+    });
+    expect(result.statusCode).toBe(200);
+    await expect(question).resolves.toEqual(response);
+    expect(engine.snapshot().attention).toEqual([]);
+  });
   it("rejects another session's files and preserves native IDs across a daemon restart", async () => {
     const { engine, fake, thread, config, root } = await setup();
     await writeFile(join(root, "private.txt"), "private");

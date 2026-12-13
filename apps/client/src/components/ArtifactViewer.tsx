@@ -1,6 +1,6 @@
 import { App as CapacitorApp } from "@capacitor/app";
 import { Capacitor } from "@capacitor/core";
-import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
+import { type PointerEvent, type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import type { PDFDocumentLoadingTask, PDFDocumentProxy } from "pdfjs-dist";
@@ -24,7 +24,7 @@ export function ArtifactViewer({
   returnToInspector,
 }: {
   artifact: ArtifactDescriptor;
-  opener: HTMLButtonElement | null;
+  opener: HTMLElement | null;
   onClose(): void;
   onDownload(path: string): Promise<void>;
   onLoad(artifact: ArtifactDescriptor): Promise<ArtifactLoadResult>;
@@ -37,28 +37,41 @@ export function ArtifactViewer({
   const htmlFocusEndRef = useRef<HTMLSpanElement>(null);
   const enteringHtmlBackward = useRef(false);
   const [revision, setRevision] = useState(0);
-  const [result, setResult] = useState<ArtifactLoadResult | null>(null);
-  const [failed, setFailed] = useState(false);
-  const [downloading, setDownloading] = useState(false);
-  const [downloadFailed, setDownloadFailed] = useState(false);
+  const [load, setLoad] = useState<{
+    artifact: ArtifactDescriptor;
+    result: ArtifactLoadResult | null;
+  } | null>(null);
+  const downloadRequests = useRef(new Set<string>());
+  const [downloadByPath, setDownloadByPath] = useState(
+    () => new Map<string, "pending" | "failed">(),
+  );
+  const downloadStatus = downloadByPath.get(artifact.path);
+  const downloading = downloadStatus === "pending";
+  const downloadFailed = downloadStatus === "failed";
   const returnToArtifacts = returnToInspector === "artifacts";
   const restoreInspectorFocus = returnToInspector !== undefined;
+  const unsupported = artifact.kind === "unsupported";
+  const activeLoad = load?.artifact === artifact ? load : null;
+  const result = activeLoad?.result ?? null;
+  const failed = activeLoad !== null && !result;
 
   useEffect(() => {
+    if (unsupported) return;
     let current = true;
-    setResult(null);
-    setFailed(false);
-    void onLoad(artifact)
+    setLoad(null);
+    // Skip an effect that was already cleaned up, including the development remount.
+    void Promise.resolve()
+      .then(() => (current ? onLoad(artifact) : undefined))
       .then((value) => {
-        if (current) setResult(value);
+        if (current && value) setLoad({ artifact, result: value });
       })
       .catch(() => {
-        if (current) setFailed(true);
+        if (current) setLoad({ artifact, result: null });
       });
     return () => {
       current = false;
     };
-  }, [artifact, onLoad, revision]);
+  }, [artifact, onLoad, revision, unsupported]);
 
   useEffect(() => {
     const viewer = viewerRef.current;
@@ -104,7 +117,8 @@ export function ArtifactViewer({
         onClose();
         return;
       }
-      if (!window.matchMedia("(max-width: 820px)").matches) return;
+      // The overlay is positioned over the chat, while the wide viewer is a flex sibling.
+      if (getComputedStyle(viewer).position !== "absolute") return;
 
       const active = ownerDocument.activeElement;
       const htmlFocusEnd = htmlFocusEndRef.current;
@@ -140,17 +154,39 @@ export function ArtifactViewer({
   }, [onClose]);
 
   async function download() {
-    if (downloading) return;
-    setDownloading(true);
-    setDownloadFailed(false);
+    const path = artifact.path;
+    if (downloadRequests.current.has(path)) return;
+    downloadRequests.current.add(path);
+    setDownloadByPath((current) => new Map(current).set(path, "pending"));
+    let failed = false;
     try {
-      await onDownload(artifact.path);
+      await onDownload(path);
     } catch {
-      setDownloadFailed(true);
+      failed = true;
     } finally {
-      setDownloading(false);
+      downloadRequests.current.delete(path);
+      setDownloadByPath((current) => {
+        const next = new Map(current);
+        if (failed) next.set(path, "failed");
+        else next.delete(path);
+        return next;
+      });
     }
   }
+
+  const downloadButtonProps = {
+    "aria-disabled": downloading || undefined,
+    "aria-busy": downloading,
+    onPointerDown: (event: PointerEvent<HTMLButtonElement>) => {
+      if (downloading) event.preventDefault();
+    },
+    onClick: () => void download(),
+  };
+  const downloadIcon = downloading ? (
+    <span className="spinner small artifact-download-spinner" aria-hidden="true" />
+  ) : (
+    <ArrowDownIcon />
+  );
 
   return (
     <aside
@@ -173,25 +209,26 @@ export function ArtifactViewer({
           </span>
         </span>
         <span className="artifact-viewer-actions">
-          <button
-            ref={refreshButtonRef}
-            type="button"
-            className="icon-button"
-            aria-label={t("Обновить предпросмотр")}
-            title={t("Обновить предпросмотр")}
-            onClick={() => setRevision((value) => value + 1)}
-          >
-            <RefreshIcon />
-          </button>
+          {!unsupported && (
+            <button
+              ref={refreshButtonRef}
+              type="button"
+              className="icon-button"
+              aria-label={t("Обновить предпросмотр")}
+              title={t("Обновить предпросмотр")}
+              onClick={() => setRevision((value) => value + 1)}
+            >
+              <RefreshIcon />
+            </button>
+          )}
           <button
             type="button"
             className="icon-button"
             aria-label={t("Скачать {{name}}", { name: artifact.fileName })}
             title={t("Скачать")}
-            disabled={downloading}
-            onClick={() => void download()}
+            {...downloadButtonProps}
           >
-            <ArrowDownIcon />
+            {downloadIcon}
           </button>
           <button
             ref={closeButtonRef}
@@ -211,8 +248,19 @@ export function ArtifactViewer({
             {t("Не удалось скачать файл. Нажмите ещё раз.")}
           </div>
         )}
-        {!result && !failed && <ArtifactState spinner>{t("Загружаем файл…")}</ArtifactState>}
-        {failed && (
+        {unsupported && (
+          <ArtifactState>
+            <strong>{t("Предпросмотр этого формата недоступен")}</strong>
+            <span>{t("Скачайте файл, чтобы открыть его в другом приложении.")}</span>
+            <button type="button" {...downloadButtonProps}>
+              {downloadIcon} {t("Скачать")}
+            </button>
+          </ArtifactState>
+        )}
+        {!unsupported && !result && !failed && (
+          <ArtifactState spinner>{t("Загружаем файл…")}</ArtifactState>
+        )}
+        {!unsupported && failed && (
           <ArtifactState>
             <strong>{t("Не удалось открыть файл")}</strong>
             <span>{t("Файл мог быть перемещён или удалён.")}</span>
@@ -229,7 +277,7 @@ export function ArtifactViewer({
             </button>
           </ArtifactState>
         )}
-        {result?.state === "tooLarge" && (
+        {!unsupported && result?.state === "tooLarge" && (
           <ArtifactState>
             <strong>{t("Файл слишком большой для предпросмотра")}</strong>
             <span>
@@ -237,12 +285,14 @@ export function ArtifactViewer({
                 size: formatArtifactSize(result.size),
               })}
             </span>
-            <button type="button" onClick={() => void download()}>
-              <ArrowDownIcon /> {t("Скачать")}
+            <button type="button" {...downloadButtonProps}>
+              {downloadIcon} {t("Скачать")}
             </button>
           </ArtifactState>
         )}
-        {result?.state === "ready" && <ArtifactContent artifact={artifact} data={result.data} />}
+        {!unsupported && result?.state === "ready" && (
+          <ArtifactContent artifact={artifact} data={result.data} />
+        )}
       </div>
       {result?.state === "ready" && artifact.kind === "html" && (
         <span
@@ -307,7 +357,33 @@ function ArtifactContent({ artifact, data }: { artifact: ArtifactDescriptor; dat
       />
     );
   }
-  return <pre className="artifact-document artifact-text">{text}</pre>;
+  return <TextArtifact text={text} lines={artifact.lines} />;
+}
+
+function TextArtifact({ text, lines }: { text: string; lines: ArtifactDescriptor["lines"] }) {
+  const selectedRef = useRef<HTMLElement>(null);
+  useEffect(() => {
+    selectedRef.current?.scrollIntoView?.({ block: "center" });
+  }, [lines, text]);
+
+  const rows = lines ? text.split("\n") : null;
+  if (!lines || !rows || lines.start > rows.length) {
+    return (
+      <pre className="artifact-document artifact-text" tabIndex={0}>
+        {text}
+      </pre>
+    );
+  }
+  const before = rows.slice(0, lines.start - 1).join("\n");
+  const selected = rows.slice(lines.start - 1, lines.end).join("\n");
+  const after = rows.slice(lines.end).join("\n");
+  return (
+    <pre className="artifact-document artifact-text" tabIndex={0}>
+      {lines.start > 1 ? `${before}\n` : ""}
+      <mark ref={selectedRef}>{selected}</mark>
+      {lines.end < rows.length ? `\n${after}` : ""}
+    </pre>
+  );
 }
 
 function ArtifactMarkdownTable({ children }: { children?: ReactNode }) {

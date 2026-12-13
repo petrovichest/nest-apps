@@ -139,6 +139,31 @@ describe("message image collection", () => {
       },
     ]);
   });
+  it("gives local file URLs and other aliases the same confined image key", () => {
+    const hrefs = [
+      "file:///work/docs/shot%23one.png",
+      "./docs/shot%23one.png",
+      "/work/docs/shot%23one.png",
+    ];
+    const text = hrefs.map((href) => `[Фото](${href})`).join("\n");
+    expect(collectMessageImages(text, [], "/work")).toEqual([
+      {
+        key: "/work/docs/shot#one.png",
+        src: hrefs[2],
+        localPath: "/work/docs/shot#one.png",
+        label: "Фото",
+      },
+    ]);
+    for (const href of [
+      "file:///else/shot.png",
+      "file://remote/work/shot.png",
+      "file:////remote/work/shot.png",
+      "file:///work/%2e%2e/shot.png",
+      "file:///work/docs%2fshot.png",
+    ]) {
+      expect(messageImage(href, "/work")).toBeNull();
+    }
+  });
   it("never resolves unsafe, non-image, remote or scheme paths to localPath", () => {
     for (const src of [
       "../secret.png",

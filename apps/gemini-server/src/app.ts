@@ -993,6 +993,7 @@ export async function buildApp(engine: Engine, options: BuildAppOptions = {}) {
         `attachment; filename*=UTF-8''${encodeURIComponent(file.name)}`,
       )
       .header("Cache-Control", "no-store")
+      .type("application/octet-stream")
       .send(createReadStream(file.path));
   });
   app.get("/api/v1/ui/events", { websocket: true }, (socket) => {

@@ -367,10 +367,6 @@ function InspectorArtifact({
     }
   }
 
-  const actionLabel = artifact.preview
-    ? t("Открыть {{name}}", { name: artifact.fileName })
-    : t("Скачать {{name}}", { name: artifact.fileName });
-
   return (
     <div className="inspector-artifact-item">
       <div className="inspector-artifact-row">
@@ -378,11 +374,8 @@ function InspectorArtifact({
           type="button"
           className="inspector-artifact-open"
           data-artifact-path={artifact.path}
-          aria-label={actionLabel}
-          onClick={(event) => {
-            if (artifact.preview) onOpen(artifact, event.currentTarget);
-            else void download();
-          }}
+          aria-label={t("Открыть {{name}}", { name: artifact.fileName })}
+          onClick={(event) => onOpen(artifact, event.currentTarget)}
         >
           <span className="inspector-artifact-stamp">{artifactStamp(artifact)}</span>
           <span className="inspector-artifact-copy">

@@ -608,6 +608,7 @@ it("resolves relative and absolute thread download paths within cwd and rejects 
     });
     const downloaded = await app.inject({ url: res.json().downloadUrl });
     expect(downloaded.statusCode).toBe(200);
+    expect(downloaded.headers["content-type"]).toBe("application/octet-stream");
     expect(downloaded.body).toBe("png-bytes");
   }
 

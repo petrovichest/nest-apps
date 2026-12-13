@@ -1,9 +1,11 @@
 import { Capacitor } from "@capacitor/core";
 import {
+  Children,
   createContext,
   useCallback,
   useContext,
   useEffect,
+  useId,
   useMemo,
   useState,
   type ReactNode,
@@ -14,6 +16,7 @@ import { openDownloadUrl } from "../downloads";
 import { useI18n } from "../i18n";
 import { ImageIcon } from "./Icons";
 import { ImageViewer } from "./ImageViewer";
+import { InlineFileButton } from "./InlineFileButton";
 
 type ImageState = { src: string; status: "loading" | "ready" | "failed" };
 type Gallery = {
@@ -21,7 +24,7 @@ type Gallery = {
   states: Record<string, ImageState>;
   attempts: Record<string, number>;
   find(src?: string, explicit?: boolean): MessageImage | undefined;
-  open(key: string, opener: HTMLButtonElement): void;
+  open(key: string, opener: HTMLElement): void;
   retry(key: string): void;
   update(key: string, state: ImageState): void;
   onLoadImage?: (path: string) => Promise<Blob>;
@@ -54,11 +57,8 @@ export function MessageImageProvider({
   );
   const [states, setStates] = useState<Record<string, ImageState>>({});
   const [attempts, setAttempts] = useState<Record<string, number>>({});
-  const [viewer, setViewer] = useState<{ key: string; opener: HTMLButtonElement } | null>(null);
-  const open = useCallback(
-    (key: string, opener: HTMLButtonElement) => setViewer({ key, opener }),
-    [],
-  );
+  const [viewer, setViewer] = useState<{ key: string; opener: HTMLElement } | null>(null);
+  const open = useCallback((key: string, opener: HTMLElement) => setViewer({ key, opener }), []);
   const close = useCallback(() => setViewer(null), []);
   const retry = useCallback(
     (key: string) => setAttempts((current) => ({ ...current, [key]: (current[key] ?? 0) + 1 })),
@@ -138,26 +138,56 @@ export function GalleryImageLink({
   image,
   children,
   title,
+  inlinePath,
 }: {
   image: MessageImage;
   children?: ReactNode;
   title?: string;
+  inlinePath?: string;
 }) {
   const gallery = useMessageImageGallery()!;
   const { t } = useI18n();
-  const label =
-    image.label || t("Изображение {{number}}", { number: gallery.images.indexOf(image) + 1 });
-  return (
-    <button
-      type="button"
-      className="download-link gallery-image-link"
-      title={title}
-      aria-label={t("Открыть изображение {{name}}", { name: label })}
-      onClick={(event) => gallery.open(image.key, event.currentTarget)}
-    >
+  const id = useId();
+  const hasCaption = Children.toArray(children).some(
+    (child) => typeof child !== "string" || child.trim(),
+  );
+  const fallback =
+    image.localPath?.split("/").at(-1) ||
+    t("Изображение {{number}}", { number: gallery.images.indexOf(image) + 1 });
+  const content = (
+    <>
       <ImageIcon />
-      {children || label}
-    </button>
+      {hasCaption ? children : fallback}
+    </>
+  );
+  if (inlinePath) {
+    return (
+      <InlineFileButton
+        className="gallery-image-link"
+        title={title}
+        label={t("Открыть изображение {{name}}", { name: inlinePath })}
+        onPress={(opener) => gallery.open(image.key, opener)}
+      >
+        {content}
+      </InlineFileButton>
+    );
+  }
+  return (
+    <>
+      <button
+        id={id}
+        type="button"
+        className="download-link gallery-image-link"
+        title={title}
+        aria-labelledby={`${id}-action ${id}`}
+        onClick={(event) => gallery.open(image.key, event.currentTarget)}
+      >
+        {content}
+      </button>
+      <span id={`${id}-action`} hidden>
+        {t("Открыть изображение")}
+      </span>
+    </>
   );
 }
 

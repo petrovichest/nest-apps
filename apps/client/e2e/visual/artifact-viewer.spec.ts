@@ -9,7 +9,10 @@ import { waitForVisualReady } from "./fixtures";
 const serverContentSecurityPolicy = readFileSync(
   resolve(import.meta.dirname, "../../../server/src/app.ts"),
   "utf8",
-).match(/"Content-Security-Policy",\s*"([^"]+)"/u)![1]!;
+)
+  .match(/"Content-Security-Policy",\s*`([^`]+)`/u)![1]!
+  // Browsers only support frame-ancestors in an HTTP header.
+  .replace(/; frame-ancestors [^;]+/u, "");
 
 async function openReport(page: Page) {
   await page.goto("/threads/session-main");
@@ -20,7 +23,7 @@ async function openReport(page: Page) {
   return page.locator(".artifact-viewer");
 }
 
-for (const width of [390, 1440]) {
+for (const width of [390, 821, 1440]) {
   test.describe(`HTML viewer at ${width}px`, () => {
     test.use({ viewport: { width, height: 1000 }, hasTouch: width <= 820 });
 
@@ -133,6 +136,16 @@ for (const width of [390, 1440]) {
       expect(await page.locator("body").getAttribute("data-artifact-script")).toBeNull();
       expect(await iframe.evaluate((el) => (el as HTMLIFrameElement).contentDocument)).toBeNull();
       expect(remoteRequests).toEqual([]);
+      if (width < 1280) {
+        const refresh = page
+          .locator(".artifact-viewer")
+          .getByRole("button", { name: "Refresh preview" });
+        await refresh.focus();
+        await page.keyboard.press("Shift+Tab");
+        await expect(report.getByRole("button", { name: "Action" })).toBeFocused();
+        await page.keyboard.press("Tab");
+        await expect(refresh).toBeFocused();
+      }
     });
   });
 }

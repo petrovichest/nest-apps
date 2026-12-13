@@ -18,6 +18,7 @@ import type {
 import { useConnection } from "../connection";
 import { localizeKnownServerText, useI18n, type Translate } from "../i18n";
 import { useTypography } from "../typography";
+import { GeminiElicitationForm, parseGeminiQuestions } from "./GeminiElicitationForm";
 import { UserInputVoiceQueue, type QuestionVoiceRecording } from "./UserInputVoiceQueue";
 import { AlertIcon, MicrophoneIcon, XIcon } from "./Icons";
 import {
@@ -90,6 +91,11 @@ function AttentionCard({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const geminiQuestions =
+    application.isGemini && request.kind === "elicitation" && request.mode === "form"
+      ? parseGeminiQuestions(request.schema)
+      : null;
+
   async function respond(response: AttentionResponse) {
     setBusy(true);
     setError(null);
@@ -147,7 +153,7 @@ function AttentionCard({
 
   return (
     <article
-      className={`attention-card${request.kind === "userInput" ? " user-input-card" : ""}`}
+      className={`attention-card${request.kind === "userInput" || geminiQuestions ? " user-input-card" : ""}`}
       hidden={hidden}
       onFocusCapture={() => onInteract?.(request.id)}
       onPointerDownCapture={() => onInteract?.(request.id)}
@@ -233,9 +239,15 @@ function AttentionCard({
           respond={respond}
         />
       )}
-      {request.kind === "elicitation" && (
-        <ElicitationForm request={request} busy={busy} respond={respond} />
-      )}
+      {request.kind === "elicitation" &&
+        (geminiQuestions ? (
+          <GeminiElicitationForm
+            questions={geminiQuestions}
+            respond={(response) => api.respond(request.id, response)}
+          />
+        ) : (
+          <ElicitationForm request={request} busy={busy} respond={respond} />
+        ))}
       {request.kind === "unsupported" && (
         <>
           <h3>{t("Несовместимое действие")}</h3>
@@ -1279,7 +1291,7 @@ function ElicitationForm({
             key={name}
             name={name}
             schema={schema}
-            required={request.schema!.required.includes(name)}
+            required={request.schema!.required?.includes(name) ?? false}
             value={content[name]}
             onChange={(value) => setContent({ ...content, [name]: value })}
           />
@@ -1396,7 +1408,7 @@ function validateElicitation(
   content: Record<string, unknown>,
   t: Translate,
 ): string | null {
-  for (const name of schema.required) {
+  for (const name of schema.required ?? []) {
     const field = schema.properties[name];
     const value = content[name] ?? (field ? elicitationDefault(field) : undefined);
     if (value === undefined || value === "" || (Array.isArray(value) && !value.length)) {

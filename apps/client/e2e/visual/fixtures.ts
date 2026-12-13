@@ -595,7 +595,7 @@ export async function installVisualFixture(
     }),
   );
   await page.routeWebSocket(
-    `${SERVER_ORIGIN.replace("https://", "wss://")}/api/v1/events`,
+    `${SERVER_ORIGIN.replace("https://", "wss://")}/api/v1/${storagePrefix === "gemininest" ? "ui/events" : "events"}`,
     (ws) => {
       ws.onMessage((message) => {
         const frame = JSON.parse(typeof message === "string" ? message : message.toString()) as {

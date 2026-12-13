@@ -123,6 +123,7 @@ export function registerArtifactRoutes(app: FastifyInstance, engine: Engine) {
           `attachment; filename*=UTF-8''${encodeURIComponent(ticket.name)}`,
         )
         .header("Cache-Control", "no-store")
+        .type("application/octet-stream")
         .send(handle.createReadStream());
     } catch (error) {
       await handle.close();

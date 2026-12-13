@@ -1,5 +1,5 @@
 import { memo, useMemo } from "react";
-import ReactMarkdown, { type Components } from "react-markdown";
+import ReactMarkdown, { type Components, type UrlTransform } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import type { Root, RootContent, Text, Emphasis } from "mdast";
 import type { InlinePaste } from "@codexnest/protocol";
@@ -146,15 +146,23 @@ export const PastedMarkdown = memo(function PastedMarkdown({
   text,
   inlinePastes,
   components,
+  remarkFileLinks,
+  urlTransform,
 }: {
   text: string;
   inlinePastes?: InlinePaste[];
   components?: Components;
+  remarkFileLinks?: () => (tree: Root) => void;
+  urlTransform?: UrlTransform;
 }) {
   const { t } = useI18n();
   const plugins = useMemo(
-    () => [remarkGfm, pastedRangesPlugin(inlinePastes ?? [], text, t("Вставленный текст"))],
-    [inlinePastes, text, t],
+    () => [
+      remarkGfm,
+      pastedRangesPlugin(inlinePastes ?? [], text, t("Вставленный текст")),
+      ...(remarkFileLinks ? [remarkFileLinks] : []),
+    ],
+    [inlinePastes, remarkFileLinks, text, t],
   );
   return (
     <ReactMarkdown
@@ -162,6 +170,7 @@ export const PastedMarkdown = memo(function PastedMarkdown({
       allowElement={allowMarkdownElement}
       unwrapDisallowed
       components={components ?? previewComponents}
+      urlTransform={urlTransform}
     >
       {text}
     </ReactMarkdown>

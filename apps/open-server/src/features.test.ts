@@ -211,6 +211,7 @@ describe("common OpenNest features", () => {
     expect(created.statusCode).toBe(200);
     const download = await app.inject({ url: created.json().downloadUrl });
     expect(download.statusCode).toBe(200);
+    expect(download.headers["content-type"]).toBe("application/octet-stream");
     expect(download.body).toContain("# Result");
     expect((await app.inject({ url: "/api/v1/downloads/not-a-ticket" })).statusCode).toBe(404);
   });

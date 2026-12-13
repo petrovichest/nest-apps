@@ -66,7 +66,7 @@ it("keeps an accessible GFM table mounted while downloading, including after a f
   table.scrollLeft = 40;
   const download = screen.getByRole("button", { name: "Скачать report.md" });
   fireEvent.click(download);
-  expect(download).toBeDisabled();
+  expect(download).toHaveAttribute("aria-disabled", "true");
   expect(screen.getByRole("group", { name: "Таблица" })).toBe(table);
   expect(table).toHaveFocus();
   rejectDownload(new Error("offline"));

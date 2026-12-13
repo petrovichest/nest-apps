@@ -1,6 +1,9 @@
 import type { ThreadArtifactsResponse as ProtocolThreadArtifactsResponse } from "@codexnest/protocol";
 
-export type ArtifactPreviewKind = "html" | "image" | "markdown" | "pdf" | "text";
+export type ArtifactPreviewKind = "html" | "image" | "markdown" | "pdf" | "text" | "unsupported";
+
+type FileLines = { start: number; end: number };
+type FileReference = { path: string; lines?: FileLines };
 
 export type ArtifactDescriptor = {
   fileName: string;
@@ -8,6 +11,7 @@ export type ArtifactDescriptor = {
   kind: ArtifactPreviewKind;
   maxBytes: number;
   path: string;
+  lines?: FileLines;
 };
 
 export type SessionArtifact = {
@@ -19,7 +23,7 @@ export type SessionArtifact = {
   turnId: string;
   createdAt: number;
   format: string;
-  preview: ArtifactDescriptor | null;
+  preview: ArtifactDescriptor;
 };
 
 export type ThreadArtifactsResponse = ProtocolThreadArtifactsResponse;
@@ -29,15 +33,21 @@ const IMAGE_PREVIEW_LIMIT = 25 * 1024 * 1024;
 const PDF_PREVIEW_LIMIT = 50 * 1024 * 1024;
 
 const IMAGE_EXTENSIONS = new Set(["avif", "gif", "jpeg", "jpg", "png", "webp"]);
-const TEXT_EXTENSIONS = new Set(["csv", "json", "log", "text", "txt", "yaml", "yml"]);
+const TEXT_EXTENSIONS = new Set(
+  (
+    "bash c cc cfg conf cpp cs css csv diff go h hpp ini java js json jsonc jsx log mjs " +
+    "patch php properties py rb rs scss sh sql svelte text toml ts tsx txt vue xml yaml yml zsh"
+  ).split(" "),
+);
+const TEXT_FILENAMES =
+  /^(?:\.env(?:\.[\w-]+)?|\.gitignore|\.editorconfig|dockerfile|makefile|license|readme)$/i;
 const URL_SCHEME = /^[a-zA-Z][a-zA-Z\d+.-]*:/;
 
 export function artifactDescriptor(path: string): ArtifactDescriptor | null {
   const fileName = path.split("/").at(-1) || path;
   const extension = fileName.includes(".") ? fileName.split(".").at(-1)?.toLowerCase() : undefined;
-  if (!extension) return null;
 
-  if (IMAGE_EXTENSIONS.has(extension)) {
+  if (extension && IMAGE_EXTENSIONS.has(extension)) {
     return {
       fileName,
       format: extensionLabel(extension),
@@ -55,16 +65,128 @@ export function artifactDescriptor(path: string): ArtifactDescriptor | null {
   if (extension === "html" || extension === "htm") {
     return { fileName, format: "HTML", kind: "html", maxBytes: TEXT_PREVIEW_LIMIT, path };
   }
-  if (TEXT_EXTENSIONS.has(extension)) {
+  if (TEXT_FILENAMES.test(fileName) || (extension && TEXT_EXTENSIONS.has(extension))) {
     return {
       fileName,
-      format: extension.toUpperCase(),
+      format: extension ? extension.toUpperCase() : "TXT",
       kind: "text",
       maxBytes: TEXT_PREVIEW_LIMIT,
       path,
     };
   }
   return null;
+}
+
+export function fileArtifact(path: string, lines?: FileLines): ArtifactDescriptor {
+  const preview = artifactDescriptor(path);
+  if (preview) {
+    return lines && (preview.kind === "text" || preview.kind === "markdown")
+      ? { ...preview, kind: "text", lines }
+      : preview;
+  }
+  const fileName = path.split("/").at(-1) || path;
+  return { fileName, format: downloadFormat(fileName), kind: "unsupported", maxBytes: 0, path };
+}
+
+/** Resolve Markdown file destinations before requesting a session-scoped download ticket. */
+export function localFileReference(
+  value: string | undefined,
+  cwd: string,
+  { inlineCode = false, allowGeminiBrain = false } = {},
+): FileReference | null {
+  const root = cwd.replace(/\/+$/, "") || "/";
+  if (!cwd.startsWith("/") || !value || value !== value.trim() || value.startsWith("//"))
+    return null;
+
+  const [destination, fragment] = value.split("#", 2);
+  if (!destination || destination.includes("?")) return null;
+  const rawPath = destination.replace(/^file:\/\/(?=\/)/i, "");
+  const suffix = rawPath.match(/:(\d+)(?:-(\d+)|:\d+)?$/u);
+  const path = suffix ? rawPath.slice(0, suffix.index) : rawPath;
+  if (!path || URL_SCHEME.test(path) || path.startsWith("//")) return null;
+  const anchor = fragment?.match(/^L(\d+)(?:-L?(\d+))?$/iu);
+
+  // Code spans contain literal file names. Markdown destinations may be URL-encoded.
+  const segments = path
+    .replace(/^(?:\.\/)+/u, "")
+    .replace(/^\//u, "")
+    .split("/");
+  try {
+    if (!inlineCode) {
+      for (const [index, segment] of segments.entries())
+        segments[index] = decodeURIComponent(segment);
+    }
+  } catch {
+    return null;
+  }
+  if (
+    segments.some(
+      (segment) =>
+        !segment ||
+        segment === "." ||
+        segment === ".." ||
+        /[/\\]/u.test(segment) ||
+        [...segment].some((char) => char.charCodeAt(0) < 32),
+    )
+  )
+    return null;
+
+  const fileName = segments.at(-1)!;
+  const hasFileName = TEXT_FILENAMES.test(fileName) || /\.[a-z\d][a-z\d_-]*$/iu.test(fileName);
+  const absolute = path.startsWith("/");
+  const explicit = absolute || path.startsWith("./");
+  if (inlineCode) {
+    const knownName =
+      TEXT_FILENAMES.test(fileName) || /^(?:package|tsconfig)\.json$/u.test(fileName);
+    const knownText =
+      knownName ||
+      (fileName.includes(".") && TEXT_EXTENSIONS.has(fileName.split(".").at(-1)!.toLowerCase()));
+    if (
+      !hasFileName ||
+      (fragment !== undefined && !anchor) ||
+      (!explicit &&
+        (/\s/u.test(path) ||
+          !knownText ||
+          (segments.length < 2 && !knownName && !suffix && !anchor)))
+    ) {
+      return null;
+    }
+  } else if (!absolute && !hasFileName) return null;
+
+  const prefix = absolute || root === "/" ? "" : root;
+  const resolved = `${prefix}/${segments.join("/")}`;
+  if (root !== "/" && !resolved.startsWith(`${root}/`)) {
+    // Markdown can name a Gemini brain artifact. Only the server knows the native
+    // root and native session ID and authorizes that exact path when clicked.
+    const brain =
+      allowGeminiBrain && !inlineCode && absolute
+        ? resolved.match(/\/gemininest\/brain\/[a-zA-Z\d._-]+\/(.+)$/u)
+        : null;
+    if (
+      !brain ||
+      brain[1]!.startsWith("scratch/") ||
+      brain[1] === "scratch" ||
+      brain[1]!.split("/").some((segment) => segment.startsWith(".")) ||
+      fileName.endsWith(".metadata.json")
+    )
+      return null;
+  }
+  if (
+    root === "/" &&
+    /^\/(?:api|downloads|threads|workers|settings|projects|kanban)(?:\/|$)/u.test(resolved)
+  ) {
+    return null;
+  }
+  const start = Number(anchor?.[1] ?? suffix?.[1]);
+  const end = Number(anchor?.[2] ?? suffix?.[2] ?? start);
+  return Number.isSafeInteger(start) && Number.isSafeInteger(end) && start > 0 && end >= start
+    ? { path: resolved, lines: { start, end } }
+    : { path: resolved };
+}
+
+export function markdownFileUrl({ path, lines }: FileReference): string {
+  const anchor = lines ? `#L${lines.start}-L${lines.end}` : "";
+  return path.split("/").map(encodeURIComponent).join("/") + anchor;
 }
 
 export function localDownloadPath(href: string | undefined, cwd: string): string | null {
@@ -86,35 +208,24 @@ export function localImagePath(
   cwd: string | undefined,
   options?: { allowExternal?: boolean },
 ): string | null {
-  if (!src || !cwd) return null;
-  if (src.startsWith("/")) {
-    if (src.startsWith("//")) return null;
-    const confined = localDownloadPath(src, cwd);
-    const candidate = confined ?? (options?.allowExternal ? localDownloadPath(src, "/") : null);
-    return candidate && artifactDescriptor(candidate)?.kind === "image" ? candidate : null;
-  }
-  if (URL_SCHEME.test(src) || /[\\?#]/.test(src)) return null;
-  let decoded: string;
-  try {
-    decoded = decodeURI(src);
-  } catch {
-    return null;
-  }
-  if (decoded.startsWith("/") || URL_SCHEME.test(decoded) || /[\\?#]/.test(decoded)) return null;
-  const trimmed = decoded.replace(/^(?:\.\/)+/, "");
-  if (!trimmed) return null;
-  const segments = trimmed.split("/");
-  if (segments.some((segment) => !segment || segment === "." || segment === "..")) return null;
-  const resolved = `${cwd.replace(/\/+$/, "")}/${segments.join("/")}`;
-  return artifactDescriptor(resolved)?.kind === "image" ? resolved : null;
+  if (!src || !cwd || /[?#]/u.test(src)) return null;
+  const confined = localFileReference(src, cwd);
+  if (confined?.lines) return null;
+  // Preserve the existing tool-image path handling for plain absolute paths only.
+  const external =
+    !confined && options?.allowExternal && src.startsWith("/") && !src.startsWith("//")
+      ? localDownloadPath(src, "/")
+      : null;
+  const path = confined?.path ?? external;
+  return path && artifactDescriptor(path)?.kind === "image" ? path : null;
 }
 
 export function sessionArtifacts(response: ThreadArtifactsResponse | null): SessionArtifact[] {
   return (response?.artifacts ?? []).map((artifact) => {
-    const preview = artifactDescriptor(artifact.path);
+    const preview = fileArtifact(artifact.path);
     return {
       ...artifact,
-      format: preview?.format ?? downloadFormat(artifact.fileName),
+      format: preview.format,
       preview,
     };
   });

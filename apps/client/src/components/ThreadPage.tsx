@@ -29,8 +29,9 @@ import {
   useRef,
   useState,
 } from "react";
-import { flushSync } from "react-dom";
-import { type Components as MarkdownComponents } from "react-markdown";
+import { createPortal, flushSync } from "react-dom";
+import { defaultUrlTransform, type Components as MarkdownComponents } from "react-markdown";
+import type { Root, RootContent } from "mdast";
 import { Link, matchPath, Navigate, useLocation, useNavigate, useParams } from "react-router";
 
 import {
@@ -71,8 +72,10 @@ import {
   artifactDescriptor,
   type ArtifactDescriptor,
   type SessionArtifact,
-  localDownloadPath,
+  fileArtifact,
+  localFileReference,
   localImagePath,
+  markdownFileUrl,
   sessionArtifacts,
   type ThreadArtifactsResponse,
 } from "../artifacts";
@@ -121,6 +124,7 @@ import { AttentionPanel } from "./AttentionPanel";
 import { AsyncQuestionCard } from "./AsyncQuestionCard";
 import { searchTargetFromState, type SearchTarget } from "./ThreadSearchDialog";
 import { ArtifactViewer, type ArtifactLoadResult } from "./ArtifactViewer";
+import { InlineFileButton } from "./InlineFileButton";
 import {
   Composer,
   type ComposerImage,
@@ -188,7 +192,7 @@ type VoiceRecordingContext = {
 };
 
 type LocalImageLoader = (path: string) => Promise<Blob>;
-type LocalArtifactOpener = (artifact: ArtifactDescriptor, opener: HTMLButtonElement | null) => void;
+type LocalArtifactOpener = (artifact: ArtifactDescriptor, opener: HTMLElement | null) => void;
 
 const ORCHESTRATION_CHANGED_PATH_LIMIT = 20;
 // A reopened project must await the previous workspace's final draft write.
@@ -931,7 +935,7 @@ export function ThreadPage({
   const artifactRequestRun = useRef(0);
   const [artifactViewer, setArtifactViewer] = useState<{
     artifact: ArtifactDescriptor;
-    opener: HTMLButtonElement | null;
+    opener: HTMLElement | null;
     returnToInspector: boolean;
   } | null>(null);
   const artifactViewerRef = useRef(artifactViewer);
@@ -1343,7 +1347,6 @@ export function ThreadPage({
 
   const openInspectorArtifact = useCallback(
     (artifact: SessionArtifact, opener: HTMLButtonElement) => {
-      if (!artifact.preview) return;
       setInspectorOpen(false);
       setArtifactViewer({ artifact: artifact.preview, opener, returnToInspector: true });
     },
@@ -5551,7 +5554,7 @@ export function VoiceTranscriptionBubble({
   draft: UpdateThreadDraftRequest;
   cwd?: string;
   onDownload?(path: string): Promise<void>;
-  onOpenArtifact?(artifact: ArtifactDescriptor, opener: HTMLButtonElement | null): void;
+  onOpenArtifact?(artifact: ArtifactDescriptor, opener: HTMLElement | null): void;
   onLoadImage?: LocalImageLoader;
   deliveryError?: string;
   onRetry?(): void;
@@ -5740,14 +5743,34 @@ function MarkdownContent({
   onDownload,
   onOpenArtifact,
   onLoadImage,
+  linkInlineFiles = false,
 }: {
   text: string;
   inlinePastes?: PastedText["inlinePastes"];
   cwd?: string;
   onDownload?(path: string): Promise<void>;
-  onOpenArtifact?(artifact: ArtifactDescriptor, opener: HTMLButtonElement | null): void;
+  onOpenArtifact?(artifact: ArtifactDescriptor, opener: HTMLElement | null): void;
   onLoadImage?: LocalImageLoader;
+  linkInlineFiles?: boolean;
 }) {
+  const remarkFileLinks = useMemo(
+    () => (cwd && onOpenArtifact && linkInlineFiles ? inlineFileLinks(cwd) : undefined),
+    [cwd, linkInlineFiles, onOpenArtifact],
+  );
+  const urlTransform = useCallback(
+    (url: string, key: string) => {
+      const safeUrl = defaultUrlTransform(url);
+      if (safeUrl || !cwd) return safeUrl;
+      if (key === "src" && onLoadImage) {
+        const path = localImagePath(url, cwd);
+        return path ? markdownFileUrl({ path }) : safeUrl;
+      }
+      if (key !== "href" || (!onOpenArtifact && !onDownload)) return safeUrl;
+      const file = localFileReference(url, cwd, { allowGeminiBrain: application.isGemini });
+      return file ? markdownFileUrl(file) : safeUrl;
+    },
+    [cwd, onDownload, onLoadImage, onOpenArtifact],
+  );
   const components = useMemo<MarkdownComponents>(
     () => ({
       pre: CopyableCodeBlock,
@@ -5782,7 +5805,37 @@ function MarkdownContent({
     }),
     [cwd, onDownload, onLoadImage, onOpenArtifact],
   );
-  return <PastedMarkdown text={text} inlinePastes={inlinePastes} components={components} />;
+  return (
+    <PastedMarkdown
+      text={text}
+      inlinePastes={inlinePastes}
+      components={components}
+      remarkFileLinks={remarkFileLinks}
+      urlTransform={urlTransform}
+    />
+  );
+}
+
+function inlineFileLinks(cwd: string) {
+  return () => (tree: Root) => {
+    function visit(parent: { children: RootContent[] }) {
+      parent.children = parent.children.map((node): RootContent => {
+        if (node.type === "inlineCode") {
+          const file = localFileReference(node.value.trim(), cwd, { inlineCode: true });
+          if (!file || artifactDescriptor(file.path)?.kind === "image") return node;
+          return {
+            type: "link",
+            url: markdownFileUrl(file),
+            children: [node],
+          };
+        }
+        if (node.type !== "link" && node.type !== "linkReference" && "children" in node)
+          visit(node);
+        return node;
+      });
+    }
+    visit(tree);
+  };
 }
 
 function MarkdownLink({
@@ -5804,30 +5857,45 @@ function MarkdownLink({
 }) {
   const gallery = useMessageImageGallery();
   if (gallery && containsImage) return <>{children}</>;
+  if (!href) return <span title={title}>{children}</span>;
   const image = gallery?.find(href);
-  if (image)
-    return (
-      <GalleryImageLink image={image} title={title}>
+  if (image) {
+    const pathLabel =
+      image.localPath && onDownload ? fileLinkLocation(image.localPath, cwd) : undefined;
+    const link = (
+      <GalleryImageLink image={image} title={title} inlinePath={pathLabel}>
         {children}
       </GalleryImageLink>
     );
-  if (href && /^\/workers\?proposal=[a-f0-9-]{36}$/u.test(href))
-    return <Link to={href}>{children}</Link>;
+    if (!image.localPath || !onDownload) return link;
+    return (
+      <FileLinkActions
+        path={image.localPath}
+        location={pathLabel ?? image.localPath}
+        onDownload={onDownload}
+      >
+        {link}
+      </FileLinkActions>
+    );
+  }
+  if (/^\/workers\?proposal=[a-f0-9-]{36}$/u.test(href)) return <Link to={href}>{children}</Link>;
   const opensSeparately = !Capacitor.isNativePlatform() && isExternalHttpLink(href);
-  const path = cwd && !opensSeparately ? localDownloadPath(href, cwd) : null;
-  const artifact = path ? artifactDescriptor(path) : null;
-  return path && artifact && onOpenArtifact ? (
+  const file =
+    cwd && !opensSeparately
+      ? localFileReference(href, cwd, { allowGeminiBrain: application.isGemini })
+      : null;
+  return file && onOpenArtifact ? (
     <PreviewLink
-      path={path}
       title={title}
-      artifact={artifact}
+      cwd={cwd}
+      artifact={fileArtifact(file.path, file.lines)}
       onDownload={onDownload}
       onOpenArtifact={onOpenArtifact}
     >
       {children}
     </PreviewLink>
-  ) : path && onDownload ? (
-    <DownloadLink href={href!} path={path} title={title} onDownload={onDownload}>
+  ) : file && onDownload ? (
+    <DownloadLink href={href} path={file.path} title={title} onDownload={onDownload}>
       {children}
     </DownloadLink>
   ) : (
@@ -5983,77 +6051,100 @@ function MarkdownImage({
   );
 }
 
+function fileLinkLocation(path: string, cwd?: string, lines?: ArtifactDescriptor["lines"]): string {
+  const root = cwd === undefined ? undefined : `${cwd.replace(/\/+$/, "")}/`;
+  const name = root && path.startsWith(root) ? path.slice(root.length) : path;
+  if (!lines) return name;
+  const position = lines.start === lines.end ? lines.start : `${lines.start}-${lines.end}`;
+  return `${name}:${position}`;
+}
+
 function PreviewLink({
-  path,
   title,
+  cwd,
   artifact,
   onDownload,
   onOpenArtifact,
   children,
 }: {
-  path: string;
   title?: string;
+  cwd?: string;
   artifact: ArtifactDescriptor;
   onDownload?(path: string): Promise<void>;
-  onOpenArtifact(artifact: ArtifactDescriptor, opener: HTMLButtonElement | null): void;
+  onOpenArtifact(artifact: ArtifactDescriptor, opener: HTMLElement | null): void;
+  children: React.ReactNode;
+}) {
+  const { t } = useI18n();
+  const location = fileLinkLocation(artifact.path, cwd, artifact.lines);
+  return (
+    <FileLinkActions path={artifact.path} location={location} onDownload={onDownload}>
+      <InlineFileButton
+        title={title ?? artifact.path}
+        label={t("Открыть {{name}}", { name: location })}
+        onPress={(opener) => onOpenArtifact(artifact, opener)}
+      >
+        {children}
+      </InlineFileButton>
+    </FileLinkActions>
+  );
+}
+
+function FileLinkActions({
+  path,
+  location,
+  onDownload,
+  children,
+}: {
+  path: string;
+  location: string;
+  onDownload?(path: string): Promise<void>;
   children: React.ReactNode;
 }) {
   const { t } = useI18n();
   const [busy, setBusy] = useState(false);
-  const [failed, setFailed] = useState(false);
+  const [failure, setFailure] = useState<{ within: Element | null } | null>(null);
   const busyRef = useRef(false);
-  const openButtonRef = useRef<HTMLButtonElement>(null);
 
-  async function download() {
+  async function download(button: HTMLButtonElement) {
     if (!onDownload || busyRef.current) return;
     busyRef.current = true;
     setBusy(true);
-    setFailed(false);
+    setFailure(null);
     try {
       await onDownload(path);
     } catch {
-      setFailed(true);
+      // Place the alert after the sentence so punctuation stays beside the action.
+      setFailure({ within: button.closest("p, li, td, th") });
     } finally {
       busyRef.current = false;
       setBusy(false);
     }
   }
 
+  const alert = failure && (
+    <span className="download-link-error" role="alert">
+      {t("Не удалось скачать файл. Нажмите ещё раз.")}
+    </span>
+  );
   return (
     <span className="download-link-container preview-link-container">
-      <span className="preview-link-row">
-        <button
-          type="button"
-          ref={openButtonRef}
-          title={title}
-          className="download-link preview-link-open"
-          aria-label={t("Открыть {{name}}", { name: artifact.fileName })}
-          aria-busy={busy}
-          aria-disabled={busy}
-          disabled={busy}
-          onClick={() => onOpenArtifact(artifact, openButtonRef.current)}
-        >
-          {children}
-          {busy && <span className="download-link-status working-text"> — {t("открываем…")}</span>}
-        </button>
-        {onDownload && (
+      {children}
+      {onDownload && (
+        <span className="preview-link-tail">
           <button
             type="button"
             className="download-link preview-link-download"
-            aria-label={t("Скачать {{name}}", { name: artifact.fileName })}
+            aria-label={t("Скачать {{name}}", { name: location })}
             title={t("Скачать")}
-            disabled={busy}
-            onClick={() => void download()}
+            aria-busy={busy}
+            aria-disabled={busy || undefined}
+            onClick={(event) => void download(event.currentTarget)}
           >
-            <ArrowDownIcon />
+            {busy ? <span className="spinner small" /> : <ArrowDownIcon />}
           </button>
-        )}
-      </span>
-      {failed && (
-        <span className="download-link-error" role="alert">
-          {t("Не удалось скачать файл. Нажмите ещё раз.")}
         </span>
       )}
+      {failure?.within ? createPortal(alert, failure.within) : alert}
     </span>
   );
 }
@@ -6391,7 +6482,7 @@ export function Activity({
   readOnly?: boolean;
   cwd?: string;
   onDownload?(path: string): Promise<void>;
-  onOpenArtifact?(artifact: ArtifactDescriptor, opener: HTMLButtonElement | null): void;
+  onOpenArtifact?(artifact: ArtifactDescriptor, opener: HTMLElement | null): void;
   onLoadImage?: LocalImageLoader;
   workerJournal?: boolean;
   forkAction?: { disabled: boolean; onFork(opener?: HTMLElement): void };
@@ -6448,7 +6539,12 @@ export function Activity({
             item.images.length > 0 && <MessageImages images={item.images} />
           )}
           {(item.files?.length ?? 0) > 0 && (
-            <MessageFiles files={item.files ?? []} onDownload={onDownload} />
+            <MessageFiles
+              files={item.files ?? []}
+              cwd={cwd}
+              onDownload={onDownload}
+              onOpenArtifact={item.type === "agentMessage" ? onOpenArtifact : undefined}
+            />
           )}
           {item.type === "agentMessage" &&
             !!item.questions?.length &&
@@ -6897,7 +6993,7 @@ function AnnotatableMarkdownContent({
   source: "agentMessage" | "plan";
   cwd?: string;
   onDownload?(path: string): Promise<void>;
-  onOpenArtifact?(artifact: ArtifactDescriptor, opener: HTMLButtonElement | null): void;
+  onOpenArtifact?(artifact: ArtifactDescriptor, opener: HTMLElement | null): void;
   onLoadImage?: LocalImageLoader;
   annotations: NumberedAnnotation[];
   enabled: boolean;
@@ -7242,6 +7338,7 @@ function AnnotatableMarkdownContent({
           onDownload={onDownload}
           onOpenArtifact={onOpenArtifact}
           onLoadImage={onLoadImage}
+          linkInlineFiles={source === "agentMessage"}
         />
       </div>
       {annotations.map((item) => {
@@ -7368,7 +7465,7 @@ function ActivityGroup({
   cwd: string;
   onDownload(path: string): Promise<void>;
   onLoadImage?: LocalImageLoader;
-  onOpenArtifact?(artifact: ArtifactDescriptor, opener: HTMLButtonElement | null): void;
+  onOpenArtifact?(artifact: ArtifactDescriptor, opener: HTMLElement | null): void;
 }) {
   const { t } = useI18n();
   const [open, setOpen] = useState(false);
@@ -7447,7 +7544,7 @@ function TurnActivityDisclosure({
   cwd: string;
   onDownload(path: string): Promise<void>;
   onLoadImage?: LocalImageLoader;
-  onOpenArtifact?(artifact: ArtifactDescriptor, opener: HTMLButtonElement | null): void;
+  onOpenArtifact?(artifact: ArtifactDescriptor, opener: HTMLElement | null): void;
 }) {
   const { t } = useI18n();
   const [open, setOpen] = useState(false);
@@ -7561,7 +7658,7 @@ export function QueuedMessages({
   onLoadImage?: LocalImageLoader;
   cwd?: string;
   onDownload?(path: string): Promise<void>;
-  onOpenArtifact?(artifact: ArtifactDescriptor, opener: HTMLButtonElement | null): void;
+  onOpenArtifact?(artifact: ArtifactDescriptor, opener: HTMLElement | null): void;
   messages: QueuedMessageView[];
   action: QueueAction | null;
   canSendNow?: boolean;
@@ -7913,15 +8010,32 @@ function MessageImages({ images }: { images: string[] }) {
 
 function MessageFiles({
   files,
+  cwd,
   onDownload,
+  onOpenArtifact,
 }: {
   files: ReadonlyArray<{ name: string; path: string }>;
+  cwd?: string;
   onDownload?(path: string): Promise<void>;
+  onOpenArtifact?: LocalArtifactOpener;
 }) {
   const { t } = useI18n();
   return (
     <div className="message-files" aria-label={t("Файлы")}>
       {files.map((file, index) => {
+        if (onOpenArtifact) {
+          return (
+            <PreviewLink
+              key={`${index}:${file.path}`}
+              cwd={cwd}
+              artifact={{ ...fileArtifact(file.path), fileName: file.name }}
+              onDownload={onDownload}
+              onOpenArtifact={onOpenArtifact}
+            >
+              {file.name}
+            </PreviewLink>
+          );
+        }
         const content = (
           <>
             <FileIcon />

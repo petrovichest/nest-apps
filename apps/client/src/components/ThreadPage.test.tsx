@@ -2600,7 +2600,7 @@ describe("Activity", () => {
     });
     renderThread();
 
-    const fileLink = screen.getByRole("link", { name: "Скачать APK" });
+    const fileLink = screen.getByRole("button", { name: "Скачать build/app-debug.apk" });
     fireEvent.click(fileLink);
     fireEvent.click(fileLink);
     expect(api.createDownload).toHaveBeenCalledTimes(1);
@@ -2752,7 +2752,7 @@ describe("Activity", () => {
     });
     renderThread();
 
-    const downloadLink = screen.getByRole("link", { name: "Скачать файл" });
+    const downloadLink = screen.getByRole("button", { name: "Скачать file.bin" });
     fireEvent.click(downloadLink);
     expect(await screen.findByRole("alert")).toHaveTextContent("Не удалось скачать файл");
 
@@ -2802,10 +2802,14 @@ describe("Activity", () => {
     });
     renderThread();
 
-    expect(screen.getByRole("link", { name: "universe.rs:183" })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Открыть report.md" })).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "universe.rs:183 Открыть src/universe.rs" }),
+    ).toHaveTextContent("universe.rs:183");
+    expect(
+      screen.getByRole("button", { name: "Готовый отчёт Открыть output/report.md" }),
+    ).toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole("button", { name: "Скачать report.md" }));
+    fireEvent.click(screen.getByRole("button", { name: "Скачать output/report.md" }));
     await waitFor(() =>
       expect(openDownloadUrl).toHaveBeenCalledWith(
         "https://codex.home.arpa",
@@ -2813,7 +2817,7 @@ describe("Activity", () => {
       ),
     );
 
-    fireEvent.click(screen.getByRole("button", { name: "Открыть report.md" }));
+    fireEvent.click(screen.getByRole("button", { name: "Готовый отчёт Открыть output/report.md" }));
     expect(await screen.findByRole("heading", { name: "Report" })).toBeInTheDocument();
     expect(screen.getByText("Готовый отчёт")).toBeInTheDocument();
   });
