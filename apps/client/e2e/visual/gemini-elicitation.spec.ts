@@ -536,12 +536,13 @@ test.describe("focused options on short mobile viewports", () => {
 
       const question = card.locator("legend");
       await expect(question).toBeFocused();
-      expect(
-        await question.evaluate((node) => {
+      const questionIsVisible = () =>
+        question.evaluate((node) => {
           const { left, top } = node.getBoundingClientRect();
           return node.contains(document.elementFromPoint(left + 8, top + 8));
-        }),
-      ).toBe(true);
+        });
+      await waitForVisualReady(page);
+      expect(await questionIsVisible()).toBe(true);
       await expect(answer).toHaveValue(draft);
 
       await page.keyboard.press("Tab");
@@ -562,31 +563,119 @@ test.describe("focused options on short mobile viewports", () => {
             )
           );
         });
+      const scrollPosition = () =>
+        page.locator(".conversation-scroll").evaluate((node) => node.scrollTop);
       await expect(option).toBeFocused();
       await expect.poll(() => optionIsVisible(option)).toBe(true);
+      const optionScroll = await scrollPosition();
       await page.keyboard.press("Space");
       await expect(option).toBeChecked();
       await expect(option).toBeFocused();
       await expect.poll(() => optionIsVisible(option)).toBe(true);
+      expect(await scrollPosition()).toBe(optionScroll);
       await page.screenshot({ path: testInfo.outputPath(`after-space-${width}x${height}.png`) });
 
       // A single-choice step with the same long draft must preserve radio focus too.
       await card.locator(".user-input-steps button").first().tap();
       await card.getByText("Your answer", { exact: true }).tap();
-      await answer.fill(draft);
+      const radioDraft = Array.from(
+        { length: 12 },
+        (_, i) => `Line ${i + 1}. Keep the recent reports.`,
+      ).join("\n");
+      await answer.fill(radioDraft);
+      await actionsAreReachable(card.locator(".user-input-actions"));
       await next.tap();
       await card.getByRole("button", { name: "Back" }).tap();
       await expect(question).toBeFocused();
+      await waitForVisualReady(page);
+      expect(await questionIsVisible()).toBe(true);
+      await expect(answer).toHaveValue(radioDraft);
+      await page.screenshot({
+        path: testInfo.outputPath(`after-second-back-${width}x${height}.png`),
+      });
       await page.keyboard.press("Tab");
       const radio = card.getByRole("radio").first();
       await expect(radio).toBeFocused();
+      await expect.poll(() => optionIsVisible(radio)).toBe(true);
+      const radioScroll = await scrollPosition();
       await page.keyboard.press("Space");
       await expect(radio).toBeChecked();
       await expect(radio).toBeFocused();
       await expect.poll(() => optionIsVisible(radio)).toBe(true);
+      expect(await scrollPosition()).toBe(radioScroll);
       await page.screenshot({
         path: testInfo.outputPath(`after-radio-space-${width}x${height}.png`),
       });
+    });
+  }
+});
+
+test.describe("first touch submits a combined reply on the phone", () => {
+  test.use({ hasTouch: true, isMobile: true, viewport: PHONE_VIEWPORT });
+
+  for (const textFirst of [true, false]) {
+    test(`submits on the first tap with ${textFirst ? "text before choice" : "choice before text"}`, async ({
+      page,
+    }, testInfo) => {
+      const responses = await openQuestionForm(page);
+      const card = page.locator(".user-input-card");
+      const next = card.getByRole("button", { name: "Далее" });
+      for (let step = 1; step < 4; step++) await next.tap();
+      const option = card.getByText("После проверки", { exact: true });
+      if (!textFirst) await option.tap();
+      await card.getByText("Свой ответ", { exact: true }).tap();
+      const text = Array.from({ length: 24 }, (_, i) => `Строка ${i + 1}. Проверить отчёт.`).join(
+        "\n",
+      );
+      await card.getByRole("textbox").tap();
+      await page.keyboard.insertText(text);
+      await waitForVisualReady(page);
+      if (textFirst) await option.tap();
+      await waitForVisualReady(page);
+
+      const footer = card.locator(".user-input-actions");
+      await actionsAreReachable(footer);
+      const submit = card.getByRole("button", { name: "Отправить ответы" });
+      const back = card.getByRole("button", { name: "Назад" });
+      const composer = page.locator(".composer");
+      const bounds = (await submit.boundingBox())!;
+      const composerTop = (await composer.boundingBox())!.y;
+      expect(bounds.y + bounds.height).toBeLessThan(composerTop);
+      const backBounds = (await back.boundingBox())!;
+      expect(backBounds.y + backBounds.height).toBeLessThan(composerTop);
+      expect(responses).toEqual([]);
+      await page.screenshot({
+        path: testInfo.outputPath(
+          textFirst ? "phone-text-then-choice.png" : "phone-choice-then-text.png",
+        ),
+        caret: "hide",
+      });
+
+      await submit.evaluate((button) => {
+        const scroller = button.closest(".conversation-scroll")!;
+        const beforeTap = scroller.scrollTop;
+        document.addEventListener(
+          "click",
+          (event) => {
+            document.body.dataset.submitTapStable = String(
+              event.target instanceof Node &&
+                button.contains(event.target) &&
+                scroller.scrollTop === beforeTap,
+            );
+          },
+          { capture: true, once: true },
+        );
+      });
+      await page.touchscreen.tap(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2);
+      await expect(card).toHaveCount(0);
+      await expect(page.locator("body")).toHaveAttribute("data-submit-tap-stable", "true");
+      expect(responses).toEqual([
+        {
+          kind: "elicitation",
+          action: "accept",
+          content: { q4: "1", q4_other: text },
+        },
+      ]);
     });
   }
 });

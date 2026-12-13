@@ -139,18 +139,20 @@ export function GeminiElicitationForm({
       lastRadioRef.current?.focus({ preventScroll: true });
       lastRadioRef.current?.scrollIntoView({ block: "nearest", behavior: "instant" });
     } else if (intent === "question") {
-      legendRef.current?.focus({ preventScroll: true });
       const form = formRef.current;
       const scroller = form?.closest(".conversation-scroll");
-      if (!form || !scroller) return;
-      const { scrollPaddingTop, scrollPaddingBottom } = getComputedStyle(scroller);
-      const availableHeight =
-        scroller.clientHeight - parseFloat(scrollPaddingTop) - parseFloat(scrollPaddingBottom);
-      form.scrollIntoView({
-        block: form.offsetHeight > availableHeight ? "start" : "nearest",
-        inline: "nearest",
-        behavior: "instant",
-      });
+      if (form && scroller) {
+        const { scrollPaddingTop, scrollPaddingBottom } = getComputedStyle(scroller);
+        const availableHeight =
+          scroller.clientHeight - parseFloat(scrollPaddingTop) - parseFloat(scrollPaddingBottom);
+        form.scrollIntoView({
+          block: form.offsetHeight > availableHeight ? "start" : "nearest",
+          inline: "nearest",
+          behavior: "instant",
+        });
+      }
+      // Focus after scrolling so the chat can recognize that the reader has left the tail.
+      legendRef.current?.focus({ preventScroll: true });
     }
   }, [index, answers]);
 
@@ -216,14 +218,26 @@ export function GeminiElicitationForm({
     setInvalid(false);
   }
 
-  function updateAnswer(patch: Partial<Answer>) {
-    // Scrolling to the footer can hide the option that still has keyboard focus.
-    if (patch.selected === undefined) scrollIntent.current = "actions";
+  function updateAnswer(patch: Partial<Answer>, keepActionsVisible = patch.selected === undefined) {
+    if (keepActionsVisible) scrollIntent.current = "actions";
     setAnswers((previous) => ({
       ...previous,
       [question.key]: { ...answer, ...patch },
     }));
     setInvalid(false);
+  }
+
+  function keepActionsVisibleAfterChoosing(input: HTMLInputElement) {
+    // The clear-selection button adds a row after the first radio choice.
+    // Preserve an already visible footer when that choice was made by pointer.
+    if (multiple || answer.selected.length || input.matches(":focus-visible")) return false;
+    const actions = actionsRef.current;
+    const composer = actions?.closest(".thread-workspace")?.querySelector(".composer");
+    return Boolean(
+      actions &&
+      composer &&
+      actions.getBoundingClientRect().bottom <= composer.getBoundingClientRect().top,
+    );
   }
 
   function advance() {
@@ -310,6 +324,7 @@ export function GeminiElicitationForm({
                           : answer.selected.filter((item) => item !== value),
                       }
                     : { selected: [value] },
+                  keepActionsVisibleAfterChoosing(event.currentTarget),
                 )
               }
             />
@@ -382,7 +397,10 @@ export function GeminiElicitationForm({
       <div
         ref={actionsRef}
         style={{ scrollMarginBlockEnd: "var(--space-4)" }}
-        onFocusCapture={revealActions}
+        onFocusCapture={(event) => {
+          // Touch can focus the button between pointerup and click.
+          if (event.target.matches(":focus-visible")) revealActions();
+        }}
       >
         {error && (
           <div className="error-banner" role="alert">
