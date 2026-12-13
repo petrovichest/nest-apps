@@ -217,7 +217,8 @@ export function GeminiElicitationForm({
   }
 
   function updateAnswer(patch: Partial<Answer>) {
-    scrollIntent.current = "actions";
+    // Scrolling to the footer can hide the option that still has keyboard focus.
+    if (patch.selected === undefined) scrollIntent.current = "actions";
     setAnswers((previous) => ({
       ...previous,
       [question.key]: { ...answer, ...patch },

@@ -508,6 +508,89 @@ test.describe("touch and narrow viewport", () => {
   });
 });
 
+test.describe("focused options on short mobile viewports", () => {
+  test.use({ hasTouch: true });
+
+  for (const [width, height] of [
+    [320, 480],
+    [390, 540],
+  ]) {
+    test(`Space keeps the option and focus ring visible after Back at ${width}x${height}`, async ({
+      page,
+    }, testInfo) => {
+      await page.setViewportSize({ width, height });
+      await openQuestionForm(page, { theme: "dark", language: "en" });
+      const card = page.locator(".user-input-card");
+      const next = card.getByRole("button", { name: "Next" });
+      await next.tap();
+      await card.getByText("Your answer", { exact: true }).tap();
+      const answer = card.getByRole("textbox");
+      const draft = Array.from(
+        { length: 12 },
+        (_, i) => `Line ${i + 1}. Review open files and disk quotas.`,
+      ).join("\n");
+      await answer.fill(draft);
+      await actionsAreReachable(card.locator(".user-input-actions"));
+      await next.tap();
+      await card.getByRole("button", { name: "Back" }).tap();
+
+      const question = card.locator("legend");
+      await expect(question).toBeFocused();
+      expect(
+        await question.evaluate((node) => {
+          const { left, top } = node.getBoundingClientRect();
+          return node.contains(document.elementFromPoint(left + 8, top + 8));
+        }),
+      ).toBe(true);
+      await expect(answer).toHaveValue(draft);
+
+      await page.keyboard.press("Tab");
+      const option = card.getByRole("checkbox", { name: "Disk quotas" });
+      const optionIsVisible = (option: Locator) =>
+        option.evaluate((input) => {
+          const row = input.closest("label")!;
+          const { left, right, top, bottom } = row.getBoundingClientRect();
+          const header = row.closest(".thread-workspace")!.querySelector(".workspace-header")!;
+          const { outlineStyle, outlineWidth } = getComputedStyle(row);
+          return (
+            input.matches(":focus-visible") &&
+            outlineStyle === "solid" &&
+            parseFloat(outlineWidth) > 0 &&
+            top >= header.getBoundingClientRect().bottom &&
+            [top + 6, bottom - 6].every((y) =>
+              row.contains(document.elementFromPoint((left + right) / 2, y)),
+            )
+          );
+        });
+      await expect(option).toBeFocused();
+      await expect.poll(() => optionIsVisible(option)).toBe(true);
+      await page.keyboard.press("Space");
+      await expect(option).toBeChecked();
+      await expect(option).toBeFocused();
+      await expect.poll(() => optionIsVisible(option)).toBe(true);
+      await page.screenshot({ path: testInfo.outputPath(`after-space-${width}x${height}.png`) });
+
+      // A single-choice step with the same long draft must preserve radio focus too.
+      await card.locator(".user-input-steps button").first().tap();
+      await card.getByText("Your answer", { exact: true }).tap();
+      await answer.fill(draft);
+      await next.tap();
+      await card.getByRole("button", { name: "Back" }).tap();
+      await expect(question).toBeFocused();
+      await page.keyboard.press("Tab");
+      const radio = card.getByRole("radio").first();
+      await expect(radio).toBeFocused();
+      await page.keyboard.press("Space");
+      await expect(radio).toBeChecked();
+      await expect(radio).toBeFocused();
+      await expect.poll(() => optionIsVisible(radio)).toBe(true);
+      await page.screenshot({
+        path: testInfo.outputPath(`after-radio-space-${width}x${height}.png`),
+      });
+    });
+  }
+});
+
 test("long identifiers at 320px keep the question and actions reachable", async ({
   page,
 }, testInfo) => {
