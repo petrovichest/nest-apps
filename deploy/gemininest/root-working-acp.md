@@ -102,8 +102,11 @@ regex support, including `sudo-rs` builds. For the `<user>` account:
 ```
 
 Validate the rule with `visudo` and the VM. The helper checks the account and generation IDs, file identity, proxy port
-and scoped MCP capabilities independently. It uses its own environment and
-workspace. The root binary is independent of `GEMININEST_AGY_BIN`.
+and scoped MCP capabilities independently. It uses its own environment (`HOME=/var/lib/gemininest-root/home`, base
+`PATH=/usr/local/bin:/usr/bin:/bin`) and workspace. When the owner's home directory from `pwd` passes symlink-free
+ownership and permission checks, the launcher forwards `<owner_home>/.config/gh` via `GH_CONFIG_DIR` (allowing
+group-write only for a verified private owner group) and appends `<owner_home>/.local/bin` to the end of `PATH` only
+when it has no group or world write permissions. The root binary is independent of `GEMININEST_AGY_BIN`.
 
 Set `GEMININEST_ROOT_WORKING_ACP=1` in the ordinary GeminiNest `server.env` and
 start the standard user services. Use the existing GeminiNest chat. A missing

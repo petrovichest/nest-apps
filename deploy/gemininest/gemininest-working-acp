@@ -3,9 +3,11 @@
 from contextlib import contextmanager
 import ctypes
 import fcntl
+import grp
 import json
 import os
 from pathlib import Path
+import pwd
 import re
 import shutil
 import signal
@@ -41,6 +43,7 @@ SHARED_SUBDIRS = (
 MAX_TOKEN_BYTES = 1024 * 1024
 MAX_COPY_BYTES = 64 * 1024 * 1024
 SYNC_INTERVAL_S = 0.25
+BASE_PATH = "/usr/local/bin:/usr/bin:/bin"
 
 # Only the operations GeminiNest uses for an interactive working session.
 METHODS = {
@@ -466,6 +469,188 @@ def mount_private_app(shared_app, priv_app, priv_shared, mount_subdirs, supervis
         raise
 
 
+def is_private_owner_group(uid, gid, pw_name, *, getgrgid=grp.getgrgid, getpwall=pwd.getpwall):
+    if type(uid) is not int or uid <= 0 or type(gid) is not int or gid <= 0:
+        return False
+    try:
+        group = getgrgid(gid)
+    except (KeyError, OSError):
+        return False
+    if any(member != pw_name for member in group.gr_mem):
+        return False
+    try:
+        entries = getpwall()
+    except OSError:
+        return False
+    for entry in entries:
+        if entry.pw_gid == gid and (entry.pw_uid != uid or entry.pw_name != pw_name):
+            return False
+    return True
+
+
+def _dir_writable_by_other(info, uid, gid, *, allow_private_group_write, private_group):
+    if info.st_mode & 0o002:
+        return True
+    if info.st_mode & 0o020:
+        if not (allow_private_group_write and private_group and info.st_uid == uid and info.st_gid == gid):
+            return True
+    return False
+
+
+def validate_owner_dir(
+    path,
+    uid,
+    gid,
+    *,
+    allow_private_group_write=False,
+    private_group=False,
+    root=Path("/"),
+):
+    if not path.is_absolute() or path.anchor != "/" or ".." in path.parts:
+        return False
+    try:
+        rel_parts = path.relative_to(root).parts
+    except ValueError:
+        return False
+    if not rel_parts:
+        return False
+    try:
+        parent = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError:
+        return False
+    try:
+        if root == Path("/"):
+            root_info = os.fstat(parent)
+            if (not stat.S_ISDIR(root_info.st_mode)
+                    or root_info.st_uid not in (0, uid)
+                    or _dir_writable_by_other(
+                        root_info, uid, gid,
+                        allow_private_group_write=True,
+                        private_group=private_group,
+                    )):
+                return False
+        for index, part in enumerate(rel_parts):
+            is_target = index == len(rel_parts) - 1
+            try:
+                child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+            except OSError:
+                return False
+            os.close(parent)
+            parent = child
+            info = os.fstat(parent)
+            if not stat.S_ISDIR(info.st_mode):
+                return False
+            if is_target:
+                if info.st_uid != uid:
+                    return False
+                if _dir_writable_by_other(
+                    info, uid, gid,
+                    allow_private_group_write=allow_private_group_write,
+                    private_group=private_group,
+                ):
+                    return False
+            else:
+                if info.st_uid not in (0, uid):
+                    return False
+                if _dir_writable_by_other(
+                    info, uid, gid,
+                    allow_private_group_write=True,
+                    private_group=private_group,
+                ):
+                    return False
+        return True
+    finally:
+        os.close(parent)
+
+
+def owner_gh_env(
+    uid,
+    *,
+    getpwuid=pwd.getpwuid,
+    getgrgid=grp.getgrgid,
+    getpwall=pwd.getpwall,
+    root=Path("/"),
+):
+    if type(uid) is not int or uid <= 0:
+        return None, None
+    try:
+        entry = getpwuid(uid)
+    except (KeyError, OSError):
+        return None, None
+    raw_dir = getattr(entry, "pw_dir", None)
+    pw_uid = getattr(entry, "pw_uid", None)
+    pw_gid = getattr(entry, "pw_gid", None)
+    pw_name = getattr(entry, "pw_name", None)
+    if (pw_uid != uid or type(pw_gid) is not int or not isinstance(pw_name, str) or not pw_name
+            or not isinstance(raw_dir, str) or not raw_dir or "\x00" in raw_dir):
+        return None, None
+    owner_home = Path(raw_dir)
+    if (not owner_home.is_absolute() or owner_home.anchor != "/"
+            or ".." in owner_home.parts or owner_home == Path("/")):
+        return None, None
+    private_group = is_private_owner_group(
+        uid, pw_gid, pw_name, getgrgid=getgrgid, getpwall=getpwall,
+    )
+    gh_dir = owner_home / ".config" / "gh"
+    gh_config_dir = (
+        str(gh_dir)
+        if validate_owner_dir(
+            gh_dir, uid, pw_gid,
+            allow_private_group_write=True,
+            private_group=private_group,
+            root=root,
+        )
+        else None
+    )
+    local_bin = owner_home / ".local" / "bin"
+    owner_bin_dir = (
+        str(local_bin)
+        if ":" not in str(local_bin) and validate_owner_dir(
+            local_bin, uid, pw_gid,
+            allow_private_group_write=False,
+            private_group=private_group,
+            root=root,
+        )
+        else None
+    )
+    return gh_config_dir, owner_bin_dir
+
+
+def build_child_environment(
+    home,
+    uid,
+    port,
+    *,
+    getpwuid=pwd.getpwuid,
+    getgrgid=grp.getgrgid,
+    getpwall=pwd.getpwall,
+    root=Path("/"),
+):
+    path_entries = [BASE_PATH]
+    gh_config_dir, owner_bin_dir = owner_gh_env(
+        uid, getpwuid=getpwuid, getgrgid=getgrgid, getpwall=getpwall, root=root,
+    )
+    if owner_bin_dir is not None:
+        path_entries.append(owner_bin_dir)
+    environment = {
+        "HOME": str(home),
+        "PATH": ":".join(path_entries),
+        "LANG": "C.UTF-8",
+        "TMPDIR": str(Path(home) / "tmp"),
+        "AGY_CLI_DISABLE_AUTO_UPDATE": "true",
+        "DBUS_SESSION_BUS_ADDRESS": "unix:path=/dev/null",
+    }
+    if gh_config_dir is not None:
+        environment["GH_CONFIG_DIR"] = gh_config_dir
+    if str(port) != "0":
+        proxy = f"http://127.0.0.1:{port}"
+        environment.update(
+            HTTP_PROXY=proxy, HTTPS_PROXY=proxy, http_proxy=proxy, https_proxy=proxy,
+            NO_PROXY="localhost,127.0.0.1,::1", no_proxy="localhost,127.0.0.1,::1",
+        )
+    return environment
+
+
 def main(account_id, generation, device, inode, port):
     if os.geteuid() != 0 or not re.fullmatch(UUID, account_id, re.I):
         raise ValueError("invalid launcher identity or account")
@@ -492,20 +677,7 @@ def main(account_id, generation, device, inode, port):
     for directory in (home / "tmp", shared_app, WORKSPACE):
         check_path(directory, directory=True)
 
-    environment = {
-        "HOME": str(home),
-        "PATH": "/usr/bin:/bin",
-        "LANG": "C.UTF-8",
-        "TMPDIR": str(home / "tmp"),
-        "AGY_CLI_DISABLE_AUTO_UPDATE": "true",
-        "DBUS_SESSION_BUS_ADDRESS": "unix:path=/dev/null",
-    }
-    if port != "0":
-        proxy = f"http://127.0.0.1:{port}"
-        environment.update(
-            HTTP_PROXY=proxy, HTTPS_PROXY=proxy, http_proxy=proxy, https_proxy=proxy,
-            NO_PROXY="localhost,127.0.0.1,::1", no_proxy="localhost,127.0.0.1,::1",
-        )
+    environment = build_child_environment(home, uid, port)
 
     os.umask(0o077)
     with open_current(config, user_native, account_id, generation, uid) as file:

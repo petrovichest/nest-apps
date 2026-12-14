@@ -277,6 +277,220 @@ for servers in ([dict(browser, type="stdio", command="unsafe")],
   ]);
 });
 
+it("the host launcher isolates HOME while forwarding validated owner GH_CONFIG_DIR and PATH", () => {
+  const path = resolve(import.meta.dirname, "../../../deploy/gemininest/gemininest-working-acp");
+  execFileSync("/usr/bin/python3", [
+    "-I",
+    "-c",
+    `
+import os
+from pathlib import Path
+import runpy
+import sys
+import tempfile
+from types import SimpleNamespace
+
+mod = runpy.run_path(sys.argv[1])
+build_env = mod["build_child_environment"]
+HOME = "/var/lib/gemininest-root/home"
+BASE_PATH = "/usr/local/bin:/usr/bin:/bin"
+
+uid = os.getuid() if os.getuid() > 0 else 1000
+gid = os.getgid() if os.getuid() > 0 else 1000
+owner_name = "owner"
+
+
+def make_dir(target, mode, *, own_as_owner=True):
+    target.mkdir(parents=False, exist_ok=True)
+    if os.getuid() == 0:
+        if own_as_owner:
+            os.chown(target, uid, gid)
+        else:
+            os.chown(target, 0, 0)
+    os.chmod(target, mode)
+    return target
+
+
+def pw_entry(pw_dir, *, entry_uid=uid, entry_gid=gid, name=owner_name):
+    return SimpleNamespace(pw_name=name, pw_uid=entry_uid, pw_gid=entry_gid, pw_dir=str(pw_dir))
+
+
+def gr_entry(gr_gid=gid, members=()):
+    return SimpleNamespace(gr_gid=gr_gid, gr_mem=list(members))
+
+
+def call_env(
+    owner_home,
+    root,
+    *,
+    port="0",
+    pw_gid=gid,
+    gr_mem=(),
+    extra_pwd=(),
+    missing_user=False,
+):
+    entry = pw_entry(owner_home, entry_gid=pw_gid)
+
+    def fake_getpwuid(requested_uid):
+        if missing_user or requested_uid != uid:
+            raise KeyError(requested_uid)
+        return entry
+
+    def fake_getgrgid(requested_gid):
+        if requested_gid != pw_gid:
+            raise KeyError(requested_gid)
+        return gr_entry(pw_gid, gr_mem)
+
+    def fake_getpwall():
+        return [entry, *extra_pwd]
+
+    env = build_env(
+        HOME,
+        uid,
+        port,
+        getpwuid=fake_getpwuid,
+        getgrgid=fake_getgrgid,
+        getpwall=fake_getpwall,
+        root=root,
+    )
+    assert env["HOME"] == HOME, env
+    assert env["TMPDIR"] == f"{HOME}/tmp", env
+    return env
+
+
+with tempfile.TemporaryDirectory(prefix="gemini-gh-env-") as tmp:
+    root = Path(tmp).resolve()
+    os.chmod(root, 0o755)
+    homes = make_dir(root / "home", 0o755, own_as_owner=False)
+
+    # 1. Missing directories -> no GH_CONFIG_DIR, base PATH only, HOME isolated.
+    empty_home = make_dir(homes / "empty", 0o750)
+    env = call_env(empty_home, root)
+    assert "GH_CONFIG_DIR" not in env, env
+    assert env["PATH"] == BASE_PATH, env
+
+    # 2. Missing pwd user or invalid pw_dir -> safely skipped without failing.
+    env_missing = call_env(empty_home, root, missing_user=True)
+    assert "GH_CONFIG_DIR" not in env_missing and env_missing["PATH"] == BASE_PATH
+    for bad_dir in ("", "relative/home", "/", f"{homes}/../escape"):
+        env_bad = call_env(bad_dir, root)
+        assert "GH_CONFIG_DIR" not in env_bad and env_bad["PATH"] == BASE_PATH
+
+    # 3. Valid owner ~/.config/gh (0700, 0770, 0771 with private owner group) and ~/.local/bin (0700, 0755).
+    valid_home = make_dir(homes / "valid", 0o750)
+    cfg = make_dir(valid_home / ".config", 0o700)
+    gh = make_dir(cfg / "gh", 0o771)
+    local = make_dir(valid_home / ".local", 0o710)
+    local_bin = make_dir(local / "bin", 0o700)
+
+    for gh_mode in (0o700, 0o770, 0o771):
+        os.chmod(gh, gh_mode)
+        for bin_mode in (0o700, 0o755):
+            os.chmod(local_bin, bin_mode)
+            env = call_env(valid_home, root, port="4319")
+            assert env["GH_CONFIG_DIR"] == str(gh), (oct(gh_mode), env)
+            assert env["PATH"] == f"{BASE_PATH}:{local_bin}", (oct(bin_mode), env)
+            assert env["HTTP_PROXY"] == "http://127.0.0.1:4319", env
+
+    # 4. Private group enforcement on ~/.config/gh when group-writable (0771/0770).
+    os.chmod(gh, 0o771)
+    os.chmod(local_bin, 0o755)
+    # Other member in gr_mem -> rejected for 0771 GH_CONFIG_DIR, while strict 0755 ~/.local/bin still works.
+    env = call_env(valid_home, root, gr_mem=("otheruser",))
+    assert "GH_CONFIG_DIR" not in env, env
+    assert env["PATH"] == f"{BASE_PATH}:{local_bin}", env
+
+    # Another pwd entry sharing pw_gid -> rejected for 0771 GH_CONFIG_DIR.
+    other_pw = pw_entry(homes / "other", entry_uid=uid + 1, entry_gid=gid, name="other")
+    env = call_env(valid_home, root, extra_pwd=(other_pw,))
+    assert "GH_CONFIG_DIR" not in env, env
+
+    # Different st_gid != pw_gid -> rejected for 0771 GH_CONFIG_DIR.
+    env = call_env(valid_home, root, pw_gid=gid + 1)
+    assert "GH_CONFIG_DIR" not in env, env
+
+    # Group-writable ~/.local/bin (0770) -> ALWAYS rejected, even with a private owner group.
+    os.chmod(gh, 0o771)
+    os.chmod(local_bin, 0o770)
+    env = call_env(valid_home, root)
+    assert env["GH_CONFIG_DIR"] == str(gh), env
+    assert env["PATH"] == BASE_PATH, env
+
+    # 5. World-writable targets (0777) -> rejected.
+    os.chmod(gh, 0o777)
+    os.chmod(local_bin, 0o777)
+    env = call_env(valid_home, root)
+    assert "GH_CONFIG_DIR" not in env, env
+    assert env["PATH"] == BASE_PATH, env
+
+    # World-writable ancestor -> rejected even when targets are 0700.
+    os.chmod(gh, 0o700)
+    os.chmod(local_bin, 0o700)
+    os.chmod(cfg, 0o777)
+    os.chmod(local, 0o777)
+    env = call_env(valid_home, root)
+    assert "GH_CONFIG_DIR" not in env, env
+    assert env["PATH"] == BASE_PATH, env
+    os.chmod(cfg, 0o700)
+    os.chmod(local, 0o700)
+
+    # 6. Symlinks anywhere on the path -> rejected.
+    real_target = make_dir(root / "real_target", 0o700)
+
+    sym_home = make_dir(homes / "sym", 0o750)
+    sym_cfg = make_dir(sym_home / ".config", 0o700)
+    (sym_cfg / "gh").symlink_to(real_target)
+    sym_local = make_dir(sym_home / ".local", 0o700)
+    (sym_local / "bin").symlink_to(real_target)
+    env = call_env(sym_home, root)
+    assert "GH_CONFIG_DIR" not in env, env
+    assert env["PATH"] == BASE_PATH, env
+
+    # Symlink on intermediate parent (.config / .local) -> rejected.
+    sym_mid_home = make_dir(homes / "sym_mid", 0o750)
+    real_cfg = make_dir(root / "real_cfg", 0o700)
+    make_dir(real_cfg / "gh", 0o700)
+    real_local = make_dir(root / "real_local", 0o700)
+    make_dir(real_local / "bin", 0o700)
+    (sym_mid_home / ".config").symlink_to(real_cfg)
+    (sym_mid_home / ".local").symlink_to(real_local)
+    env = call_env(sym_mid_home, root)
+    assert "GH_CONFIG_DIR" not in env, env
+    assert env["PATH"] == BASE_PATH, env
+
+    # Symlink on owner_home itself -> rejected.
+    sym_owner = homes / "sym_owner"
+    sym_owner.symlink_to(valid_home)
+    env = call_env(sym_owner, root)
+    assert "GH_CONFIG_DIR" not in env, env
+    assert env["PATH"] == BASE_PATH, env
+
+    # 7. Regular files instead of directories -> rejected.
+    file_home = make_dir(homes / "files", 0o750)
+    f_cfg = make_dir(file_home / ".config", 0o700)
+    (f_cfg / "gh").write_text("not a dir")
+    f_local = make_dir(file_home / ".local", 0o700)
+    (f_local / "bin").write_text("not a dir")
+    env = call_env(file_home, root)
+    assert "GH_CONFIG_DIR" not in env, env
+    assert env["PATH"] == BASE_PATH, env
+
+    # 8. Default root="/" rejects paths under world-writable /tmp.
+    if os.stat("/tmp").st_mode & 0o002:
+        with tempfile.TemporaryDirectory(prefix="gemini-gh-tmp-", dir="/tmp") as tmp_world:
+            w_home = make_dir(Path(tmp_world) / "owner", 0o700)
+            w_cfg = make_dir(w_home / ".config", 0o700)
+            make_dir(w_cfg / "gh", 0o700)
+            w_local = make_dir(w_home / ".local", 0o700)
+            make_dir(w_local / "bin", 0o700)
+            env = call_env(w_home, Path("/"))
+            assert "GH_CONFIG_DIR" not in env, env
+            assert env["PATH"] == BASE_PATH, env
+`,
+    path,
+  ]);
+});
+
 it("auto-detects session/resume support in the host launcher safely (fail-closed on old launchers)", async () => {
   const repoLauncher = resolve(
     import.meta.dirname,
