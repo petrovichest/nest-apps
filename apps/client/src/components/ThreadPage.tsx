@@ -700,7 +700,7 @@ export function ThreadPage({
   const [storageWarning, setStorageWarning] = useState(false);
   const [projectWorkers, setProjectWorkers] = useState<WorkerProfile[]>([]);
   const [pickedWorker, setPickedWorker] = useState<WorkerProfile | null>(null);
-  const workerPickerRef = useRef<HTMLDivElement>(null);
+  const [workerPickerEl, setWorkerPickerEl] = useState<HTMLDivElement | null>(null);
   const [pendingSettings, setPendingSettings] = useState<ClientSessionSettings>(() =>
     clientSessionSettings({
       ...initialSessionSettings(
@@ -2561,25 +2561,47 @@ export function ThreadPage({
     !createdThreadId &&
     !busy;
 
-  const syncWorkerPickerFades = useCallback(() => {
-    const node = workerPickerRef.current;
+  const syncWorkerPickerFades = useCallback((node: HTMLDivElement | null) => {
     if (!node) return;
-    const maxScroll = Math.max(0, node.scrollHeight - node.clientHeight);
-    const fadeTop = maxScroll > 1 && node.scrollTop > 1 ? "18px" : "0px";
-    const fadeBottom = maxScroll > 1 && node.scrollTop < maxScroll - 1 ? "22px" : "0px";
-    node.style.setProperty("--worker-picker-fade-top", fadeTop);
-    node.style.setProperty("--worker-picker-fade-bottom", fadeBottom);
+    const maxScroll = Math.max(0, node.scrollWidth - node.clientWidth);
+    const scrollLeft = Math.max(0, Math.min(maxScroll, node.scrollLeft));
+    const fadeSize = Math.min(32, node.clientWidth / 2);
+    node.style.setProperty("--worker-picker-fade-left", `${Math.min(fadeSize, scrollLeft)}px`);
+    node.style.setProperty(
+      "--worker-picker-fade-right",
+      `${Math.min(fadeSize, maxScroll - scrollLeft)}px`,
+    );
   }, []);
 
   useLayoutEffect(() => {
-    if (!showNewSessionWorkerPicker) return;
-    syncWorkerPickerFades();
-    const node = workerPickerRef.current;
-    if (!node || typeof ResizeObserver === "undefined") return;
-    const observer = new ResizeObserver(syncWorkerPickerFades);
-    observer.observe(node);
-    return () => observer.disconnect();
-  }, [showNewSessionWorkerPicker, projectWorkers, syncWorkerPickerFades]);
+    if (!workerPickerEl) return;
+    const updateFades = () => syncWorkerPickerFades(workerPickerEl);
+    updateFades();
+    const handleWheel = (event: WheelEvent) => {
+      const maxScroll = Math.max(0, workerPickerEl.scrollWidth - workerPickerEl.clientWidth);
+      if (maxScroll <= 1) return;
+      if (Math.abs(event.deltaY) <= Math.abs(event.deltaX)) return;
+      const delta =
+        event.deltaMode === WheelEvent.DOM_DELTA_LINE
+          ? event.deltaY * 16
+          : event.deltaMode === WheelEvent.DOM_DELTA_PAGE
+            ? event.deltaY * workerPickerEl.clientWidth
+            : event.deltaY;
+      if (delta === 0) return;
+      event.preventDefault();
+      workerPickerEl.scrollLeft = Math.max(0, Math.min(maxScroll, workerPickerEl.scrollLeft + delta));
+      updateFades();
+    };
+    workerPickerEl.addEventListener("wheel", handleWheel, { passive: false });
+    const observer =
+      typeof ResizeObserver === "undefined" ? null : new ResizeObserver(updateFades);
+    observer?.observe(workerPickerEl);
+    for (const child of workerPickerEl.children) observer?.observe(child);
+    return () => {
+      workerPickerEl.removeEventListener("wheel", handleWheel);
+      observer?.disconnect();
+    };
+  }, [workerPickerEl, projectWorkers, syncWorkerPickerFades]);
 
   useEffect(() => {
     const voice = preparationRef.current.voiceSubmission;
@@ -4393,6 +4415,19 @@ export function ThreadPage({
     }
   }
 
+  function revealWorkerChip(button: HTMLButtonElement): void {
+    if (typeof button.scrollIntoView !== "function") return;
+    const reduceMotion =
+      typeof window !== "undefined" &&
+      typeof window.matchMedia === "function" &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    button.scrollIntoView({
+      block: "nearest",
+      inline: "nearest",
+      behavior: reduceMotion ? "auto" : "smooth",
+    });
+  }
+
   const workspaceSummary =
     summary ??
     preparationRef.current.thread ??
@@ -5580,11 +5615,11 @@ export function ThreadPage({
             />
             {showNewSessionWorkerPicker && (
               <div
-                ref={workerPickerRef}
+                ref={setWorkerPickerEl}
                 className="new-session-worker-picker"
                 role="group"
                 aria-label={t("Выбрать работника")}
-                onScroll={syncWorkerPickerFades}
+                onScroll={(event) => syncWorkerPickerFades(event.currentTarget)}
               >
                 {projectWorkers.map((worker) => {
                   const selected = pickedWorker?.id === worker.id;
@@ -5596,7 +5631,11 @@ export function ThreadPage({
                       aria-pressed={selected}
                       title={worker.role ? `${worker.name} — ${worker.role}` : worker.name}
                       onMouseDown={preserveWorkerChipFocus}
-                      onClick={() => togglePickedWorker(worker)}
+                      onFocus={(event) => revealWorkerChip(event.currentTarget)}
+                      onClick={(event) => {
+                        revealWorkerChip(event.currentTarget);
+                        togglePickedWorker(worker);
+                      }}
                     >
                       <WorkerAvatar id={worker.id} projectKey={worker.projectKey} />
                       <span className="new-session-worker-chip-name">{worker.name}</span>

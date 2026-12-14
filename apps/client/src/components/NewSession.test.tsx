@@ -1844,6 +1844,88 @@ describe("NewSession", () => {
       ),
     );
   });
+
+  it("scrolls overflowing worker picker horizontally on vertical wheel and reveals chips on focus or click", async () => {
+    const workers: WorkerProfile[] = [
+      {
+        id: "w1",
+        projectKey: "codex-nest",
+        name: "Тимлид",
+        role: "Координация",
+        instructions: "",
+        settings: {},
+        revision: 1,
+      },
+      {
+        id: "w2",
+        projectKey: "codex-nest",
+        name: "Фронтенд",
+        role: "Клиент",
+        instructions: "",
+        settings: {},
+        revision: 1,
+      },
+      {
+        id: "w3",
+        projectKey: "codex-nest",
+        name: "Бэкенд",
+        role: "Сервер",
+        instructions: "",
+        settings: {},
+        revision: 1,
+      },
+    ];
+    const workerCatalogue = vi.fn().mockResolvedValue({
+      common: [],
+      projects: [{ projectId: project.id, workers }],
+    });
+    connection.mockReturnValue(mockConnection({ workerCatalogue }));
+
+    renderNewSession();
+    const picker = await screen.findByRole("group", { name: "Выбрать работника" });
+    Object.defineProperty(picker, "clientWidth", { configurable: true, value: 300 });
+    Object.defineProperty(picker, "scrollWidth", { configurable: true, value: 600 });
+    picker.scrollLeft = 0;
+
+    // Trigger scroll sync to compute initial right-only fade.
+    fireEvent.scroll(picker);
+    expect(picker.style.getPropertyValue("--worker-picker-fade-left")).toBe("0px");
+    expect(picker.style.getPropertyValue("--worker-picker-fade-right")).toBe("32px");
+
+    // Vertical wheel translates into horizontal scrollLeft and prevents default vertical scroll.
+    const wheelEvent = new WheelEvent("wheel", {
+      deltaY: 120,
+      deltaX: 0,
+      bubbles: true,
+      cancelable: true,
+    });
+    picker.dispatchEvent(wheelEvent);
+    expect(wheelEvent.defaultPrevented).toBe(true);
+    expect(picker.scrollLeft).toBe(120);
+    expect(picker.style.getPropertyValue("--worker-picker-fade-left")).toBe("32px");
+    expect(picker.style.getPropertyValue("--worker-picker-fade-right")).toBe("32px");
+
+    // Horizontal wheel is not hijacked.
+    const horizontalWheel = new WheelEvent("wheel", {
+      deltaX: 80,
+      deltaY: 10,
+      bubbles: true,
+      cancelable: true,
+    });
+    picker.dispatchEvent(horizontalWheel);
+    expect(horizontalWheel.defaultPrevented).toBe(false);
+
+    // Focus and click call scrollIntoView with nearest alignment.
+    const secondChip = screen.getByRole("button", { name: "Фронтенд" });
+    const scrollIntoView = vi.fn();
+    secondChip.scrollIntoView = scrollIntoView;
+    fireEvent.focus(secondChip);
+    expect(scrollIntoView).toHaveBeenCalledWith(
+      expect.objectContaining({ block: "nearest", inline: "nearest" }),
+    );
+    fireEvent.click(secondChip);
+    expect(scrollIntoView).toHaveBeenCalledTimes(2);
+  });
 });
 
 function renderNewSession(transcriptionConfig?: TranscriptionConfigResponse, workerId?: string) {

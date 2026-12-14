@@ -2640,47 +2640,36 @@ a.native-subagent-row:hover strong {
 /* Project worker picker strip directly above the new-session composer. */
 .new-session-worker-picker {
   --worker-picker-mask: linear-gradient(
-    to bottom,
+    to right,
     transparent,
-    #000 var(--worker-picker-fade-top, 0px),
-    #000 calc(100% - var(--worker-picker-fade-bottom, 0px)),
+    #000 var(--worker-picker-fade-left, 0px),
+    #000 calc(100% - var(--worker-picker-fade-right, 0px)),
     transparent
   );
 
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   align-items: center;
-  align-content: flex-start;
-  gap: var(--space-1-5) var(--space-2);
-  max-height: 118px;
-  overflow-x: hidden;
-  overflow-y: auto;
-  /* Extra padding inside the scroll viewport keeps floating chip shadows unclipped. */
-  padding: 10px 16px 14px;
-  margin: -4px -16px 4px;
-  scroll-padding-block: 10px 14px;
-  overscroll-behavior: contain;
-  scrollbar-width: thin;
-  scrollbar-color: color-mix(in srgb, var(--color-muted) 28%, transparent) transparent;
+  gap: var(--space-2);
+  overflow-x: auto;
+  overflow-y: hidden;
+  /* Extra padding inside the scroll viewport keeps floating chip shadows unclipped on all sides. */
+  padding: 20px 18px 22px;
+  margin: -16px -18px -4px;
+  scroll-padding-inline: 28px;
+  overscroll-behavior-x: contain;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: none;
   -webkit-mask-image: var(--worker-picker-mask);
   mask-image: var(--worker-picker-mask);
 }
 
 .new-session-worker-picker::-webkit-scrollbar {
-  width: 6px;
-}
-
-.new-session-worker-picker::-webkit-scrollbar-track {
-  background: transparent;
-}
-
-.new-session-worker-picker::-webkit-scrollbar-thumb {
-  border-radius: 999px;
-  background: color-mix(in srgb, var(--color-muted) 35%, transparent);
+  display: none;
 }
 
 .new-session-worker-chip {
-  flex: 0 1 auto;
+  flex: 0 0 auto;
   min-width: 0;
   max-width: min(220px, 100%);
   min-height: var(--control-height);
@@ -2694,6 +2683,7 @@ a.native-subagent-row:hover strong {
   font-size: var(--text-label);
   font-weight: var(--weight-regular);
   line-height: 20px;
+  white-space: nowrap;
   -webkit-tap-highlight-color: transparent;
   transition:
     background-color var(--motion-fast) var(--motion-ease),
@@ -2743,10 +2733,9 @@ a.native-subagent-row:hover strong {
 @media (max-width: 820px) {
   .new-session-worker-picker {
     gap: var(--space-1-5);
-    max-height: 108px;
-    padding: 8px 8px 12px;
-    margin: -4px -8px 4px;
-    scroll-padding-block: 8px 12px;
+    padding: 18px 8px 20px;
+    margin: -14px -8px -4px;
+    scroll-padding-inline: 20px;
   }
 
   .new-session-worker-chip {
