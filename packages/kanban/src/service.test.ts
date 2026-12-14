@@ -1,5 +1,7 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { EventEmitter } from "node:events";
+import fs, { type FSWatcher } from "node:fs";
 import { mkdtemp, mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -3674,5 +3676,359 @@ describe("shared provider board service", () => {
         clientActionId: randomUUID(),
       }),
     ).rejects.toMatchObject({ code: "already_started" });
+  });
+});
+
+describe("KanbanService watcher exhaustion fallback and recovery", () => {
+  const realWatch = fs.watch.bind(fs);
+  const errno = (code: string, message = `${code}: watch limit reached`) =>
+    Object.assign(new Error(message), { code });
+
+  async function createIsolatedService(
+    options: Partial<ConstructorParameters<typeof KanbanService>[0]> = {},
+  ) {
+    const directory = await mkdtemp(join(tmpdir(), "kanban-emfile-"));
+    cleanups.push(() => rm(directory, { recursive: true, force: true }));
+    const project = join(directory, "project");
+    await mkdir(project);
+    const changes: KanbanBoard[] = [];
+    const launches: KanbanLaunch[] = [];
+    const errors: unknown[] = [];
+    const modes: Array<{ degraded: boolean; missing: string[]; error?: unknown }> = [];
+    const service = new KanbanService({
+      provider: "codex",
+      dataDir: join(directory, "shared"),
+      watchFallbackSyncMs: 25,
+      watchRecoveryIntervalMs: 40,
+      onChange: (board) => changes.push(board),
+      onError: (error) => errors.push(error),
+      onWatchModeChanged: (state) => modes.push(state),
+      adapter: {
+        available: () => true,
+        models: () => [
+          {
+            id: "codex-model",
+            displayName: "codex",
+            description: "",
+            isDefault: true,
+            reasoningEfforts: [{ value: "high", description: null, isDefault: true }],
+            serviceTiers: [],
+            supportsPersonality: false,
+          },
+        ],
+        projects: () => [
+          { id: "project", path: project, displayName: "Project", createdAt: "", updatedAt: "" },
+        ],
+        async launch(job, beforePublish) {
+          launches.push(job);
+          const threadId = `thread-${launches.length}`;
+          beforePublish?.(threadId);
+          return { threadId, sessionUrl: `/threads/${threadId}` };
+        },
+        async resume() {},
+      },
+      ...options,
+    });
+    cleanups.push(async () => {
+      vi.restoreAllMocks();
+      await service.close();
+    });
+    return { directory, project, service, changes, launches, errors, modes };
+  }
+
+  it.each(["EMFILE", "ENFILE", "ENOSPC"] as const)(
+    "starts in degraded polling mode on %s, syncs boards/inbox/processes, and auto-recovers without polling in normal mode",
+    async (code) => {
+      let exhausted = true;
+      const watchSpy = vi.spyOn(fs, "watch").mockImplementation(((
+        path: fs.PathLike,
+        ...rest: unknown[]
+      ) => {
+        if (exhausted) throw errno(code);
+        return (realWatch as (...args: unknown[]) => FSWatcher)(path, ...rest);
+      }) as typeof fs.watch);
+
+      const { project, service, changes, launches, errors, modes } = await createIsolatedService();
+      await service.initialize();
+
+      expect(service.watchStatus()).toEqual({
+        degraded: true,
+        missing: ["boards", "inbox", "processes"],
+      });
+      expect(errors).toHaveLength(1);
+      expect(errors[0]).toMatchObject({ code });
+      expect(modes).toEqual([
+        expect.objectContaining({
+          degraded: true,
+          missing: ["boards", "inbox", "processes"],
+        }),
+      ]);
+
+      // Several retry ticks must not spam onError or onWatchModeChanged.
+      await new Promise((resolve) => setTimeout(resolve, 110));
+      expect(errors).toHaveLength(1);
+      expect(modes).toHaveLength(1);
+
+      // 1) Board changes written externally are observed via fallback sync.
+      const board = await service.read(project);
+      const initialChanges = changes.length;
+      const externalStore = new KanbanService({
+        provider: "claude",
+        dataDir: service.store.directory,
+        adapter: {
+          async launch() {
+            return { threadId: "unused" };
+          },
+          async resume() {},
+        },
+      });
+      await externalStore.store.update(project, (doc) => {
+        doc.board.cards.push({
+          id: "ext-card",
+          title: "External card",
+          description: "Created while inotify was exhausted",
+          stageId: doc.board.stages[0]!.id,
+          categoryId: null,
+          classification: "ready",
+          error: null,
+          question: null,
+          createdAt: Date.now(),
+          updatedAt: Date.now(),
+        });
+      });
+      await vi.waitFor(() => {
+        expect(changes.length).toBeGreaterThan(initialChanges);
+        expect(changes.at(-1)?.cards.some((card) => card.id === "ext-card")).toBe(true);
+      });
+
+      // 2) Inbox requests written externally are consumed via fallback sync.
+      const runId = randomUUID();
+      const token = randomUUID();
+      await service.store.updateById(board.id, (doc) => {
+        doc.board.runs.push({
+          id: runId,
+          kind: "classify",
+          cardIds: ["ext-card"],
+          provider: "codex",
+          threadId: "thread-existing",
+          sessionUrl: "/threads/thread-existing",
+          status: "running",
+          error: null,
+          createdAt: Date.now(),
+          updatedAt: Date.now(),
+        });
+        doc.runs[runId] = { token };
+      });
+      const requestId = randomUUID();
+      await atomicJson(join(service.store.directory, "inbox", `${requestId}.json`), {
+        id: requestId,
+        boardId: board.id,
+        runId,
+        token,
+        command: "report",
+        payload: { title: "Classified externally", category: "Fallback" },
+      });
+      const resultPath = join(service.store.directory, "results", `${requestId}.json`);
+      await vi.waitFor(async () => {
+        const result = JSON.parse(await readFile(resultPath, "utf8")) as { ok: boolean };
+        expect(result.ok).toBe(true);
+      });
+
+      // 3) processes.json changes written externally are picked up via fallback sync.
+      const now = Date.now();
+      const projectKey = await service.workers.projectKey(project);
+      const worker = await service.workers.create(
+        {
+          name: "Деградированный помощник",
+          role: "Помощник",
+          instructions: "Отвечай кратко.",
+          settings: { codex: { model: "codex-model" } },
+        },
+        projectKey,
+      );
+      const parentId = randomUUID();
+      const childId = randomUUID();
+      await service.processes.update((sessions) => {
+        sessions[parentId] = {
+          id: parentId,
+          workerId: worker.id,
+          workerName: worker.name,
+          provider: "codex",
+          kind: "direct",
+          projectPath: project,
+          projectKey,
+          threadId: "parent-thread",
+          title: "Parent",
+          status: "running",
+          createdAt: now,
+          updatedAt: now,
+        };
+        sessions[childId] = {
+          id: childId,
+          parentId,
+          workerId: worker.id,
+          workerName: worker.name,
+          provider: "codex",
+          kind: "question",
+          projectPath: project,
+          projectKey,
+          threadId: null,
+          title: "Check fallback",
+          description: "Process while watchers are degraded",
+          status: "queued",
+          wait: true,
+          delivered: false,
+          createdAt: now,
+          updatedAt: now,
+        };
+      });
+      await vi.waitFor(() => {
+        expect(launches.some((job) => job.id === childId)).toBe(true);
+      });
+
+      // Free inotify resources and verify automatic recovery without restarting.
+      exhausted = false;
+      await vi.waitFor(() => {
+        expect(service.watchStatus()).toEqual({ degraded: false, missing: [] });
+      });
+      expect(modes).toHaveLength(2);
+      expect(modes[1]).toEqual({ degraded: false, missing: [] });
+
+      // Wait for the final switchover pump to finish, then verify normal mode does not poll.
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      const listSpy = vi.spyOn(service.store, "list");
+      const watchCallsAfterRecovery = watchSpy.mock.calls.length;
+      await new Promise((resolve) => setTimeout(resolve, 120));
+      expect(listSpy).not.toHaveBeenCalled();
+      expect(watchSpy.mock.calls.length).toBe(watchCallsAfterRecovery);
+
+      // Restored watchers still react immediately to external file changes.
+      const beforeWatcherChange = changes.length;
+      await externalStore.store.update(project, (doc) => {
+        doc.board.cards.push({
+          id: "post-recovery-card",
+          title: "After recovery",
+          description: "Delivered by restored watcher",
+          stageId: doc.board.stages[0]!.id,
+          categoryId: null,
+          classification: "ready",
+          error: null,
+          question: null,
+          createdAt: Date.now(),
+          updatedAt: Date.now(),
+        });
+      });
+      await vi.waitFor(() => {
+        expect(changes.length).toBeGreaterThan(beforeWatcherChange);
+        expect(changes.at(-1)?.cards.some((card) => card.id === "post-recovery-card")).toBe(true);
+      });
+    },
+  );
+
+  it("handles partial watcher failure on initialize() and recreates only the missing target", async () => {
+    let blockProcesses = true;
+    const watchedPaths: string[] = [];
+    vi.spyOn(fs, "watch").mockImplementation(((path: fs.PathLike, ...rest: unknown[]) => {
+      const target = String(path);
+      watchedPaths.push(target);
+      if (blockProcesses && target.endsWith("workers")) throw errno("EMFILE");
+      return (realWatch as (...args: unknown[]) => FSWatcher)(path, ...rest);
+    }) as typeof fs.watch);
+
+    const { service, errors, modes } = await createIsolatedService();
+    await service.initialize();
+
+    expect(service.watchStatus()).toEqual({ degraded: true, missing: ["processes"] });
+    expect(errors).toHaveLength(1);
+    expect(modes).toEqual([expect.objectContaining({ degraded: true, missing: ["processes"] })]);
+
+    const boardsCallsBefore = watchedPaths.filter((item) => item.endsWith("boards")).length;
+    const inboxCallsBefore = watchedPaths.filter((item) => item.endsWith("inbox")).length;
+    blockProcesses = false;
+    await vi.waitFor(() => {
+      expect(service.watchStatus()).toEqual({ degraded: false, missing: [] });
+    });
+    expect(watchedPaths.filter((item) => item.endsWith("boards")).length).toBe(boardsCallsBefore);
+    expect(watchedPaths.filter((item) => item.endsWith("inbox")).length).toBe(inboxCallsBefore);
+    expect(modes).toHaveLength(2);
+    expect(modes[1]).toEqual({ degraded: false, missing: [] });
+  });
+
+  it("handles runtime watcher error events, falls back to polling, and recovers automatically", async () => {
+    let inboxFailNext = false;
+    let fakeInboxWatcher: (EventEmitter & { close: ReturnType<typeof vi.fn> }) | null = null;
+    vi.spyOn(fs, "watch").mockImplementation(((path: fs.PathLike, ...rest: unknown[]) => {
+      const target = String(path);
+      if (target.endsWith("inbox")) {
+        if (inboxFailNext) throw errno("ENOSPC");
+        if (!fakeInboxWatcher) {
+          fakeInboxWatcher = Object.assign(new EventEmitter(), { close: vi.fn() });
+          return fakeInboxWatcher as unknown as FSWatcher;
+        }
+      }
+      return (realWatch as (...args: unknown[]) => FSWatcher)(path, ...rest);
+    }) as typeof fs.watch);
+
+    const { service, errors, modes } = await createIsolatedService();
+    await service.initialize();
+
+    // Normal mode starts clean with no polling.
+    expect(service.watchStatus()).toEqual({ degraded: false, missing: [] });
+    expect(errors).toHaveLength(0);
+    expect(modes).toHaveLength(0);
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    const listSpy = vi.spyOn(service.store, "list");
+    await new Promise((resolve) => setTimeout(resolve, 90));
+    expect(listSpy).not.toHaveBeenCalled();
+
+    // Runtime watcher error triggers degraded mode and closes the broken watcher.
+    inboxFailNext = true;
+    fakeInboxWatcher!.emit("error", errno("ENOSPC"));
+    expect(fakeInboxWatcher!.close).toHaveBeenCalledOnce();
+    expect(service.watchStatus()).toEqual({ degraded: true, missing: ["inbox"] });
+    expect(errors).toHaveLength(1);
+    expect(modes).toEqual([expect.objectContaining({ degraded: true, missing: ["inbox"] })]);
+
+    await vi.waitFor(() => expect(listSpy).toHaveBeenCalled());
+
+    // Allowing inbox watch again restores normal mode and stops polling.
+    inboxFailNext = false;
+    await vi.waitFor(() => {
+      expect(service.watchStatus()).toEqual({ degraded: false, missing: [] });
+    });
+    expect(modes).toHaveLength(2);
+    expect(modes[1]).toEqual({ degraded: false, missing: [] });
+  });
+
+  it("clears fallback and recovery timers on close()", async () => {
+    const watchSpy = vi.spyOn(fs, "watch").mockImplementation((() => {
+      throw errno("EMFILE");
+    }) as typeof fs.watch);
+
+    const { service } = await createIsolatedService();
+    await service.initialize();
+    expect(service.watchStatus().degraded).toBe(true);
+
+    await service.close();
+    const watchCallsAtClose = watchSpy.mock.calls.length;
+    const listSpy = vi.spyOn(service.store, "list");
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    expect(watchSpy.mock.calls.length).toBe(watchCallsAtClose);
+    expect(listSpy).not.toHaveBeenCalled();
+  });
+
+  it("still throws non-resource-limit errors on initialize() and closes opened watchers", async () => {
+    const openedWatchers: Array<{ close: ReturnType<typeof vi.fn> }> = [];
+    vi.spyOn(fs, "watch").mockImplementation(((path: fs.PathLike) => {
+      if (String(path).endsWith("inbox")) throw errno("EACCES", "permission denied");
+      const watcher = Object.assign(new EventEmitter(), { close: vi.fn() });
+      openedWatchers.push(watcher);
+      return watcher as unknown as FSWatcher;
+    }) as typeof fs.watch);
+
+    const { service } = await createIsolatedService();
+    await expect(service.initialize()).rejects.toMatchObject({ code: "EACCES" });
+    expect(openedWatchers).toHaveLength(1);
+    expect(openedWatchers[0]!.close).toHaveBeenCalledOnce();
   });
 });

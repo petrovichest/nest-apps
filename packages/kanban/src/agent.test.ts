@@ -176,4 +176,146 @@ syncBuiltinESMExports();
     expect(await ended).toBe(0);
     expect(JSON.parse(output)).toEqual({ stage: "review" });
   });
+  it.each(["EMFILE", "ENFILE", "ENOSPC"] as const)(
+    "falls back to polling resultPath when fs.watch throws %s",
+    async (code) => {
+      const directory = await mkdtemp(join(tmpdir(), `kanban-cli-${code.toLowerCase()}-`));
+      directories.push(directory);
+      const helper = await installAgentHelper(directory);
+      const capability = await agentCapability(
+        directory,
+        "board",
+        { id: "run" } as KanbanRun,
+        "token",
+      );
+      const hook = join(directory, "fail-watch.mjs");
+      await writeFile(
+        hook,
+        `
+import fs from 'node:fs';
+import {syncBuiltinESMExports} from 'node:module';
+fs.watch=()=>{throw Object.assign(new Error('${code}: watch limit reached'),{code:'${code}'});};
+syncBuiltinESMExports();
+`,
+      );
+      const child = spawn(process.execPath, ["--import", hook, helper, capability, "read", "{}"], {
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      let output = "",
+        errors = "";
+      child.stdout.on("data", (value) => {
+        output += String(value);
+      });
+      child.stderr.on("data", (value) => {
+        errors += String(value);
+      });
+      const ended = new Promise<number | null>((resolve, reject) => {
+        child.on("exit", resolve);
+        child.on("error", reject);
+      });
+      let requestName = "";
+      const deadline = Date.now() + 3000;
+      while (!requestName) {
+        requestName =
+          (await readdir(join(directory, "inbox"))).find((name) => name.endsWith(".json")) ?? "";
+        if (Date.now() > deadline) {
+          child.kill();
+          throw new Error(errors || "CLI request not created");
+        }
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      await atomicJson(join(directory, "results", requestName), {
+        ok: true,
+        result: { stage: "fallback", code },
+      });
+      expect(await ended, errors).toBe(0);
+      expect(JSON.parse(output)).toEqual({ stage: "fallback", code });
+    },
+  );
+  it("falls back to polling when the results watcher emits a runtime EMFILE error", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "kanban-cli-runtime-emfile-"));
+    directories.push(directory);
+    const helper = await installAgentHelper(directory);
+    const capability = await agentCapability(
+      directory,
+      "board",
+      { id: "run" } as KanbanRun,
+      "token",
+    );
+    const hook = join(directory, "runtime-emfile.mjs");
+    await writeFile(
+      hook,
+      `
+import {EventEmitter} from 'node:events';
+import fs from 'node:fs';
+import {syncBuiltinESMExports} from 'node:module';
+fs.watch=()=>{
+  const watcher=Object.assign(new EventEmitter(),{close(){}});
+  setTimeout(()=>watcher.emit('error',Object.assign(new Error('EMFILE: runtime'),{code:'EMFILE'})),20);
+  return watcher;
+};
+syncBuiltinESMExports();
+`,
+    );
+    const child = spawn(process.execPath, ["--import", hook, helper, capability, "read", "{}"], {
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let output = "",
+      errors = "";
+    child.stdout.on("data", (value) => {
+      output += String(value);
+    });
+    child.stderr.on("data", (value) => {
+      errors += String(value);
+    });
+    const ended = new Promise<number | null>((resolve, reject) => {
+      child.on("exit", resolve);
+      child.on("error", reject);
+    });
+    let requestName = "";
+    const deadline = Date.now() + 3000;
+    while (!requestName) {
+      requestName =
+        (await readdir(join(directory, "inbox"))).find((name) => name.endsWith(".json")) ?? "";
+      if (Date.now() > deadline) {
+        child.kill();
+        throw new Error(errors || "CLI request not created");
+      }
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    await atomicJson(join(directory, "results", requestName), {
+      ok: true,
+      result: { stage: "runtime-fallback" },
+    });
+    expect(await ended, errors).toBe(0);
+    expect(JSON.parse(output)).toEqual({ stage: "runtime-fallback" });
+  });
+  it("still fails with ENOENT and cleans up when results is missing even under EMFILE", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "kanban-cli-emfile-enoent-"));
+    directories.push(directory);
+    const helper = await installAgentHelper(directory);
+    const capability = await agentCapability(
+      directory,
+      "board",
+      { id: "run" } as KanbanRun,
+      "token",
+    );
+    await rm(join(directory, "results"), { recursive: true });
+    const hook = join(directory, "emfile-missing.mjs");
+    await writeFile(
+      hook,
+      `
+import fs from 'node:fs';
+import {syncBuiltinESMExports} from 'node:module';
+fs.watch=()=>{throw Object.assign(new Error('EMFILE: watch limit reached'),{code:'EMFILE'});};
+syncBuiltinESMExports();
+`,
+    );
+    await expect(
+      execute(process.execPath, ["--import", hook, helper, capability, "read"], { timeout: 2000 }),
+    ).rejects.toMatchObject({ stderr: expect.stringContaining("ENOENT"), killed: false });
+    expect(await readdir(join(directory, "inbox"))).toEqual([]);
+  });
 });

@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import fs from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -18,6 +19,7 @@ import { paths } from "./config";
 import { GeminiVoiceService } from "./voice";
 const cleanups: Array<() => Promise<unknown>> = [];
 afterEach(async () => {
+  vi.restoreAllMocks();
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
 });
 it("protects API and retains daemon state when its public gateway restarts", async () => {
@@ -631,4 +633,53 @@ it("resolves relative and absolute thread download paths within cwd and rejects 
   });
   expect(missing.statusCode).toBe(404);
   expect(missing.json()).toMatchObject({ error: { code: "not_found" } });
+});
+
+it("starts cleanly and serves health and Kanban routes when fs.watch fails with EMFILE", async () => {
+  const root = await mkdtemp(join(tmpdir(), "gemininest-emfile-"));
+  cleanups.push(() => rm(root, { recursive: true, force: true }));
+  const config = {
+    ...paths({
+      GEMININEST_CONFIG_DIR: root,
+      GEMININEST_STATE_DIR: join(root, "state"),
+      GEMININEST_RUNTIME_DIR: root,
+      GEMININEST_AGY_BIN: "/bin/true",
+    }),
+    token: "t".repeat(48),
+  };
+  const stderrSpy = vi.spyOn(process.stderr, "write").mockReturnValue(true);
+  vi.spyOn(fs, "watch").mockImplementation((() => {
+    throw Object.assign(new Error("EMFILE: too many open files, watch"), { code: "EMFILE" });
+  }) as typeof fs.watch);
+
+  const engine = new Engine(config);
+  await engine.initialize();
+  cleanups.push(() => engine.close());
+  const app = await buildApp(engine);
+  await app.ready();
+  cleanups.push(() => app.close());
+
+  const headers = { authorization: `Bearer ${config.token}` };
+  expect((await app.inject({ url: "/api/v1/health", headers })).statusCode).toBe(200);
+  const project = (
+    await app.inject({
+      method: "POST",
+      url: "/api/v1/projects",
+      headers,
+      payload: { path: root },
+    })
+  ).json<{ id: string }>();
+  const board = await app.inject({
+    url: `/api/v1/projects/${project.id}/kanban`,
+    headers,
+  });
+  expect(board.statusCode).toBe(200);
+  expect(board.json()).toMatchObject({ cards: [] });
+  expect(
+    stderrSpy.mock.calls.some(([chunk]) =>
+      String(chunk).includes(
+        "GeminiNest: Kanban file watchers degraded to polling fallback (EMFILE)",
+      ),
+    ),
+  ).toBe(true);
 });

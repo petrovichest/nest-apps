@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import fs from "node:fs";
 import { createServer } from "node:http";
 import { mkdir, readFile, stat, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -472,5 +473,33 @@ describe("common OpenNest features", () => {
       "Thread not found",
     );
     expect(await readFile(join(config.stateDir, "ui.json"), "utf8")).not.toContain(config.token);
+  });
+
+  it("starts cleanly and serves health and Kanban routes when fs.watch fails with EMFILE", async () => {
+    const stderrSpy = vi.spyOn(process.stderr, "write").mockReturnValue(true);
+    const watchSpy = vi.spyOn(fs, "watch").mockImplementation((() => {
+      throw Object.assign(new Error("EMFILE: too many open files, watch"), { code: "EMFILE" });
+    }) as typeof fs.watch);
+    try {
+      const { app, project, headers } = await api();
+      await app.ready();
+      expect((await app.inject({ url: "/api/v1/health", headers })).statusCode).toBe(200);
+      const board = await app.inject({
+        url: `/api/v1/projects/${project.id}/kanban`,
+        headers,
+      });
+      expect(board.statusCode).toBe(200);
+      expect(board.json()).toMatchObject({ cards: [] });
+      expect(
+        stderrSpy.mock.calls.some(([chunk]) =>
+          String(chunk).includes(
+            "OpenNest: Kanban file watchers degraded to polling fallback (EMFILE)",
+          ),
+        ),
+      ).toBe(true);
+    } finally {
+      watchSpy.mockRestore();
+      stderrSpy.mockRestore();
+    }
   });
 });

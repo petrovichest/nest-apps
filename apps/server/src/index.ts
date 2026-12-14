@@ -1,5 +1,4 @@
 import { spawn } from "node:child_process";
-import { watch } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, resolve } from "node:path";
@@ -17,6 +16,7 @@ import { safeError } from "./logging";
 import { AppProjection } from "./projection";
 import { RuntimeLifecycle } from "./runtime-lifecycle";
 import { StateStore } from "./state/store";
+import { watchStateFile } from "./state-watch";
 import { ThreadTitleGenerator } from "./thread-title";
 import { TranscriptionService } from "./transcription";
 import { TranscriptRefiner } from "./transcript-refiner";
@@ -33,14 +33,22 @@ if (config.managedInstall && !managedRelease) {
 }
 const store = new StateStore(config.statePath, { databasePath: config.databasePath });
 await store.load();
-let authRefreshTimer: NodeJS.Timeout | undefined;
-const stateWatcher = watch(dirname(config.statePath), { persistent: false }, (_event, filename) => {
-  if (filename && filename !== basename(config.statePath)) return;
-  if (authRefreshTimer) clearTimeout(authRefreshTimer);
-  authRefreshTimer = setTimeout(() => {
-    authRefreshTimer = undefined;
-    void store.refreshAuthVerifier().catch(() => undefined);
-  }, 50);
+const stateWatcher = watchStateFile(config.statePath, () => store.refreshAuthVerifier(), {
+  onDegraded: (error) => {
+    const code = (error as NodeJS.ErrnoException | undefined)?.code;
+    process.stderr.write(
+      `CodexNest state file watcher degraded to polling fallback${code ? ` (${code})` : ""}.\n`,
+    );
+  },
+  onRecovered: () => {
+    process.stderr.write("CodexNest state file watcher restored; polling fallback stopped.\n");
+  },
+  onError: (error) => {
+    const failure = safeError(error);
+    process.stderr.write(
+      `CodexNest state file watcher error (${failure.name}: ${failure.message})\n`,
+    );
+  },
 });
 
 const attention = new AttentionManager();
@@ -68,6 +76,12 @@ const lifecycle = new RuntimeLifecycle({
   ...(managedRelease
     ? { buildCommit, updateJournalPath: resolve(releaseRoot, "../../recovery/journal.json") }
     : {}),
+  onWatchError: (error) => {
+    const code = (error as NodeJS.ErrnoException | undefined)?.code;
+    process.stderr.write(
+      `CodexNest update admission watcher degraded to polling fallback${code ? ` (${code})` : ""}.\n`,
+    );
+  },
 });
 await lifecycle.initialize();
 if (config.codexUseSharedDaemon) {
@@ -199,7 +213,6 @@ let shutdownPromise: Promise<void> | undefined;
 function shutdown(): Promise<void> {
   shutdownPromise ??= (async () => {
     stateWatcher.close();
-    if (authRefreshTimer) clearTimeout(authRefreshTimer);
     if (emergencyShutdownRequested) {
       await within(app.close(), 2_000).catch(() => undefined);
       await within(store.flushed(), 2_000).catch(() => undefined);

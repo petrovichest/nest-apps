@@ -1,7 +1,15 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
-import { watch, type FSWatcher } from "node:fs";
+import fs, { type FSWatcher } from "node:fs";
 import { chmod, lstat, mkdir, readFile, unlink, writeFile } from "node:fs/promises";
 import { basename, dirname } from "node:path";
+
+const WATCH_LIMIT_ERROR_CODES = new Set(["EMFILE", "ENFILE", "ENOSPC"]);
+const DEFAULT_ADMISSION_POLL_MS = 500;
+
+function isWatchLimitError(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException | null | undefined)?.code;
+  return typeof code === "string" && WATCH_LIMIT_ERROR_CODES.has(code);
+}
 
 export const RESTART_RECOVERY_PROTOCOL_VERSION = 3;
 
@@ -22,6 +30,8 @@ export interface RuntimeLifecycleOptions {
   drainLeaseMs?: number;
   buildCommit?: string;
   updateJournalPath?: string;
+  admissionPollIntervalMs?: number;
+  onWatchError?: (error: unknown) => void;
 }
 
 export class RestartTokenError extends Error {}
@@ -58,6 +68,8 @@ export class RuntimeLifecycle {
   private admissionPending = false;
   private admissionWatcher?: FSWatcher;
   private admissionTimer?: NodeJS.Timeout;
+  private admissionPollTimer?: NodeJS.Timeout;
+  private admissionWatchDegraded = false;
 
   constructor(private readonly options: RuntimeLifecycleOptions) {}
 
@@ -82,18 +94,35 @@ export class RuntimeLifecycle {
   }
 
   async initialize(): Promise<void> {
+    this.stopAdmissionWatch();
     this.admissionPending = !(await this.updateAdmitted());
     if (this.admissionPending) {
       const path = this.options.updateJournalPath!;
-      this.admissionWatcher = watch(dirname(path), { persistent: false }, (_event, filename) => {
-        if (filename && filename !== basename(path)) return;
-        if (this.admissionTimer) clearTimeout(this.admissionTimer);
-        this.admissionTimer = setTimeout(() => {
-          this.admissionTimer = undefined;
-          void this.confirmAdmission().catch(() => undefined);
-        }, 25);
-        this.admissionTimer.unref();
-      });
+      try {
+        const watcher = fs.watch(dirname(path), { persistent: false }, (_event, filename) => {
+          if (this.admissionWatcher !== watcher) return;
+          if (filename && filename !== basename(path)) return;
+          if (this.admissionTimer) clearTimeout(this.admissionTimer);
+          this.admissionTimer = setTimeout(() => {
+            this.admissionTimer = undefined;
+            void this.confirmAdmission().catch(() => undefined);
+          }, 25);
+          this.admissionTimer.unref();
+        });
+        watcher.on("error", (error) => {
+          if (this.admissionWatcher !== watcher) return;
+          if (isWatchLimitError(error)) {
+            this.startAdmissionFallback(error);
+            void this.confirmAdmission().catch(() => undefined);
+          } else {
+            this.options.onWatchError?.(error);
+          }
+        });
+        this.admissionWatcher = watcher;
+      } catch (error) {
+        if (!isWatchLimitError(error)) throw error;
+        this.startAdmissionFallback(error);
+      }
       // Cover a commit between the initial read and installing the watcher.
       await this.confirmAdmission();
     }
@@ -218,11 +247,51 @@ export class RuntimeLifecycle {
   }
 
   async close(): Promise<void> {
-    this.admissionWatcher?.close();
-    if (this.admissionTimer) clearTimeout(this.admissionTimer);
+    this.stopAdmissionWatch();
     this.clearLease();
     this.pauseController?.abort();
     await unlink(this.options.tokenPath).catch(() => undefined);
+  }
+
+  private startAdmissionFallback(error: unknown): void {
+    if (this.admissionWatcher) {
+      try {
+        this.admissionWatcher.close();
+      } catch {
+        /* Already closed. */
+      }
+      this.admissionWatcher = undefined;
+    }
+    if (!this.admissionWatchDegraded) {
+      this.admissionWatchDegraded = true;
+      this.options.onWatchError?.(error);
+    }
+    if (!this.admissionPollTimer && this.admissionPending && !this.shuttingDown) {
+      this.admissionPollTimer = setInterval(() => {
+        void this.confirmAdmission().catch(() => undefined);
+      }, this.options.admissionPollIntervalMs ?? DEFAULT_ADMISSION_POLL_MS);
+      this.admissionPollTimer.unref();
+    }
+  }
+
+  private stopAdmissionWatch(): void {
+    if (this.admissionWatcher) {
+      try {
+        this.admissionWatcher.close();
+      } catch {
+        /* Already closed. */
+      }
+      this.admissionWatcher = undefined;
+    }
+    if (this.admissionTimer) {
+      clearTimeout(this.admissionTimer);
+      this.admissionTimer = undefined;
+    }
+    if (this.admissionPollTimer) {
+      clearInterval(this.admissionPollTimer);
+      this.admissionPollTimer = undefined;
+    }
+    this.admissionWatchDegraded = false;
   }
 
   private async updateAdmitted(): Promise<boolean> {
@@ -262,7 +331,7 @@ export class RuntimeLifecycle {
     await this.transition(async () => {
       if (!this.admissionPending || this.shuttingDown) return;
       this.admissionPending = false;
-      this.admissionWatcher?.close();
+      this.stopAdmissionWatch();
       if (this.recoveryState !== "ready") return;
       this.recoveryState = "recovering";
       try {

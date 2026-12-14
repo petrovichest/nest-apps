@@ -29,6 +29,18 @@ export async function registerGeminiKanban(
       if (Object.hasOwn(engine.data.threads, id))
         engine.publish({ type: "thread.upserted", thread: engine.summary(id) });
     },
+    onWatchModeChanged: ({ degraded, missing, error }) => {
+      if (degraded) {
+        const code = (error as NodeJS.ErrnoException | undefined)?.code;
+        process.stderr.write(
+          `GeminiNest: Kanban file watchers degraded to polling fallback${code ? ` (${code})` : ""} (${missing.join(", ")}).\n`,
+        );
+      } else {
+        process.stderr.write(
+          "GeminiNest: Kanban file watchers restored; polling fallback stopped.\n",
+        );
+      }
+    },
     provider: "gemini",
     classifies: () => engine.data.taskDefaults.classifyTasks !== false,
     ...(voice

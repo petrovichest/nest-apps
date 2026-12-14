@@ -35,6 +35,19 @@ export async function registerClaudeKanban(
       if (Object.hasOwn(ui.store.data.threads, id))
         ui.publish({ type: "thread.upserted", thread: ui.summary(id) });
     },
+    onWatchModeChanged: ({ degraded, missing, error }) => {
+      const label = openRouter ? "OpenNest" : "ClaudeNest";
+      if (degraded) {
+        const code = (error as NodeJS.ErrnoException | undefined)?.code;
+        process.stderr.write(
+          `${label}: Kanban file watchers degraded to polling fallback${code ? ` (${code})` : ""} (${missing.join(", ")}).\n`,
+        );
+      } else {
+        process.stderr.write(
+          `${label}: Kanban file watchers restored; polling fallback stopped.\n`,
+        );
+      }
+    },
     provider,
     classifies: () => ui.store.data.taskDefaults.classifyTasks !== false,
     ...(voice

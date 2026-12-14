@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { EventEmitter, once } from "node:events";
+import fs from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { Readable } from "node:stream";
@@ -26,6 +27,7 @@ import { UiService } from "./ui-service";
 
 const cleanup: Array<() => Promise<void>> = [];
 afterEach(async () => {
+  vi.restoreAllMocks();
   for (const dispose of cleanup.splice(0).reverse()) await dispose();
   vi.unstubAllEnvs();
 });
@@ -1593,5 +1595,36 @@ process.stdin.on("end", () => {
       await rm(path);
       await writeFile(path, "restored file");
     }
+  });
+
+  it("starts cleanly and serves health and Kanban routes when fs.watch fails with EMFILE", async () => {
+    const stderrSpy = vi.spyOn(process.stderr, "write").mockReturnValue(true);
+    vi.spyOn(fs, "watch").mockImplementation((() => {
+      throw Object.assign(new Error("EMFILE: too many open files, watch"), { code: "EMFILE" });
+    }) as typeof fs.watch);
+
+    const { app, headers, directory } = await fixture();
+    expect((await app.inject({ url: "/api/v1/health", headers })).statusCode).toBe(200);
+    const projectResponse = await app.inject({
+      method: "POST",
+      url: "/api/v1/projects",
+      headers,
+      payload: { path: directory },
+    });
+    expect(projectResponse.statusCode).toBe(200);
+    const project = projectResponse.json<Project>();
+    const board = await app.inject({
+      url: `/api/v1/projects/${project.id}/kanban`,
+      headers,
+    });
+    expect(board.statusCode).toBe(200);
+    expect(board.json()).toMatchObject({ cards: [] });
+    expect(
+      stderrSpy.mock.calls.some(([chunk]) =>
+        String(chunk).includes(
+          "ClaudeNest: Kanban file watchers degraded to polling fallback (EMFILE)",
+        ),
+      ),
+    ).toBe(true);
   });
 });

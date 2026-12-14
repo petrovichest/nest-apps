@@ -1,3 +1,5 @@
+import { EventEmitter } from "node:events";
+import fs, { type FSWatcher } from "node:fs";
 import { chmod, mkdtemp, readFile, rename, rm, stat, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -13,6 +15,7 @@ import {
 const directories: string[] = [];
 
 afterEach(async () => {
+  vi.restoreAllMocks();
   await Promise.all(
     directories.splice(0).map((directory) => rm(directory, { recursive: true, force: true })),
   );
@@ -335,5 +338,122 @@ describe("RuntimeLifecycle", () => {
     expect(resume).toHaveBeenCalledOnce();
     expect(lifecycle.state).toBe("ready");
     await lifecycle.close();
+  });
+
+  it.each(["EMFILE", "ENFILE", "ENOSPC"] as const)(
+    "survives %s when installing admissionWatcher and confirms update admission via fallback polling",
+    async (code) => {
+      const directory = await mkdtemp(join(tmpdir(), `codexnest-update-${code.toLowerCase()}-`));
+      directories.push(directory);
+      const journalPath = join(directory, "journal.json");
+      const baseline = "a".repeat(40);
+      const candidate = "b".repeat(40);
+      const save = async (phase: string) => {
+        const temporary = `${journalPath}.tmp`;
+        await writeFile(
+          temporary,
+          JSON.stringify({
+            schemaVersion: 1,
+            phase,
+            baseline: { commit: baseline },
+            target: { commit: candidate },
+          }),
+          { mode: 0o600 },
+        );
+        await rename(temporary, journalPath);
+      };
+      await save("pending");
+
+      vi.spyOn(fs, "watch").mockImplementation((() => {
+        throw Object.assign(new Error(`${code}: watch limit reached`), { code });
+      }) as typeof fs.watch);
+
+      const resume = vi.fn(async () => undefined);
+      const onWatchError = vi.fn();
+      const lifecycle = new RuntimeLifecycle({
+        transport: "daemon",
+        tokenPath: join(directory, "token"),
+        bridgeReady: () => true,
+        checkpoint: async () => undefined,
+        buildCommit: candidate,
+        updateJournalPath: journalPath,
+        admissionPollIntervalMs: 25,
+        onWatchError,
+      });
+      lifecycle.register({ pause: () => undefined, resume });
+      try {
+        await lifecycle.initialize();
+        lifecycle.ready();
+        expect(lifecycle.state).toBe("ready");
+        expect(lifecycle.acceptsMutations).toBe(false);
+        expect(onWatchError).toHaveBeenCalledOnce();
+        expect(onWatchError.mock.calls[0]?.[0]).toMatchObject({ code });
+
+        await save("committed");
+        await vi.waitFor(() => expect(lifecycle.acceptsMutations).toBe(true));
+        expect(resume).toHaveBeenCalledOnce();
+      } finally {
+        await lifecycle.close();
+      }
+    },
+  );
+
+  it("falls back to polling when admissionWatcher emits a runtime EMFILE error and cleans up timers on close", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "codexnest-update-runtime-emfile-"));
+    directories.push(directory);
+    const journalPath = join(directory, "journal.json");
+    const baseline = "a".repeat(40);
+    const candidate = "b".repeat(40);
+    const save = async (phase: string) => {
+      const temporary = `${journalPath}.tmp`;
+      await writeFile(
+        temporary,
+        JSON.stringify({
+          schemaVersion: 1,
+          phase,
+          baseline: { commit: baseline },
+          target: { commit: candidate },
+        }),
+        { mode: 0o600 },
+      );
+      await rename(temporary, journalPath);
+    };
+    await save("pending");
+
+    const fakeWatcher = Object.assign(new EventEmitter(), { close: vi.fn() });
+    vi.spyOn(fs, "watch").mockImplementation(
+      (() => fakeWatcher as unknown as FSWatcher) as typeof fs.watch,
+    );
+    const intervalSpy = vi.spyOn(globalThis, "setInterval");
+    const clearSpy = vi.spyOn(globalThis, "clearInterval");
+
+    const onWatchError = vi.fn();
+    const lifecycle = new RuntimeLifecycle({
+      transport: "daemon",
+      tokenPath: join(directory, "token"),
+      bridgeReady: () => true,
+      checkpoint: async () => undefined,
+      buildCommit: candidate,
+      updateJournalPath: journalPath,
+      admissionPollIntervalMs: 25,
+      onWatchError,
+    });
+    try {
+      await lifecycle.initialize();
+      lifecycle.ready();
+      // Normal mode creates no polling interval.
+      expect(intervalSpy).not.toHaveBeenCalled();
+
+      fakeWatcher.emit("error", Object.assign(new Error("EMFILE: runtime"), { code: "EMFILE" }));
+      expect(fakeWatcher.close).toHaveBeenCalledOnce();
+      expect(onWatchError).toHaveBeenCalledOnce();
+      expect(intervalSpy).toHaveBeenCalledOnce();
+
+      await save("committed");
+      await vi.waitFor(() => expect(lifecycle.acceptsMutations).toBe(true));
+      expect(clearSpy).toHaveBeenCalled();
+    } finally {
+      await lifecycle.close();
+    }
   });
 });

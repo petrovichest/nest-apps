@@ -4505,6 +4505,16 @@ export function registerApi(app: FastifyInstance, services: ApiServices): void {
   const kanban = new KanbanService({
     provider: "codex",
     onWorkerSessionChanged: (id) => projection.publishThreadState(id),
+    onWatchModeChanged: ({ degraded, missing, error }) => {
+      if (degraded) {
+        app.log.warn(
+          { ...(error ? { err: safeError(error) } : {}), missing },
+          "Kanban file watchers degraded to polling fallback",
+        );
+      } else {
+        app.log.info("Kanban file watchers restored; polling fallback stopped");
+      }
+    },
     classifies: () => store.view().taskDefaults?.classifyTasks !== false,
     ...(services.transcription
       ? {

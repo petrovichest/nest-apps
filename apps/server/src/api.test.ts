@@ -1,6 +1,7 @@
 import { EventEmitter } from "node:events";
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
+import fs from "node:fs";
 import {
   access,
   appendFile,
@@ -656,6 +657,30 @@ describe("project boards", () => {
     } finally {
       admit.resolve();
       await app.close();
+    }
+  });
+
+  it("starts cleanly and serves health and Kanban routes when fs.watch fails with EMFILE", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "codexnest-kanban-emfile-"));
+    directories.push(directory);
+    const projectPath = join(directory, "project");
+    await mkdir(projectPath);
+    const watchSpy = vi.spyOn(fs, "watch").mockImplementation((() => {
+      throw Object.assign(new Error("EMFILE: too many open files, watch"), { code: "EMFILE" });
+    }) as typeof fs.watch);
+    const { app, headers } = await createTeamHarness({ projectPath });
+    try {
+      await app.ready();
+      expect((await app.inject({ url: "/api/v1/health", headers })).statusCode).toBe(200);
+      const board = await app.inject({
+        url: "/api/v1/projects/project/kanban",
+        headers,
+      });
+      expect(board.statusCode).toBe(200);
+      expect(board.json()).toMatchObject({ cards: [] });
+    } finally {
+      await app.close();
+      watchSpy.mockRestore();
     }
   });
 });

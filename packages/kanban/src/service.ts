@@ -1,5 +1,5 @@
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
-import { watch, type FSWatcher } from "node:fs";
+import fs, { type FSWatcher } from "node:fs";
 import { copyFile, mkdir, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import type {
@@ -157,6 +157,14 @@ export type KanbanProviderAdapter = {
   /** The operator's first message in the session; null until it has one. */
   readRequest?(threadId: string): Promise<string | null>;
 };
+export type KanbanWatchTarget = "boards" | "inbox" | "processes";
+
+export type KanbanWatchModeChange = {
+  degraded: boolean;
+  missing: KanbanWatchTarget[];
+  error?: unknown;
+};
+
 export type KanbanServiceOptions = {
   provider: KanbanProvider;
   adapter: KanbanProviderAdapter;
@@ -168,6 +176,9 @@ export type KanbanServiceOptions = {
   onChange?: (board: KanbanBoard) => void;
   onWorkerSessionChanged?: (threadId: string) => void;
   onError?: (error: unknown) => void;
+  onWatchModeChanged?: (state: KanbanWatchModeChange) => void;
+  watchFallbackSyncMs?: number;
+  watchRecoveryIntervalMs?: number;
 };
 const active = (run: KanbanRun) =>
   ["queued", "preparing", "running", "waiting"].includes(run.status);
@@ -193,6 +204,17 @@ const role = (board: KanbanBoard, value: KanbanStageRole) =>
 const AUTO_ARCHIVE_MS = 7 * 24 * 60 * 60 * 1000;
 const CLASSIFICATION_TIMEOUT_MS = 2 * 60_000;
 const WORKER_RESULT_RETRY_MS = 2_000;
+const WATCH_FALLBACK_SYNC_MS = 1_000;
+const WATCH_RECOVERY_INTERVAL_MS = 10_000;
+const WATCH_LIMIT_ERROR_CODES = new Set(["EMFILE", "ENFILE", "ENOSPC"]);
+const watchErrorCode = (error: unknown): string | undefined => {
+  const code = (error as NodeJS.ErrnoException | null | undefined)?.code;
+  return typeof code === "string" ? code : undefined;
+};
+const isWatchLimitError = (error: unknown): boolean => {
+  const code = watchErrorCode(error);
+  return code !== undefined && WATCH_LIMIT_ERROR_CODES.has(code);
+};
 const stageRole = (board: KanbanBoard, stageId: string) =>
   board.stages.find((stage) => stage.id === stageId)?.role ?? null;
 function requireWorkerProject(projectPath: string | null): string {
@@ -446,7 +468,11 @@ export class KanbanService {
   readonly store: KanbanStore;
   readonly workers: WorkerStore;
   readonly processes: WorkerProcessStore;
-  private watchers: FSWatcher[] = [];
+  private watchers = new Map<KanbanWatchTarget, FSWatcher>();
+  private watchDegraded = false;
+  private reportedWatchFailures = new Map<KanbanWatchTarget, string>();
+  private watchFallbackTimer: ReturnType<typeof setInterval> | null = null;
+  private watchRecoveryTimer: ReturnType<typeof setInterval> | null = null;
   private pumping = false;
   private again = false;
   private closed = true;
@@ -1933,21 +1959,153 @@ export class KanbanService {
       );
     }
     await this.refreshWorkerSignals().catch((error) => this.options.onError?.(error));
-    for (const path of [this.store.boardsDirectory, join(this.store.directory, "inbox")]) {
-      const watcher = watch(path, (_event, name) => {
-        if (name?.toString().endsWith(".json")) this.schedule();
-      });
-      watcher.on("error", (error) => this.options.onError?.(error));
-      this.watchers.push(watcher);
-    }
-    const workerWatcher = watch(this.processes.directory, (_event, name) => {
-      if (name?.toString() === "processes.json") this.schedule();
-    });
-    workerWatcher.on("error", (error) => this.options.onError?.(error));
-    this.watchers.push(workerWatcher);
+    this.stopWatchers();
+    this.ensureWatchers(false);
     // Recovery may read native history and ask a model about a finished turn. It must not
     // block HTTP readiness, including when an update rolls back against the same board.
     this.schedule();
+  }
+  watchStatus(): { degraded: boolean; missing: KanbanWatchTarget[] } {
+    const missing = this.watchTargets()
+      .map((target) => target.key)
+      .filter((key) => !this.watchers.has(key));
+    return { degraded: this.watchDegraded, missing };
+  }
+  private watchTargets(): Array<{
+    key: KanbanWatchTarget;
+    path: string;
+    matches: (name: string | Buffer | null | undefined) => boolean;
+  }> {
+    return [
+      {
+        key: "boards",
+        path: this.store.boardsDirectory,
+        matches: (name) => Boolean(name?.toString().endsWith(".json")),
+      },
+      {
+        key: "inbox",
+        path: join(this.store.directory, "inbox"),
+        matches: (name) => Boolean(name?.toString().endsWith(".json")),
+      },
+      {
+        key: "processes",
+        path: this.processes.directory,
+        matches: (name) => name?.toString() === "processes.json",
+      },
+    ];
+  }
+  private stopWatchers(): void {
+    if (this.watchFallbackTimer) {
+      clearInterval(this.watchFallbackTimer);
+      this.watchFallbackTimer = null;
+    }
+    if (this.watchRecoveryTimer) {
+      clearInterval(this.watchRecoveryTimer);
+      this.watchRecoveryTimer = null;
+    }
+    for (const watcher of this.watchers.values()) {
+      try {
+        watcher.close();
+      } catch {
+        /* Already closed. */
+      }
+    }
+    this.watchers.clear();
+    this.watchDegraded = false;
+    this.reportedWatchFailures.clear();
+  }
+  private ensureWatchers(retrying: boolean): void {
+    if (this.closed) return;
+    let newlyReportedError: unknown;
+    let firstDegradingError: unknown;
+    for (const target of this.watchTargets()) {
+      if (this.watchers.has(target.key)) continue;
+      try {
+        const watcher = fs.watch(target.path, (_event, name) => {
+          if (this.closed || this.watchers.get(target.key) !== watcher) return;
+          if (target.matches(name)) this.schedule();
+        });
+        watcher.on("error", (error) => this.handleWatcherError(target.key, watcher, error));
+        this.watchers.set(target.key, watcher);
+        this.reportedWatchFailures.delete(target.key);
+      } catch (error) {
+        if (!isWatchLimitError(error) && !retrying) {
+          this.stopWatchers();
+          throw error;
+        }
+        const code = watchErrorCode(error) ?? "WATCH_ERROR";
+        firstDegradingError ??= error;
+        if (this.reportedWatchFailures.get(target.key) !== code) {
+          this.reportedWatchFailures.set(target.key, code);
+          newlyReportedError ??= error;
+        }
+      }
+    }
+    if (newlyReportedError !== undefined) this.options.onError?.(newlyReportedError);
+    this.syncWatchMode(firstDegradingError);
+  }
+  private handleWatcherError(key: KanbanWatchTarget, watcher: FSWatcher, error: unknown): void {
+    if (this.closed || this.watchers.get(key) !== watcher) return;
+    if (!isWatchLimitError(error)) {
+      this.options.onError?.(error);
+      return;
+    }
+    this.watchers.delete(key);
+    try {
+      watcher.close();
+    } catch {
+      /* Already closed. */
+    }
+    const code = watchErrorCode(error) ?? "WATCH_ERROR";
+    if (this.reportedWatchFailures.get(key) !== code) {
+      this.reportedWatchFailures.set(key, code);
+      this.options.onError?.(error);
+    }
+    this.syncWatchMode(error);
+    this.schedule();
+  }
+  private syncWatchMode(error?: unknown): void {
+    const missing = this.watchTargets()
+      .map((target) => target.key)
+      .filter((key) => !this.watchers.has(key));
+    if (this.closed || missing.length === 0) {
+      if (this.watchFallbackTimer) {
+        clearInterval(this.watchFallbackTimer);
+        this.watchFallbackTimer = null;
+      }
+      if (this.watchRecoveryTimer) {
+        clearInterval(this.watchRecoveryTimer);
+        this.watchRecoveryTimer = null;
+      }
+      if (!this.closed && this.watchDegraded) {
+        this.watchDegraded = false;
+        this.reportedWatchFailures.clear();
+        this.options.onWatchModeChanged?.({ degraded: false, missing: [] });
+        // Catch any file updates that landed during the switchover window.
+        this.schedule();
+      }
+      return;
+    }
+    if (!this.watchFallbackTimer) {
+      this.watchFallbackTimer = setInterval(() => {
+        this.schedule();
+      }, this.options.watchFallbackSyncMs ?? WATCH_FALLBACK_SYNC_MS);
+      this.watchFallbackTimer.unref();
+    }
+    if (!this.watchRecoveryTimer) {
+      this.watchRecoveryTimer = setInterval(() => {
+        this.ensureWatchers(true);
+      }, this.options.watchRecoveryIntervalMs ?? WATCH_RECOVERY_INTERVAL_MS);
+      this.watchRecoveryTimer.unref();
+    }
+    if (!this.watchDegraded) {
+      this.watchDegraded = true;
+      this.options.onWatchModeChanged?.({
+        degraded: true,
+        missing,
+        ...(error !== undefined ? { error } : {}),
+      });
+    }
   }
   async close(): Promise<void> {
     this.closed = true;
@@ -1955,7 +2113,7 @@ export class KanbanService {
     this.workerResultRetries.clear();
     for (const timer of this.classificationTimers.values()) clearTimeout(timer);
     this.classificationTimers.clear();
-    for (const watcher of this.watchers.splice(0)) watcher.close();
+    this.stopWatchers();
     if (this.scheduled) clearTimeout(this.scheduled);
     this.scheduled = null;
     let timeout: ReturnType<typeof setTimeout> | undefined;

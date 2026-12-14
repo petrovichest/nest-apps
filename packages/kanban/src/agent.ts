@@ -22,24 +22,38 @@ import {join} from 'node:path';
 const [capPath,command,raw='{}']=process.argv.slice(2);
 if(!capPath||!command)throw new Error('Usage: node agent.mjs capability.json COMMAND JSON');
 const cap=JSON.parse(await readFile(capPath,'utf8'));
-const id=randomUUID(), resultPath=join(cap.directory,'results',id+'.json');
+const id=randomUUID(), resultsDir=join(cap.directory,'results'), resultPath=join(resultsDir,id+'.json');
 const inbox=join(cap.directory,'inbox');
 const path=join(inbox,id+'.json'), temporary=path+'.tmp';
 const request=JSON.stringify({id,boardId:cap.boardId,runId:cap.runId,token:cap.token,command,payload:JSON.parse(raw)});
+const watchLimit=(e)=>e&&(e.code==='EMFILE'||e.code==='ENFILE'||e.code==='ENOSPC');
 // Root workers hand off to the service user who owns the inbox.
 const owner=process.geteuid?.()===0 ? await stat(inbox) : null;
 const file=await open(temporary,'wx',0o600);
-let watcher,timeout,published=false;
+let watcher,poll,timeout,published=false;
 try{
  try{
   await file.writeFile(request);
   if(owner)await file.chown(owner.uid,owner.gid);
  }finally{await file.close();}
- watcher=watch(join(cap.directory,'results'));
+ try{
+  watcher=watch(resultsDir);
+ }catch(e){
+  if(!watchLimit(e))throw e;
+  await stat(resultsDir);
+ }
  const finished=new Promise((resolve,reject)=>{
- let checking=false,changed=false;
- const check=async()=>{changed=true;if(checking)return;checking=true;try{while(changed){changed=false;try{const r=JSON.parse(await readFile(resultPath,'utf8'));if(r.ok)resolve(r);else reject(new Error(r.error));return;}catch(e){if(e.code!=='ENOENT'){reject(e);return;}}}}finally{checking=false;}};
- watcher.on('change',()=>void check());watcher.on('error',reject);
+ let checking=false,changed=false,settled=false;
+ const finish=(fn,value)=>{if(settled)return;settled=true;if(poll){clearInterval(poll);poll=undefined;}fn(value);};
+ const check=async()=>{if(settled)return;changed=true;if(checking)return;checking=true;try{while(changed&&!settled){changed=false;try{const r=JSON.parse(await readFile(resultPath,'utf8'));if(r.ok)finish(resolve,r);else finish(reject,new Error(r.error));return;}catch(e){if(e.code!=='ENOENT'){finish(reject,e);return;}}}}finally{checking=false;}};
+ const startPoll=()=>{if(poll||settled)return;poll=setInterval(()=>void check(),100);poll.unref?.();};
+ if(watcher){
+  const activeWatcher=watcher;
+  activeWatcher.on('change',()=>void check());
+  activeWatcher.on('error',(e)=>{if(watcher!==activeWatcher)return;if(watchLimit(e)){watcher=undefined;try{activeWatcher.close();}catch{}startPoll();void check();}else finish(reject,e);});
+ }else{
+  startPoll();
+ }
  void check();
  });
  // Hold watcher errors until publication has finished.
@@ -51,6 +65,7 @@ try{
  process.stdout.write(JSON.stringify(result.result)+'\\n');
 }finally{
  clearTimeout(timeout);
+ if(poll)clearInterval(poll);
  watcher?.close();
  if(!published)await rm(temporary,{force:true});
 }
