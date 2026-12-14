@@ -1884,12 +1884,20 @@ describe("NewSession", () => {
     renderNewSession();
     const picker = await screen.findByRole("group", { name: "Выбрать работника" });
     Object.defineProperty(picker, "clientWidth", { configurable: true, value: 300 });
-    Object.defineProperty(picker, "scrollWidth", { configurable: true, value: 600 });
+    Object.defineProperty(picker, "scrollWidth", { configurable: true, value: 300 });
     picker.scrollLeft = 0;
 
-    // Trigger scroll sync to compute initial right-only fade.
+    // Non-overflowing strip disables overflow and edge masks so shadows are never clipped.
     fireEvent.scroll(picker);
+    expect(picker.dataset.overflow).toBe("false");
     expect(picker.style.getPropertyValue("--worker-picker-fade-left")).toBe("0px");
+    expect(picker.style.getPropertyValue("--worker-picker-fade-right")).toBe("0px");
+
+    // Overflowing strip activates directional fade (outer shadow tail at 0, full fade where hidden).
+    Object.defineProperty(picker, "scrollWidth", { configurable: true, value: 600 });
+    fireEvent.scroll(picker);
+    expect(picker.dataset.overflow).toBe("true");
+    expect(picker.style.getPropertyValue("--worker-picker-fade-left")).toBe("16px");
     expect(picker.style.getPropertyValue("--worker-picker-fade-right")).toBe("32px");
 
     // Vertical wheel translates into horizontal scrollLeft and prevents default vertical scroll.
@@ -1915,16 +1923,177 @@ describe("NewSession", () => {
     picker.dispatchEvent(horizontalWheel);
     expect(horizontalWheel.defaultPrevented).toBe(false);
 
-    // Focus and click call scrollIntoView with nearest alignment.
-    const secondChip = screen.getByRole("button", { name: "Фронтенд" });
-    const scrollIntoView = vi.fn();
-    secondChip.scrollIntoView = scrollIntoView;
-    fireEvent.focus(secondChip);
-    expect(scrollIntoView).toHaveBeenCalledWith(
-      expect.objectContaining({ block: "nearest", inline: "nearest" }),
+    // Focusing a partially clipped right chip explicitly scrolls container clear of the fade zone.
+    const thirdChip = screen.getByRole("button", { name: "Бэкенд" });
+    vi.spyOn(picker, "getBoundingClientRect").mockReturnValue({
+      left: 0,
+      right: 300,
+      top: 0,
+      bottom: 50,
+      width: 300,
+      height: 50,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    });
+    vi.spyOn(thirdChip, "getBoundingClientRect").mockReturnValue({
+      left: 240,
+      right: 330,
+      top: 10,
+      bottom: 44,
+      width: 90,
+      height: 34,
+      x: 240,
+      y: 10,
+      toJSON: () => ({}),
+    });
+    fireEvent.focus(thirdChip);
+    // itemRight = 120 + 330 = 450; target = 450 - 300 + (32 + 10) = 192.
+    expect(picker.scrollLeft).toBe(192);
+  });
+
+  it("persists picked worker across reload during pending text submission without creating a Kanban card", async () => {
+    const worker: WorkerProfile = {
+      id: "frontend",
+      projectKey: "codex-nest",
+      name: "Фронтенд",
+      role: "UI",
+      instructions: "",
+      settings: {},
+      revision: 1,
+    };
+    const pendingCreation = deferred<{ thread: ThreadSummary }>();
+    const createProjectThread = vi.fn().mockReturnValue(pendingCreation.promise);
+    const workerCatalogue = vi.fn().mockResolvedValue({
+      common: [],
+      projects: [{ projectId: project.id, workers: [worker] }],
+    });
+    const firstContext = mockConnection({ createProjectThread, workerCatalogue });
+    connection.mockReturnValue(firstContext);
+
+    const firstRender = renderNewSession();
+    const textbox = await screen.findByRole("textbox", { name: "Сообщение для Codex" });
+    fireEvent.change(textbox, { target: { value: "Перезагрузка при создании" } });
+    fireEvent.click(await screen.findByRole("button", { name: "Фронтенд" }));
+    fireEvent.click(screen.getByRole("button", { name: "Отправить" }));
+
+    await waitFor(() =>
+      expect(drafts.save.mock.calls.some((call) => call[3]?.submission?.staged)).toBe(true),
     );
-    fireEvent.click(secondChip);
-    expect(scrollIntoView).toHaveBeenCalledTimes(2);
+    const stagedSave = drafts.save.mock.calls.find((call) => call[3]?.submission?.staged)![3];
+    expect(stagedSave.workerId).toBeUndefined();
+    expect(stagedSave.selectedWorkerId).toBe("frontend");
+    expect(stagedSave.selectedWorkerSession).toEqual({
+      workerId: "frontend",
+      name: "Фронтенд",
+      projectKey: "codex-nest",
+    });
+    firstRender.unmount();
+
+    // Simulate reload on /new?projectId=project with the saved local draft.
+    const storedDraft: LocalNewSessionDraft = {
+      key: `new-session:${project.id}`,
+      connectionKey: "k",
+      projectId: project.id,
+      selectedWorkerId: stagedSave.selectedWorkerId,
+      selectedWorkerSession: stagedSave.selectedWorkerSession,
+      clientCreationId: stagedSave.clientCreationId,
+      value: { input: "", images: [], goalMode: false, annotations: [] },
+      phase: "creating",
+      threadId: null,
+      thread: null,
+      revision: 1,
+      settings: stagedSave.settings,
+      submission: stagedSave.submission,
+      updatedAt: Date.now(),
+    };
+    drafts.load.mockResolvedValue(storedDraft);
+    const recoveredCreate = vi.fn().mockResolvedValue({
+      thread: {
+        ...thread,
+        workerSession: { workerId: worker.id, name: worker.name, projectKey: worker.projectKey },
+      },
+    });
+    const sendReliable = vi.fn().mockResolvedValue("delivered");
+    const reloadContext = mockConnection({
+      createProjectThread: recoveredCreate,
+      sendReliable,
+      workerCatalogue,
+    });
+    connection.mockReturnValue(reloadContext);
+
+    renderNewSession();
+    await waitFor(() => expect(recoveredCreate).toHaveBeenCalledOnce());
+    expect(document.querySelector(".workspace-worker-name")).toHaveTextContent("Фронтенд");
+    expect(recoveredCreate).toHaveBeenCalledWith(
+      project.id,
+      stagedSave.clientCreationId,
+      expect.objectContaining({ input: "Перезагрузка при создании" }),
+      "frontend",
+    );
+    await waitFor(() => expect(sendReliable).toHaveBeenCalledOnce());
+    expect(reloadContext.api.createKanbanCard).not.toHaveBeenCalled();
+  });
+
+  it("persists picked worker across reload during pending voice submission without creating a Kanban card", async () => {
+    const worker: WorkerProfile = {
+      id: "frontend",
+      projectKey: "codex-nest",
+      name: "Фронтенд",
+      role: "UI",
+      instructions: "",
+      settings: {},
+      revision: 1,
+    };
+    const storedVoiceDraft: LocalNewSessionDraft = {
+      key: `new-session:${project.id}`,
+      connectionKey: "k",
+      projectId: project.id,
+      selectedWorkerId: "frontend",
+      selectedWorkerSession: {
+        workerId: "frontend",
+        name: "Фронтенд",
+        projectKey: "codex-nest",
+      },
+      clientCreationId: "voice-creation-id",
+      value: { input: "Голосовой контекст", images: [], goalMode: false, annotations: [] },
+      phase: "creating",
+      threadId: null,
+      thread: null,
+      revision: 1,
+      settings: { collaborationMode: "default" },
+      voiceSubmission: {
+        recording: {
+          id: "rec-1",
+          audio: new Blob(["voice"], { type: "audio/webm" }),
+          durationMs: 12_000,
+          selection: { start: 0, end: 0 },
+        },
+        draft: { input: "Голосовой контекст", images: [], goalMode: false, annotations: [] },
+      },
+      updatedAt: Date.now(),
+    };
+    drafts.load.mockResolvedValue(storedVoiceDraft);
+    const createProjectThread = vi.fn().mockResolvedValue({
+      thread: {
+        ...thread,
+        workerSession: { workerId: worker.id, name: worker.name, projectKey: worker.projectKey },
+      },
+    });
+    const queueVoiceRecording = vi.fn().mockResolvedValue(undefined);
+    const reloadContext = mockConnection({ createProjectThread, queueVoiceRecording });
+    connection.mockReturnValue(reloadContext);
+
+    renderNewSession(voiceConfig);
+    await waitFor(() => expect(createProjectThread).toHaveBeenCalledOnce());
+    expect(createProjectThread).toHaveBeenCalledWith(
+      project.id,
+      "voice-creation-id",
+      expect.objectContaining({ input: "Голосовой контекст" }),
+      "frontend",
+    );
+    await waitFor(() => expect(queueVoiceRecording).toHaveBeenCalledOnce());
+    expect(reloadContext.api.createKanbanCard).not.toHaveBeenCalled();
   });
 });
 

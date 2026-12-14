@@ -2647,6 +2647,8 @@ a.native-subagent-row:hover strong {
     transparent
   );
 
+  position: relative;
+  z-index: 0;
   display: flex;
   flex-wrap: nowrap;
   align-items: center;
@@ -2654,14 +2656,36 @@ a.native-subagent-row:hover strong {
   overflow-x: auto;
   overflow-y: hidden;
   /* Vertical bleed keeps floating chip shadows intact while matching composer-box width. */
-  padding: 20px 12px 22px;
+  padding: 20px 20px 22px;
   margin: -16px 0 -4px;
-  scroll-padding-inline: 32px;
+  scroll-padding-inline: 40px;
   overscroll-behavior-x: contain;
   -webkit-overflow-scrolling: touch;
   scrollbar-width: none;
   -webkit-mask-image: var(--worker-picker-mask);
   mask-image: var(--worker-picker-mask);
+}
+
+.new-session-worker-picker[data-overflow="false"] {
+  overflow: visible;
+  -webkit-mask-image: none;
+  mask-image: none;
+}
+
+/* Keep notices and retry actions stacked above the worker picker's top shadow bleed. */
+.composer-cards,
+.composer-base
+  > :is(
+    .composer-error,
+    .composer-empty-projects,
+    .input-availability-notice,
+    .new-session-storage-warning,
+    .new-session-retry,
+    .team-session-upgrade,
+    .subagent-activity-bar
+  ) {
+  position: relative;
+  z-index: 1;
 }
 
 .new-session-worker-picker::-webkit-scrollbar {
@@ -2733,9 +2757,9 @@ a.native-subagent-row:hover strong {
 @media (max-width: 820px) {
   .new-session-worker-picker {
     gap: var(--space-1-5);
-    padding: 18px 8px 20px;
+    padding: 18px 16px 20px;
     margin: -14px 0 -4px;
-    scroll-padding-inline: 24px;
+    scroll-padding-inline: 32px;
   }
 
   .new-session-worker-chip {

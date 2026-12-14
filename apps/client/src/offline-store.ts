@@ -16,6 +16,7 @@ import type {
   VoiceTranscriptionMode,
   UserInputVoiceTarget,
   UpdateUserInputDraftRequest,
+  WorkerSessionSummary,
 } from "@codexnest/protocol";
 
 import type { ConnectionSettings } from "./storage";
@@ -59,6 +60,9 @@ export type LocalNewSessionDraft = {
   key: string;
   connectionKey: string;
   projectId: string;
+  workerId?: string;
+  selectedWorkerId?: string;
+  selectedWorkerSession?: WorkerSessionSummary;
   clientCreationId?: string;
   value: UpdateThreadDraftRequest;
   phase?: "creating" | "transferring";
@@ -430,6 +434,8 @@ export async function saveNewSessionDraft(
   value: UpdateThreadDraftRequest,
   preparation: {
     workerId?: string;
+    selectedWorkerId?: string;
+    selectedWorkerSession?: WorkerSessionSummary;
     clientCreationId?: string;
     phase: "creating" | "transferring";
     threadId: string | null;

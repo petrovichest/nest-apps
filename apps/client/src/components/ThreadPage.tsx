@@ -214,6 +214,7 @@ type NewSessionPreparation = {
   active: boolean;
   projectId: string;
   workerId?: string;
+  workerSession?: WorkerSessionSummary;
   workerDraftUpdatedAt?: number;
   clientCreationId: string;
   value: UpdateThreadDraftRequest;
@@ -700,7 +701,11 @@ export function ThreadPage({
   const [storageWarning, setStorageWarning] = useState(false);
   const [projectWorkers, setProjectWorkers] = useState<WorkerProfile[]>([]);
   const [pickedWorker, setPickedWorker] = useState<WorkerProfile | null>(null);
+  const [recoveredWorkerSession, setRecoveredWorkerSession] = useState<
+    WorkerSessionSummary | undefined
+  >(undefined);
   const [workerPickerEl, setWorkerPickerEl] = useState<HTMLDivElement | null>(null);
+  const workerPickerRevealFrameRef = useRef<number | null>(null);
   const [pendingSettings, setPendingSettings] = useState<ClientSessionSettings>(() =>
     clientSessionSettings({
       ...initialSessionSettings(
@@ -1524,6 +1529,12 @@ export function ThreadPage({
             snapshot.value,
             {
               ...(draftWorkerId ? { workerId: draftWorkerId } : {}),
+              ...(!draftWorkerId && snapshot.workerId
+                ? { selectedWorkerId: snapshot.workerId }
+                : {}),
+              ...(!draftWorkerId && snapshot.workerSession
+                ? { selectedWorkerSession: snapshot.workerSession }
+                : {}),
               clientCreationId: snapshot.clientCreationId,
               phase: snapshot.phase,
               threadId: snapshot.threadId,
@@ -1710,13 +1721,19 @@ export function ThreadPage({
    * A session started in a project is a task in progress on the project's board. Its text is read
    * from the session when a recording carries it; the session works without its card.
    */
-  function joinBoard(projectId: string, createdThreadId: string, description: string) {
-    if (!application.supportsKanban || preparationRef.current.workerId) return;
+  function joinBoard(projectId: string, createdThread: ThreadSummary, description: string) {
+    if (
+      !application.supportsKanban ||
+      preparationRef.current.workerId ||
+      Boolean(createdThread.workerSession)
+    ) {
+      return;
+    }
     void api
       .createKanbanCard(projectId, {
         description,
-        clientCreationId: `session:${createdThreadId}`,
-        threadId: createdThreadId,
+        clientCreationId: `session:${createdThread.id}`,
+        threadId: createdThread.id,
       })
       .catch(() => undefined);
   }
@@ -2222,7 +2239,7 @@ export function ThreadPage({
         assertPreparationGeneration(generation);
         submission.draft = structuredClone(preparationRef.current.value);
         let thread = await ensureCreatedThread(activeProject, generation);
-        joinBoard(activeProject.id, thread.id, "");
+        joinBoard(activeProject.id, thread, "");
         thread = await applyPendingSettings(thread, generation);
         await uploadPreparationFiles(thread.id, generation);
         assertPreparationGeneration(generation);
@@ -2462,9 +2479,26 @@ export function ThreadPage({
         stored?.submission || stored?.voiceSubmission ? (stored.threadId ?? null) : null;
       if (storedThreadId && stored?.threadDraftUpdatedAt !== undefined)
         savedDraftUpdatedAtRef.current.set(storedThreadId, stored.threadDraftUpdatedAt);
+      const hasPendingSubmission = Boolean(stored?.submission || stored?.voiceSubmission);
+      const recoveredWorkerId =
+        workerId ??
+        (hasPendingSubmission
+          ? (stored?.selectedWorkerId ?? stored?.thread?.workerSession?.workerId)
+          : undefined);
+      const recoveredSession =
+        !workerId && hasPendingSubmission
+          ? (stored?.selectedWorkerSession ??
+            stored?.thread?.workerSession ??
+            (recoveredWorkerId
+              ? { workerId: recoveredWorkerId, name: recoveredWorkerId }
+              : undefined))
+          : undefined;
+      if (recoveredSession) setRecoveredWorkerSession(recoveredSession);
       preparationRef.current = {
         ...current,
         projectId: newSessionProject.id,
+        workerId: current.workerId ?? recoveredWorkerId,
+        workerSession: current.workerSession ?? recoveredSession,
         workerDraftUpdatedAt: workerId
           ? (stored?.updatedAt ?? performance.timeOrigin + performance.now())
           : undefined,
@@ -2561,15 +2595,34 @@ export function ThreadPage({
     !createdThreadId &&
     !busy;
 
+  const isCompactWorkerPickerViewport = () =>
+    typeof window !== "undefined" &&
+    typeof window.matchMedia === "function" &&
+    window.matchMedia("(max-width: 820px)").matches;
+
   const syncWorkerPickerFades = useCallback((node: HTMLDivElement | null) => {
     if (!node) return;
     const maxScroll = Math.max(0, node.scrollWidth - node.clientWidth);
+    const overflowing = maxScroll > 1;
+    node.dataset.overflow = overflowing ? "true" : "false";
+    if (!overflowing) {
+      node.style.setProperty("--worker-picker-fade-left", "0px");
+      node.style.setProperty("--worker-picker-fade-right", "0px");
+      return;
+    }
     const scrollLeft = Math.max(0, Math.min(maxScroll, node.scrollLeft));
-    const fadeSize = Math.min(32, node.clientWidth / 2);
-    node.style.setProperty("--worker-picker-fade-left", `${Math.min(fadeSize, scrollLeft)}px`);
+    const compact = isCompactWorkerPickerViewport();
+    const overflowFade = Math.min(compact ? 24 : 32, node.clientWidth / 2);
+    // Dissolve only the outer shadow tail inside padding-inline so first/last chips stay 100% opaque
+    // without a hard vertical shadow clip at the container edge.
+    const shadowTailFade = compact ? 12 : 16;
+    node.style.setProperty(
+      "--worker-picker-fade-left",
+      `${Math.max(shadowTailFade, Math.min(overflowFade, scrollLeft))}px`,
+    );
     node.style.setProperty(
       "--worker-picker-fade-right",
-      `${Math.min(fadeSize, maxScroll - scrollLeft)}px`,
+      `${Math.max(shadowTailFade, Math.min(overflowFade, maxScroll - scrollLeft))}px`,
     );
   }, []);
 
@@ -2600,6 +2653,10 @@ export function ThreadPage({
     return () => {
       workerPickerEl.removeEventListener("wheel", handleWheel);
       observer?.disconnect();
+      if (workerPickerRevealFrameRef.current !== null) {
+        window.cancelAnimationFrame(workerPickerRevealFrameRef.current);
+        workerPickerRevealFrameRef.current = null;
+      }
     };
   }, [workerPickerEl, projectWorkers, syncWorkerPickerFades]);
 
@@ -3676,7 +3733,7 @@ export function ThreadPage({
       } else if (submission) submission.staged = stagedInPreparation;
       let thread = await ensureCreatedThread(activeProject, generation);
       assertPreparationGeneration(generation);
-      joinBoard(activeProject.id, thread.id, completeInput);
+      joinBoard(activeProject.id, thread, completeInput);
       thread = await applyPendingSettings(thread, generation);
       assertPreparationGeneration(generation);
       preparationRef.current = { ...preparationRef.current, thread };
@@ -4402,6 +4459,13 @@ export function ThreadPage({
     preparationRef.current = {
       ...preparationRef.current,
       workerId: nextWorker?.id,
+      workerSession: nextWorker
+        ? {
+            workerId: nextWorker.id,
+            name: nextWorker.name,
+            projectKey: nextWorker.projectKey,
+          }
+        : undefined,
       settings: nextSettings,
     };
     setPickedWorker(nextWorker);
@@ -4415,17 +4479,55 @@ export function ThreadPage({
     }
   }
 
-  function revealWorkerChip(button: HTMLButtonElement): void {
-    if (typeof button.scrollIntoView !== "function") return;
-    const reduceMotion =
-      typeof window !== "undefined" &&
-      typeof window.matchMedia === "function" &&
-      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-    button.scrollIntoView({
-      block: "nearest",
-      inline: "nearest",
-      behavior: reduceMotion ? "auto" : "smooth",
-    });
+  function revealWorkerChip(button: HTMLButtonElement, immediate = false): void {
+    const container = workerPickerEl;
+    if (!container) return;
+    const applyScroll = () => {
+      const maxScroll = Math.max(0, container.scrollWidth - container.clientWidth);
+      if (maxScroll <= 1) return;
+      const containerRect = container.getBoundingClientRect();
+      const buttonRect = button.getBoundingClientRect();
+      if (containerRect.width <= 0 || buttonRect.width <= 0) return;
+      const compact = isCompactWorkerPickerViewport();
+      const fadeSize = Math.min(compact ? 24 : 32, container.clientWidth / 2);
+      // Safe inset clears both the edge fade and the focus-visible outline.
+      const safeInset = fadeSize + 10;
+      const currentLeft = container.scrollLeft;
+      const itemLeft = currentLeft + (buttonRect.left - containerRect.left);
+      const itemRight = itemLeft + buttonRect.width;
+      const visibleLeft = currentLeft + (currentLeft > 1 ? safeInset : 0);
+      const visibleRight =
+        currentLeft + container.clientWidth - (maxScroll - currentLeft > 1 ? safeInset : 0);
+
+      let target = currentLeft;
+      if (itemLeft < visibleLeft) {
+        target = Math.max(0, itemLeft - safeInset);
+      } else if (itemRight > visibleRight) {
+        target = Math.min(maxScroll, itemRight - container.clientWidth + safeInset);
+      }
+      if (Math.abs(target - currentLeft) < 0.5) return;
+      const reduceMotion =
+        immediate ||
+        (typeof window !== "undefined" &&
+          typeof window.matchMedia === "function" &&
+          window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+      if (reduceMotion || typeof container.scrollTo !== "function") {
+        container.scrollLeft = target;
+        syncWorkerPickerFades(container);
+      } else {
+        container.scrollTo({ left: target, behavior: "smooth" });
+      }
+    };
+    applyScroll();
+    if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
+      if (workerPickerRevealFrameRef.current !== null) {
+        window.cancelAnimationFrame(workerPickerRevealFrameRef.current);
+      }
+      workerPickerRevealFrameRef.current = window.requestAnimationFrame(() => {
+        workerPickerRevealFrameRef.current = null;
+        applyScroll();
+      });
+    }
   }
 
   const workspaceSummary =
@@ -4433,7 +4535,7 @@ export function ThreadPage({
     preparationRef.current.thread ??
     pendingThreadSummary(newSessionProject!, pendingSettings);
   const preparingWorkerId = preparationRef.current.active
-    ? (pickedWorker?.id ?? preparationRef.current.workerId)
+    ? (pickedWorker?.id ?? recoveredWorkerSession?.workerId ?? preparationRef.current.workerId)
     : undefined;
   const workerSession =
     workspaceSummary.workerSession ??
@@ -4444,10 +4546,12 @@ export function ThreadPage({
             name: pickedWorker.name,
             projectKey: pickedWorker.projectKey,
           }
-        : (initialNewSessionRef.current.worker ?? {
-            workerId: preparingWorkerId,
-            name: preparingWorkerId,
-          })
+        : recoveredWorkerSession && recoveredWorkerSession.workerId === preparingWorkerId
+          ? recoveredWorkerSession
+          : (initialNewSessionRef.current.worker ?? {
+              workerId: preparingWorkerId,
+              name: preparingWorkerId,
+            })
       : undefined);
   const architectSession = workerSession?.workerId === WORKER_ARCHITECT_ID;
   const workerName = architectSession ? t("Архитектор") : workerSession?.name;
@@ -5631,7 +5735,7 @@ export function ThreadPage({
                       aria-pressed={selected}
                       title={worker.role ? `${worker.name} — ${worker.role}` : worker.name}
                       onMouseDown={preserveWorkerChipFocus}
-                      onFocus={(event) => revealWorkerChip(event.currentTarget)}
+                      onFocus={(event) => revealWorkerChip(event.currentTarget, true)}
                       onClick={(event) => {
                         revealWorkerChip(event.currentTarget);
                         togglePickedWorker(worker);
