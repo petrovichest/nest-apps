@@ -9,7 +9,10 @@ import type {
   ThreadDraft,
   ThreadSummary,
   TranscriptionConfigResponse,
+  WorkerCatalogue,
+  WorkerProfile,
 } from "@codexnest/protocol";
+import { WORKER_ARCHITECT_ID } from "@codexnest/protocol";
 
 import { ApiClientError } from "../api";
 import { mergeProjectDraft } from "@codexnest/protocol";
@@ -1397,6 +1400,450 @@ describe("NewSession", () => {
     await screen.findByText("Delivery rejected");
     expect(textbox).toHaveValue("Я вообще не знаю, помоги пожалуйста\n\nв");
   });
+  it("renders only project workers in saved order and hides picker when empty, failed, or URL has workerId", async () => {
+    const workers: WorkerProfile[] = [
+      {
+        id: "second",
+        projectKey: "codex-nest",
+        name: "Фронтенд",
+        role: "Клиент и UI",
+        instructions: "",
+        settings: {},
+        revision: 1,
+      },
+      {
+        id: "first",
+        projectKey: "codex-nest",
+        name: "Бэкенд",
+        role: "Сервер и API",
+        instructions: "",
+        settings: {},
+        revision: 1,
+      },
+    ];
+    const architect: WorkerProfile = {
+      id: WORKER_ARCHITECT_ID,
+      projectKey: null,
+      name: "Архитектор",
+      role: "Помогает создать работника",
+      instructions: "",
+      settings: {},
+      revision: 1,
+    };
+    const catalogue: WorkerCatalogue = {
+      common: [architect],
+      projects: [
+        { projectId: project.id, workers },
+        {
+          projectId: "other-project",
+          workers: [{ ...workers[0]!, id: "foreign", name: "Чужой работник" }],
+        },
+      ],
+    };
+    const workerCatalogue = vi.fn().mockResolvedValue(catalogue);
+    connection.mockReturnValue(mockConnection({ workerCatalogue }));
+    const firstRender = renderNewSession();
+    const picker = await screen.findByRole("group", { name: "Выбрать работника" });
+    expect(workerCatalogue).toHaveBeenCalledWith([project.id]);
+    const buttons = Array.from(picker.querySelectorAll("button"));
+    expect(buttons.map((button) => button.textContent)).toEqual(["Фронтенд", "Бэкенд"]);
+    expect(buttons.every((button) => button.getAttribute("aria-pressed") === "false")).toBe(true);
+    expect(screen.queryByText("Архитектор")).not.toBeInTheDocument();
+    expect(screen.queryByText("Чужой работник")).not.toBeInTheDocument();
+    expect(document.querySelector(".workspace-worker")).toBeNull();
+    firstRender.unmount();
+
+    // Empty project worker list hides the strip.
+    const emptyCatalogue = vi
+      .fn()
+      .mockResolvedValue({ common: [architect], projects: [{ projectId: project.id, workers: [] }] });
+    connection.mockReturnValue(mockConnection({ workerCatalogue: emptyCatalogue }));
+    const emptyRender = renderNewSession();
+    await waitFor(() => expect(emptyCatalogue).toHaveBeenCalledWith([project.id]));
+    expect(screen.queryByRole("group", { name: "Выбрать работника" })).not.toBeInTheDocument();
+    emptyRender.unmount();
+
+    // Failed workerCatalogue fails silently without error alert.
+    const failedCatalogue = vi.fn().mockRejectedValue(new Error("Catalogue unavailable"));
+    connection.mockReturnValue(mockConnection({ workerCatalogue: failedCatalogue }));
+    const failedRender = renderNewSession();
+    await waitFor(() => expect(failedCatalogue).toHaveBeenCalledWith([project.id]));
+    expect(screen.queryByRole("group", { name: "Выбрать работника" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    failedRender.unmount();
+
+    // URL with workerId never loads or renders the picker.
+    const urlWorkerCatalogue = vi.fn().mockResolvedValue(catalogue);
+    connection.mockReturnValue(mockConnection({ workerCatalogue: urlWorkerCatalogue }));
+    renderNewSession(undefined, "second");
+    await screen.findByRole("textbox", { name: "Сообщение для Codex" });
+    expect(urlWorkerCatalogue).not.toHaveBeenCalled();
+    expect(screen.queryByRole("group", { name: "Выбрать работника" })).not.toBeInTheDocument();
+  });
+
+  it("toggles project workers while preserving composer text, focus, and manually touched settings", async () => {
+    const models: ModelOption[] = [
+      {
+        id: "gpt-default",
+        displayName: "GPT Default",
+        description: "",
+        isDefault: true,
+        reasoningEfforts: [
+          { value: "low", description: null, isDefault: false },
+          { value: "medium", description: null, isDefault: true },
+          { value: "high", description: null, isDefault: false },
+        ],
+        serviceTiers: [],
+        supportsPersonality: true,
+      },
+      {
+        id: "gpt-alpha",
+        displayName: "GPT Alpha",
+        description: "",
+        isDefault: false,
+        reasoningEfforts: [
+          { value: "low", description: null, isDefault: false },
+          { value: "high", description: null, isDefault: true },
+        ],
+        serviceTiers: [],
+        supportsPersonality: true,
+      },
+      {
+        id: "gpt-beta",
+        displayName: "GPT Beta",
+        description: "",
+        isDefault: false,
+        reasoningEfforts: [
+          { value: "low", description: null, isDefault: false },
+          { value: "xhigh", description: null, isDefault: true },
+        ],
+        serviceTiers: [],
+        supportsPersonality: true,
+      },
+    ];
+    const alpha: WorkerProfile = {
+      id: "alpha",
+      projectKey: "codex-nest",
+      name: "Фронтенд",
+      role: "Клиент и UI",
+      instructions: "",
+      settings: {
+        codex: {
+          model: "gpt-alpha",
+          reasoningEffort: "high",
+          collaborationMode: "plan",
+        },
+      },
+      revision: 1,
+    };
+    const beta: WorkerProfile = {
+      id: "beta",
+      projectKey: "codex-nest",
+      name: "Бэкенд",
+      role: "Сервер и API",
+      instructions: "",
+      settings: {
+        codex: {
+          model: "gpt-beta",
+          reasoningEffort: "xhigh",
+          collaborationMode: "default",
+        },
+      },
+      revision: 1,
+    };
+    const workerCatalogue = vi.fn().mockResolvedValue({
+      common: [],
+      projects: [{ projectId: project.id, workers: [alpha, beta] }],
+    });
+    const updateThreadSettings = vi.fn(async (_id, patch) => ({
+      ...thread,
+      settings: { ...thread.settings, ...patch },
+    }));
+    const createProjectThread = vi.fn().mockResolvedValue({
+      thread: {
+        ...thread,
+        workerSession: { workerId: beta.id, name: beta.name, projectKey: beta.projectKey },
+        settings: { model: "gpt-beta", reasoningEffort: "xhigh", collaborationMode: "default" },
+      },
+    });
+    const sendReliable = vi.fn().mockResolvedValue("delivered");
+    connection.mockReturnValue(
+      mockConnection({
+        models,
+        workerCatalogue,
+        updateThreadSettings,
+        createProjectThread,
+        sendReliable,
+      }),
+    );
+
+    renderNewSession();
+    const textbox = (await screen.findByRole("textbox", {
+      name: "Сообщение для Codex",
+    })) as HTMLTextAreaElement;
+    fireEvent.change(textbox, { target: { value: "Не теряй набранный текст" } });
+    textbox.focus();
+    expect(document.activeElement).toBe(textbox);
+
+    const alphaButton = await screen.findByRole("button", { name: "Фронтенд" });
+    const betaButton = screen.getByRole("button", { name: "Бэкенд" });
+    expect(alphaButton).toHaveAttribute("title", "Фронтенд — Клиент и UI");
+
+    // MouseDown on chip keeps focus in the composer textarea.
+    const mouseDownEvent = new MouseEvent("mousedown", { bubbles: true, cancelable: true });
+    alphaButton.dispatchEvent(mouseDownEvent);
+    expect(mouseDownEvent.defaultPrevented).toBe(true);
+    fireEvent.click(alphaButton);
+
+    expect(alphaButton).toHaveAttribute("aria-pressed", "true");
+    expect(betaButton).toHaveAttribute("aria-pressed", "false");
+    expect(document.querySelector(".workspace-worker-name")).toHaveTextContent("Фронтенд");
+    expect(textbox.value).toBe("Не теряй набранный текст");
+    expect(screen.getByRole("button", { name: "Выключить режим планирования" })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    const modelButton = screen.getByRole("button", { name: "Модель и уровень рассуждений" });
+    expect(modelButton).toHaveAttribute("title", "GPT Alpha · high");
+
+    // Manually change reasoning effort to low; this manual edit must survive worker switching/deselection.
+    fireEvent.click(modelButton);
+    fireEvent.click(await screen.findByRole("radio", { name: "low" }));
+    fireEvent.click(modelButton);
+    expect(modelButton).toHaveAttribute("title", "GPT Alpha · low");
+
+    // Switch to Beta: untouched model & collaborationMode update to Beta; manual reasoningEffort stays low.
+    fireEvent.click(betaButton);
+    expect(betaButton).toHaveAttribute("aria-pressed", "true");
+    expect(alphaButton).toHaveAttribute("aria-pressed", "false");
+    expect(document.querySelector(".workspace-worker-name")).toHaveTextContent("Бэкенд");
+    expect(screen.getByRole("button", { name: "Включить режим планирования" })).toHaveAttribute(
+      "aria-pressed",
+      "false",
+    );
+    expect(modelButton).toHaveAttribute("title", "GPT Beta · low");
+    expect(textbox.value).toBe("Не теряй набранный текст");
+
+    // Clicking Beta again deselects it: header resets, untouched model returns to default, manual effort persists.
+    fireEvent.click(betaButton);
+    expect(betaButton).toHaveAttribute("aria-pressed", "false");
+    expect(document.querySelector(".workspace-worker")).toBeNull();
+    expect(modelButton).toHaveAttribute("title", "GPT Default · low");
+    expect(textbox.value).toBe("Не теряй набранный текст");
+
+    // Re-select Beta and send: manual reasoningEffort=low overrides Beta's server default xhigh.
+    fireEvent.click(betaButton);
+    fireEvent.click(screen.getByRole("button", { name: "Отправить" }));
+
+    await waitFor(() => expect(createProjectThread).toHaveBeenCalledOnce());
+    expect(createProjectThread).toHaveBeenCalledWith(
+      project.id,
+      expect.any(String),
+      expect.objectContaining({ input: "Не теряй набранный текст" }),
+      "beta",
+    );
+    await waitFor(() =>
+      expect(updateThreadSettings).toHaveBeenCalledWith(thread.id, { reasoningEffort: "low" }),
+    );
+  });
+
+  it("sends text with picked worker without Kanban card and clears shared project draft", async () => {
+    const worker: WorkerProfile = {
+      id: "frontend",
+      projectKey: "codex-nest",
+      name: "Фронтенд",
+      role: "UI",
+      instructions: "",
+      settings: {},
+      revision: 1,
+    };
+    const creation = deferred<{ thread: ThreadSummary }>();
+    const createProjectThread = vi.fn().mockReturnValue(creation.promise);
+    const sendReliable = vi.fn().mockResolvedValue("delivered");
+    const readProjectDraft = vi.fn().mockResolvedValue({
+      input: "Сохранённый черновик проекта",
+      images: [],
+      goalMode: false,
+      annotations: [],
+      updatedAt: 42,
+    } satisfies ThreadDraft);
+    const workerCatalogue = vi.fn().mockResolvedValue({
+      common: [],
+      projects: [{ projectId: project.id, workers: [worker] }],
+    });
+    const context = mockConnection({
+      createProjectThread,
+      sendReliable,
+      readProjectDraft,
+      workerCatalogue,
+    });
+    connection.mockReturnValue(context);
+
+    renderNewSession();
+    const textbox = (await screen.findByRole("textbox", {
+      name: "Сообщение для Codex",
+    })) as HTMLTextAreaElement;
+    await waitFor(() => expect(textbox.value).toBe("Сохранённый черновик проекта"));
+
+    const chip = await screen.findByRole("button", { name: "Фронтенд" });
+    fireEvent.click(chip);
+    expect(textbox.value).toBe("Сохранённый черновик проекта");
+
+    fireEvent.click(screen.getByRole("button", { name: "Отправить" }));
+    // Picker hides as soon as submission starts.
+    await waitFor(() =>
+      expect(screen.queryByRole("group", { name: "Выбрать работника" })).not.toBeInTheDocument(),
+    );
+    await waitFor(() => expect(createProjectThread).toHaveBeenCalledOnce());
+    expect(createProjectThread).toHaveBeenCalledWith(
+      project.id,
+      expect.any(String),
+      expect.objectContaining({ input: "Сохранённый черновик проекта" }),
+      "frontend",
+    );
+
+    creation.resolve({
+      thread: {
+        ...thread,
+        workerSession: { workerId: worker.id, name: worker.name, projectKey: worker.projectKey },
+      },
+    });
+    await waitFor(() => expect(sendReliable).toHaveBeenCalledOnce());
+    expect(context.api.createKanbanCard).not.toHaveBeenCalled();
+    expect(sendReliable).toHaveBeenCalledWith(
+      thread.id,
+      expect.objectContaining({
+        input: "Сохранённый черновик проекта",
+        projectDraft: { projectId: project.id, updatedAt: 42 },
+      }),
+      expect.any(Function),
+      expect.objectContaining({ projectId: project.id }),
+    );
+    expect(sendReliable.mock.calls[0]?.[3]?.workerId).toBeUndefined();
+    await waitFor(() =>
+      expect(drafts.delete).toHaveBeenCalledWith(connectionSettings, project.id, undefined),
+    );
+  });
+
+  it("sends text as ordinary session with Kanban card when no worker is selected", async () => {
+    const worker: WorkerProfile = {
+      id: "frontend",
+      projectKey: "codex-nest",
+      name: "Фронтенд",
+      role: "UI",
+      instructions: "",
+      settings: {},
+      revision: 1,
+    };
+    const createProjectThread = vi.fn().mockResolvedValue({ thread });
+    const sendReliable = vi.fn().mockResolvedValue("delivered");
+    const workerCatalogue = vi.fn().mockResolvedValue({
+      common: [],
+      projects: [{ projectId: project.id, workers: [worker] }],
+    });
+    const context = mockConnection({ createProjectThread, sendReliable, workerCatalogue });
+    connection.mockReturnValue(context);
+
+    renderNewSession();
+    const chip = await screen.findByRole("button", { name: "Фронтенд" });
+    // Select then deselect to confirm full return to ordinary session.
+    fireEvent.click(chip);
+    fireEvent.click(chip);
+    expect(chip).toHaveAttribute("aria-pressed", "false");
+
+    const textbox = screen.getByRole("textbox", { name: "Сообщение для Codex" });
+    fireEvent.change(textbox, { target: { value: "Обычная задача" } });
+    fireEvent.click(screen.getByRole("button", { name: "Отправить" }));
+
+    await waitFor(() => expect(createProjectThread).toHaveBeenCalledOnce());
+    expect(createProjectThread).toHaveBeenCalledWith(project.id, expect.any(String), undefined);
+    await waitFor(() =>
+      expect(context.api.createKanbanCard).toHaveBeenCalledWith(project.id, {
+        description: "Обычная задача",
+        clientCreationId: `session:${thread.id}`,
+        threadId: thread.id,
+      }),
+    );
+  });
+
+  it("sends first voice message with a picked worker without creating a Kanban card", async () => {
+    const worker: WorkerProfile = {
+      id: "frontend",
+      projectKey: "codex-nest",
+      name: "Фронтенд",
+      role: "UI",
+      instructions: "",
+      settings: {},
+      revision: 1,
+    };
+    installRecorder();
+    const creation = deferred<{ thread: ThreadSummary }>();
+    const upload = deferred<void>();
+    const createProjectThread = vi.fn().mockReturnValue(creation.promise);
+    const queueVoiceRecording = vi.fn().mockReturnValue(upload.promise);
+    const readProjectDraft = vi.fn().mockResolvedValue({
+      input: "Контекст голосом",
+      images: [],
+      goalMode: false,
+      annotations: [],
+      updatedAt: 77,
+    } satisfies ThreadDraft);
+    const workerCatalogue = vi.fn().mockResolvedValue({
+      common: [],
+      projects: [{ projectId: project.id, workers: [worker] }],
+    });
+    const context = mockConnection({
+      createProjectThread,
+      queueVoiceRecording,
+      readProjectDraft,
+      workerCatalogue,
+    });
+    connection.mockReturnValue(context);
+
+    renderNewSession(voiceConfig);
+    const textbox = (await screen.findByRole("textbox", {
+      name: "Сообщение для Codex",
+    })) as HTMLTextAreaElement;
+    await waitFor(() => expect(textbox.value).toBe("Контекст голосом"));
+
+    fireEvent.click(await screen.findByRole("button", { name: "Фронтенд" }));
+    fireEvent.click(screen.getByRole("button", { name: "Начать запись" }));
+    const stop = await screen.findByRole("button", { name: "Остановить запись" });
+    fireEvent.click(stop);
+
+    expect(await screen.findByRole("status", { name: "Отправляем запись" })).toBeInTheDocument();
+    expect(screen.queryByRole("group", { name: "Выбрать работника" })).not.toBeInTheDocument();
+
+    await waitFor(() => expect(createProjectThread).toHaveBeenCalledOnce());
+    expect(createProjectThread).toHaveBeenCalledWith(
+      project.id,
+      expect.any(String),
+      expect.objectContaining({ input: "Контекст голосом" }),
+      "frontend",
+    );
+
+    creation.resolve({
+      thread: {
+        ...thread,
+        workerSession: { workerId: worker.id, name: worker.name, projectKey: worker.projectKey },
+      },
+    });
+    await waitFor(() => expect(queueVoiceRecording).toHaveBeenCalledOnce());
+    expect(context.api.createKanbanCard).not.toHaveBeenCalled();
+
+    upload.resolve();
+    await waitFor(() =>
+      expect(drafts.delete).toHaveBeenCalledWith(connectionSettings, project.id, undefined),
+    );
+    await waitFor(() =>
+      expect(context.api.updateProjectDraft).toHaveBeenCalledWith(
+        project.id,
+        expect.objectContaining({ input: "Контекст голосом" }),
+        expect.objectContaining({ input: "" }),
+        { expectedUpdatedAt: 77 },
+      ),
+    );
+  });
 });
 
 function renderNewSession(transcriptionConfig?: TranscriptionConfigResponse, workerId?: string) {
@@ -1462,6 +1909,7 @@ function mockConnection({
   dispatch = vi.fn(),
   queueVoiceRecording = vi.fn(),
   createKanbanCard = vi.fn().mockResolvedValue({}),
+  workerCatalogue = vi.fn().mockResolvedValue({ common: [], projects: [] }),
 }: {
   readProjectDraft?: ReturnType<typeof vi.fn>;
   updateProjectDraft?: ReturnType<typeof vi.fn>;
@@ -1483,6 +1931,7 @@ function mockConnection({
   dispatch?: ReturnType<typeof vi.fn>;
   queueVoiceRecording?: ReturnType<typeof vi.fn>;
   createKanbanCard?: ReturnType<typeof vi.fn>;
+  workerCatalogue?: ReturnType<typeof vi.fn>;
 }) {
   return {
     api: {
@@ -1491,6 +1940,7 @@ function mockConnection({
       uploadProjectAttachment,
       createProjectThread,
       createKanbanCard,
+      workerCatalogue,
       uploadAttachment,
       readThread,
       sendQueuedNow,

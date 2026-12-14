@@ -2636,3 +2636,134 @@ a.native-subagent-row:hover strong {
   padding: 0;
   border: 0;
 }
+
+/* Project worker picker strip directly above the new-session composer. */
+.new-session-worker-picker {
+  --worker-picker-mask: linear-gradient(
+    to bottom,
+    transparent,
+    #000 var(--worker-picker-fade-top, 0px),
+    #000 calc(100% - var(--worker-picker-fade-bottom, 0px)),
+    transparent
+  );
+
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  align-content: flex-start;
+  gap: var(--space-1-5) var(--space-2);
+  max-height: 118px;
+  overflow-x: hidden;
+  overflow-y: auto;
+  /* Extra padding inside the scroll viewport keeps floating chip shadows unclipped. */
+  padding: 10px 16px 14px;
+  margin: -4px -16px 4px;
+  scroll-padding-block: 10px 14px;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: color-mix(in srgb, var(--color-muted) 28%, transparent) transparent;
+  -webkit-mask-image: var(--worker-picker-mask);
+  mask-image: var(--worker-picker-mask);
+}
+
+.new-session-worker-picker::-webkit-scrollbar {
+  width: 6px;
+}
+
+.new-session-worker-picker::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.new-session-worker-picker::-webkit-scrollbar-thumb {
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--color-muted) 35%, transparent);
+}
+
+.new-session-worker-chip {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: min(220px, 100%);
+  min-height: var(--control-height);
+  padding: 0 var(--space-3) 0 var(--space-1-5);
+  gap: var(--space-1-5);
+  border: 1px solid transparent;
+  border-radius: 999px;
+  background: transparent;
+  box-shadow: none;
+  color: var(--color-muted-strong);
+  font-size: var(--text-label);
+  font-weight: var(--weight-regular);
+  line-height: 20px;
+  -webkit-tap-highlight-color: transparent;
+  transition:
+    background-color var(--motion-fast) var(--motion-ease),
+    box-shadow var(--motion-fast) var(--motion-ease),
+    color var(--motion-fast) var(--motion-ease);
+}
+
+.new-session-worker-chip > svg {
+  flex: none;
+  width: 20px;
+  height: 20px;
+}
+
+.new-session-worker-chip-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+@media (hover: hover) {
+  .new-session-worker-chip:hover:not(:disabled, [aria-disabled="true"]) {
+    color: var(--color-ink-strong);
+    background: var(--color-floating);
+    box-shadow: var(--sidebar-surface-shadow);
+  }
+}
+
+.new-session-worker-chip:focus-visible:not(:disabled, [aria-disabled="true"]) {
+  color: var(--color-ink-strong);
+  background: var(--color-floating);
+  box-shadow: var(--sidebar-surface-shadow);
+}
+
+.new-session-worker-chip[aria-pressed="true"] {
+  color: var(--color-ink-strong);
+  background: var(--color-floating);
+  box-shadow: var(--sidebar-surface-shadow);
+}
+
+.new-session-worker-chip:active:not(:disabled, [aria-disabled="true"]) {
+  color: var(--color-ink-strong);
+  background: var(--sidebar-control-active);
+  box-shadow: var(--sidebar-pressed-shadow);
+}
+
+@media (max-width: 820px) {
+  .new-session-worker-picker {
+    gap: var(--space-1-5);
+    max-height: 108px;
+    padding: 8px 8px 12px;
+    margin: -4px -8px 4px;
+    scroll-padding-block: 8px 12px;
+  }
+
+  .new-session-worker-chip {
+    max-width: min(190px, 100%);
+    min-height: var(--control-touch-height);
+    padding: 0 var(--space-2-5) 0 var(--space-1-5);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .new-session-worker-chip {
+    transition: none;
+  }
+}
+
+@media (forced-colors: active) {
+  .new-session-worker-chip[aria-pressed="true"] {
+    border-color: Highlight;
+  }
+}

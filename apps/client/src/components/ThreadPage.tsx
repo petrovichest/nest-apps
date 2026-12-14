@@ -28,6 +28,7 @@ import {
   useMemo,
   useRef,
   useState,
+  type MouseEvent as ReactMouseEvent,
 } from "react";
 import { createPortal, flushSync } from "react-dom";
 import { defaultUrlTransform, type Components as MarkdownComponents } from "react-markdown";
@@ -65,6 +66,7 @@ import type {
   UpdateThreadSettingsRequest,
   VoiceTranscriptionMode,
   VoiceTranscriptionStatus,
+  WorkerProfile,
   WorkerSessionSummary,
 } from "@codexnest/protocol";
 
@@ -394,6 +396,19 @@ export function applySessionSettingsPatch(
   return next;
 }
 
+function mergePendingWorkerSettings(
+  baseSettings: ClientSessionSettings,
+  currentSettings: ClientSessionSettings,
+  workerSettings: SessionSettings | undefined,
+  touched: ReadonlySet<PendingSettingsField>,
+): ClientSessionSettings {
+  const target = clientSessionSettings({
+    ...baseSettings,
+    ...workerSettings,
+  });
+  return applySessionSettingsPatch(target, settingsPatchBetween(target, currentSettings, touched));
+}
+
 function settingsPatchBetween(
   current: SessionSettings,
   target: ClientSessionSettings,
@@ -683,6 +698,9 @@ export function ThreadPage({
   );
   const [preparationRetry, setPreparationRetry] = useState(0);
   const [storageWarning, setStorageWarning] = useState(false);
+  const [projectWorkers, setProjectWorkers] = useState<WorkerProfile[]>([]);
+  const [pickedWorker, setPickedWorker] = useState<WorkerProfile | null>(null);
+  const workerPickerRef = useRef<HTMLDivElement>(null);
   const [pendingSettings, setPendingSettings] = useState<ClientSessionSettings>(() =>
     clientSessionSettings({
       ...initialSessionSettings(
@@ -1479,8 +1497,8 @@ export function ThreadPage({
       submissions = new Map();
       pendingNewSessionSubmissions.set(api, submissions);
     }
-    const { projectId, workerId } = preparationRef.current;
-    const scope = newSessionScopeKey(projectId, workerId);
+    const { projectId } = preparationRef.current;
+    const scope = newSessionScopeKey(projectId, initialNewSessionRef.current.workerId);
     submissions.set(scope, operation);
     void operation
       .finally(() => {
@@ -1493,18 +1511,19 @@ export function ThreadPage({
     snapshot: NewSessionPreparation,
     keepalive = false,
   ): Promise<boolean> {
-    const key = newSessionDraftSaveKey(api.settings, snapshot.projectId, snapshot.workerId);
+    const draftWorkerId = initialNewSessionRef.current.workerId;
+    const key = newSessionDraftSaveKey(api.settings, snapshot.projectId, draftWorkerId);
     const request = (pendingNewSessionDraftSaves.get(key) ?? preparationDraftSaveChainRef.current)
       .catch(() => undefined)
       .then(async () => {
         const persistSubmission = async () => {
-          if (!snapshot.workerId && !snapshot.submission && !snapshot.voiceSubmission) return true;
+          if (!draftWorkerId && !snapshot.submission && !snapshot.voiceSubmission) return true;
           const saved = await saveNewSessionDraft(
             api.settings,
             snapshot.projectId,
             snapshot.value,
             {
-              ...(snapshot.workerId ? { workerId: snapshot.workerId } : {}),
+              ...(draftWorkerId ? { workerId: draftWorkerId } : {}),
               clientCreationId: snapshot.clientCreationId,
               phase: snapshot.phase,
               threadId: snapshot.threadId,
@@ -1606,7 +1625,7 @@ export function ThreadPage({
       !preparationRef.current.active ||
       !newSessionAdmitted ||
       preparationDiscardRef.current ||
-      (preparationRef.current.workerId && !newSessionHydrated)
+      (initialNewSessionRef.current.workerId && !newSessionHydrated)
     ) {
       return preparationDraftSaveChainRef.current;
     }
@@ -1673,7 +1692,7 @@ export function ThreadPage({
       ...current,
       value,
       revision: current.revision + 1,
-      ...(current.workerId
+      ...(initialNewSessionRef.current.workerId
         ? {
             workerDraftUpdatedAt: Math.max(
               performance.timeOrigin + performance.now(),
@@ -2045,7 +2064,7 @@ export function ThreadPage({
     const targetThreadId = preparationRef.current.threadId || activeThreadIdRef.current;
     if (preparationRef.current.active && !preparationRef.current.threadId) {
       const preparation = preparationRef.current;
-      if (preparation.workerId) {
+      if (initialNewSessionRef.current.workerId) {
         const files = selected.map((file) => ({
           file,
           attachment: {
@@ -2156,10 +2175,11 @@ export function ThreadPage({
     const current = preparationRef.current;
     if (!current.active) return flushDraft(targetThreadId, keepalive);
     const { workerDraftUpdatedAt } = current;
+    const draftWorkerId = initialNewSessionRef.current.workerId;
     // Reload can terminate the document before the queued IndexedDB write completes.
     if (
       keepalive &&
-      current.workerId &&
+      draftWorkerId &&
       !current.threadId &&
       !current.submission &&
       !current.voiceSubmission &&
@@ -2167,7 +2187,7 @@ export function ThreadPage({
       workerDraftUpdatedAt !== undefined &&
       workerDraftUpdatedAt > savedWorkerDraftUpdatedAtRef.current
     ) {
-      checkpointWorkerDraftText(api.settings, current.projectId, current.workerId, {
+      checkpointWorkerDraftText(api.settings, current.projectId, draftWorkerId, {
         clientCreationId: current.clientCreationId,
         updatedAt: workerDraftUpdatedAt,
         input: current.value.input,
@@ -2498,6 +2518,68 @@ export function ThreadPage({
       active = false;
     };
   }, [api.settings, newSessionProject?.id, foregroundEpoch, streamRecoveryEpoch, preparationRetry]);
+
+  useEffect(() => {
+    if (
+      !preparationRef.current.active ||
+      initialNewSessionRef.current.workerId ||
+      !newSessionProject?.id ||
+      typeof api.workerCatalogue !== "function"
+    ) {
+      setProjectWorkers([]);
+      return;
+    }
+    const projectId = newSessionProject.id;
+    let active = true;
+    void api.workerCatalogue([projectId]).then(
+      (catalogue) => {
+        if (!active) return;
+        const group = catalogue.projects.find((entry) => entry.projectId === projectId);
+        const workers = (group?.workers ?? []).filter(
+          (worker) => worker.id !== WORKER_ARCHITECT_ID,
+        );
+        setProjectWorkers(workers);
+      },
+      () => {
+        if (active) setProjectWorkers([]);
+      },
+    );
+    return () => {
+      active = false;
+    };
+  }, [api, newSessionProject?.id]);
+
+  const showNewSessionWorkerPicker =
+    preparationRef.current.active &&
+    !initialNewSessionRef.current.workerId &&
+    projectWorkers.length > 0 &&
+    pendingOptimisticMessage === null &&
+    !autoVoiceProgress &&
+    !preparingVoiceSubmission &&
+    !preparationRef.current.submission &&
+    !preparationRef.current.threadId &&
+    !createdThreadId &&
+    !busy;
+
+  const syncWorkerPickerFades = useCallback(() => {
+    const node = workerPickerRef.current;
+    if (!node) return;
+    const maxScroll = Math.max(0, node.scrollHeight - node.clientHeight);
+    const fadeTop = maxScroll > 1 && node.scrollTop > 1 ? "18px" : "0px";
+    const fadeBottom = maxScroll > 1 && node.scrollTop < maxScroll - 1 ? "22px" : "0px";
+    node.style.setProperty("--worker-picker-fade-top", fadeTop);
+    node.style.setProperty("--worker-picker-fade-bottom", fadeBottom);
+  }, []);
+
+  useLayoutEffect(() => {
+    if (!showNewSessionWorkerPicker) return;
+    syncWorkerPickerFades();
+    const node = workerPickerRef.current;
+    if (!node || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(syncWorkerPickerFades);
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [showNewSessionWorkerPicker, projectWorkers, syncWorkerPickerFades]);
 
   useEffect(() => {
     const voice = preparationRef.current.voiceSubmission;
@@ -3224,7 +3306,7 @@ export function ThreadPage({
   async function deletePreparationPersistence(projectId: string): Promise<void> {
     try {
       await preparationDraftSaveChainRef.current.catch(() => undefined);
-      await deleteNewSessionDraft(api.settings, projectId, preparationRef.current.workerId);
+      await deleteNewSessionDraft(api.settings, projectId, initialNewSessionRef.current.workerId);
     } catch {
       // The created thread and its local draft are already authoritative.
     }
@@ -3661,7 +3743,9 @@ export function ThreadPage({
         {
           draft: completeDraft,
           projectId: activeProject.id,
-          ...(preparationRef.current.workerId ? { workerId: preparationRef.current.workerId } : {}),
+          ...(initialNewSessionRef.current.workerId
+            ? { workerId: initialNewSessionRef.current.workerId }
+            : {}),
         },
       );
       commitDelivery();
@@ -4094,7 +4178,7 @@ export function ThreadPage({
       pendingSettingsRevisionRef.current += 1;
       preparationRef.current = { ...preparationRef.current, settings: next };
       setPendingSettings(next);
-      if (preparationRef.current.workerId) schedulePreparationDraftSave();
+      if (initialNewSessionRef.current.workerId) schedulePreparationDraftSave();
       return;
     }
     setSettingsBusy(true);
@@ -4267,20 +4351,68 @@ export function ThreadPage({
           summary ? `?thread=${encodeURIComponent(threadId)}` : ""
         }`
       : null;
+  function togglePickedWorker(worker: WorkerProfile): void {
+    if (!preparationRef.current.active || initialNewSessionRef.current.workerId) return;
+    if (
+      pendingOptimisticMessage !== null ||
+      preparingVoiceSubmission ||
+      preparationRef.current.submission ||
+      preparationRef.current.threadId ||
+      createdThreadId
+    ) {
+      return;
+    }
+    const nextWorker = pickedWorker?.id === worker.id ? null : worker;
+    const baseSettings = clientSessionSettings(
+      initialSessionSettings(
+        state.snapshot?.defaultReasoningEffort,
+        state.snapshot?.models ?? [],
+        state.snapshot?.taskDefaults,
+      ),
+    );
+    const nextSettings = mergePendingWorkerSettings(
+      baseSettings,
+      pendingSettingsRef.current,
+      nextWorker?.settings[application.provider],
+      pendingSettingsTouchedRef.current,
+    );
+    pendingSettingsRef.current = nextSettings;
+    preparationRef.current = {
+      ...preparationRef.current,
+      workerId: nextWorker?.id,
+      settings: nextSettings,
+    };
+    setPickedWorker(nextWorker);
+    setPendingSettings(nextSettings);
+  }
+
+  function preserveWorkerChipFocus(event: ReactMouseEvent<HTMLButtonElement>): void {
+    const active = document.activeElement;
+    if (active instanceof HTMLTextAreaElement && active.closest(".composer-box")) {
+      event.preventDefault();
+    }
+  }
+
   const workspaceSummary =
     summary ??
     preparationRef.current.thread ??
     pendingThreadSummary(newSessionProject!, pendingSettings);
   const preparingWorkerId = preparationRef.current.active
-    ? preparationRef.current.workerId
+    ? (pickedWorker?.id ?? preparationRef.current.workerId)
     : undefined;
   const workerSession =
     workspaceSummary.workerSession ??
     (preparingWorkerId
-      ? (initialNewSessionRef.current.worker ?? {
-          workerId: preparingWorkerId,
-          name: preparingWorkerId,
-        })
+      ? pickedWorker && pickedWorker.id === preparingWorkerId
+        ? {
+            workerId: pickedWorker.id,
+            name: pickedWorker.name,
+            projectKey: pickedWorker.projectKey,
+          }
+        : (initialNewSessionRef.current.worker ?? {
+            workerId: preparingWorkerId,
+            name: preparingWorkerId,
+          })
       : undefined);
   const architectSession = workerSession?.workerId === WORKER_ARCHITECT_ID;
   const workerName = architectSession ? t("Архитектор") : workerSession?.name;
@@ -5446,6 +5578,33 @@ export function ThreadPage({
               models={state.snapshot?.models ?? []}
               turns={detail?.turns}
             />
+            {showNewSessionWorkerPicker && (
+              <div
+                ref={workerPickerRef}
+                className="new-session-worker-picker"
+                role="group"
+                aria-label={t("Выбрать работника")}
+                onScroll={syncWorkerPickerFades}
+              >
+                {projectWorkers.map((worker) => {
+                  const selected = pickedWorker?.id === worker.id;
+                  return (
+                    <button
+                      key={worker.id}
+                      type="button"
+                      className="new-session-worker-chip"
+                      aria-pressed={selected}
+                      title={worker.role ? `${worker.name} — ${worker.role}` : worker.name}
+                      onMouseDown={preserveWorkerChipFocus}
+                      onClick={() => togglePickedWorker(worker)}
+                    >
+                      <WorkerAvatar id={worker.id} projectKey={worker.projectKey} />
+                      <span className="new-session-worker-chip-name">{worker.name}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
           </Composer>
         )}
       </div>

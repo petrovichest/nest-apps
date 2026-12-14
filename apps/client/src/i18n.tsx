@@ -1240,6 +1240,7 @@ const ENGLISH: Record<string, string> = {
   "Свернуть субагентов": "Collapse subagents",
   "Показать субагентов": "Show subagents",
   "Сессия работника": "Worker session",
+  "Выбрать работника": "Choose a worker",
   "Субагенты · {{count}}": "Subagents · {{count}}",
   "{{count}} агент работает": "{{count}} agent running",
   "{{count}} агента работают": "{{count}} agents running",
