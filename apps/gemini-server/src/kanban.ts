@@ -146,6 +146,7 @@ export async function registerGeminiKanban(
   engine.setWorkerSummaryProvider(
     (id) => service.workerSummary(id),
     (id, turn) => service.notifyWorkerCompletion(id, turn),
+    (id, cwd) => service.workerTurnMemory(id, cwd),
   );
   registerKanbanRoutes(app, service, (id) => engine.project(id).path, "gemini");
   const observe = (frame: ServerFrame) => {

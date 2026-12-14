@@ -200,6 +200,8 @@ export type StoredThread = {
   transcriptStepIndex?: number;
   /** Null after delivery. The raw ACP transcript may still contain this private context. */
   initialWorkerContext?: string | null;
+  /** SHA-256 hex digest of the last worker memory snapshot delivered to ACP. */
+  lastWorkerMemoryHash?: string | null;
 };
 
 export type State = {
@@ -252,6 +254,8 @@ export const blankDraft = (): ThreadDraft => ({
 
 const fingerprint = (value: unknown) =>
   createHash("sha256").update(JSON.stringify(value)).digest("hex");
+const KANBAN_START_MESSAGE_ID = /^kanban:[\da-f-]{36}:start$/i;
+const hashWorkerMemory = (snapshot: string) => createHash("sha256").update(snapshot).digest("hex");
 
 const KNOWN_ERROR_CODES = new Set([
   "invalid_request",
@@ -869,13 +873,17 @@ export class Engine extends EventEmitter {
   private workerSummaryProvider?: (
     id: string,
   ) => Pick<ThreadSummary, "workerSession" | "workerCompletionNotification">;
+  private workerTurnMemoryProvider?: (id: string, cwd: string) => Promise<string | undefined>;
+  private readonly pendingWorkerMemoryHashes = new Map<string, string>();
 
   setWorkerSummaryProvider(
     provider: (id: string) => Pick<ThreadSummary, "workerSession" | "workerCompletionNotification">,
-    onCompletion: WorkerCompletionObserver,
+    onCompletion?: WorkerCompletionObserver,
+    turnMemory?: (id: string, cwd: string) => Promise<string | undefined>,
   ): void {
     this.workerSummaryProvider = provider;
     this.onWorkerCompletion = onCompletion;
+    this.workerTurnMemoryProvider = turnMemory;
   }
 
   setBrowserStatusProvider(provider: (threadId: string) => BrowserThreadStatus) {
@@ -3392,9 +3400,37 @@ export class Engine extends EventEmitter {
       );
     }
     this.changed(id);
+    let workerMemory: string | undefined;
+    let deliveredWorkerMemoryHash: string | undefined;
+    const kanbanStart = KANBAN_START_MESSAGE_ID.test(message.id);
+    if (
+      newTurn &&
+      !commandWait &&
+      !isInternalContinuationMessageId(message.id) &&
+      this.workerTurnMemoryProvider &&
+      (workerContext || this.workerSummaryProvider?.(id).workerSession)
+    ) {
+      const snapshot = await this.workerTurnMemoryProvider(id, detail.summary.cwd).catch(() => {
+        process.stderr.write("GeminiNest: Worker memory is unavailable.\n");
+        return undefined;
+      });
+      if (snapshot !== undefined) {
+        const hash = hashWorkerMemory(snapshot);
+        if (workerContext || kanbanStart) {
+          deliveredWorkerMemoryHash = hash;
+        } else if (hash !== thread.lastWorkerMemoryHash) {
+          workerMemory = snapshot;
+          deliveredWorkerMemoryHash = hash;
+        }
+      }
+    }
     // ACP has no system-context field on session/prompt. Its user chunks are not
     // imported; the delivery journal and projection use the original message.
     if (workerContext) promptText = `${workerContext}\n\nСообщение пользователя:\n${promptText}`;
+    else if (workerMemory) {
+      const snapshot = workerMemory.replaceAll("<", "\\u003c").replaceAll(">", "\\u003e");
+      promptText = `Справочные данные для текущего хода.\n<nest_worker_memory>\n${snapshot}\n</nest_worker_memory>\n\nСообщение пользователя:\n${promptText}`;
+    }
     const prompt: any[] = [
       {
         type: "text",
@@ -3423,6 +3459,8 @@ export class Engine extends EventEmitter {
       { sessionId: thread.nativeId, prompt },
       0,
     );
+    if (deliveredWorkerMemoryHash !== undefined)
+      this.pendingWorkerMemoryHashes.set(id, deliveredWorkerMemoryHash);
     if (continuation) {
       this.discardCommandWait(id, {
         state: "exited",
@@ -4101,6 +4139,11 @@ export class Engine extends EventEmitter {
     const waiting = commandWaiting || this.backgroundFollowUps.has(id);
     if (clearInitialWorkerContext && status === "completed") {
       thread.initialWorkerContext = null;
+    }
+    const deliveredWorkerMemoryHash = this.pendingWorkerMemoryHashes.get(id);
+    this.pendingWorkerMemoryHashes.delete(id);
+    if (deliveredWorkerMemoryHash !== undefined && status === "completed") {
+      thread.lastWorkerMemoryHash = deliveredWorkerMemoryHash;
     }
     this.sendObservations.get(id)?.timing.stop(status === "completed" ? "ended" : "failed");
     if (turn) {

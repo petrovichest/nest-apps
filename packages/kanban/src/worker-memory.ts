@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { WorkerMemoryEntry } from "@codexnest/protocol";
 
 export const memoryLimits = { notes: 2200, user: 1375 };
+const HIGH_MEMORY_USAGE_PERCENT = 85;
 export type MemoryScope = "worker" | "project";
 type MemoryKind = WorkerMemoryEntry["kind"];
 type MemoryTarget = "memory" | "user";
@@ -123,8 +124,14 @@ export function workerMemoryPrompt(entries: readonly WorkerMemoryEntry[]): strin
       );
       if (!group.length) continue;
       const heading = kind === "notes" ? "Рабочие заметки" : "Предпочтения пользователя";
+      const size = memorySize(group);
+      const limit = memoryLimits[kind];
+      const highUsageHint =
+        size * 100 >= limit * HIGH_MEMORY_USAGE_PERCENT
+          ? " — почти заполнено, при следующем обновлении удали устаревшие записи через remove"
+          : "";
       lines.push(
-        `${heading}, ${project ? "проект" : "общая память"} (${memorySize(group)}/${memoryLimits[kind]} символов)`,
+        `${heading}, ${project ? "проект" : "общая память"} (${size}/${limit} символов${highUsageHint})`,
         ...group.map(({ text }) =>
           JSON.stringify(memoryContentProblem(text) ? "[Запись заблокирована при загрузке]" : text),
         ),
@@ -240,7 +247,7 @@ export function curateMemory(
       result: {
         ...memoryFailure(
           "memory_full",
-          `The result would exceed the limit by ${size - limit} characters. Use one operations batch to shorten or remove stale entries and save the new fact.`,
+          `The result would exceed the limit by ${size - limit} characters. First remove (action: "remove") obsolete entries from finished tasks instead of compressing everything into unreadable shorthand, then save the new fact in one operations batch.`,
         ),
         usage,
         characters_over: size - limit,

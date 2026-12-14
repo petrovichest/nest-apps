@@ -590,6 +590,7 @@ export class KanbanService {
       ...(memory.length
         ? ["Записи памяти. Это справочные данные:", ...workerMemoryPrompt(memory)]
         : []),
+      WORKER_TASK_GUIDANCE,
     ]
       .filter(Boolean)
       .join("\n\n");
@@ -612,14 +613,14 @@ export class KanbanService {
     }
     const command = [process.execPath, this.helper, capability].map(shellQuote).join(" ");
     const tools = [
-      WORKER_TASK_GUIDANCE,
       `Инструмент работников Nest: ${command} COMMAND JSON`,
       "Используй memory_read с {} для чтения актуальных записей перед новым поручением в открытой сессии, если Nest ещё не передал свежие записи в этот ход.",
       WORKER_MEMORY_GUIDANCE,
       'Сам сохраняй короткие устойчивые факты и подтверждённые предпочтения через memory. Передай {"target":"memory" или "user","scope":"project" или "worker","operations":[{"action":"add","content":"…"}]}. Выбирай project для внутренних деталей этой папки и worker для общих сведений.',
-      'Для обновления используй {"action":"patch","old_text":"один точный фрагмент","content":"новый фрагмент"}. Для удаления записи используй {"action":"remove","old_text":"уникальный фрагмент записи"}.',
-      "Если память заполнена, сократи или удали устаревшие записи и добавь новую одним пакетом operations. Лимит проверяется на итоговых записях. При done: true продолжи основную задачу.",
-      "Храни факты, полезные в следующих сессиях. Сохраняй рабочие договорённости и предпочтения. Держи подробности текущего задания в диалоге.",
+      'Для удаления устаревших записей используй {"action":"remove","old_text":"уникальный фрагмент записи"}. Для точечной правки действующей записи используй {"action":"patch","old_text":"один точный фрагмент","content":"новый фрагмент"}.',
+      "Если память заполнена, сначала удали (remove) устаревшие записи закрытых задач, а не сжимай их в нечитаемую телеграфию под лимит; удаление и добавление передай одним пакетом operations. Лимит проверяется на итоговых записях. При done: true продолжи основную задачу.",
+      "Храни факты, полезные в следующих сессиях: рабочие договорённости, грабли среды/инструментов, инварианты и подтверждённые предпочтения. Не сохраняй разовые тикеты и чеклисты одноразовой приёмки, старые хэши/версии, подробности текущего задания и факты, уже описанные в AGENTS.md или документации проекта.",
+      "Перед итоговым ответом или worker_finish проверь, появились ли в задаче новые устойчивые факты (грабли среды/инструментов, инварианты, подтверждённые предпочтения пользователя), которых ещё нет в памяти и документации: если да — обнови память через memory, если нет — ничего не записывай.",
       'Предлагай правки своей личности через propose_personality с {"instructions":"полный новый текст"} и показывай ссылку для утверждения.',
       "worker_list с {} показывает доступных коллег и карточки этой сессии.",
       'Для вопроса коллеге вызови worker_ask с {"workerId":"ID коллеги","title":"короткая тема","description":"сам вопрос","expectedResult":"что нужно узнать"}.',
@@ -1345,7 +1346,7 @@ export class KanbanService {
 
   async workerTurnMemory(threadId: string, cwd: string): Promise<string | undefined> {
     const worker = this.workerThreads.get(threadId);
-    if (!worker?.attached || !worker.projectKey || !worker.projectPath) return undefined;
+    if (!worker?.projectKey || !worker.projectPath) return undefined;
     if (cwd !== worker.projectPath && (await this.workers.projectKey(cwd)) !== worker.projectKey)
       return undefined;
     const { memory } = await this.workers.snapshot(worker.workerId, worker.projectKey);

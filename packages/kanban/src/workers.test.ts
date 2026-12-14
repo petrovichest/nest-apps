@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it } from "vitest";
 import { WORKER_ARCHITECT_ID } from "@codexnest/protocol";
+import { curateMemory, memoryLimits, workerMemoryPrompt } from "./worker-memory.js";
 import { WorkerStore } from "./workers.js";
 
 it("shares profiles across app owners and confines memory to the canonical project", async () => {
@@ -247,5 +248,49 @@ it("uses whole-entry matches before substrings and rejects an ambiguous patch or
     ]);
   } finally {
     await rm(directory, { recursive: true, force: true });
+  }
+});
+
+it("adds a high-usage cleanup reminder in workerMemoryPrompt at >= 85% and prioritizes remove on memory_full", () => {
+  const belowNotes = "n".repeat(1869); // 1869 / 2200 = 84.95%
+  const atNotes = "n".repeat(1870); // 1870 / 2200 = 85.00%
+  const belowUser = "u".repeat(1168); // 1168 / 1375 = 84.95%
+  const atUser = "u".repeat(1169); // 1169 / 1375 = 85.02%
+
+  const belowLines = workerMemoryPrompt([
+    { id: "1", kind: "notes", projectKey: "proj", text: belowNotes },
+    { id: "2", kind: "user", projectKey: null, text: belowUser },
+  ]);
+  expect(belowLines[0]).toBe(
+    `Предпочтения пользователя, общая память (1168/${memoryLimits.user} символов)`,
+  );
+  expect(belowLines[2]).toBe(`Рабочие заметки, проект (1869/${memoryLimits.notes} символов)`);
+
+  const atLines = workerMemoryPrompt([
+    { id: "1", kind: "notes", projectKey: "proj", text: atNotes },
+    { id: "2", kind: "user", projectKey: null, text: atUser },
+  ]);
+  expect(atLines[0]).toContain(`1169/${memoryLimits.user} символов`);
+  expect(atLines[0]).toContain("почти заполнено");
+  expect(atLines[0]).toContain("remove");
+  expect(atLines[2]).toContain(`1870/${memoryLimits.notes} символов`);
+  expect(atLines[2]).toContain("почти заполнено");
+  expect(atLines[2]).toContain("remove");
+
+  const full = curateMemory(
+    [{ id: "1", kind: "notes", projectKey: "proj", text: "x".repeat(memoryLimits.notes) }],
+    "notes",
+    "proj",
+    "project",
+    [{ action: "add", content: "new durable invariant" }],
+  );
+  expect(full.result).toMatchObject({
+    success: false,
+    code: "memory_full",
+  });
+  if (!full.result.success) {
+    expect(full.result.error).toContain('action: "remove"');
+    expect(full.result.error).toContain("obsolete entries");
+    expect(full.result.error).toContain("one operations batch");
   }
 });

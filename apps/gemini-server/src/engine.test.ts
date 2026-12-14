@@ -2208,3 +2208,287 @@ describe("Checkpoint minimization in commitDelivery", () => {
     }
   });
 });
+
+describe("GeminiNest worker memory sync", () => {
+  it("records memory hash on initialWorkerContext turn, injects only on change, persists hash across restarts, and keeps UI text clean", async () => {
+    const { engine, fake, config, project } = await setup();
+    const { thread: workerThread } = await engine.createThread(
+      project.id,
+      "worker-sync-initial",
+      undefined,
+      { workerContext: "Ты работаешь как «Бэкенд»." },
+    );
+    let currentMemory = "Актуальные записи памяти работника Nest\nСейчас сохранённых записей нет.";
+    const turnMemory = vi.fn(async () => currentMemory);
+    engine.setWorkerSummaryProvider(
+      (id) =>
+        id === workerThread.id ? { workerSession: { workerId: "backend", name: "Бэкенд" } } : {},
+      undefined,
+      turnMemory,
+    );
+    const prompts = () => fake.calls.filter(({ method }) => method === "session/prompt");
+
+    // Turn 1: initialWorkerContext already has the initial snapshot; hash is recorded on completion.
+    await engine.send(workerThread.id, { input: "First task", clientMessageId: "t1" });
+    expect(prompts()).toHaveLength(1);
+    expect(prompts()[0]!.params.prompt[0].text).toContain("Ты работаешь как «Бэкенд».");
+    expect(prompts()[0]!.params.prompt[0].text).not.toContain("<nest_worker_memory>");
+    // Not committed before turn completes.
+    expect(engine.thread(workerThread.id).lastWorkerMemoryHash).toBeUndefined();
+    fake.pending.shift()!.resolve({ stopReason: "end_turn" });
+    await vi.waitFor(() => expect(engine.summary(workerThread.id).state).toBe("completed"));
+    const expectedHash1 = createHash("sha256").update(currentMemory).digest("hex");
+    expect(engine.thread(workerThread.id).lastWorkerMemoryHash).toBe(expectedHash1);
+
+    // Turn 2: unchanged memory -> nothing injected.
+    await engine.send(workerThread.id, { input: "Second task", clientMessageId: "t2" });
+    expect(prompts()).toHaveLength(2);
+    expect(prompts()[1]!.params.prompt[0].text).toBe("Second task");
+    fake.pending.shift()!.resolve({ stopReason: "end_turn" });
+    await vi.waitFor(() => expect(engine.summary(workerThread.id).state).toBe("completed"));
+
+    // Turn 3: memory changed (including angle brackets) -> injected into ACP prompt, UI text unchanged.
+    currentMemory =
+      'Актуальные записи памяти работника Nest\nРабочие заметки, проект (25/2200 символов)\n"Use <npm test> cleanly"';
+    await engine.send(workerThread.id, { input: "Third task", clientMessageId: "t3" });
+    expect(prompts()).toHaveLength(3);
+    const thirdPrompt = prompts()[2]!.params.prompt[0].text;
+    expect(thirdPrompt).toContain("<nest_worker_memory>");
+    expect(thirdPrompt).toContain("Use \\u003cnpm test\\u003e cleanly");
+    expect(thirdPrompt).toContain("Сообщение пользователя:\nThird task");
+    expect(engine.detail(workerThread.id).turns[2]?.items[0]).toMatchObject({
+      type: "userMessage",
+      text: "Third task",
+    });
+    fake.pending.shift()!.resolve({ stopReason: "end_turn" });
+    await vi.waitFor(() => expect(engine.summary(workerThread.id).state).toBe("completed"));
+    const expectedHash2 = createHash("sha256").update(currentMemory).digest("hex");
+    expect(engine.thread(workerThread.id).lastWorkerMemoryHash).toBe(expectedHash2);
+
+    // Verify persisted state.json contains only the compact sha256 hash, not full memory text.
+    await engine.save();
+    const savedState = await readFile(join(config.stateDir, "state.json"), "utf8");
+    expect(savedState).toContain(expectedHash2);
+    expect(savedState).not.toContain("Use <npm test> cleanly");
+    await engine.close();
+
+    // Restart engine from disk: Turn 4 with same memory must NOT re-inject.
+    const restarted = new Engine(config, () => fake as unknown as AcpClient);
+    await restarted.initialize();
+    cleanups.push(() => restarted.close());
+    restarted.setWorkerSummaryProvider(
+      (id) =>
+        id === workerThread.id ? { workerSession: { workerId: "backend", name: "Бэкенд" } } : {},
+      undefined,
+      turnMemory,
+    );
+    expect(restarted.thread(workerThread.id).lastWorkerMemoryHash).toBe(expectedHash2);
+    await restarted.send(workerThread.id, { input: "Fourth task", clientMessageId: "t4" });
+    expect(prompts()).toHaveLength(4);
+    expect(prompts()[3]!.params.prompt[0].text).toBe("Fourth task");
+    fake.pending.shift()!.resolve({ stopReason: "end_turn" });
+    await vi.waitFor(() => expect(restarted.summary(workerThread.id).state).toBe("completed"));
+  });
+
+  it("records baseline hash on kanban:<id>:start via KanbanService and syncs changes on subsequent resume/direct turns", async () => {
+    const { engine, fake, config, project } = await setup();
+    engine.data.taskDefaults.classifyTasks = false;
+    engine.data.models = [
+      {
+        id: "gemini",
+        displayName: "Gemini",
+        description: "",
+        isDefault: true,
+        reasoningEfforts: [],
+      },
+    ];
+    const workers = new WorkerStore(join(config.stateDir, "kanban", "workers"));
+    const projectKey = await workers.projectKey(project.path);
+    const worker = await workers.create(
+      {
+        name: "Backend",
+        role: "Backend engineer",
+        instructions: "Check invariants.",
+        settings: { gemini: { collaborationMode: "default", model: "gemini" } },
+      },
+      projectKey,
+    );
+    await workers.changeMemory(worker.id, projectKey, {
+      action: "add",
+      kind: "notes",
+      scope: "project",
+      text: "Initial fact v1",
+    });
+
+    const app = await buildApp(engine);
+    cleanups.push(() => app.close());
+    const headers = { authorization: `Bearer ${config.token}` };
+    const cardRes = await app.inject({
+      method: "POST",
+      url: `/api/v1/projects/${project.id}/kanban/cards`,
+      headers,
+      payload: {
+        description: "Run board task",
+        clientCreationId: randomUUID(),
+        workerId: worker.id,
+      },
+    });
+    expect(cardRes.statusCode).toBe(200);
+    const cardId = cardRes.json().cards[0].id as string;
+    const execRes = await app.inject({
+      method: "POST",
+      url: `/api/v1/projects/${project.id}/kanban/actions`,
+      headers,
+      payload: { action: "execute", cardIds: [cardId], clientActionId: randomUUID() },
+    });
+    expect(execRes.statusCode).toBe(200);
+
+    const prompts = () => fake.calls.filter(({ method }) => method === "session/prompt");
+    await vi.waitFor(() => expect(prompts()).toHaveLength(1));
+    const workerThreadId = Object.keys(engine.data.threads).find(
+      (id) => engine.summary(id).workerSession?.workerId === worker.id,
+    )!;
+    expect(workerThreadId).toBeTruthy();
+
+    // Turn 1 (kanban:<id>:start): already has worker.context; no <nest_worker_memory> wrapper.
+    expect(prompts()[0]!.params.prompt[0].text).toContain("Initial fact v1");
+    expect(prompts()[0]!.params.prompt[0].text).not.toContain("<nest_worker_memory>");
+    fake.pending.shift()!.resolve({ stopReason: "end_turn" });
+    await vi.waitFor(() => expect(engine.summary(workerThreadId).state).toBe("completed"));
+    expect(engine.thread(workerThreadId).lastWorkerMemoryHash).toMatch(/^[0-9a-f]{64}$/);
+
+    // Turn 2 (resume/follow-up) with unchanged memory: must NOT resend memory.
+    await engine.send(workerThreadId, {
+      input: "Follow-up without memory changes",
+      clientMessageId: `kanban:${randomUUID()}:resume`,
+    });
+    expect(prompts()).toHaveLength(2);
+    expect(prompts()[1]!.params.prompt[0].text).toBe("Follow-up without memory changes");
+    fake.pending.shift()!.resolve({ stopReason: "end_turn" });
+    await vi.waitFor(() => expect(engine.summary(workerThreadId).state).toBe("completed"));
+
+    // Update worker memory externally and send Turn 3 -> updated memory IS injected.
+    await workers.changeMemory(worker.id, projectKey, {
+      action: "add",
+      kind: "notes",
+      scope: "project",
+      text: "Updated fact v2",
+    });
+    await engine.send(workerThreadId, {
+      input: "Check after memory update",
+      clientMessageId: "direct-after-update",
+    });
+    expect(prompts()).toHaveLength(3);
+    expect(prompts()[2]!.params.prompt[0].text).toContain("<nest_worker_memory>");
+    expect(prompts()[2]!.params.prompt[0].text).toContain("Updated fact v2");
+    expect(prompts()[2]!.params.prompt[0].text).toContain(
+      "Сообщение пользователя:\nCheck after memory update",
+    );
+    expect(engine.detail(workerThreadId).turns[2]?.items[0]).toMatchObject({
+      text: "Check after memory update",
+    });
+    fake.pending.shift()!.resolve({ stopReason: "end_turn" });
+    await vi.waitFor(() => expect(engine.summary(workerThreadId).state).toBe("completed"));
+  });
+
+  it("handles legacy threads without lastWorkerMemoryHash, failed turns, workerTurnMemory errors, non-worker threads, and commandWait continuations safely", async () => {
+    const { engine, fake, config, project, thread: regularThread } = await setup();
+    const { thread: legacyWorker } = await engine.createThread(project.id, "legacy-worker");
+    let currentMemory = 'Актуальные записи памяти работника Nest\n"Legacy fact 1"';
+    let failMemoryRead = false;
+    const turnMemory = vi.fn(async () => {
+      if (failMemoryRead) throw new Error("disk error");
+      return currentMemory;
+    });
+    engine.setWorkerSummaryProvider(
+      (id) =>
+        id === legacyWorker.id ? { workerSession: { workerId: "legacy", name: "Legacy" } } : {},
+      undefined,
+      turnMemory,
+    );
+    const prompts = () => fake.calls.filter(({ method }) => method === "session/prompt");
+
+    // 1. Non-worker thread never calls workerTurnMemory and never injects memory.
+    await engine.send(regularThread.id, { input: "Regular message", clientMessageId: "reg-1" });
+    expect(turnMemory).not.toHaveBeenCalled();
+    expect(prompts()[0]!.params.prompt[0].text).toBe("Regular message");
+    fake.pending.shift()!.resolve({ stopReason: "end_turn" });
+    await vi.waitFor(() => expect(engine.summary(regularThread.id).state).toBe("completed"));
+    // FakeAcp returns the same sessionId ("native-session") for every session/new call;
+    // separate nativeId so fake.update() routes tool_call events to legacyWorker below.
+    engine.thread(regularThread.id).nativeId = "regular-native-session";
+
+    // 2. Legacy worker thread (no lastWorkerMemoryHash) receives current memory on first turn.
+    expect(engine.thread(legacyWorker.id).lastWorkerMemoryHash).toBeUndefined();
+    await engine.send(legacyWorker.id, { input: "Legacy turn 1", clientMessageId: "leg-1" });
+    expect(prompts()).toHaveLength(2);
+    expect(prompts()[1]!.params.prompt[0].text).toContain("<nest_worker_memory>");
+    expect(prompts()[1]!.params.prompt[0].text).toContain("Legacy fact 1");
+
+    // If this turn fails, lastWorkerMemoryHash must NOT be updated so the next turn retries delivery.
+    fake.pending.shift()!.reject(new Error("transient network error"));
+    await vi.waitFor(() => expect(engine.summary(legacyWorker.id).state).toBe("failed"));
+    expect(engine.thread(legacyWorker.id).lastWorkerMemoryHash).toBeUndefined();
+
+    // Retry turn succeeds and commits hash.
+    await engine.send(legacyWorker.id, { input: "Legacy retry", clientMessageId: "leg-2" });
+    expect(prompts()).toHaveLength(3);
+    expect(prompts()[2]!.params.prompt[0].text).toContain("<nest_worker_memory>");
+    fake.pending.shift()!.resolve({ stopReason: "end_turn" });
+    await vi.waitFor(() => expect(engine.summary(legacyWorker.id).state).toBe("completed"));
+    const committedHash = createHash("sha256").update(currentMemory).digest("hex");
+    expect(engine.thread(legacyWorker.id).lastWorkerMemoryHash).toBe(committedHash);
+
+    // 3. workerTurnMemory error must not block sending and must preserve lastWorkerMemoryHash.
+    failMemoryRead = true;
+    await engine.send(legacyWorker.id, { input: "Send despite error", clientMessageId: "leg-3" });
+    expect(prompts()).toHaveLength(4);
+    expect(prompts()[3]!.params.prompt[0].text).toBe("Send despite error");
+    fake.pending.shift()!.resolve({ stopReason: "end_turn" });
+    await vi.waitFor(() => expect(engine.summary(legacyWorker.id).state).toBe("completed"));
+    expect(engine.thread(legacyWorker.id).lastWorkerMemoryHash).toBe(committedHash);
+    failMemoryRead = false;
+
+    // 4. commandWait continuation must NOT inject memory even if memory changed while waiting.
+    await engine.send(legacyWorker.id, { input: "Run long command", clientMessageId: "leg-4" });
+    expect(prompts()).toHaveLength(5);
+    const turnId = engine.detail(legacyWorker.id).turns.at(-1)!.id;
+    const exitFile = join(config.stateDir, "command-waits", turnId, "exit");
+    fake.update({
+      sessionUpdate: "tool_call",
+      toolCallId: "wait-call-1",
+      name: "run_command",
+      title: "Run command",
+      status: "in_progress",
+      rawInput: {
+        CommandLine: `if ( true ); then status=0; else status=$?; fi; (umask 022; set -C; printf '%s\\n' "$status" > '${exitFile}'); exit "$status"`,
+        toolSummary: "Long command",
+      },
+    });
+    fake.pending.shift()!.resolve({ stopReason: "end_turn" });
+    await vi.waitFor(() =>
+      expect(engine.thread(legacyWorker.id).commandWait?.expiresAt).toBeDefined(),
+    );
+
+    // Change memory while background command is running.
+    currentMemory = 'Актуальные записи памяти работника Nest\n"Changed during commandWait"';
+    const callsBeforeContinuation = turnMemory.mock.calls.length;
+    await mkdir(join(config.stateDir, "command-waits", turnId), { recursive: true });
+    await writeFile(exitFile, "0\n");
+
+    await vi.waitFor(() => expect(prompts()).toHaveLength(6), { timeout: 4_000 });
+    expect(turnMemory.mock.calls.length).toBe(callsBeforeContinuation);
+    expect(prompts()[5]!.params.prompt[0].text).not.toContain("<nest_worker_memory>");
+    expect(prompts()[5]!.params.prompt[0].text).not.toContain("Changed during commandWait");
+    fake.pending.shift()!.resolve({ stopReason: "end_turn" });
+    await vi.waitFor(() => expect(engine.summary(legacyWorker.id).state).toBe("completed"));
+
+    // Next real user turn DOES receive the memory changed during commandWait.
+    await engine.send(legacyWorker.id, { input: "After wait", clientMessageId: "leg-5" });
+    expect(prompts()).toHaveLength(7);
+    expect(prompts()[6]!.params.prompt[0].text).toContain("<nest_worker_memory>");
+    expect(prompts()[6]!.params.prompt[0].text).toContain("Changed during commandWait");
+    fake.pending.shift()!.resolve({ stopReason: "end_turn" });
+    await vi.waitFor(() => expect(engine.summary(legacyWorker.id).state).toBe("completed"));
+  });
+});

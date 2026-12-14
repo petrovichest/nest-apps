@@ -4032,3 +4032,54 @@ describe("KanbanService watcher exhaustion fallback and recovery", () => {
     expect(openedWatchers[0]!.close).toHaveBeenCalledOnce();
   });
 });
+
+it("keeps worker tools compatible with client worker-message parsing and includes memory hygiene rules", async () => {
+  const f = await fixture(undefined, undefined, () => false);
+  const { codex } = f.services;
+  const projectKey = await codex.workers.projectKey(f.project);
+  const worker = await codex.workers.create(
+    {
+      name: "Backend",
+      role: "Backend engineer",
+      instructions: "Run targeted tests.",
+      settings: {},
+    },
+    projectKey,
+  );
+  const cardId = (
+    await codex.createCard(f.project, {
+      description: "Fix memory sync",
+      clientCreationId: randomUUID(),
+      workerId: worker.id,
+    })
+  ).cards[0]!.id;
+  await codex.action(f.project, {
+    action: "execute",
+    cardIds: [cardId],
+    clientActionId: randomUUID(),
+  });
+  const run = await f.running("execute", cardId);
+  const prompt = f.inputs.codex.find(({ id }) => id === run.id)!.prompt;
+
+  // Must match apps/client/src/worker-message.ts WORKER_TOOLS structure verbatim.
+  const WORKER_TOOLS =
+    /\n\nИнструмент работников Nest: '[^\r\n]*[/\\]capabilities[/\\]worker-(?:codex|claude|gemini|open)-([\da-fA-F-]{36})\.json' COMMAND JSON\nИспользуй memory_read /u;
+  const match = WORKER_TOOLS.exec(prompt);
+  expect(match).not.toBeNull();
+  expect(match![1]).toBe(run.id);
+  const end = prompt.indexOf("\n\n", match!.index + match![0].length);
+  expect(end).toBeGreaterThan(match!.index);
+  const toolsBlock = prompt.slice(match!.index + 2, end);
+  expect(toolsBlock).not.toContain("\n\n");
+  expect(prompt.slice(end + 2)).toMatch(/^Задача:\n/u);
+
+  // Memory hygiene rules: conditional checkpoint, explicit exclusions, and remove-first guidance.
+  expect(toolsBlock).toContain("Перед итоговым ответом или worker_finish проверь");
+  expect(toolsBlock).toContain("если нет — ничего не записывай");
+  expect(toolsBlock).toContain("Не сохраняй разовые тикеты");
+  expect(toolsBlock).toContain("AGENTS.md");
+  expect(toolsBlock).toContain("сначала удали (remove) устаревшие записи закрытых задач");
+  expect(toolsBlock.indexOf('"action":"remove"')).toBeLessThan(
+    toolsBlock.indexOf('"action":"patch"'),
+  );
+});
