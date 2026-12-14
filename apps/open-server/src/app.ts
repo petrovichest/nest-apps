@@ -25,7 +25,7 @@ import { BrowserExtensionServer, BrowserExtensionError } from "./browser-extensi
 import { OpenConnection, OpenConnectionError } from "./connection";
 import { OPEN_BROWSER_EXTENSION_ORIGIN } from "@codexnest/protocol";
 import { registerOpenKanban } from "./kanban";
-import { registerSkillRoutes } from "./skills";
+import { ensureOpenBuiltinSkills, registerSkillRoutes } from "./skills";
 import { registerWorkflows } from "./workflows";
 import { registerForkRoutes } from "./forks";
 import { registerSearchRoutes } from "./search";
@@ -70,6 +70,10 @@ function recordTargetRuntime(body: unknown): "claude" | undefined {
 
 export async function buildApp(engine: Engine) {
   const { config } = engine;
+  await ensureOpenBuiltinSkills(config.stateDir).catch((error: unknown) => {
+    const detail = error instanceof Error ? error.message : String(error);
+    process.stderr.write(`OpenNest: Could not materialize built-in grilling skill: ${detail}\n`);
+  });
   const appManager = new AppManager(config);
   const app = Fastify({ logger: false, bodyLimit: 64 * 1024 * 1024, forceCloseConnections: true });
   await app.register(cors, {

@@ -1,7 +1,7 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { access, mkdir, rm, symlink } from "node:fs/promises";
+import { access, lstat, mkdir, rm, symlink } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { homedir } from "node:os";
 import type {
@@ -198,6 +198,23 @@ export class ClaudeAccounts extends EventEmitter {
       await this.save();
     }
     for (const account of this.registry.accounts) this.importNativeConnection(account);
+    const sharedSkills = join(this.config.configDir, "skills");
+    if (
+      await access(sharedSkills).then(
+        () => true,
+        () => false,
+      )
+    ) {
+      for (const account of this.registry.accounts) {
+        if (resolve(account.configDir) === resolve(this.config.configDir)) continue;
+        const accountSkills = join(account.configDir, "skills");
+        const exists = await lstat(accountSkills).then(
+          () => true,
+          () => false,
+        );
+        if (!exists) await symlink(sharedSkills, accountSkills).catch(() => undefined);
+      }
+    }
     await Promise.all([
       this.readVersion()
         .then((version) => {

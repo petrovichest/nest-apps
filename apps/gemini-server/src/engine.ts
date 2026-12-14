@@ -83,6 +83,7 @@ import { readGeminiModels } from "./models";
 import { readGeminiUsage } from "./rate-limits";
 import { SessionReplayGuard, toToolActivityItem, type SyncedReplayItem } from "./replay-guard";
 import { sendPhase, type SendTiming } from "./send-timing";
+import { ensureGeminiBuiltinSkills, expandGeminiSkill } from "./skills";
 import {
   confirmInvocation,
   readSystemdService,
@@ -726,6 +727,12 @@ export class Engine extends EventEmitter {
   }
 
   async initialize() {
+    await ensureGeminiBuiltinSkills(this.config.nativeDir).catch((error: unknown) => {
+      const detail = error instanceof Error ? error.message : String(error);
+      process.stderr.write(
+        `GeminiNest: Could not materialize built-in grilling skill: ${detail}\n`,
+      );
+    });
     const saved = await readJson<State>(join(this.config.stateDir, "state.json"));
     if (saved && saved.version !== 1) throw new Error("Unsupported GeminiNest state version");
     if (saved) {
@@ -3277,6 +3284,37 @@ export class Engine extends EventEmitter {
     const detail = thread.detail;
     if (this.unsavedAdmissions.has(message))
       await sendPhase(timing, "queueSave", () => this.saveAdmission(message));
+    let skillPrefix = "";
+    if (
+      !commandWait &&
+      !isInternalContinuationMessageId(message.id) &&
+      message.status === "queued" &&
+      detail.queuedMessages.includes(message)
+    ) {
+      try {
+        const expanded = await expandGeminiSkill({
+          input: message.text,
+          cwd: detail.summary.cwd,
+          configDir: this.config.configDir,
+          nativeDir: this.config.nativeDir,
+          overrides: this.data.skillOverrides,
+        });
+        if (expanded !== message.text) {
+          skillPrefix = expanded.slice(0, expanded.length - message.text.length);
+        }
+      } catch (error) {
+        if (error instanceof AppError) {
+          message.deliveryError = { message: error.message, retryable: true };
+          const receipt = Object.hasOwn(thread.receipts, message.id)
+            ? thread.receipts[message.id]
+            : undefined;
+          if (receipt) receipt.message.deliveryError = message.deliveryError;
+          this.changed(id);
+          await this.saveThread(id).catch(() => this.emit("storageError"));
+        }
+        throw error;
+      }
+    }
     let turn: TurnView | undefined;
     let promptText = "";
     let workerContext: string | undefined;
@@ -3300,7 +3338,7 @@ export class Engine extends EventEmitter {
         ? thread.receipts[message.id]
         : undefined;
       const checkpoint = this.deliveryBindings.has(id) || receipt?.message.status !== "queued";
-      promptText = serializePastedMessage(message.text, message);
+      promptText = skillPrefix + serializePastedMessage(message.text, message);
       if (
         thread.initialWorkerContext &&
         !detail.turns.some(

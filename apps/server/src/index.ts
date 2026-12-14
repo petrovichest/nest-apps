@@ -1,8 +1,9 @@
 import { spawn } from "node:child_process";
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { basename, dirname, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { ensureBuiltinGrillingSkill } from "@nest-apps/kanban";
 
 import { buildApp } from "./app";
 import { AttentionManager } from "./attention";
@@ -51,17 +52,23 @@ const stateWatcher = watchStateFile(config.statePath, () => store.refreshAuthVer
   },
 });
 
+const codexHome = resolve(process.env.CODEX_HOME?.trim() || resolve(homedir(), ".codex"));
+await ensureBuiltinGrillingSkill(join(codexHome, "skills"), {
+  ifMissingOnly: true,
+  includeOpenAiMetadata: true,
+}).catch((error: unknown) => {
+  const failure = safeError(error);
+  process.stderr.write(
+    `CodexNest could not materialize built-in grilling skill (${failure.name}: ${failure.message})\n`,
+  );
+});
+
 const attention = new AttentionManager();
 const bridge = new CodexBridge({
   codexBin: config.codexBin,
   spawnProcess: () =>
     config.codexTransport === "daemon"
-      ? connectUnixWebSocket(
-          resolve(
-            process.env.CODEX_HOME?.trim() || resolve(homedir(), ".codex"),
-            "app-server-control/app-server-control.sock",
-          ),
-        )
+      ? connectUnixWebSocket(resolve(codexHome, "app-server-control/app-server-control.sock"))
       : (spawn(config.codexBin, ["app-server", "--listen", "stdio://"], {
           stdio: ["pipe", "pipe", "pipe"],
           env: childProcessEnvironment(),
@@ -93,7 +100,7 @@ const codexAccounts = config.codexUseSharedDaemon
   ? undefined
   : new CodexAccounts(bridge, {
       stateDir: dirname(config.statePath),
-      codexHome: resolve(process.env.CODEX_HOME?.trim() || resolve(homedir(), ".codex")),
+      codexHome,
       codexBin: config.codexBin,
       proxyEnvFile: config.codexProxyEnvFile,
       serverEnvFile: config.serverEnvFile,

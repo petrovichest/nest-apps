@@ -1,3 +1,5 @@
+import { join } from "node:path";
+import { ensureBuiltinGrillingSkill } from "@nest-apps/kanban";
 import { buildApp } from "./app";
 import { loadConfig } from "./config";
 import { SessionManager } from "./manager";
@@ -6,6 +8,12 @@ import { ClaudeAccounts } from "./accounts";
 import { claudeReplyCheck, claudeTitleGenerator, claudeWorkerModelChooser } from "./title";
 
 const config = await loadConfig();
+await ensureBuiltinGrillingSkill(join(config.configDir, "skills"), {
+  ifMissingOnly: true,
+}).catch((error: unknown) => {
+  const detail = error instanceof Error ? error.message : String(error);
+  process.stderr.write(`ClaudeNest: Could not materialize built-in grilling skill: ${detail}\n`);
+});
 const accounts: ClaudeAccounts = new ClaudeAccounts(config, {
   canWarm: (id) => ui.accountIdle(id),
 });

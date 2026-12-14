@@ -258,6 +258,85 @@ describe("common OpenNest features", () => {
       text: "/review my changes",
     });
   });
+
+  it("provides built-in grilling in OpenCode mode, respects overrides, and defers to native grilling", async () => {
+    const { app, engine, native, project, thread, headers } = await api();
+    native.skills = [];
+
+    const catalog = await app.inject({
+      url: `/api/v1/skills?cwd=${encodeURIComponent(project.path)}`,
+      headers,
+    });
+    expect(catalog.statusCode).toBe(200);
+    const builtin = catalog
+      .json()
+      .skills.find((item: { name: string }) => item.name === "grilling");
+    expect(builtin).toMatchObject({
+      name: "grilling",
+      displayName: "Grilling",
+      scope: "system",
+      enabled: true,
+    });
+
+    // Disabling built-in grilling blocks /grilling and sends skill deny permission
+    const disabled = await app.inject({
+      method: "PUT",
+      url: "/api/v1/skills/config",
+      headers,
+      payload: { cwd: project.path, path: builtin.path, enabled: false },
+    });
+    expect(disabled.statusCode).toBe(200);
+    expect(
+      native.calls.filter((call) => call.method === "PATCH").at(-1)?.body.permission,
+    ).toContainEqual({ permission: "skill", pattern: "grilling", action: "deny" });
+    await engine.send(thread.id, {
+      input: "/grilling blocked",
+      clientMessageId: "builtin-grilling-1",
+    });
+    expect(native.prompts()).toHaveLength(0);
+    expect(engine.detail(thread.id).queuedMessages[0]?.deliveryError?.retryable).toBe(true);
+
+    // Re-enabling built-in grilling expands /grilling in prompt_async while displayed text stays clean
+    const reenabled = await app.inject({
+      method: "PUT",
+      url: "/api/v1/skills/config",
+      headers,
+      payload: { cwd: project.path, path: builtin.path, enabled: true },
+    });
+    expect(reenabled.statusCode).toBe(200);
+    await engine.sendQueued(thread.id, "builtin-grilling-1");
+    expect(native.prompts()[0]?.body.parts[0].text).toContain('<skill name="grilling"');
+    expect(native.prompts()[0]?.body.parts[0].text).toContain("design tree");
+    expect((await engine.refreshThread(thread.id)).turns[0]?.items[0]).toMatchObject({
+      text: "/grilling blocked",
+    });
+
+    // Native grilling takes priority over built-in grilling
+    const nativeLocation = join(project.path, ".agents", "skills", "grilling", "SKILL.md");
+    native.skills = [
+      {
+        name: "grilling",
+        description: "Project grilling",
+        location: nativeLocation,
+        content: "Project grilling instructions",
+      },
+    ];
+    const overridden = await app.inject({
+      url: `/api/v1/skills?cwd=${encodeURIComponent(project.path)}`,
+      headers,
+    });
+    const grillingItems = overridden
+      .json()
+      .skills.filter((item: { name: string }) => item.name === "grilling");
+    expect(grillingItems).toHaveLength(1);
+    expect(grillingItems[0]).toMatchObject({
+      name: "grilling",
+      scope: "repo",
+      path: nativeLocation,
+      description: "Project grilling",
+      enabled: true,
+    });
+  });
   it("creates only one exact native fork for concurrent retries and keeps the source history untouched", async () => {
     const { app, engine, native, thread, headers } = await api();
     native.messages.set(thread.id, [

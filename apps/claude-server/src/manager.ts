@@ -1,4 +1,5 @@
 import { SESSION_MCP_NAME } from "@codexnest/protocol";
+import { ensureBuiltinGrillingSkill } from "@nest-apps/kanban";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdir, readFile, readdir, realpath, stat, unlink } from "node:fs/promises";
@@ -200,6 +201,13 @@ export class SessionManager {
   ) {}
 
   async initialize(): Promise<void> {
+    await ensureBuiltinGrillingSkill(join(this.config.configDir, "skills"), {
+      ifMissingOnly: true,
+    }).catch((error: unknown) => {
+      const detail = error instanceof Error ? error.message : String(error);
+      const label = this.config.openRouter ? "OpenNest" : "ClaudeNest";
+      process.stderr.write(`${label}: Could not materialize built-in grilling skill: ${detail}\n`);
+    });
     await this.launcher.available();
     this.paused = this.config.startPaused ?? false;
     // A failed updater can leave the rollback API paused before it starts listening.

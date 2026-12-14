@@ -2491,4 +2491,57 @@ describe("GeminiNest worker memory sync", () => {
     fake.pending.shift()!.resolve({ stopReason: "end_turn" });
     await vi.waitFor(() => expect(engine.summary(legacyWorker.id).state).toBe("completed"));
   });
+
+  it("expands built-in /grilling in session/prompt without altering displayed user text and honors disabling", async () => {
+    const { engine, fake, project, config } = await setup(undefined, {
+      GEMININEST_ROOT_WORKING_ACP: "1",
+    });
+    const { thread } = await engine.createThread(project.id);
+    const prompts = () => fake.calls.filter((call) => call.method === "session/prompt");
+
+    await engine.send(thread.id, {
+      input: "/grilling review my rollout plan",
+      clientMessageId: "grill-1",
+    });
+    expect(prompts()).toHaveLength(1);
+    const sentPrompt = prompts()[0]!.params.prompt[0].text as string;
+    expect(sentPrompt).toContain(`Requested project directory: ${JSON.stringify(project.path)}`);
+    expect(sentPrompt).toContain('<skill name="grilling"');
+    expect(sentPrompt).toContain("design tree");
+    expect(sentPrompt.endsWith("\n\n/grilling review my rollout plan")).toBe(true);
+    expect(engine.detail(thread.id).turns[0]?.items[0]).toMatchObject({
+      type: "userMessage",
+      text: "/grilling review my rollout plan",
+    });
+    fake.pending.shift()!.resolve({ stopReason: "end_turn" });
+    await vi.waitFor(() => expect(engine.summary(thread.id).state).toBe("completed"));
+
+    // Disable built-in grilling: prompt must not be sent and queued message gets retryable error.
+    const builtinSkillPath = join(config.nativeDir, "nest-builtin-skills", "grilling", "SKILL.md");
+    (engine.data.skillOverrides ??= {})[builtinSkillPath] = false;
+    await expect(
+      engine.send(thread.id, {
+        input: "/grilling second try",
+        clientMessageId: "grill-2",
+      }),
+    ).rejects.toMatchObject({ code: "validation_failed", statusCode: 400 });
+    expect(prompts()).toHaveLength(1);
+    expect(engine.detail(thread.id).queuedMessages[0]).toMatchObject({
+      id: "grill-2",
+      text: "/grilling second try",
+      deliveryError: { retryable: true },
+    });
+
+    // Re-enable built-in grilling and retry from queue.
+    engine.data.skillOverrides[builtinSkillPath] = true;
+    await engine.sendQueued(thread.id, "grill-2");
+    expect(prompts()).toHaveLength(2);
+    expect(prompts()[1]!.params.prompt[0].text).toContain('<skill name="grilling"');
+    expect(engine.detail(thread.id).turns[1]?.items[0]).toMatchObject({
+      type: "userMessage",
+      text: "/grilling second try",
+    });
+    fake.pending.shift()!.resolve({ stopReason: "end_turn" });
+    await vi.waitFor(() => expect(engine.summary(thread.id).state).toBe("completed"));
+  });
 });

@@ -981,6 +981,44 @@ process.stdin.on("end", () => {
     expect(unauthorized.statusCode).toBe(401);
   });
 
+  it("materializes built-in grilling out of the box without overwriting a user skill", async () => {
+    const state = await fixture();
+    const { project } = await state.reserve();
+    const listed = await state.app.inject({
+      method: "GET",
+      url: `/api/v1/skills?cwd=${encodeURIComponent(project.path)}`,
+      headers: state.headers,
+    });
+    expect(listed.statusCode).toBe(200);
+    const grillingPath = join(state.config.configDir, "skills", "grilling", "SKILL.md");
+    expect(listed.json<SkillsCatalogResponse>().skills).toEqual([
+      expect.objectContaining({
+        name: "grilling",
+        scope: "user",
+        path: grillingPath,
+        enabled: true,
+      }),
+    ]);
+
+    // Customize user grilling and rebuild app: user content must be preserved.
+    await writeFile(grillingPath, "---\nname: grilling\ndescription: Custom user\n---\nCustom\n");
+    const rebuilt = await buildApp(state.manager, state.ui);
+    try {
+      await rebuilt.ready();
+      const afterReinit = await rebuilt.inject({
+        method: "GET",
+        url: `/api/v1/skills?cwd=${encodeURIComponent(project.path)}`,
+        headers: state.headers,
+      });
+      expect(afterReinit.json<SkillsCatalogResponse>().skills[0]).toMatchObject({
+        name: "grilling",
+        description: "Custom user",
+      });
+    } finally {
+      await rebuilt.close();
+    }
+  });
+
   it("searches native message history, lists occurrences, and loads a found turn", async () => {
     const state = await fixture();
     const first = await state.reserve(),

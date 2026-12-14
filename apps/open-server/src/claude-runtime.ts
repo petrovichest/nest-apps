@@ -1,4 +1,5 @@
 import { parseClaudeProxy, type Project, type UiLanguage } from "@codexnest/protocol";
+import { ensureBuiltinGrillingSkill } from "@nest-apps/kanban";
 import { execFile } from "node:child_process";
 import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
@@ -35,6 +36,12 @@ export async function startClaudeRuntime(config: Config) {
   await Promise.all(
     [stateDir, runtimeDir, configDir].map((path) => mkdir(path, { recursive: true, mode: 0o700 })),
   );
+  await ensureBuiltinGrillingSkill(join(configDir, "skills"), {
+    ifMissingOnly: true,
+  }).catch((error: unknown) => {
+    const detail = error instanceof Error ? error.message : String(error);
+    process.stderr.write(`OpenNest: Could not materialize built-in grilling skill: ${detail}\n`);
+  });
   const saved = await readOpenConnection(config.configDir);
   let connection = saved.proxy ? await openProxyEnvironment(saved.proxy) : undefined;
   const environment = () => connection?.env ?? process.env;

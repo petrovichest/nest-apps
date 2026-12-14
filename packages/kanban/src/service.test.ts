@@ -1525,11 +1525,31 @@ it("includes the discovered grilling instructions in the Architect startup promp
 
   await f.services.claude.startWorker("architect", f.project, randomUUID());
   expect(resolver).toHaveBeenCalledExactlyOnceWith(f.project);
-  const prompt = f.inputs.claude[0]?.workerContext;
-  expect(prompt).toContain("$grilling");
-  expect(prompt).toContain(
+  const claudePrompt = f.inputs.claude[0]?.workerContext;
+  expect(claudePrompt).not.toContain("$grilling");
+  expect(claudePrompt).not.toContain("Если скилл недоступен");
+  expect(claudePrompt).toContain(
     `<skill name="grilling" path=${JSON.stringify(path)}>\nRequest confirmation after the final interview round.\n</skill>`,
   );
+
+  await f.services.codex.startWorker("architect", f.project, randomUUID());
+  const codexPrompt = f.inputs.codex[0]?.workerContext;
+  expect(codexPrompt).toContain("$grilling");
+  expect(codexPrompt).not.toContain("Если скилл недоступен");
+  expect(codexPrompt).toContain(
+    `<skill name="grilling" path=${JSON.stringify(path)}>\nRequest confirmation after the final interview round.\n</skill>`,
+  );
+});
+
+it("falls back to round-based questions without bypassing disabled grilling in Architect", async () => {
+  const resolver = vi.fn(async () => undefined);
+  const f = await fixture(undefined, undefined, undefined, resolver);
+
+  await f.services.claude.startWorker("architect", f.project, randomUUID());
+  const prompt = f.inputs.claude[0]?.workerContext;
+  expect(prompt).not.toContain("<skill ");
+  expect(prompt).not.toContain("$grilling");
+  expect(prompt).toContain("задай вопросы раундом");
 });
 
 it("lets a worker curate memory and ends repeated consolidation failures for that turn", async () => {

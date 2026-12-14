@@ -1,4 +1,10 @@
-import { KanbanError, registerSessionMessaging, SESSION_MCP_PATH } from "@nest-apps/kanban";
+import {
+  ensureBuiltinGrillingSkill,
+  KanbanError,
+  registerSessionMessaging,
+  SESSION_MCP_PATH,
+} from "@nest-apps/kanban";
+import { join } from "node:path";
 import { readOpenRouterKey } from "./openrouter-gateway";
 import { writeJsonAtomic } from "./io";
 import type {
@@ -57,6 +63,13 @@ export async function buildApp(
   },
 ) {
   const app = Fastify({ logger: false, bodyLimit: 16 * 1024 * 1024, forceCloseConnections: true });
+  await ensureBuiltinGrillingSkill(join(manager.config.configDir, "skills"), {
+    ifMissingOnly: true,
+  }).catch((error: unknown) => {
+    const detail = error instanceof Error ? error.message : String(error);
+    const label = manager.config.openRouter ? "OpenNest" : "ClaudeNest";
+    process.stderr.write(`${label}: Could not materialize built-in grilling skill: ${detail}\n`);
+  });
   await app.register(cors, {
     origin(origin, callback) {
       callback(null, !origin || manager.config.allowedOrigins.has(origin));

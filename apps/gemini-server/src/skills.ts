@@ -7,6 +7,7 @@ import type {
   SkillScope,
   SkillsCatalogResponse,
 } from "@codexnest/protocol";
+import { ensureBuiltinGrillingSkill } from "@nest-apps/kanban";
 import { AppError } from "./engine";
 
 type Frontmatter = Record<string, unknown>;
@@ -14,6 +15,15 @@ type Frontmatter = Record<string, unknown>;
 const SKILL_FILE = "SKILL.md";
 const MAX_SKILL_BYTES = 256 * 1024;
 const BOOLEAN_WORDS = new Set(["true", "false", "yes", "no", "on", "off"]);
+const SCOPE_ORDER: Record<SkillScope, number> = { repo: 0, user: 1, system: 2, admin: 3 };
+
+export function builtinGeminiSkillsRoot(nativeDir: string): string {
+  return join(nativeDir, "nest-builtin-skills");
+}
+
+export function ensureGeminiBuiltinSkills(nativeDir: string): Promise<string> {
+  return ensureBuiltinGrillingSkill(builtinGeminiSkillsRoot(nativeDir), { ifMissingOnly: false });
+}
 
 function unquote(value: string): string {
   if (value.length >= 2 && value.startsWith('"') && value.endsWith('"')) {
@@ -174,9 +184,10 @@ function candidateSkillRoots(
     { path: join(cwd, ".claude", "skills"), scope: "repo" },
     { path: join(cwd, "skills"), scope: "repo" },
     { path: join(nativeDir, "config", "skills"), scope: "user" },
-    { path: join(nativeDir, "gemininest", "builtin", "skills"), scope: "system" },
     { path: join(configDir, "skills"), scope: "user" },
     { path: join(userHome, ".gemini", "config", "skills"), scope: "user" },
+    { path: join(nativeDir, "gemininest", "builtin", "skills"), scope: "system" },
+    { path: builtinGeminiSkillsRoot(nativeDir), scope: "system" },
   ];
 }
 
@@ -202,7 +213,7 @@ export async function listGeminiSkills(options: {
     }
   }
   skills.sort((left, right) => {
-    if (left.scope !== right.scope) return left.scope === "repo" ? -1 : 1;
+    if (left.scope !== right.scope) return SCOPE_ORDER[left.scope] - SCOPE_ORDER[right.scope];
     return left.name.localeCompare(right.name);
   });
   return {
@@ -210,6 +221,45 @@ export async function listGeminiSkills(options: {
     skills,
     errors,
   };
+}
+
+export async function expandGeminiSkill(options: {
+  input: string;
+  cwd: string;
+  configDir: string;
+  nativeDir: string;
+  overrides?: Record<string, boolean>;
+}): Promise<string> {
+  const match = /^\/([A-Za-z0-9_.:-]+)(?:\s|$)/.exec(options.input);
+  if (!match) return options.input;
+  const catalog = await listGeminiSkills({
+    cwd: options.cwd,
+    configDir: options.configDir,
+    nativeDir: options.nativeDir,
+    overrides: options.overrides,
+  });
+  const skill = catalog.skills.find((candidate) => candidate.name === match[1]);
+  if (!skill) return options.input;
+  if (!skill.enabled) {
+    throw new AppError("validation_failed", "This skill is disabled for GeminiNest");
+  }
+  const agyBuiltinRoot = await existingDirectory(
+    join(options.nativeDir, "gemininest", "builtin", "skills"),
+  );
+  if (agyBuiltinRoot && pathContains(agyBuiltinRoot, skill.path)) {
+    return options.input;
+  }
+  let content: string;
+  try {
+    content = await readFile(skill.path, "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return options.input;
+    throw error;
+  }
+  if (Buffer.byteLength(content) > MAX_SKILL_BYTES) {
+    throw new AppError("validation_failed", "The skill contents exceed the supported size");
+  }
+  return `<skill name=${JSON.stringify(skill.name)} path=${JSON.stringify(skill.path)}>\n${content.trim()}\n</skill>\n\n${options.input}`;
 }
 
 export async function syncNativeSkillsConfig(

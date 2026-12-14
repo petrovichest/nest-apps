@@ -12,7 +12,7 @@ import {
 } from "@nest-apps/kanban";
 import { parseReplyOutcome } from "../../gemini-server/src/title";
 import type { Engine } from "./engine";
-import { nativeSkills } from "./skills";
+import { effectiveOpenSkills } from "./skills";
 import type { OpenVoiceService } from "./voice";
 
 export async function registerOpenKanban(
@@ -47,7 +47,9 @@ export async function registerOpenKanban(
       chooseModel: (prompt) => engine.oneShot(prompt),
       projects: () => engine.data.projects,
       async architectSkill(cwd) {
-        const skill = (await nativeSkills(engine, cwd)).find(
+        const { discovered, builtinGrilling } = await effectiveOpenSkills(engine, cwd);
+        const skills = builtinGrilling ? [...discovered, builtinGrilling] : discovered;
+        const skill = skills.find(
           ({ name, location }) =>
             name === ARCHITECT_SKILL_NAME && engine.data.skillOverrides?.[location] !== false,
         );

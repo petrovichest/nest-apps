@@ -48,7 +48,12 @@ import { GeminiAccountError } from "./accounts";
 import { registerGeminiKanban } from "./kanban";
 import { nativeTranscriptPath, threadMessageMatch, turnOccurrences } from "./search";
 import { sendTimingHooks } from "./send-timing";
-import { listGeminiSkills, resolveGeminiSkillPath, syncNativeSkillsConfig } from "./skills";
+import {
+  ensureGeminiBuiltinSkills,
+  listGeminiSkills,
+  resolveGeminiSkillPath,
+  syncNativeSkillsConfig,
+} from "./skills";
 import {
   GeminiVoiceJobs,
   GeminiVoiceService,
@@ -111,6 +116,10 @@ export async function buildApp(engine: Engine, options: BuildAppOptions = {}) {
   await voice.readSettings();
   const voiceJobs = new GeminiVoiceJobs(engine, voice);
   await voiceJobs.initialize();
+  await ensureGeminiBuiltinSkills(config.nativeDir).catch((error: unknown) => {
+    const detail = error instanceof Error ? error.message : String(error);
+    process.stderr.write(`GeminiNest: Could not materialize built-in grilling skill: ${detail}\n`);
+  });
   await syncNativeSkillsConfig(config.nativeDir, engine.data.skillOverrides ?? {}).catch(
     () => undefined,
   );

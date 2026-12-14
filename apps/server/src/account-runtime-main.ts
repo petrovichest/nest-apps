@@ -2,6 +2,7 @@ import { spawn, execFile } from "node:child_process";
 import { stat, mkdir, readlink, rm, symlink, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
+import { ensureBuiltinGrillingSkill } from "@nest-apps/kanban";
 import { createAccountProxyConnection } from "./account-proxy";
 import {
   readPrivateJson,
@@ -35,6 +36,15 @@ await writePrivateJson(statePath, state);
 await mkdir(descriptor.home, { recursive: true, mode: 0o700 });
 await mkdir(join(descriptor.historyHome, "sessions"), { recursive: true, mode: 0o700 });
 await mkdir(join(descriptor.historyHome, "archived_sessions"), { recursive: true, mode: 0o700 });
+await ensureBuiltinGrillingSkill(join(descriptor.historyHome, "skills"), {
+  ifMissingOnly: true,
+  includeOpenAiMetadata: true,
+}).catch((error: unknown) => {
+  const detail = error instanceof Error ? error.message : String(error);
+  process.stderr.write(
+    `CodexNest account runtime could not materialize built-in grilling skill: ${detail}\n`,
+  );
+});
 if (resolve(descriptor.home) !== resolve(descriptor.historyHome)) {
   // Share native histories/indexes, not credentials. No copy or rewrite of conversation data.
   for (const name of [
