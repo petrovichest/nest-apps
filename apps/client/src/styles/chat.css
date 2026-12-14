@@ -2653,10 +2653,10 @@ a.native-subagent-row:hover strong {
   gap: var(--space-2);
   overflow-x: auto;
   overflow-y: hidden;
-  /* Extra padding inside the scroll viewport keeps floating chip shadows unclipped on all sides. */
-  padding: 20px 18px 22px;
-  margin: -16px -18px -4px;
-  scroll-padding-inline: 28px;
+  /* Vertical bleed keeps floating chip shadows intact while matching composer-box width. */
+  padding: 20px 12px 22px;
+  margin: -16px 0 -4px;
+  scroll-padding-inline: 32px;
   overscroll-behavior-x: contain;
   -webkit-overflow-scrolling: touch;
   scrollbar-width: none;
@@ -2734,8 +2734,8 @@ a.native-subagent-row:hover strong {
   .new-session-worker-picker {
     gap: var(--space-1-5);
     padding: 18px 8px 20px;
-    margin: -14px -8px -4px;
-    scroll-padding-inline: 20px;
+    margin: -14px 0 -4px;
+    scroll-padding-inline: 24px;
   }
 
   .new-session-worker-chip {
