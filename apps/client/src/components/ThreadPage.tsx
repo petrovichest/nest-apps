@@ -2642,12 +2642,14 @@ export function ThreadPage({
             : event.deltaY;
       if (delta === 0) return;
       event.preventDefault();
-      workerPickerEl.scrollLeft = Math.max(0, Math.min(maxScroll, workerPickerEl.scrollLeft + delta));
+      workerPickerEl.scrollLeft = Math.max(
+        0,
+        Math.min(maxScroll, workerPickerEl.scrollLeft + delta),
+      );
       updateFades();
     };
     workerPickerEl.addEventListener("wheel", handleWheel, { passive: false });
-    const observer =
-      typeof ResizeObserver === "undefined" ? null : new ResizeObserver(updateFades);
+    const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(updateFades);
     observer?.observe(workerPickerEl);
     for (const child of workerPickerEl.children) observer?.observe(child);
     return () => {

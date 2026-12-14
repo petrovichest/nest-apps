@@ -1454,9 +1454,10 @@ describe("NewSession", () => {
     firstRender.unmount();
 
     // Empty project worker list hides the strip.
-    const emptyCatalogue = vi
-      .fn()
-      .mockResolvedValue({ common: [architect], projects: [{ projectId: project.id, workers: [] }] });
+    const emptyCatalogue = vi.fn().mockResolvedValue({
+      common: [architect],
+      projects: [{ projectId: project.id, workers: [] }],
+    });
     connection.mockReturnValue(mockConnection({ workerCatalogue: emptyCatalogue }));
     const emptyRender = renderNewSession();
     await waitFor(() => expect(emptyCatalogue).toHaveBeenCalledWith([project.id]));
