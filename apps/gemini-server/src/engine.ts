@@ -30,7 +30,7 @@ import type {
 } from "@codexnest/protocol";
 import type { WorkerCompletionObserver } from "@nest-apps/kanban";
 import { pastedText, serializePastedMessage, validPastedText } from "@codexnest/protocol";
-import { readJson, writeSerializedJsonAtomic } from "../../claude-server/src/io";
+import type { writeSerializedJsonAtomic } from "../../claude-server/src/io";
 import { AttachmentStore } from "../../claude-server/src/attachments";
 import {
   AUTH_CONTINUATION_MESSAGE,
@@ -471,8 +471,7 @@ export class Engine extends EventEmitter {
   private accountFailureTasks = new Set<Promise<void>>();
   private writing = Promise.resolve();
   private pendingWrite?: Promise<void>;
-  private readonly writeState: typeof writeSerializedJsonAtomic;
-  private readonly customWriteState: boolean;
+  private readonly writeState: EngineOptions["writeState"];
   private timers = new Map<string, NodeJS.Timeout>();
   private active = new Map<string, number>();
   private readonly sendObservations = new Map<string, { client: AcpClient; timing: SendTiming }>();
@@ -496,8 +495,7 @@ export class Engine extends EventEmitter {
   ) {
     super();
     this.accepting = !config.startPaused;
-    this.writeState = options.writeState ?? writeSerializedJsonAtomic;
-    this.customWriteState = Boolean(options.writeState);
+    this.writeState = options.writeState;
     this.readSystemdService = options.readSystemdService ?? readSystemdService;
     this.transcriptPollMs = options.transcriptPollMs ?? TRANSCRIPT_POLL_MS;
     this.backgroundFollowUpDelaysMs = options.backgroundFollowUpDelaysMs
@@ -733,8 +731,7 @@ export class Engine extends EventEmitter {
         `GeminiNest: Could not materialize built-in grilling skill: ${detail}\n`,
       );
     });
-    const saved = await readJson<State>(join(this.config.stateDir, "state.json"));
-    if (saved && saved.version !== 1) throw new Error("Unsupported GeminiNest state version");
+    const saved = await DeliverySnapshot.read(join(this.config.stateDir, "state.json"));
     if (saved) {
       const lang = saved.language ?? saved.uiLanguage ?? "ru";
       this.data = {
@@ -1285,8 +1282,10 @@ export class Engine extends EventEmitter {
     this.checkpointThreads.clear();
     const path = join(this.config.stateDir, "state.json");
     const snapshot = this.checkpointState();
-    if (journal && !this.customWriteState) await this.deliverySnapshot.write(path, snapshot);
-    else await this.writeState(path, JSON.stringify(snapshot));
+    if (this.writeState) return this.writeState(path, JSON.stringify(snapshot));
+    // Recovery saves before journal activation. Keep the turn cache scoped to journal mode.
+    const writer = journal ? this.deliverySnapshot : new DeliverySnapshot();
+    await writer.write(path, snapshot);
   }
 
   saveThread(id: string): Promise<void> {
@@ -1294,7 +1293,7 @@ export class Engine extends EventEmitter {
     if (this.deliveryWriter) this.checkpointThreads.set(id, Symbol());
     if (
       !this.deliveryWriter ||
-      this.customWriteState ||
+      this.writeState ||
       this.stagingCheckpoint ||
       this.pendingWrite ||
       this.deliveryWriter.needsRetirement

@@ -1,6 +1,8 @@
 import { createHash, randomUUID } from "node:crypto";
+import { createReadStream } from "node:fs";
 import { link, open, rename, unlink, type FileHandle } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import { parseChunked } from "@discoveryjs/json-ext";
 import type { TurnView } from "@codexnest/protocol";
 import {
   isDeliveryRecord,
@@ -79,6 +81,25 @@ function frame(value: object): Buffer[] | undefined {
  * turns are reused: after leaving currentTurnId they receive no ACP mutations. */
 export class DeliverySnapshot {
   private readonly turns = new WeakMap<TurnView, Buffer>();
+
+  static async read(path: string): Promise<State | undefined> {
+    // The v1 snapshot can exceed V8's string limit even though each turn fits.
+    const stream = createReadStream(path, { encoding: "utf8", highWaterMark: 1024 * 1024 });
+    try {
+      let saved: State | undefined;
+      // Only accept a completed root. A truncated stream can yield a partial object.
+      const count = await parseChunked(stream, {
+        onRootValue: (value) => {
+          saved = value;
+        },
+      });
+      if (count !== 1 || saved?.version !== 1) throw new Error("Invalid GeminiNest state");
+      return saved;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+      throw error;
+    }
+  }
 
   stage(path: string, state: State) {
     const { threads, ...root } = state;

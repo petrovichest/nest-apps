@@ -865,6 +865,43 @@ describe("Gemini delivery journal recovery", () => {
     };
   }
 
+  it("streams the snapshot through recovery before journal activation", async () => {
+    const f = await fixture();
+    const saved = (await readJson<Engine["data"]>(f.statePath))!;
+    const largeText = '🪺 "ответ" \\ {}\n'.repeat(100_000);
+    saved.threads[f.thread.id]!.detail.turns[0]!.items[0]!.text = largeText;
+    await writeJsonAtomic(f.statePath, saved);
+    await writeFile(f.journalPath, Buffer.concat([f.header, frame(f.enqueue)]));
+
+    const restored = f.newEngine();
+    cleanups.push(() => restored.close());
+    const write = vi.spyOn(DeliverySnapshot.prototype, "write");
+    try {
+      await restored.initialize();
+      expect(write).toHaveBeenCalledWith(f.statePath, restored.data);
+    } finally {
+      write.mockRestore();
+    }
+
+    const checkpoint = (await readJson<Engine["data"]>(f.statePath))!;
+    const detail = checkpoint.threads[f.thread.id]!.detail;
+    expect(detail.turns[0]!.items[0]!.text).toBe(largeText);
+    expect(detail.queuedMessages.map((message) => message.id)).toEqual(["unknown"]);
+    expect(checkpoint.deliveryJournal?.seq).toBe(1);
+    await expect(readFile(f.journalPath)).rejects.toMatchObject({ code: "ENOENT" });
+    expect(f.fake.calls).toEqual([]);
+  });
+
+  it("does not replace an incomplete snapshot or retire its journal", async () => {
+    const f = await fixture();
+    const incomplete = (await readFile(f.statePath, "utf8")).trimEnd().slice(0, -1);
+    await writeFile(f.statePath, incomplete);
+    await writeFile(f.journalPath, f.header);
+    await expect(f.newEngine().initialize()).rejects.toThrow();
+    expect(await readFile(f.statePath, "utf8")).toBe(incomplete);
+    expect(await readFile(f.journalPath)).toEqual(f.header);
+  });
+
   it("recovers a paste-only fallback title without rerunning the generator", async () => {
     const f = await fixture();
     const pasted = "Analyze the wallet history. ".repeat(12).trim();
