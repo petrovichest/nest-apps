@@ -1694,6 +1694,129 @@ describe("ConnectionProvider", () => {
     view.unmount();
   });
 
+  it("preserves multiple values per question when saving and diffing user-input drafts", async () => {
+    vi.useFakeTimers();
+    const fetchMock = vi.fn().mockImplementation(async (_url: URL, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? "{}")) as {
+        answers: Record<string, string[]>;
+        currentQuestionId: string | null;
+      };
+      return new Response(JSON.stringify({ ...body, revision: 1, updatedAt: 1 }));
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    vi.stubGlobal("WebSocket", FakeWebSocket);
+    let controls: ReturnType<typeof useConnection> | undefined;
+    const view = render(
+      <ConnectionProvider settings={{ baseUrl: "https://codexnest.example", token: "token" }}>
+        <DraftProbe onConnection={(value) => (controls = value)} />
+      </ConnectionProvider>,
+    );
+
+    act(() =>
+      controls!.updateUserInputDraft(
+        "questions",
+        { answers: { q1: ["Shared policy"] }, currentQuestionId: "q1" },
+        "immediate",
+      ),
+    );
+    await flushPromises();
+    expect(fetchMock).toHaveBeenCalledOnce();
+
+    // Appending a second value ("Other" text or a second checkbox) must not be ignored or truncated.
+    act(() =>
+      controls!.updateUserInputDraft(
+        "questions",
+        { answers: { q1: ["Shared policy", "  Qualifier  ", "   "] }, currentQuestionId: "q1" },
+        "immediate",
+      ),
+    );
+    await flushPromises();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(JSON.parse(String(fetchMock.mock.calls[1]?.[1]?.body))).toEqual({
+      answers: { q1: ["Shared policy", "  Qualifier  "] },
+      currentQuestionId: "q1",
+    });
+    view.unmount();
+  });
+
+  it("normalizes, preserves, and diffs otherAnswers in user-input drafts without trimming", async () => {
+    vi.useFakeTimers();
+    const fetchMock = vi.fn().mockImplementation(async (_url: URL, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? "{}")) as {
+        answers: Record<string, string[]>;
+        otherAnswers?: Record<string, string>;
+        currentQuestionId: string | null;
+      };
+      return new Response(
+        JSON.stringify({ ...body, revision: fetchMock.mock.calls.length, updatedAt: 1 }),
+      );
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    vi.stubGlobal("WebSocket", FakeWebSocket);
+    let controls: ReturnType<typeof useConnection> | undefined;
+    const view = render(
+      <ConnectionProvider settings={{ baseUrl: "https://codexnest.example", token: "token" }}>
+        <DraftProbe onConnection={(value) => (controls = value)} />
+      </ConnectionProvider>,
+    );
+
+    act(() =>
+      controls!.updateUserInputDraft(
+        "questions",
+        {
+          answers: { q1: ["Нет"] },
+          otherAnswers: { q1: "  Да  ", q2: "   " },
+          currentQuestionId: "q1",
+        },
+        "immediate",
+      ),
+    );
+    await flushPromises();
+    expect(fetchMock).toHaveBeenCalledOnce();
+    expect(JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body))).toEqual({
+      answers: { q1: ["Нет"] },
+      otherAnswers: { q1: "  Да  " },
+      currentQuestionId: "q1",
+    });
+
+    // Identical normalized draft must not trigger another PUT.
+    act(() =>
+      controls!.updateUserInputDraft(
+        "questions",
+        {
+          answers: { q1: ["Нет"] },
+          otherAnswers: { q1: "  Да  " },
+          currentQuestionId: "q1",
+        },
+        "immediate",
+      ),
+    );
+    await flushPromises();
+    expect(fetchMock).toHaveBeenCalledOnce();
+
+    // Clearing otherAnswers (or leaving only whitespace) must trigger a PUT and omit otherAnswers.
+    act(() =>
+      controls!.updateUserInputDraft(
+        "questions",
+        {
+          answers: { q1: ["Нет"] },
+          otherAnswers: { q1: "   " },
+          currentQuestionId: "q1",
+        },
+        "immediate",
+      ),
+    );
+    await flushPromises();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    const secondBody = JSON.parse(String(fetchMock.mock.calls[1]?.[1]?.body));
+    expect(secondBody).toEqual({
+      answers: { q1: ["Нет"] },
+      currentQuestionId: "q1",
+    });
+    expect("otherAnswers" in secondBody).toBe(false);
+    view.unmount();
+  });
+
   it("coalesces sequential saves and sends only the newest pending snapshot", async () => {
     const responses: Array<(response: Response) => void> = [];
     const fetchMock = vi.fn<(url: URL, init?: RequestInit) => Promise<Response>>(

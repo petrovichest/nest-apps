@@ -588,6 +588,48 @@ describe("clientReducer", () => {
     });
   });
 
+  it("preserves non-empty otherAnswers without trimming across edit, saved, and reconcile actions", () => {
+    const request = userInputAttention({
+      answers: { first: ["Нет"] },
+      otherAnswers: { first: "  Да  ", empty: "   " },
+      currentQuestionId: "first",
+      revision: 1,
+      updatedAt: 10,
+    });
+    let state = clientReducer(initialState, {
+      type: "snapshot",
+      snapshot: { ...snapshot, attention: [request] },
+    });
+    expect(state.userInputDrafts.questions?.otherAnswers).toEqual({ first: "  Да  " });
+
+    state = clientReducer(state, {
+      type: "userInputDraft.edit",
+      attentionId: request.id,
+      version: 1,
+      draft: {
+        answers: { first: ["Нет"] },
+        otherAnswers: { first: "  " },
+        currentQuestionId: "first",
+      },
+    });
+    expect(state.userInputDrafts.questions?.otherAnswers).toEqual({ first: "  " });
+
+    state = clientReducer(state, {
+      type: "userInputDraft.saved",
+      attentionId: request.id,
+      version: 1,
+      draft: {
+        answers: { first: ["Нет"] },
+        otherAnswers: { first: "   " },
+        currentQuestionId: "first",
+        revision: 2,
+        updatedAt: 20,
+      },
+    });
+    expect(state.userInputDrafts.questions?.otherAnswers).toBeUndefined();
+    expect("otherAnswers" in (state.userInputDrafts.questions ?? {})).toBe(false);
+  });
+
   it("clears a clean revisioned user-input draft when an authoritative snapshot or event has null", () => {
     const request = userInputAttention({
       answers: { first: ["Сохранённый"] },
@@ -2332,6 +2374,7 @@ describe("clientReducer", () => {
 
 function userInputAttention(draft: {
   answers: Record<string, string[]>;
+  otherAnswers?: Record<string, string>;
   currentQuestionId: string | null;
   revision: number;
   updatedAt: number;

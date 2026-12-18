@@ -7462,7 +7462,7 @@ export function Activity({
         <div className="message-body">
           {item.entries.map((entry, index) => (
             <section key={`${index}:${entry.header}:${entry.question}`}>
-              <div className="user-input-topic">{entry.header}</div>
+              {entry.header && <div className="user-input-topic">{entry.header}</div>}
               <p className="user-input-question">{entry.question}</p>
               {entry.answers.map((answer, answerIndex) => (
                 <div className="user-input-answer" key={`${answerIndex}:${answer}`}>

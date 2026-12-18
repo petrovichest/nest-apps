@@ -347,12 +347,18 @@ export function clientReducer(state: ClientState, action: ClientAction): ClientS
       return removeOptimisticMessage(state, action.threadId, action.messageId);
     case "userInputDraft.edit": {
       const current = state.userInputDrafts[action.attentionId];
+      const otherAnswers = cloneOtherAnswers(action.draft.otherAnswers);
       return {
         ...state,
         userInputDrafts: {
           ...state.userInputDrafts,
           [action.attentionId]: {
-            ...action.draft,
+            ...(action.draft.appliedRecordingIds
+              ? { appliedRecordingIds: [...action.draft.appliedRecordingIds] }
+              : {}),
+            answers: cloneAnswers(action.draft.answers),
+            ...(otherAnswers ? { otherAnswers } : {}),
+            currentQuestionId: action.draft.currentQuestionId,
             serverRevision: current?.serverRevision ?? 0,
             localVersion: action.version,
             savedVersion: current?.savedVersion ?? 0,
@@ -379,20 +385,30 @@ export function clientReducer(state: ClientState, action: ClientAction): ClientS
       const request = state.snapshot?.attention.find(
         (candidate) => candidate.id === action.attentionId,
       );
+      const savedDraft =
+        current.localVersion === action.version
+          ? (() => {
+              const merged = appendUserInputRecordings(
+                action.draft,
+                request?.kind === "userInput" ? (request.draft?.recordings ?? []) : [],
+              );
+              const otherAnswers = normalizeOtherAnswers(merged.otherAnswers);
+              return {
+                ...(merged.appliedRecordingIds
+                  ? { appliedRecordingIds: [...merged.appliedRecordingIds] }
+                  : {}),
+                answers: cloneAnswers(merged.answers),
+                ...(otherAnswers ? { otherAnswers } : {}),
+                currentQuestionId: action.draft.currentQuestionId,
+              };
+            })()
+          : current;
       return {
         ...state,
         userInputDrafts: {
           ...state.userInputDrafts,
           [action.attentionId]: {
-            ...(current.localVersion === action.version
-              ? {
-                  ...appendUserInputRecordings(
-                    action.draft,
-                    request?.kind === "userInput" ? (request.draft?.recordings ?? []) : [],
-                  ),
-                  currentQuestionId: action.draft.currentQuestionId,
-                }
-              : current),
+            ...savedDraft,
             serverRevision: Math.max(current.serverRevision, action.draft.revision),
             localVersion: current.localVersion,
             savedVersion: Math.max(current.savedVersion, action.version),
@@ -463,11 +479,13 @@ function reconcileUserInputDrafts(
       continue;
     }
     const version = local?.localVersion ?? 0;
+    const otherAnswers = normalizeOtherAnswers(request.draft.otherAnswers);
     next[request.id] = {
       ...(request.draft.appliedRecordingIds
         ? { appliedRecordingIds: [...request.draft.appliedRecordingIds] }
         : {}),
       answers: cloneAnswers(request.draft.answers),
+      ...(otherAnswers ? { otherAnswers } : {}),
       currentQuestionId: request.draft.currentQuestionId,
       serverRevision: request.draft.revision,
       localVersion: version,
@@ -486,6 +504,22 @@ function reconcileUserInputDrafts(
 
 function cloneAnswers(answers: Record<string, string[]>): Record<string, string[]> {
   return Object.fromEntries(Object.entries(answers).map(([id, values]) => [id, [...values]]));
+}
+
+function cloneOtherAnswers(
+  otherAnswers: Record<string, string> | undefined,
+): Record<string, string> | undefined {
+  if (!otherAnswers) return undefined;
+  const entries = Object.entries(otherAnswers).filter(([, value]) => value.length > 0);
+  return entries.length > 0 ? Object.fromEntries(entries) : undefined;
+}
+
+function normalizeOtherAnswers(
+  otherAnswers: Record<string, string> | undefined,
+): Record<string, string> | undefined {
+  if (!otherAnswers) return undefined;
+  const entries = Object.entries(otherAnswers).filter(([, value]) => value.trim().length > 0);
+  return entries.length > 0 ? Object.fromEntries(entries) : undefined;
 }
 
 function applyEvent(

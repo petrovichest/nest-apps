@@ -712,6 +712,608 @@ describe("AttentionPanel", () => {
     active.unmount();
     expect(track.stop).toHaveBeenCalledOnce();
   });
+
+  it("keeps radio selection and freeform text independent for allowOtherWithSelection and supports toggling radio off", async () => {
+    const respond = vi.fn().mockResolvedValue(undefined);
+    connection.mockReturnValue({ api: { respond } });
+    render(
+      <AttentionPanel
+        requests={[
+          {
+            id: "gemini-style",
+            threadId: "thread",
+            turnId: null,
+            itemId: null,
+            createdAt: 1,
+            kind: "userInput",
+            autoResolutionMs: null,
+            questions: [
+              {
+                id: "q1",
+                header: "",
+                question: "Какую политику выбрать?",
+                isOther: true,
+                isSecret: false,
+                allowOtherWithSelection: true,
+                options: [
+                  { label: "Текущую", description: "" },
+                  { label: "Общую", description: "" },
+                ],
+              },
+            ],
+          },
+        ]}
+      />,
+    );
+
+    const current = screen.getByRole("radio", { name: "Текущую" });
+    const shared = screen.getByRole("radio", { name: "Общую" });
+    const input = screen.getByRole("textbox", { name: "Свой ответ" });
+
+    fireEvent.click(current);
+    expect(current).toBeChecked();
+    expect(screen.getByRole("button", { name: "Очистить ответ" })).toBeInTheDocument();
+
+    fireEvent.change(input, { target: { value: "  Только для новых отчётов  " } });
+    expect(current).toBeChecked();
+    expect(input).toHaveValue("  Только для новых отчётов  ");
+
+    fireEvent.click(shared);
+    expect(shared).toBeChecked();
+    expect(current).not.toBeChecked();
+    expect(input).toHaveValue("  Только для новых отчётов  ");
+
+    // Clicking the already-selected radio clears only the radio choice, preserving text.
+    fireEvent.click(shared);
+    expect(shared).not.toBeChecked();
+    expect(input).toHaveValue("  Только для новых отчётов  ");
+    expect(screen.getByRole("button", { name: "Очистить ответ" })).toBeInTheDocument();
+
+    // Selecting again and pressing Space on the checked radio also deselects without losing text.
+    fireEvent.click(current);
+    expect(current).toBeChecked();
+    fireEvent.keyDown(current, { key: " " });
+    expect(current).not.toBeChecked();
+    expect(input).toHaveValue("  Только для новых отчётов  ");
+
+    fireEvent.click(shared);
+    fireEvent.click(screen.getByRole("button", { name: "Отправить ответы" }));
+    await waitFor(() =>
+      expect(respond).toHaveBeenCalledExactlyOnceWith("gemini-style", {
+        kind: "userInput",
+        answers: { q1: ["Общую"] },
+        otherAnswers: { q1: "  Только для новых отчётов  " },
+      }),
+    );
+  });
+
+  it("preserves the selected radio during synchronous voice transcription when allowOtherWithSelection is enabled", async () => {
+    installMediaRecorder(
+      async () => ({ getTracks: () => [{ stop: vi.fn() }] }) as unknown as MediaStream,
+    );
+    const respond = vi.fn().mockResolvedValue(undefined);
+    const transcribe = vi.fn().mockResolvedValue({
+      text: "Проверить лимиты",
+      timingEstimate: transcriptionConfig.timingEstimate,
+    });
+    connection.mockReturnValue({ api: { respond, transcribe } });
+    render(
+      <AttentionPanel
+        requests={[
+          {
+            id: "voice-combined",
+            threadId: "thread",
+            turnId: null,
+            itemId: null,
+            createdAt: 1,
+            kind: "userInput",
+            autoResolutionMs: null,
+            questions: [
+              {
+                id: "q1",
+                header: "",
+                question: "Какую политику выбрать?",
+                isOther: true,
+                isSecret: false,
+                allowOtherWithSelection: true,
+                options: [
+                  { label: "Текущую", description: "" },
+                  { label: "Общую", description: "" },
+                ],
+              },
+            ],
+          },
+        ]}
+        transcriptionConfig={transcriptionConfig}
+        transcriptionProvider="local"
+      />,
+    );
+
+    const shared = screen.getByRole("radio", { name: "Общую" });
+    fireEvent.click(shared);
+    expect(shared).toBeChecked();
+
+    fireEvent.click(screen.getByRole("button", { name: "Начать запись" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Остановить запись" }));
+
+    const input = screen.getByRole("textbox", { name: "Свой ответ" });
+    await waitFor(() => expect(input).toHaveValue("Проверить лимиты"));
+    expect(shared).toBeChecked();
+
+    fireEvent.click(screen.getByRole("button", { name: "Отправить ответы" }));
+    await waitFor(() =>
+      expect(respond).toHaveBeenCalledExactlyOnceWith("voice-combined", {
+        kind: "userInput",
+        answers: { q1: ["Общую"] },
+        otherAnswers: { q1: "Проверить лимиты" },
+      }),
+    );
+  });
+
+  it("enforces required and otherRequired fields with accessible alerts and jumps to the first missing step on submit", async () => {
+    const respond = vi.fn().mockResolvedValue(undefined);
+    connection.mockReturnValue({ api: { respond } });
+    render(
+      <AttentionPanel
+        requests={[
+          {
+            id: "required-questions",
+            threadId: "thread",
+            turnId: null,
+            itemId: null,
+            createdAt: 1,
+            kind: "userInput",
+            autoResolutionMs: null,
+            questions: [
+              {
+                id: "q1",
+                header: "",
+                question: "Выберите режим",
+                isOther: true,
+                isSecret: false,
+                allowOtherWithSelection: true,
+                required: true,
+                otherRequired: true,
+                options: [{ label: "Общая", description: "" }],
+              },
+              {
+                id: "q2",
+                header: "",
+                question: "Укажите комментарий",
+                isOther: true,
+                isSecret: false,
+                required: true,
+                options: null,
+              },
+            ],
+          },
+        ]}
+      />,
+    );
+
+    // Entering only freeform text still fails required option validation.
+    fireEvent.change(screen.getByRole("textbox", { name: "Свой ответ" }), {
+      target: { value: "Дополнение" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Далее" }));
+    const optionAlert = screen.getByRole("alert");
+    expect(optionAlert).toHaveTextContent("Выберите вариант ответа.");
+    expect(screen.getByRole("radio", { name: "Общая" })).toHaveAttribute("aria-invalid", "true");
+    expect(screen.getByRole("group")).toHaveAttribute("aria-describedby", optionAlert.id);
+
+    // Selecting the option clears the error; clearing freeform triggers otherRequired validation.
+    fireEvent.click(screen.getByRole("radio", { name: "Общая" }));
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    fireEvent.change(screen.getByRole("textbox", { name: "Свой ответ" }), {
+      target: { value: "   " },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Далее" }));
+    const otherAlert = screen.getByRole("alert");
+    expect(otherAlert).toHaveTextContent("Введите ответ.");
+    expect(screen.getByRole("textbox", { name: "Свой ответ" })).toHaveAttribute(
+      "aria-invalid",
+      "true",
+    );
+    expect(screen.getByRole("textbox", { name: "Свой ответ" })).toHaveAttribute(
+      "aria-describedby",
+      otherAlert.id,
+    );
+
+    // Navigating directly to step 2 clears validation; submitting jumps back to step 1.
+    fireEvent.click(screen.getByRole("button", { name: /Вопрос 2 из 2/ }));
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Отправить ответы" }));
+    expect(screen.getByText("Вопрос 1 из 2")).toBeInTheDocument();
+    expect(screen.getByRole("alert")).toHaveTextContent("Введите ответ.");
+    expect(respond).not.toHaveBeenCalled();
+
+    // Completing step 1 advances to step 2; whitespace-only freeform blocks step 2.
+    fireEvent.change(screen.getByRole("textbox", { name: "Свой ответ" }), {
+      target: { value: "Пояснение" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Далее" }));
+    expect(screen.getByText("Вопрос 2 из 2")).toBeInTheDocument();
+    fireEvent.change(screen.getByRole("textbox", { name: "Свой ответ" }), {
+      target: { value: "  " },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Отправить ответы" }));
+    expect(screen.getByRole("alert")).toHaveTextContent("Введите ответ.");
+    expect(screen.getByRole("textbox", { name: "Свой ответ" })).toHaveAttribute(
+      "aria-invalid",
+      "true",
+    );
+
+    fireEvent.change(screen.getByRole("textbox", { name: "Свой ответ" }), {
+      target: { value: "Готово" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Отправить ответы" }));
+    await waitFor(() =>
+      expect(respond).toHaveBeenCalledExactlyOnceWith("required-questions", {
+        kind: "userInput",
+        answers: { q1: ["Общая"], q2: ["Готово"] },
+        otherAnswers: { q1: "Пояснение" },
+      }),
+    );
+  });
+
+  it("keeps otherAnswers separate when typed text exactly matches an option label (with/without radio and otherRequired)", async () => {
+    const respond = vi.fn().mockResolvedValue(undefined);
+    const updateUserInputDraft = vi.fn();
+    connection.mockReturnValue({ api: { respond }, updateUserInputDraft });
+    const request: Extract<AttentionRequest, { kind: "userInput" }> = {
+      id: "option-collision",
+      threadId: "thread",
+      turnId: null,
+      itemId: null,
+      createdAt: 1,
+      kind: "userInput",
+      autoResolutionMs: null,
+      questions: [
+        {
+          id: "q1",
+          header: "",
+          question: "Подтвердить?",
+          isOther: true,
+          isSecret: false,
+          allowOtherWithSelection: true,
+          required: true,
+          otherRequired: true,
+          options: [
+            { label: "Да", description: "" },
+            { label: "Нет", description: "" },
+          ],
+        },
+        {
+          id: "q2",
+          header: "",
+          question: "Дополнительный шаг",
+          isOther: true,
+          isSecret: false,
+          allowOtherWithSelection: true,
+          options: [
+            { label: "Да", description: "" },
+            { label: "Нет", description: "" },
+          ],
+        },
+      ],
+    };
+
+    render(<AttentionPanel requests={[request]} />);
+    const yesRadio = screen.getByRole("radio", { name: "Да" });
+    const noRadio = screen.getByRole("radio", { name: "Нет" });
+    const input = screen.getByRole("textbox", { name: "Свой ответ" });
+
+    // Typing "Да" without selecting a radio must NOT check the radio or clear the textarea.
+    fireEvent.change(input, { target: { value: "Да" } });
+    expect(input).toHaveValue("Да");
+    expect(yesRadio).not.toBeChecked();
+    expect(noRadio).not.toBeChecked();
+    expect(screen.getByRole("button", { name: "Очистить ответ" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Вопрос 1 из 2/ })).toHaveClass("answered");
+    expect(updateUserInputDraft).toHaveBeenLastCalledWith(
+      "option-collision",
+      { answers: {}, otherAnswers: { q1: "Да" }, currentQuestionId: "q1" },
+      "debounced",
+    );
+
+    // Still fails required option validation because no radio is selected.
+    fireEvent.click(screen.getByRole("button", { name: "Далее" }));
+    expect(screen.getByRole("alert")).toHaveTextContent("Выберите вариант ответа.");
+    expect(input).toHaveValue("Да");
+
+    // Selecting a different radio ("Нет") satisfies both required and otherRequired even though text === "Да".
+    fireEvent.click(noRadio);
+    expect(noRadio).toBeChecked();
+    expect(yesRadio).not.toBeChecked();
+    expect(input).toHaveValue("Да");
+    expect(updateUserInputDraft).toHaveBeenLastCalledWith(
+      "option-collision",
+      { answers: { q1: ["Нет"] }, otherAnswers: { q1: "Да" }, currentQuestionId: "q1" },
+      "immediate",
+    );
+
+    // Selecting the SAME radio ("Да") also preserves "Да" in textarea and satisfies otherRequired.
+    fireEvent.click(yesRadio);
+    expect(yesRadio).toBeChecked();
+    expect(input).toHaveValue("Да");
+
+    fireEvent.click(screen.getByRole("button", { name: "Далее" }));
+    expect(screen.getByText("Вопрос 2 из 2")).toBeInTheDocument();
+
+    // On optional q2, entering only "Нет" in Other leaves radios unchecked and submits in otherAnswers.
+    const q2Input = screen.getByRole("textbox", { name: "Свой ответ" });
+    fireEvent.change(q2Input, { target: { value: "Нет" } });
+    expect(q2Input).toHaveValue("Нет");
+    expect(screen.getByRole("radio", { name: "Нет" })).not.toBeChecked();
+
+    fireEvent.click(screen.getByRole("button", { name: "Отправить ответы" }));
+    await waitFor(() =>
+      expect(respond).toHaveBeenCalledExactlyOnceWith("option-collision", {
+        kind: "userInput",
+        answers: { q1: ["Да"] },
+        otherAnswers: { q1: "Да", q2: "Нет" },
+      }),
+    );
+
+    // Clearing removes both selected option and otherAnswers.
+    fireEvent.click(screen.getByRole("button", { name: "Назад" }));
+    fireEvent.click(screen.getByRole("button", { name: "Очистить ответ" }));
+    expect(screen.getByRole("radio", { name: "Да" })).not.toBeChecked();
+    expect(screen.getByRole("textbox", { name: "Свой ответ" })).toHaveValue("");
+    expect(updateUserInputDraft).toHaveBeenLastCalledWith(
+      "option-collision",
+      { answers: {}, otherAnswers: { q2: "Нет" }, currentQuestionId: "q1" },
+      "immediate",
+    );
+  });
+
+  it("keeps option label collisions separate during synchronous voice dictation", async () => {
+    installMediaRecorder(
+      async () => ({ getTracks: () => [{ stop: vi.fn() }] }) as unknown as MediaStream,
+    );
+    const respond = vi.fn().mockResolvedValue(undefined);
+    const transcribe = vi.fn().mockResolvedValue({
+      text: "Да",
+      timingEstimate: transcriptionConfig.timingEstimate,
+    });
+    connection.mockReturnValue({ api: { respond, transcribe } });
+    render(
+      <AttentionPanel
+        requests={[
+          {
+            id: "voice-collision",
+            threadId: "thread",
+            turnId: null,
+            itemId: null,
+            createdAt: 1,
+            kind: "userInput",
+            autoResolutionMs: null,
+            questions: [
+              {
+                id: "q1",
+                header: "",
+                question: "Подтвердить?",
+                isOther: true,
+                isSecret: false,
+                allowOtherWithSelection: true,
+                options: [
+                  { label: "Да", description: "" },
+                  { label: "Нет", description: "" },
+                ],
+              },
+            ],
+          },
+        ]}
+        transcriptionConfig={transcriptionConfig}
+        transcriptionProvider="local"
+      />,
+    );
+
+    const noRadio = screen.getByRole("radio", { name: "Нет" });
+    fireEvent.click(noRadio);
+    fireEvent.click(screen.getByRole("button", { name: "Начать запись" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Остановить запись" }));
+
+    const input = screen.getByRole("textbox", { name: "Свой ответ" });
+    await waitFor(() => expect(input).toHaveValue("Да"));
+    expect(noRadio).toBeChecked();
+    expect(screen.getByRole("radio", { name: "Да" })).not.toBeChecked();
+
+    fireEvent.click(screen.getByRole("button", { name: "Отправить ответы" }));
+    await waitFor(() =>
+      expect(respond).toHaveBeenCalledExactlyOnceWith("voice-collision", {
+        kind: "userInput",
+        answers: { q1: ["Нет"] },
+        otherAnswers: { q1: "Да" },
+      }),
+    );
+  });
+
+  it("keeps multiSelect freeform independent while editing and merges into answers without otherAnswers when allowOtherWithSelection is false", async () => {
+    const respond = vi.fn().mockResolvedValue(undefined);
+    connection.mockReturnValue({ api: { respond } });
+    render(
+      <AttentionPanel
+        requests={[
+          {
+            id: "claude-multi",
+            threadId: "thread",
+            turnId: null,
+            itemId: null,
+            createdAt: 1,
+            kind: "userInput",
+            autoResolutionMs: null,
+            questions: [
+              {
+                id: "q1",
+                header: "Проверки",
+                question: "Что включить?",
+                isOther: true,
+                isSecret: false,
+                multiSelect: true,
+                options: [
+                  { label: "Да", description: "" },
+                  { label: "Нет", description: "" },
+                ],
+              },
+            ],
+          },
+        ]}
+      />,
+    );
+
+    const yesBox = screen.getByRole("checkbox", { name: "Да" });
+    const noBox = screen.getByRole("checkbox", { name: "Нет" });
+    const input = screen.getByRole("textbox", { name: "Свой ответ" });
+
+    fireEvent.change(input, { target: { value: "Да" } });
+    expect(input).toHaveValue("Да");
+    expect(yesBox).not.toBeChecked();
+
+    fireEvent.click(noBox);
+    fireEvent.click(yesBox);
+    expect(yesBox).toBeChecked();
+    expect(noBox).toBeChecked();
+    expect(input).toHaveValue("Да");
+
+    fireEvent.click(yesBox);
+    expect(yesBox).not.toBeChecked();
+    expect(noBox).toBeChecked();
+    expect(input).toHaveValue("Да");
+
+    fireEvent.click(screen.getByRole("button", { name: "Отправить ответы" }));
+    await waitFor(() =>
+      expect(respond).toHaveBeenCalledExactlyOnceWith("claude-multi", {
+        kind: "userInput",
+        answers: { q1: ["Нет", "Да"] },
+      }),
+    );
+    expect("otherAnswers" in (respond.mock.calls[0]?.[1] as object)).toBe(false);
+  });
+
+  it("hydrates drafts with explicit otherAnswers and migrates legacy drafts without otherAnswers", async () => {
+    const respond = vi.fn().mockResolvedValue(undefined);
+    connection.mockReturnValue({ api: { respond } });
+    const baseQuestion = {
+      id: "q1",
+      header: "",
+      question: "Подтвердить?",
+      isOther: true,
+      isSecret: false,
+      allowOtherWithSelection: true,
+      options: [
+        { label: "Да", description: "" },
+        { label: "Нет", description: "" },
+      ],
+    };
+
+    const view = render(
+      <AttentionPanel
+        requests={[
+          {
+            id: "draft-explicit",
+            threadId: "thread",
+            turnId: null,
+            itemId: null,
+            createdAt: 1,
+            kind: "userInput",
+            autoResolutionMs: null,
+            draft: {
+              answers: { q1: ["Нет"] },
+              otherAnswers: { q1: "Да" },
+              currentQuestionId: "q1",
+              revision: 1,
+              updatedAt: 1,
+            },
+            questions: [baseQuestion],
+          },
+        ]}
+      />,
+    );
+
+    expect(screen.getByRole("radio", { name: "Нет" })).toBeChecked();
+    expect(screen.getByRole("radio", { name: "Да" })).not.toBeChecked();
+    expect(screen.getByRole("textbox", { name: "Свой ответ" })).toHaveValue("Да");
+
+    view.unmount();
+
+    render(
+      <AttentionPanel
+        requests={[
+          {
+            id: "draft-legacy",
+            threadId: "thread",
+            turnId: null,
+            itemId: null,
+            createdAt: 1,
+            kind: "userInput",
+            autoResolutionMs: null,
+            draft: {
+              answers: { q1: ["Нет", "Старый комментарий"] },
+              currentQuestionId: "q1",
+              revision: 1,
+              updatedAt: 1,
+            },
+            questions: [baseQuestion],
+          },
+        ]}
+      />,
+    );
+
+    expect(screen.getByRole("radio", { name: "Нет" })).toBeChecked();
+    expect(screen.getByRole("textbox", { name: "Свой ответ" })).toHaveValue("Старый комментарий");
+
+    fireEvent.click(screen.getByRole("button", { name: "Отправить ответы" }));
+    await waitFor(() =>
+      expect(respond).toHaveBeenCalledExactlyOnceWith("draft-legacy", {
+        kind: "userInput",
+        answers: { q1: ["Нет"] },
+        otherAnswers: { q1: "Старый комментарий" },
+      }),
+    );
+  });
+
+  it("omits empty legend space and empty option descriptions cleanly", () => {
+    connection.mockReturnValue({ api: { respond: vi.fn() } });
+    const { container } = render(
+      <AttentionPanel
+        requests={[
+          {
+            id: "empty-meta",
+            threadId: "thread",
+            turnId: "turn",
+            itemId: "item",
+            createdAt: 1,
+            kind: "userInput",
+            autoResolutionMs: null,
+            questions: [
+              {
+                id: "q1",
+                header: "",
+                question: "Какой вариант выбрать?",
+                isOther: false,
+                isSecret: false,
+                options: [
+                  { label: "Без описания", description: "" },
+                  { label: "С описанием", description: "Короткое пояснение" },
+                ],
+              },
+            ],
+          },
+        ]}
+      />,
+    );
+
+    const legend = container.querySelector("fieldset > legend");
+    expect(legend).toHaveClass("sr-only");
+    expect(legend).toHaveTextContent("Какой вариант выбрать?");
+    expect(container.querySelector("fieldset > p")).toHaveTextContent("Какой вариант выбрать?");
+    expect(
+      screen.getByRole("button", { name: "Вопрос 1 из 1: Какой вариант выбрать?, без ответа" }),
+    ).toBeInTheDocument();
+    expect(container.querySelectorAll(".check small")).toHaveLength(1);
+    expect(container.querySelector(".check small")).toHaveTextContent("Короткое пояснение");
+  });
 });
 
 const transcriptionConfig: TranscriptionConfigResponse = {

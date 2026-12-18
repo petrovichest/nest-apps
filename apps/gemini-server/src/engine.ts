@@ -5,6 +5,7 @@ import { realpath, stat } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import type {
+  ActivityItem,
   AppCapabilities,
   AppSnapshot,
   AttentionRequest,
@@ -13,7 +14,9 @@ import type {
   ClaudeProxyInput,
   CodexRateLimitsResponse,
   CodexRateLimitsState,
+  ElicitationSchema,
   GeminiAccountsStatus,
+  GeminiQuestionSchema,
   ModelOption,
   Project,
   QueuedMessage,
@@ -26,10 +29,18 @@ import type {
   ThreadSummary,
   TurnView,
   UiLanguage,
+  UpdateUserInputDraftRequest,
   UserInputDraft,
 } from "@codexnest/protocol";
 import type { WorkerCompletionObserver } from "@nest-apps/kanban";
-import { pastedText, serializePastedMessage, validPastedText } from "@codexnest/protocol";
+import {
+  buildGeminiElicitationContent,
+  geminiQuestionsToUserInput,
+  parseGeminiQuestionSchema,
+  pastedText,
+  serializePastedMessage,
+  validPastedText,
+} from "@codexnest/protocol";
 import type { writeSerializedJsonAtomic } from "../../claude-server/src/io";
 import { AttachmentStore } from "../../claude-server/src/attachments";
 import {
@@ -489,7 +500,13 @@ export class Engine extends EventEmitter {
   private activeCredentialPath = new Map<string, string | null>();
   private requests = new Map<
     string,
-    { attention: AttentionRequest; params: any; resolve: (response: any) => void }
+    {
+      attention: AttentionRequest;
+      params: any;
+      resolve: (response: any) => void;
+      acpKind: "permission" | "elicitation";
+      geminiQuestions?: GeminiQuestionSchema;
+    }
   >();
   private tools = new Map<string, any>();
 
@@ -1118,12 +1135,7 @@ export class Engine extends EventEmitter {
       permissionSettings: this.permissions(),
       projects: this.data.projects,
       threads: Object.keys(this.data.threads).map((id) => this.summary(id)),
-      attention: [...this.requests.values()].map((r) => ({
-        ...r.attention,
-        ...(r.attention.kind === "userInput" && this.data.userInputDrafts?.[r.attention.id]
-          ? { draft: this.data.userInputDrafts[r.attention.id] }
-          : {}),
-      })),
+      attention: [...this.requests.values()].map((r) => this.publicAttention(r.attention)),
       models: this.data.models,
       taskDefaults: this.data.taskDefaults,
       codexRateLimits: this.rateLimits,
@@ -1480,6 +1492,97 @@ export class Engine extends EventEmitter {
       });
     }
     return this.save();
+  }
+
+  async updateUserInputDraft(
+    attentionId: string,
+    body: UpdateUserInputDraftRequest,
+  ): Promise<UserInputDraft> {
+    const request = this.requests.get(attentionId);
+    if (!request || request.attention.kind !== "userInput") {
+      throw new AppError("conflict", "Запрос уже закрыт.", 409);
+    }
+    const rawAnswers = body.answers ?? {};
+    if (
+      !rawAnswers ||
+      typeof rawAnswers !== "object" ||
+      Array.isArray(rawAnswers) ||
+      !Object.values(rawAnswers).every(
+        (answer) => Array.isArray(answer) && answer.every((item) => typeof item === "string"),
+      )
+    ) {
+      throw new AppError("validation_failed", "Некорректные ответы черновика.", 400);
+    }
+    let normalizedOtherAnswers: Record<string, string> | undefined;
+    if (body.otherAnswers !== undefined) {
+      if (
+        !body.otherAnswers ||
+        typeof body.otherAnswers !== "object" ||
+        Array.isArray(body.otherAnswers) ||
+        !Object.values(body.otherAnswers).every((value) => typeof value === "string")
+      ) {
+        throw new AppError("validation_failed", "Некорректные свои ответы черновика.", 400);
+      }
+      const entries = Object.entries(body.otherAnswers).filter(
+        ([, value]) => value.trim().length > 0,
+      );
+      if (entries.length > 0) {
+        normalizedOtherAnswers = Object.fromEntries(entries);
+      }
+    }
+    if (
+      body.appliedRecordingIds !== undefined &&
+      (!Array.isArray(body.appliedRecordingIds) ||
+        !body.appliedRecordingIds.every((item) => typeof item === "string"))
+    ) {
+      throw new AppError("validation_failed", "Некорректный список записей черновика.", 400);
+    }
+    const previous = this.data.userInputDrafts?.[attentionId];
+    const saved: UserInputDraft = {
+      answers: structuredClone(rawAnswers),
+      ...(normalizedOtherAnswers ? { otherAnswers: normalizedOtherAnswers } : {}),
+      currentQuestionId: typeof body.currentQuestionId === "string" ? body.currentQuestionId : null,
+      ...(body.appliedRecordingIds ? { appliedRecordingIds: [...body.appliedRecordingIds] } : {}),
+      revision: (previous?.revision ?? 0) + 1,
+      updatedAt: Date.now(),
+    };
+    (this.data.userInputDrafts ??= {})[attentionId] = saved;
+    await this.saveUserInputDraft(attentionId);
+    if (this.requests.get(attentionId) === request) {
+      this.publish({
+        type: "attention.upserted",
+        attention: this.publicAttention(request.attention),
+      });
+    }
+    return saved;
+  }
+
+  private publicAttention(attention: AttentionRequest): AttentionRequest {
+    if (attention.kind !== "userInput") return attention;
+    return {
+      ...attention,
+      draft: this.data.userInputDrafts?.[attention.id] ?? null,
+    };
+  }
+
+  private isAcpElicitation(request: {
+    attention: AttentionRequest;
+    acpKind?: "permission" | "elicitation";
+    geminiQuestions?: GeminiQuestionSchema;
+  }): boolean {
+    return (
+      request.acpKind === "elicitation" ||
+      Boolean(request.geminiQuestions) ||
+      request.attention.kind === "elicitation" ||
+      request.attention.kind === "userInput"
+    );
+  }
+
+  private clearUserInputDraft(attentionId: string) {
+    if (!this.data.userInputDrafts || !Object.hasOwn(this.data.userInputDrafts, attentionId))
+      return;
+    delete this.data.userInputDrafts[attentionId];
+    void this.saveUserInputDraft(attentionId).catch(() => this.emit("storageError"));
   }
 
   saveVoice(): Promise<void> {
@@ -2088,11 +2191,12 @@ export class Engine extends EventEmitter {
           for (const [key, request] of [...this.requests.entries()]) {
             if (request.attention.threadId !== threadId) continue;
             request.resolve(
-              request.attention.kind === "elicitation"
+              this.isAcpElicitation(request)
                 ? { action: "cancel" }
                 : { outcome: { outcome: "cancelled" } },
             );
             this.requests.delete(key);
+            this.clearUserInputDraft(key);
             this.publish({ type: "attention.removed", attentionId: key });
           }
         }
@@ -5015,6 +5119,8 @@ export class Engine extends EventEmitter {
       createdAt: Date.now(),
     };
     let attention: AttentionRequest;
+    let acpKind: "permission" | "elicitation" = "permission";
+    let geminiQuestions: GeminiQuestionSchema | undefined;
     const wait = this.commandWaits.get(summary.id);
     const afterWaitSaved = (response: any) =>
       wait &&
@@ -5049,27 +5155,45 @@ export class Engine extends EventEmitter {
         proposedPolicyChanges: [],
       };
     } else if (method === "elicitation/create" && params.mode === "form") {
-      attention = {
-        ...base,
-        kind: "elicitation",
-        mode: "form",
-        message: params.message || "Gemini запрашивает информацию",
-        url: null,
-        schema: {
-          properties: params.requestedSchema?.properties ?? {},
-          required: params.requestedSchema?.required ?? [],
-        },
+      acpKind = "elicitation";
+      const schema: ElicitationSchema = {
+        properties: params.requestedSchema?.properties ?? {},
+        required: params.requestedSchema?.required ?? [],
       };
+      const parsed = parseGeminiQuestionSchema(schema);
+      if (parsed) {
+        geminiQuestions = parsed;
+        attention = {
+          ...base,
+          kind: "userInput",
+          isBlocking: true,
+          autoResolutionMs: null,
+          draftKey: base.id,
+          draft: this.data.userInputDrafts?.[base.id] ?? null,
+          questions: geminiQuestionsToUserInput(parsed),
+        };
+      } else {
+        attention = {
+          ...base,
+          kind: "elicitation",
+          mode: "form",
+          message: params.message || "Gemini запрашивает информацию",
+          url: null,
+          schema,
+        };
+      }
     } else return Promise.reject(new RpcError(-32601, "Unsupported client method"));
     summary.state = "needsAttention";
     return new Promise((resolve) => {
       this.requests.set(id, {
         attention,
         params,
+        acpKind,
+        geminiQuestions,
         resolve: (response) =>
           resolve(attention.kind === "commandApproval" ? afterWaitSaved(response) : response),
       });
-      this.publish({ type: "attention.upserted", attention });
+      this.publish({ type: "attention.upserted", attention: this.publicAttention(attention) });
       this.changed(summary.id);
     });
   }
@@ -5077,6 +5201,7 @@ export class Engine extends EventEmitter {
   respond(id: string, response: AttentionResponse) {
     const request = this.requests.get(id);
     if (!request) throw new AppError("Запрос уже закрыт.", 409, "conflict");
+    let userInputResponseItem: Extract<ActivityItem, { type: "userInputResponse" }> | null = null;
     if (request.attention.kind === "commandApproval" && response.kind === "approval") {
       const kind =
         response.decision === "accept"
@@ -5089,12 +5214,106 @@ export class Engine extends EventEmitter {
       else if (choice)
         request.resolve({ outcome: { outcome: "selected", optionId: choice.optionId } });
       else throw new AppError("CLI не предложил это действие.");
+    } else if (request.attention.kind === "userInput" && request.geminiQuestions) {
+      if (response.kind === "userInput") {
+        if (
+          !response.answers ||
+          typeof response.answers !== "object" ||
+          Array.isArray(response.answers) ||
+          !Object.values(response.answers).every(
+            (answer) => Array.isArray(answer) && answer.every((item) => typeof item === "string"),
+          )
+        ) {
+          throw new AppError("invalid_request", "Некорректные ответы на вопросы.", 400);
+        }
+        if (
+          response.otherAnswers !== undefined &&
+          (!response.otherAnswers ||
+            typeof response.otherAnswers !== "object" ||
+            Array.isArray(response.otherAnswers) ||
+            !Object.values(response.otherAnswers).every((value) => typeof value === "string"))
+        ) {
+          throw new AppError("invalid_request", "Некорректные свои ответы на вопросы.", 400);
+        }
+        const { content, missingRequired } = buildGeminiElicitationContent(
+          request.geminiQuestions,
+          response.answers,
+          response.otherAnswers,
+        );
+        if (missingRequired.length > 0) {
+          throw new AppError(
+            "invalid_request",
+            `Не заполнены обязательные ответы: ${missingRequired.join(", ")}.`,
+            400,
+          );
+        }
+        request.resolve({ action: "accept", content });
+        userInputResponseItem = {
+          type: "userInputResponse",
+          id: `${request.attention.itemId ?? request.attention.id}-response`,
+          status: "completed",
+          entries: request.attention.questions.map((question) => {
+            const answers = (
+              Object.hasOwn(response.answers, question.id)
+                ? (response.answers[question.id] ?? [])
+                : []
+            ).filter((value) => value.trim().length > 0);
+            const other =
+              response.otherAnswers && Object.hasOwn(response.otherAnswers, question.id)
+                ? response.otherAnswers[question.id]
+                : undefined;
+            if (typeof other === "string" && other.trim().length > 0) {
+              answers.push(other);
+            }
+            return {
+              header: question.header,
+              question: question.question,
+              answers,
+            };
+          }),
+          timestamp: Date.now(),
+          afterItemId: null,
+        };
+      } else if (
+        response.kind === "elicitation" &&
+        (response.action === "decline" || response.action === "cancel")
+      ) {
+        request.resolve({ action: response.action, content: null });
+      } else {
+        throw new AppError("Invalid response kind");
+      }
+      this.clearUserInputDraft(id);
     } else if (request.attention.kind === "elicitation" && response.kind === "elicitation")
       request.resolve({ action: response.action, content: response.content });
     else throw new AppError("Invalid response kind");
     this.requests.delete(id);
     this.publish({ type: "attention.removed", attentionId: id });
     const threadId = request.attention.threadId!;
+    const thread = this.thread(threadId);
+    let saveThreadNeeded = false;
+    if (userInputResponseItem) {
+      const targetTurnId = request.attention.turnId ?? thread.detail.summary.currentTurnId;
+      const turnIndex = targetTurnId
+        ? thread.detail.turns.findIndex((t) => t.id === targetTurnId)
+        : thread.detail.turns.length - 1;
+      if (turnIndex >= 0) {
+        const turn = thread.detail.turns[turnIndex]!;
+        const existingIndex = turn.items.findIndex((item) => item.id === userInputResponseItem.id);
+        const items = [...turn.items];
+        if (existingIndex < 0) items.push(userInputResponseItem);
+        else items[existingIndex] = userInputResponseItem;
+        const updatedTurn: TurnView = { ...turn, items };
+        thread.detail.turns[turnIndex] = updatedTurn;
+        saveThreadNeeded = true;
+        if (turnIndex !== thread.detail.turns.length - 1) {
+          this.publish({
+            type: "turn.replaced",
+            threadId,
+            turn: publicTurn(updatedTurn),
+          });
+        }
+      }
+    }
     if (
       response.kind === "approval" &&
       (response.decision === "decline" || response.decision === "cancel")
@@ -5108,27 +5327,29 @@ export class Engine extends EventEmitter {
         declined.add(request.attention.itemId);
       }
       if (
-        this.thread(threadId).commandWait?.toolCallId === request.attention.itemId &&
+        thread.commandWait?.toolCallId === request.attention.itemId &&
         this.discardCommandWait(threadId)
       )
-        void this.saveThread(threadId).catch(() => this.emit("storageError"));
+        saveThreadNeeded = true;
     }
-    const summary = this.thread(threadId).detail.summary;
+    const summary = thread.detail.summary;
     summary.state = [...this.requests.values()].some((r) => r.attention.threadId === threadId)
       ? "needsAttention"
       : "running";
     this.changed(threadId);
+    if (saveThreadNeeded) void this.saveThread(threadId).catch(() => this.emit("storageError"));
   }
 
   private clearRequests(id: string) {
-    for (const [key, request] of this.requests)
+    for (const [key, request] of [...this.requests.entries()])
       if (request.attention.threadId === id) {
         request.resolve(
-          request.attention.kind === "elicitation"
+          this.isAcpElicitation(request)
             ? { action: "cancel" }
             : { outcome: { outcome: "cancelled" } },
         );
         this.requests.delete(key);
+        this.clearUserInputDraft(key);
         this.publish({ type: "attention.removed", attentionId: key });
       }
   }

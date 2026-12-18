@@ -12,6 +12,7 @@ export * from "./pasted-text.js";
 
 export type AppProvider = "codex" | "claude" | "gemini" | "open";
 export * from "./gemini.js";
+export * from "./gemini-questions.js";
 export * from "./open.js";
 
 /** Optional provider capabilities; existing Codex clients retain their defaults. */
@@ -1042,6 +1043,12 @@ export type PermissionGrant = {
 export type UserInputQuestion = {
   /** Absent preserves the existing single-choice behavior. */
   multiSelect?: boolean;
+  /** Allows a single-choice question to keep both a chosen option and free-form "Other" text. */
+  allowOtherWithSelection?: boolean;
+  /** Question requires an answer according to the underlying schema. */
+  required?: boolean;
+  /** Companion free-form "Other" field requires an answer according to the underlying schema. */
+  otherRequired?: boolean;
   id: string;
   header: string;
   question: string;
@@ -1052,6 +1059,7 @@ export type UserInputQuestion = {
 
 export type UserInputDraft = {
   answers: Record<string, string[]>;
+  otherAnswers?: Record<string, string>;
   currentQuestionId: string | null;
   revision: number;
   updatedAt: number;
@@ -1069,7 +1077,7 @@ export type UserInputSubmission = {
 
 export type UpdateUserInputDraftRequest = Pick<
   UserInputDraft,
-  "answers" | "currentQuestionId" | "appliedRecordingIds"
+  "answers" | "otherAnswers" | "currentQuestionId" | "appliedRecordingIds"
 >;
 
 /** Merge server-completed recordings into an editable draft without replaying text. */
@@ -1159,6 +1167,7 @@ export type AttentionResponse =
   | {
       kind: "userInput";
       answers: Record<string, string[]>;
+      otherAnswers?: Record<string, string>;
     }
   | {
       kind: "elicitation";

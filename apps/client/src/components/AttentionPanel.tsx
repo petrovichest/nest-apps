@@ -2,9 +2,15 @@ import { application } from "../application";
 import { Browser } from "@capacitor/browser";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 
-import { appendUserInputRecordings } from "@codexnest/protocol";
+import {
+  appendUserInputRecordings,
+  buildGeminiElicitationContent,
+  geminiQuestionsToUserInput,
+  parseGeminiQuestionSchema,
+} from "@codexnest/protocol";
 import type {
   UpdateUserInputDraftRequest,
+  UserInputQuestion,
   UserInputVoiceTarget,
   AttentionRequest,
   AttentionResponse,
@@ -18,7 +24,6 @@ import type {
 import { useConnection } from "../connection";
 import { localizeKnownServerText, useI18n, type Translate } from "../i18n";
 import { useTypography } from "../typography";
-import { GeminiElicitationForm, parseGeminiQuestions } from "./GeminiElicitationForm";
 import { UserInputVoiceQueue, type QuestionVoiceRecording } from "./UserInputVoiceQueue";
 import { AlertIcon, MicrophoneIcon, XIcon } from "./Icons";
 import {
@@ -91,10 +96,30 @@ function AttentionCard({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const geminiQuestions =
-    application.isGemini && request.kind === "elicitation" && request.mode === "form"
-      ? parseGeminiQuestions(request.schema)
-      : null;
+  const geminiQuestions = useMemo(
+    () =>
+      application.isGemini && request.kind === "elicitation" && request.mode === "form"
+        ? parseGeminiQuestionSchema(request.schema)
+        : null,
+    [request],
+  );
+  const geminiFallbackRequest = useMemo<Extract<AttentionRequest, { kind: "userInput" }> | null>(
+    () =>
+      geminiQuestions && request.kind === "elicitation"
+        ? {
+            id: request.id,
+            threadId: request.threadId,
+            turnId: request.turnId,
+            itemId: request.itemId,
+            createdAt: request.createdAt,
+            kind: "userInput",
+            isBlocking: true,
+            autoResolutionMs: null,
+            questions: geminiQuestionsToUserInput(geminiQuestions),
+          }
+        : null,
+    [geminiQuestions, request],
+  );
 
   async function respond(response: AttentionResponse) {
     setBusy(true);
@@ -240,10 +265,23 @@ function AttentionCard({
         />
       )}
       {request.kind === "elicitation" &&
-        (geminiQuestions ? (
-          <GeminiElicitationForm
-            questions={geminiQuestions}
-            respond={(response) => api.respond(request.id, response)}
+        (geminiFallbackRequest && geminiQuestions ? (
+          <UserInputForm
+            request={geminiFallbackRequest}
+            busy={busy}
+            persistDraft={false}
+            transcriptionConfig={transcriptionConfig}
+            transcriptionProvider={transcriptionProvider}
+            onTranscriptionTimingEstimateChange={onTranscriptionTimingEstimateChange}
+            respond={async (response) => {
+              if (response.kind !== "userInput") return;
+              const { content } = buildGeminiElicitationContent(
+                geminiQuestions,
+                response.answers,
+                response.otherAnswers,
+              );
+              await respond({ kind: "elicitation", action: "accept", content });
+            }}
           />
         ) : (
           <ElicitationForm request={request} busy={busy} respond={respond} />
@@ -255,7 +293,11 @@ function AttentionCard({
           <code>{request.method}</code>
         </>
       )}
-      {error && <div className="error-banner">{error}</div>}
+      {error && (
+        <div className="error-banner" role="alert">
+          {error}
+        </div>
+      )}
     </article>
   );
 }
@@ -381,6 +423,7 @@ function PermissionForm({
 function UserInputForm({
   request,
   busy,
+  persistDraft = true,
   transcriptionConfig,
   transcriptionProvider,
   onTranscriptionTimingEstimateChange,
@@ -388,6 +431,7 @@ function UserInputForm({
 }: {
   request: Extract<AttentionRequest, { kind: "userInput" }>;
   busy: boolean;
+  persistDraft?: boolean;
   transcriptionConfig: TranscriptionConfigResponse | null;
   transcriptionProvider: TranscriptionProvider | null;
   onTranscriptionTimingEstimateChange?(estimate: TranscriptionTimingEstimate): void;
@@ -399,8 +443,9 @@ function UserInputForm({
   const flushUserInputDraft = connection.flushUserInputDraft;
   const { language, t } = useI18n();
   const { message: messageFontSize, ui: uiFontSize } = useTypography();
-  const providerDraft = connection.state?.userInputDrafts?.[request.id];
+  const providerDraft = persistDraft ? connection.state?.userInputDrafts?.[request.id] : undefined;
   const [viewDraft, setViewDraft] = useState(() => initialUserInputDraft(request, providerDraft));
+  const [validationInvalid, setValidationInvalid] = useState(false);
   const [speechState, setSpeechState] = useState<
     "idle" | "requesting" | "recording" | "transcribing"
   >("idle");
@@ -488,19 +533,24 @@ function UserInputForm({
   currentQuestionIdRef.current = question?.id ?? null;
   const isLastQuestion = questionIndex === request.questions.length - 1;
   const answers = viewDraft.answers;
-  const currentAnswer = question ? answers[question.id]?.[0]?.trim() : "";
-  const selectedOption = question?.options?.some(
-    (option) => option.label === answers[question.id]?.[0],
-  );
-  const freeformAnswer = question?.multiSelect
-    ? (answers[question.id]?.find(
-        (answer) => !question.options?.some((option) => option.label === answer),
-      ) ?? "")
+  const otherAnswers = viewDraft.otherAnswers;
+  const currentAnswer = Boolean(question && hasQuestionAnswer(question.id, answers, otherAnswers));
+  const keepOtherWithSelection = keepsOtherWithSelection(question);
+  const selectedOption =
+    !keepOtherWithSelection &&
+    Boolean(question?.options?.some((option) => option.label === answers[question.id]?.[0]));
+  const freeformAnswer = keepOtherWithSelection
+    ? question && otherAnswers && Object.hasOwn(otherAnswers, question.id)
+      ? (otherAnswers[question.id] ?? "")
+      : ""
     : selectedOption
       ? ""
       : question
         ? (answers[question.id]?.[0] ?? "")
         : "";
+  const missingField =
+    validationInvalid && question ? missingRequiredField(question, answers, otherAnswers) : null;
+  const validationErrorId = question ? `${request.id}-${question.id}-error` : undefined;
   const resizeAnswer = useCallback(() => {
     const field = answerInputRef.current;
     if (nativeFieldSizing || field?.tagName !== "TEXTAREA" || !field.clientWidth) return;
@@ -555,64 +605,124 @@ function UserInputForm({
       serverRecordings,
     );
     setViewDraft(merged);
-    updateUserInputDraft?.(request.id, merged, timing);
+    if (persistDraft) updateUserInputDraft?.(request.id, merged, timing);
   }
 
   function updateAnswer(questionId: string, answer: string, timing: "immediate" | "debounced") {
+    const targetQuestion = request.questions.find((candidate) => candidate.id === questionId);
+    setValidationInvalid(false);
+    if (keepsOtherWithSelection(targetQuestion)) {
+      const nextOtherAnswers = { ...(otherAnswers ?? {}) };
+      if (answer.length > 0) nextOtherAnswers[questionId] = answer;
+      else delete nextOtherAnswers[questionId];
+      updateDraft(
+        withOtherAnswers({ answers, currentQuestionId: question?.id ?? null }, nextOtherAnswers),
+        timing,
+      );
+      return;
+    }
     updateDraft(
-      {
-        answers: {
-          ...answers,
-          [questionId]: question?.multiSelect
-            ? [
-                ...(answers[questionId] ?? []).filter((value) =>
-                  question.options?.some((option) => option.label === value),
-                ),
-                ...(answer.trim() ? [answer] : []),
-              ]
-            : [answer],
+      withOtherAnswers(
+        {
+          answers: {
+            ...answers,
+            [questionId]: [answer],
+          },
+          currentQuestionId: question?.id ?? null,
         },
-        currentQuestionId: question?.id ?? null,
-      },
+        otherAnswers,
+      ),
       timing,
     );
   }
 
   function toggleOption(questionId: string, answer: string) {
+    setValidationInvalid(false);
     if (!question?.multiSelect) {
+      if (question?.allowOtherWithSelection) {
+        updateDraft(
+          withOtherAnswers(
+            {
+              answers: {
+                ...answers,
+                [questionId]: [answer],
+              },
+              currentQuestionId: questionId,
+            },
+            otherAnswers,
+          ),
+          "immediate",
+        );
+        return;
+      }
       updateAnswer(questionId, answer, "immediate");
       return;
     }
     const current = answers[questionId] ?? [];
     updateDraft(
-      {
-        answers: {
-          ...answers,
-          [questionId]: current.includes(answer)
-            ? current.filter((value) => value !== answer)
-            : [...current, answer],
+      withOtherAnswers(
+        {
+          answers: {
+            ...answers,
+            [questionId]: current.includes(answer)
+              ? current.filter((value) => value !== answer)
+              : [...current, answer],
+          },
+          currentQuestionId: questionId,
         },
-        currentQuestionId: questionId,
-      },
+        otherAnswers,
+      ),
       "immediate",
     );
   }
 
-  function navigateTo(index: number) {
+  function deselectSingleOption(questionId: string, optionLabel: string) {
+    if (!question?.allowOtherWithSelection || question.multiSelect || locked || speechBusy) {
+      return;
+    }
+    const current = answers[questionId] ?? [];
+    if (!current.includes(optionLabel)) return;
+    setValidationInvalid(false);
+    updateDraft(
+      withOtherAnswers(
+        {
+          answers: {
+            ...answers,
+            [questionId]: current.filter((value) => value !== optionLabel),
+          },
+          currentQuestionId: questionId,
+        },
+        otherAnswers,
+      ),
+      "immediate",
+    );
+  }
+
+  function navigateTo(index: number, keepValidationError = false) {
     const target = request.questions[index];
     if (!target || locked || speechBusy) return;
     setSpeechError(null);
+    if (!keepValidationError) setValidationInvalid(false);
     recordingTargetRef.current = null;
-    updateDraft({ answers, currentQuestionId: target.id }, "immediate");
+    updateDraft(
+      withOtherAnswers({ answers, currentQuestionId: target.id }, otherAnswers),
+      "immediate",
+    );
   }
 
   function clearAnswer() {
     if (!question || locked || speechBusy) return;
     const nextAnswers = { ...answers };
     delete nextAnswers[question.id];
+    const nextOtherAnswers = otherAnswers ? { ...otherAnswers } : undefined;
+    if (nextOtherAnswers) delete nextOtherAnswers[question.id];
     setSpeechError(null);
+    setValidationInvalid(false);
     recordingTargetRef.current = null;
-    updateDraft({ answers: nextAnswers, currentQuestionId: question.id }, "immediate");
+    updateDraft(
+      withOtherAnswers({ answers: nextAnswers, currentQuestionId: question.id }, nextOtherAnswers),
+      "immediate",
+    );
   }
 
   function captureAnswerSelection() {
@@ -856,7 +966,7 @@ function UserInputForm({
   useEffect(() => {
     aliveRef.current = true;
     return () => {
-      flushUserInputDraft?.(request.id);
+      if (persistDraft) flushUserInputDraft?.(request.id);
       aliveRef.current = false;
       const recorder = mediaRecorderRef.current;
       if (!recorder || recorder.state !== "inactive") discardRecordingRef.current = true;
@@ -865,14 +975,19 @@ function UserInputForm({
       if (recorder && recorder.state !== "inactive") recorder.stop();
       stopMediaStream();
     };
-  }, [flushUserInputDraft, request.id]);
+  }, [flushUserInputDraft, persistDraft, request.id]);
 
   async function submitAnswers() {
     if (submissionPendingRef.current || locked || speechBusy) return;
+    const payload = buildUserInputSubmission(
+      viewDraft.answers,
+      viewDraft.otherAnswers,
+      request.questions,
+    );
     if (!backgroundVoice || !recordings.length) {
       await respond({
         kind: "userInput",
-        answers: answeredUserInputValues(viewDraft.answers, request.questions),
+        ...payload,
       });
       return;
     }
@@ -881,7 +996,7 @@ function UserInputForm({
     setSpeechError(null);
     const draft = {
       ...viewDraft,
-      answers: answeredUserInputValues(viewDraft.answers, request.questions),
+      answers: payload.answers,
     };
     try {
       let clientMessageId = request.clientMessageId;
@@ -954,7 +1069,21 @@ function UserInputForm({
         event.preventDefault();
         if (!question || locked || speechBusy) return;
         if (!isLastQuestion) {
+          if (missingRequiredField(question, answers, otherAnswers)) {
+            setValidationInvalid(true);
+            return;
+          }
           navigateTo(questionIndex + 1);
+          return;
+        }
+        const firstMissingIndex = request.questions.findIndex((candidate) =>
+          Boolean(missingRequiredField(candidate, answers, otherAnswers)),
+        );
+        if (firstMissingIndex !== -1) {
+          if (firstMissingIndex !== questionIndex) {
+            navigateTo(firstMissingIndex, true);
+          }
+          setValidationInvalid(true);
           return;
         }
         void submitAnswers();
@@ -975,7 +1104,7 @@ function UserInputForm({
             </div>
             <nav className="user-input-steps" aria-label={t("Навигация по вопросам")}>
               {request.questions.map((candidate, index) => {
-                const answered = Boolean(answers[candidate.id]?.[0]?.trim());
+                const answered = hasQuestionAnswer(candidate.id, answers, otherAnswers);
                 const current = index === questionIndex;
                 return (
                   <button
@@ -983,7 +1112,7 @@ function UserInputForm({
                     aria-label={t("Вопрос {{current}} из {{total}}: {{header}}{{answered}}", {
                       current: index + 1,
                       total: request.questions.length,
-                      header: candidate.header,
+                      header: candidate.header || candidate.question,
                       answered: answered ? t(", есть ответ") : t(", без ответа"),
                     })}
                     className={`${current ? "current" : ""}${answered ? " answered" : ""}`}
@@ -998,29 +1127,56 @@ function UserInputForm({
               })}
             </nav>
           </div>
-          <fieldset key={question.id}>
-            <legend>{question.header}</legend>
+          <fieldset
+            key={question.id}
+            aria-describedby={missingField ? validationErrorId : undefined}
+          >
+            {question.header ? (
+              <legend>{question.header}</legend>
+            ) : (
+              <legend className="sr-only">{question.question}</legend>
+            )}
             <p>{question.question}</p>
-            {question.options?.map((option) => (
-              <label className="check" key={option.label}>
-                <input
-                  type={question.multiSelect ? "checkbox" : "radio"}
-                  name={question.id}
-                  value={option.label}
-                  checked={
-                    question.multiSelect
-                      ? (answers[question.id]?.includes(option.label) ?? false)
-                      : answers[question.id]?.[0] === option.label
-                  }
-                  onChange={() => toggleOption(question.id, option.label)}
-                  disabled={locked || speechBusy}
-                />
-                <span>
-                  {option.label}
-                  <small>{option.description}</small>
-                </span>
-              </label>
-            ))}
+            {question.options?.map((option) => {
+              const checked =
+                question.multiSelect || question.allowOtherWithSelection
+                  ? (answers[question.id]?.includes(option.label) ?? false)
+                  : answers[question.id]?.[0] === option.label;
+              return (
+                <label className="check" key={option.label}>
+                  <input
+                    type={question.multiSelect ? "checkbox" : "radio"}
+                    name={question.id}
+                    value={option.label}
+                    checked={checked}
+                    aria-invalid={missingField === "option" ? true : undefined}
+                    onChange={() => toggleOption(question.id, option.label)}
+                    onClick={
+                      !question.multiSelect && question.allowOtherWithSelection
+                        ? () => {
+                            if (checked) deselectSingleOption(question.id, option.label);
+                          }
+                        : undefined
+                    }
+                    onKeyDown={
+                      !question.multiSelect && question.allowOtherWithSelection
+                        ? (event) => {
+                            if (event.key === " " && !event.repeat && checked) {
+                              event.preventDefault();
+                              deselectSingleOption(question.id, option.label);
+                            }
+                          }
+                        : undefined
+                    }
+                    disabled={locked || speechBusy}
+                  />
+                  <span>
+                    {option.label}
+                    {option.description && <small>{option.description}</small>}
+                  </span>
+                </label>
+              );
+            })}
             {(question.isOther || !question.options) && (
               <>
                 <label
@@ -1037,6 +1193,14 @@ function UserInputForm({
                     id={`${request.id}-${question.id}-answer`}
                     {...(question.isSecret ? { type: "password" } : { rows: 1 })}
                     value={freeformAnswer}
+                    aria-invalid={
+                      missingField === "text" || missingField === "other" ? true : undefined
+                    }
+                    aria-describedby={
+                      missingField === "text" || missingField === "other"
+                        ? validationErrorId
+                        : undefined
+                    }
                     onChange={(event) => updateAnswer(question.id, event.target.value, "debounced")}
                     onSelect={captureAnswerSelection}
                     onKeyDown={(
@@ -1123,6 +1287,11 @@ function UserInputForm({
                 )}
               </>
             )}
+            {missingField && (
+              <div className="error-banner" id={validationErrorId} role="alert">
+                {missingField === "option" ? t("Выберите вариант ответа.") : t("Введите ответ.")}
+              </div>
+            )}
           </fieldset>
           <div className="user-input-actions">
             {currentAnswer && (
@@ -1161,24 +1330,76 @@ function UserInputForm({
   );
 }
 
+function keepsOtherWithSelection(question: UserInputQuestion | undefined): boolean {
+  return Boolean(question?.multiSelect || question?.allowOtherWithSelection);
+}
+
+function withOtherAnswers(
+  base: Omit<UpdateUserInputDraftRequest, "otherAnswers">,
+  otherAnswers: Record<string, string> | undefined,
+): UpdateUserInputDraftRequest {
+  if (!otherAnswers) return base;
+  const entries = Object.entries(otherAnswers).filter(([, value]) => value.length > 0);
+  return entries.length > 0 ? { ...base, otherAnswers: Object.fromEntries(entries) } : base;
+}
+
+function hasQuestionAnswer(
+  questionId: string,
+  answers: Record<string, string[]>,
+  otherAnswers?: Record<string, string>,
+): boolean {
+  const hasMain =
+    Object.hasOwn(answers, questionId) &&
+    Boolean(answers[questionId]?.some((value) => value.trim().length > 0));
+  const hasOther =
+    Boolean(otherAnswers && Object.hasOwn(otherAnswers, questionId)) &&
+    Boolean(otherAnswers![questionId]?.trim().length);
+  return hasMain || hasOther;
+}
+
 function initialUserInputDraft(
   request: Extract<AttentionRequest, { kind: "userInput" }>,
   draft: UpdateUserInputDraftRequest | null | undefined,
 ): UpdateUserInputDraftRequest {
   const source = draft ?? request.draft;
   const requestedId = source?.currentQuestionId;
+  const hasExplicitOther = source?.otherAnswers !== undefined;
+  const answers: Record<string, string[]> = {};
+  const otherAnswers: Record<string, string> = {};
+  if (source?.otherAnswers) {
+    for (const [id, value] of Object.entries(source.otherAnswers)) {
+      if (value.length > 0) otherAnswers[id] = value;
+    }
+  }
+  for (const [id, values] of Object.entries(source?.answers ?? {})) {
+    const question = request.questions.find((candidate) => candidate.id === id);
+    if (!hasExplicitOther && keepsOtherWithSelection(question) && question?.options?.length) {
+      const optionLabels = new Set(question.options.map((option) => option.label));
+      const selectedOptions: string[] = [];
+      const legacyOther: string[] = [];
+      for (const value of values) {
+        if (optionLabels.has(value)) selectedOptions.push(value);
+        else if (value.trim().length > 0) legacyOther.push(value);
+      }
+      if (selectedOptions.length > 0) answers[id] = selectedOptions;
+      if (legacyOther.length > 0) otherAnswers[id] = legacyOther.join("\n");
+    } else {
+      answers[id] = [...values];
+    }
+  }
   return appendUserInputRecordings(
-    {
-      ...(source?.appliedRecordingIds
-        ? { appliedRecordingIds: [...source.appliedRecordingIds] }
-        : {}),
-      answers: Object.fromEntries(
-        Object.entries(source?.answers ?? {}).map(([id, values]) => [id, [...values]]),
-      ),
-      currentQuestionId: request.questions.some((question) => question.id === requestedId)
-        ? (requestedId ?? null)
-        : (request.questions[0]?.id ?? null),
-    },
+    withOtherAnswers(
+      {
+        ...(source?.appliedRecordingIds
+          ? { appliedRecordingIds: [...source.appliedRecordingIds] }
+          : {}),
+        answers,
+        currentQuestionId: request.questions.some((question) => question.id === requestedId)
+          ? (requestedId ?? null)
+          : (request.questions[0]?.id ?? null),
+      },
+      otherAnswers,
+    ),
     request.draft?.recordings ?? [],
   );
 }
@@ -1187,23 +1408,71 @@ function questionInputTag(secret: boolean | undefined): "input" | "textarea" {
   return secret ? "input" : "textarea";
 }
 
-function answeredUserInputValues(
+function missingRequiredField(
+  question: UserInputQuestion,
   answers: Record<string, string[]>,
+  otherAnswers?: Record<string, string>,
+): "option" | "text" | "other" | null {
+  const values = Object.hasOwn(answers, question.id) ? (answers[question.id] ?? []) : [];
+  const hasOptions = Boolean(question.options?.length);
+  const keepOther = keepsOtherWithSelection(question);
+  if (question.required) {
+    if (hasOptions) {
+      const hasSelectedOption = values.some((value) =>
+        question.options!.some((option) => option.label === value),
+      );
+      if (!hasSelectedOption) return "option";
+    } else {
+      const hasText = values.some((value) => value.trim().length > 0);
+      if (!hasText) return "text";
+    }
+  }
+  if (question.otherRequired) {
+    const hasOtherText = keepOther
+      ? Boolean(
+          otherAnswers &&
+          Object.hasOwn(otherAnswers, question.id) &&
+          otherAnswers[question.id]?.trim().length,
+        )
+      : values.some((value) => value.trim().length > 0);
+    if (!hasOtherText) return "other";
+  }
+  return null;
+}
+
+function buildUserInputSubmission(
+  answers: Record<string, string[]>,
+  otherAnswers: Record<string, string> | undefined,
   questions: Extract<AttentionRequest, { kind: "userInput" }>["questions"],
-): Record<string, string[]> {
-  return Object.fromEntries(
-    Object.entries(answers)
-      .map(
-        ([id, values]) =>
-          [
-            id,
-            questions.find((question) => question.id === id)?.multiSelect
-              ? values.filter((value) => Boolean(value.trim()))
-              : values.slice(0, 1).filter((value) => Boolean(value.trim())),
-          ] as const,
-      )
-      .filter(([, values]) => values.length),
-  );
+): { answers: Record<string, string[]>; otherAnswers?: Record<string, string> } {
+  const nextAnswers: Record<string, string[]> = {};
+  const nextOtherAnswers: Record<string, string> = {};
+  for (const question of questions) {
+    const rawValues = Object.hasOwn(answers, question.id) ? (answers[question.id] ?? []) : [];
+    const rawOther =
+      otherAnswers && Object.hasOwn(otherAnswers, question.id)
+        ? otherAnswers[question.id]
+        : undefined;
+    const hasOther = typeof rawOther === "string" && rawOther.trim().length > 0;
+    if (question.allowOtherWithSelection) {
+      const selected = rawValues.filter((value) => value.trim().length > 0);
+      if (selected.length > 0) nextAnswers[question.id] = selected;
+      if (hasOther) nextOtherAnswers[question.id] = rawOther;
+    } else if (question.multiSelect) {
+      const merged = [
+        ...rawValues.filter((value) => value.trim().length > 0),
+        ...(hasOther ? [rawOther] : []),
+      ];
+      if (merged.length > 0) nextAnswers[question.id] = merged;
+    } else {
+      const single = rawValues.slice(0, 1).filter((value) => value.trim().length > 0);
+      if (single.length > 0) nextAnswers[question.id] = single;
+    }
+  }
+  return {
+    answers: nextAnswers,
+    ...(Object.keys(nextOtherAnswers).length > 0 ? { otherAnswers: nextOtherAnswers } : {}),
+  };
 }
 
 function Countdown({ deadline }: { deadline: number }) {

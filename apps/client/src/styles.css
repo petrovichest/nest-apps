@@ -6338,11 +6338,16 @@ button.composer-card-filter:active {
   gap: var(--space-2);
 }
 
+.user-input-card form {
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
+}
+
 .user-input-card fieldset {
   min-width: 0;
 }
 
-.user-input-card legend {
+.user-input-card legend:not(.sr-only) {
   padding: 0 var(--space-1);
   font-size: var(--text-ui);
   font-weight: var(--weight-semibold);
@@ -6471,6 +6476,11 @@ button.composer-card-filter:active {
 .error-banner {
   color: var(--danger);
   background: var(--danger-soft);
+}
+
+.attention-card > .error-banner,
+.user-input-card fieldset > .error-banner {
+  margin-top: var(--space-3);
 }
 
 .activity-error p {

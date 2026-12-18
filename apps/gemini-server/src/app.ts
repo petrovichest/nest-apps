@@ -904,17 +904,7 @@ export async function buildApp(engine: Engine, options: BuildAppOptions = {}) {
   });
   app.put<{ Params: { id: string } }>("/api/v1/attention/:id/draft", async (req) => {
     const body = object(req.body) as UpdateUserInputDraftRequest;
-    const previous = engine.data.userInputDrafts?.[req.params.id];
-    const saved = {
-      answers: body.answers ?? {},
-      currentQuestionId: body.currentQuestionId ?? null,
-      ...(body.appliedRecordingIds ? { appliedRecordingIds: body.appliedRecordingIds } : {}),
-      revision: (previous?.revision ?? 0) + 1,
-      updatedAt: Date.now(),
-    };
-    (engine.data.userInputDrafts ??= {})[req.params.id] = saved;
-    await engine.saveUserInputDraft(req.params.id);
-    return saved;
+    return engine.updateUserInputDraft(req.params.id, body);
   });
   app.addContentTypeParser("application/octet-stream", (_req, stream, done) => done(null, stream));
   for (const scope of ["projects", "threads"] as const)

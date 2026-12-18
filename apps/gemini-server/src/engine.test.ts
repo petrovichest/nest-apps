@@ -1165,10 +1165,7 @@ describe("Gemini session ownership", () => {
     await expect(question).resolves.toEqual({ action: "cancel" });
     expect(fake.calls.at(-1)!.method).toBe("session/cancel");
   });
-  it.each([
-    { action: "accept", content: { q1: "2", q2: ["2", "1"], q2_other: "Basil" } },
-    { action: "decline", content: null },
-  ])("round-trips Antigravity question forms through the API ($action)", async (response) => {
+  it("round-trips Antigravity question forms as userInput with drafts, const mapping, and history", async () => {
     const { engine, fake, thread, config } = await setup();
     const app = await buildApp(engine);
     cleanups.push(() => app.close());
@@ -1204,15 +1201,18 @@ describe("Gemini session ownership", () => {
         title: "Other",
         description: "Optional free-form answer to: Which toppings?",
       },
+      q3: {
+        type: "string",
+        title: "Any notes?",
+      },
     };
-    const message = "The agent has 2 questions.";
     const question = fake.onRequest(
       "elicitation/create",
       {
         sessionId: "native-session",
         toolCallId: "ask-question",
         mode: "form",
-        message,
+        message: "The agent has 3 questions.",
         requestedSchema: { type: "object", properties },
       },
       1,
@@ -1225,21 +1225,561 @@ describe("Gemini session ownership", () => {
     expect(refresh.statusCode).toBe(200);
     const [attention] = refresh.json().snapshot.attention;
     expect(attention).toMatchObject({
-      kind: "elicitation",
-      mode: "form",
-      message,
+      kind: "userInput",
       itemId: "ask-question",
+      isBlocking: true,
+      autoResolutionMs: null,
+      draftKey: attention.id,
+      draft: null,
+      questions: [
+        {
+          id: "q1",
+          header: "",
+          question: "Which color?",
+          multiSelect: false,
+          isOther: true,
+          isSecret: false,
+          allowOtherWithSelection: true,
+          required: false,
+          otherRequired: false,
+          options: [
+            { label: "Warm red", description: "" },
+            { label: "Cool blue", description: "" },
+          ],
+        },
+        {
+          id: "q2",
+          header: "",
+          question: "Which toppings?",
+          multiSelect: true,
+          isOther: true,
+          isSecret: false,
+          allowOtherWithSelection: true,
+          required: false,
+          otherRequired: false,
+          options: [
+            { label: "Green olives", description: "" },
+            { label: "Mushrooms", description: "" },
+          ],
+        },
+        {
+          id: "q3",
+          header: "",
+          question: "Any notes?",
+          multiSelect: false,
+          isOther: true,
+          isSecret: false,
+          allowOtherWithSelection: false,
+          required: false,
+          otherRequired: false,
+          options: null,
+        },
+      ],
     });
-    expect(attention.schema).toEqual({ properties, required: [] });
+
+    const draftResponse = await app.inject({
+      method: "PUT",
+      url: `/api/v1/attention/${attention.id}/draft`,
+      headers,
+      payload: {
+        answers: { q1: ["Cool blue", "  slightly teal  "] },
+        currentQuestionId: "q2",
+      },
+    });
+    expect(draftResponse.statusCode).toBe(200);
+    expect(draftResponse.json()).toMatchObject({
+      answers: { q1: ["Cool blue", "  slightly teal  "] },
+      currentQuestionId: "q2",
+      revision: 1,
+    });
+    expect(engine.snapshot().attention[0]).toMatchObject({
+      id: attention.id,
+      draft: {
+        answers: { q1: ["Cool blue", "  slightly teal  "] },
+        currentQuestionId: "q2",
+        revision: 1,
+      },
+    });
+
     const result = await app.inject({
       method: "POST",
       url: `/api/v1/attention/${attention.id}/respond`,
       headers,
-      payload: { kind: "elicitation", ...response },
+      payload: {
+        kind: "userInput",
+        answers: {
+          q1: ["Cool blue", "  slightly teal  "],
+          q2: ["Mushrooms", "Green olives", "Basil"],
+          q3: ["  keep spaces  "],
+        },
+      },
     });
     expect(result.statusCode).toBe(200);
-    await expect(question).resolves.toEqual(response);
+    await expect(question).resolves.toEqual({
+      action: "accept",
+      content: {
+        q1: "2",
+        q1_other: "  slightly teal  ",
+        q2: ["2", "1"],
+        q2_other: "Basil",
+        q3: "  keep spaces  ",
+      },
+    });
     expect(engine.snapshot().attention).toEqual([]);
+    expect(engine.data.userInputDrafts?.[attention.id]).toBeUndefined();
+    const responseItem = engine
+      .detail(thread.id)
+      .turns.at(-1)!
+      .items.find((item) => item.type === "userInputResponse");
+    expect(responseItem).toMatchObject({
+      type: "userInputResponse",
+      id: "ask-question-response",
+      status: "completed",
+      afterItemId: null,
+      entries: [
+        { header: "", question: "Which color?", answers: ["Cool blue", "  slightly teal  "] },
+        {
+          header: "",
+          question: "Which toppings?",
+          answers: ["Mushrooms", "Green olives", "Basil"],
+        },
+        { header: "", question: "Any notes?", answers: ["  keep spaces  "] },
+      ],
+    });
+    const staleDraft = await app.inject({
+      method: "PUT",
+      url: `/api/v1/attention/${attention.id}/draft`,
+      headers,
+      payload: { answers: {}, currentQuestionId: null },
+    });
+    expect(staleDraft.statusCode).toBe(409);
+  });
+
+  it("supports only-other answers, decline compatibility, and rejects missing required fields with 400", async () => {
+    const { engine, fake, thread, config } = await setup();
+    const app = await buildApp(engine);
+    cleanups.push(() => app.close());
+    const headers = { authorization: `Bearer ${config.token}` };
+    await engine.send(thread.id, { input: "Ask required", clientMessageId: "ask-required" });
+
+    // 1. Optional single-choice answered with only-other free text.
+    const onlyOther = fake.onRequest(
+      "elicitation/create",
+      {
+        sessionId: "native-session",
+        toolCallId: "ask-only-other",
+        mode: "form",
+        message: "Color?",
+        requestedSchema: {
+          type: "object",
+          properties: {
+            q1: {
+              type: "string",
+              title: "Which color?",
+              oneOf: [{ const: "1", title: "Warm red" }],
+            },
+            q1_other: { type: "string", title: "Other" },
+          },
+        },
+      },
+      1,
+    );
+    const firstId = engine.snapshot().attention[0]!.id;
+    const onlyOtherRes = await app.inject({
+      method: "POST",
+      url: `/api/v1/attention/${firstId}/respond`,
+      headers,
+      payload: { kind: "userInput", answers: { q1: ["Custom sunset"] } },
+    });
+    expect(onlyOtherRes.statusCode).toBe(200);
+    await expect(onlyOther).resolves.toEqual({
+      action: "accept",
+      content: { q1_other: "Custom sunset" },
+    });
+
+    // 2. Required fields rejected with 400 while preserving request and draft.
+    const requiredQ = fake.onRequest(
+      "elicitation/create",
+      {
+        sessionId: "native-session",
+        toolCallId: "ask-req",
+        mode: "form",
+        message: "Required question",
+        requestedSchema: {
+          type: "object",
+          properties: {
+            q1: {
+              type: "string",
+              title: "Pick one",
+              oneOf: [{ const: "a", title: "Alpha" }],
+            },
+            q1_other: { type: "string", title: "Reason" },
+          },
+          required: ["q1", "q1_other"],
+        },
+      },
+      2,
+    );
+    const reqAttention = engine.snapshot().attention[0]!;
+    expect(reqAttention).toMatchObject({
+      kind: "userInput",
+      questions: [{ id: "q1", required: true, otherRequired: true }],
+    });
+    await app.inject({
+      method: "PUT",
+      url: `/api/v1/attention/${reqAttention.id}/draft`,
+      headers,
+      payload: { answers: { q1: ["Alpha"] }, currentQuestionId: "q1" },
+    });
+    const missingOther = await app.inject({
+      method: "POST",
+      url: `/api/v1/attention/${reqAttention.id}/respond`,
+      headers,
+      payload: { kind: "userInput", answers: { q1: ["Alpha"] } },
+    });
+    expect(missingOther.statusCode).toBe(400);
+    expect(missingOther.json().error.code).toBe("invalid_request");
+    expect(engine.snapshot().attention).toHaveLength(1);
+    expect(engine.data.userInputDrafts?.[reqAttention.id]).toBeDefined();
+
+    // Compatible decline clears draft without adding userInputResponse.
+    const declined = await app.inject({
+      method: "POST",
+      url: `/api/v1/attention/${reqAttention.id}/respond`,
+      headers,
+      payload: { kind: "elicitation", action: "decline", content: null },
+    });
+    expect(declined.statusCode).toBe(200);
+    await expect(requiredQ).resolves.toEqual({ action: "decline", content: null });
+    expect(engine.data.userInputDrafts?.[reqAttention.id]).toBeUndefined();
+    expect(
+      engine
+        .detail(thread.id)
+        .turns.at(-1)!
+        .items.some((item) => item.id === "ask-req-response"),
+    ).toBe(false);
+  });
+
+  it("cancels userInput forms with ACP action=cancel and clears drafts on cancel and disconnect", async () => {
+    const { engine, fake, thread, config } = await setup();
+    const app = await buildApp(engine);
+    cleanups.push(() => app.close());
+    const headers = { authorization: `Bearer ${config.token}` };
+    await engine.send(thread.id, { input: "Cancel test", clientMessageId: "cancel-q" });
+
+    const schema = {
+      type: "object",
+      properties: {
+        q1: {
+          type: "string",
+          title: "Pick one",
+          oneOf: [{ const: "1", title: "One" }],
+        },
+      },
+    };
+
+    const qCancel = fake.onRequest(
+      "elicitation/create",
+      { sessionId: "native-session", mode: "form", message: "Q1", requestedSchema: schema },
+      1,
+    );
+    const cancelId = engine.snapshot().attention[0]!.id;
+    await app.inject({
+      method: "PUT",
+      url: `/api/v1/attention/${cancelId}/draft`,
+      headers,
+      payload: { answers: { q1: ["One"] }, currentQuestionId: "q1" },
+    });
+    expect(engine.data.userInputDrafts?.[cancelId]).toBeDefined();
+    await engine.cancel(thread.id);
+    await expect(qCancel).resolves.toEqual({ action: "cancel" });
+    expect(engine.data.userInputDrafts?.[cancelId]).toBeUndefined();
+    expect(engine.snapshot().attention).toEqual([]);
+
+    // Finish interrupted prompt and test disconnect cleanup.
+    fake.pending[0]!.resolve({ stopReason: "cancelled" });
+    await vi.waitFor(() => expect(engine.detail(thread.id).summary.state).toBe("interrupted"));
+
+    await engine.send(thread.id, { input: "Disconnect test", clientMessageId: "disconnect-q" });
+    const qDisconnect = fake.onRequest(
+      "elicitation/create",
+      { sessionId: "native-session", mode: "form", message: "Q2", requestedSchema: schema },
+      2,
+    );
+    const disconnectId = engine.snapshot().attention[0]!.id;
+    await app.inject({
+      method: "PUT",
+      url: `/api/v1/attention/${disconnectId}/draft`,
+      headers,
+      payload: { answers: { q1: ["One"] }, currentQuestionId: "q1" },
+    });
+    expect(engine.data.userInputDrafts?.[disconnectId]).toBeDefined();
+    fake.close();
+    await expect(qDisconnect).resolves.toEqual({ action: "cancel" });
+    expect(engine.data.userInputDrafts?.[disconnectId]).toBeUndefined();
+    expect(engine.snapshot().attention).toEqual([]);
+  });
+
+  it("round-trips separate otherAnswers in drafts and responses even when matching option titles, and validates malformed otherAnswers", async () => {
+    const { engine, fake, thread, config } = await setup();
+    const app = await buildApp(engine);
+    cleanups.push(() => app.close());
+    const headers = { authorization: `Bearer ${config.token}` };
+    await engine.send(thread.id, { input: "Ask with otherAnswers", clientMessageId: "ask-other" });
+
+    const schema = {
+      type: "object",
+      properties: {
+        q1: {
+          type: "string",
+          title: "Confirm?",
+          oneOf: [
+            { const: "yes", title: "Да" },
+            { const: "no", title: "Нет" },
+          ],
+        },
+        q1_other: { type: "string", title: "Other" },
+        q2: {
+          type: "array",
+          title: "Which toppings?",
+          items: {
+            anyOf: [
+              { const: "1", title: "Green olives" },
+              { const: "2", title: "Mushrooms" },
+            ],
+          },
+        },
+        q2_other: { type: "string", title: "Other" },
+      },
+    };
+
+    // 1. Only otherAnswers matching an option title (no radio selected) -> only q1_other in ACP content
+    const qOnlyOther = fake.onRequest(
+      "elicitation/create",
+      {
+        sessionId: "native-session",
+        toolCallId: "ask-other-only",
+        mode: "form",
+        message: "Confirm?",
+        requestedSchema: schema,
+      },
+      1,
+    );
+    const firstId = engine.snapshot().attention[0]!.id;
+
+    // Invalid otherAnswers in draft -> 400 validation_failed
+    for (const badOther of [null, ["Да"], "Да", { q1: 123 }]) {
+      const badDraft = await app.inject({
+        method: "PUT",
+        url: `/api/v1/attention/${firstId}/draft`,
+        headers,
+        payload: {
+          answers: {},
+          otherAnswers: badOther,
+          currentQuestionId: "q1",
+        },
+      });
+      expect(badDraft.statusCode).toBe(400);
+      expect(badDraft.json().error.code).toBe("validation_failed");
+    }
+
+    // Empty / whitespace-only otherAnswers omits the field in saved draft
+    const emptyOtherDraft = await app.inject({
+      method: "PUT",
+      url: `/api/v1/attention/${firstId}/draft`,
+      headers,
+      payload: {
+        answers: {},
+        otherAnswers: { q1: "   ", q2: "" },
+        currentQuestionId: "q1",
+      },
+    });
+    expect(emptyOtherDraft.statusCode).toBe(200);
+    expect(emptyOtherDraft.json().otherAnswers).toBeUndefined();
+    expect(engine.snapshot().attention[0]).toMatchObject({
+      id: firstId,
+      draft: { answers: {}, currentQuestionId: "q1", revision: 1 },
+    });
+    expect((engine.snapshot().attention[0] as any).draft.otherAnswers).toBeUndefined();
+
+    // Non-empty otherAnswers preserves whitespace and strips blank keys
+    const savedDraft = await app.inject({
+      method: "PUT",
+      url: `/api/v1/attention/${firstId}/draft`,
+      headers,
+      payload: {
+        answers: {},
+        otherAnswers: { q1: "Да", q2: "   " },
+        currentQuestionId: "q1",
+      },
+    });
+    expect(savedDraft.statusCode).toBe(200);
+    expect(savedDraft.json()).toMatchObject({
+      answers: {},
+      otherAnswers: { q1: "Да" },
+      currentQuestionId: "q1",
+      revision: 2,
+    });
+    expect(engine.snapshot().attention[0]).toMatchObject({
+      id: firstId,
+      draft: {
+        answers: {},
+        otherAnswers: { q1: "Да" },
+        currentQuestionId: "q1",
+        revision: 2,
+      },
+    });
+
+    // Invalid otherAnswers in respond -> 400 invalid_request, preserving request and draft
+    for (const badOther of [null, ["Да"], "Да", { q1: ["Да"] }]) {
+      const badRespond = await app.inject({
+        method: "POST",
+        url: `/api/v1/attention/${firstId}/respond`,
+        headers,
+        payload: {
+          kind: "userInput",
+          answers: {},
+          otherAnswers: badOther,
+        },
+      });
+      expect(badRespond.statusCode).toBe(400);
+      expect(badRespond.json().error.code).toBe("invalid_request");
+    }
+    expect(engine.snapshot().attention).toHaveLength(1);
+    expect(engine.data.userInputDrafts?.[firstId]?.otherAnswers).toEqual({ q1: "Да" });
+
+    // Submit only otherAnswers matching an option title
+    const resOnlyOther = await app.inject({
+      method: "POST",
+      url: `/api/v1/attention/${firstId}/respond`,
+      headers,
+      payload: {
+        kind: "userInput",
+        answers: {},
+        otherAnswers: { q1: "Да" },
+      },
+    });
+    expect(resOnlyOther.statusCode).toBe(200);
+    await expect(qOnlyOther).resolves.toEqual({
+      action: "accept",
+      content: { q1_other: "Да" },
+    });
+    expect(
+      engine
+        .detail(thread.id)
+        .turns.at(-1)!
+        .items.find((item) => item.id === "ask-other-only-response"),
+    ).toMatchObject({
+      type: "userInputResponse",
+      entries: [
+        { header: "", question: "Confirm?", answers: ["Да"] },
+        { header: "", question: "Which toppings?", answers: [] },
+      ],
+    });
+
+    // 2. Selected radio + otherAnswers matching the exact same option title, plus multi-select with spaces
+    const qBoth = fake.onRequest(
+      "elicitation/create",
+      {
+        sessionId: "native-session",
+        toolCallId: "ask-other-both",
+        mode: "form",
+        message: "Confirm again?",
+        requestedSchema: schema,
+      },
+      2,
+    );
+    const secondId = engine.snapshot().attention[0]!.id;
+    const draftBoth = await app.inject({
+      method: "PUT",
+      url: `/api/v1/attention/${secondId}/draft`,
+      headers,
+      payload: {
+        answers: { q1: ["Да"], q2: ["Green olives"] },
+        otherAnswers: { q1: "Да", q2: "  Mushrooms  " },
+        currentQuestionId: "q2",
+      },
+    });
+    expect(draftBoth.statusCode).toBe(200);
+    expect(draftBoth.json().otherAnswers).toEqual({ q1: "Да", q2: "  Mushrooms  " });
+
+    const resBoth = await app.inject({
+      method: "POST",
+      url: `/api/v1/attention/${secondId}/respond`,
+      headers,
+      payload: {
+        kind: "userInput",
+        answers: { q1: ["Да"], q2: ["Green olives"] },
+        otherAnswers: { q1: "Да", q2: "  Mushrooms  " },
+      },
+    });
+    expect(resBoth.statusCode).toBe(200);
+    await expect(qBoth).resolves.toEqual({
+      action: "accept",
+      content: {
+        q1: "yes",
+        q1_other: "Да",
+        q2: ["1"],
+        q2_other: "  Mushrooms  ",
+      },
+    });
+    expect(
+      engine
+        .detail(thread.id)
+        .turns.at(-1)!
+        .items.find((item) => item.id === "ask-other-both-response"),
+    ).toMatchObject({
+      type: "userInputResponse",
+      entries: [
+        { header: "", question: "Confirm?", answers: ["Да", "Да"] },
+        { header: "", question: "Which toppings?", answers: ["Green olives", "  Mushrooms  "] },
+      ],
+    });
+  });
+
+  it("keeps ordinary MCP elicitation forms as kind=elicitation", async () => {
+    const { engine, fake, thread, config } = await setup();
+    const app = await buildApp(engine);
+    cleanups.push(() => app.close());
+    const headers = { authorization: `Bearer ${config.token}` };
+    await engine.send(thread.id, { input: "MCP form", clientMessageId: "mcp-form" });
+    const properties = {
+      file: { type: "string", title: "Target file" },
+      confirm: { type: "boolean", title: "Confirm?" },
+      mode: { type: "string", title: "Mode", enum: ["fast", "safe"] },
+    };
+    const question = fake.onRequest(
+      "elicitation/create",
+      {
+        sessionId: "native-session",
+        mode: "form",
+        message: "Configure MCP tool",
+        requestedSchema: { type: "object", properties, required: ["file"] },
+      },
+      1,
+    );
+    const [attention] = engine.snapshot().attention;
+    expect(attention).toMatchObject({
+      kind: "elicitation",
+      mode: "form",
+      message: "Configure MCP tool",
+      schema: { properties, required: ["file"] },
+    });
+    const res = await app.inject({
+      method: "POST",
+      url: `/api/v1/attention/${attention!.id}/respond`,
+      headers,
+      payload: {
+        kind: "elicitation",
+        action: "accept",
+        content: { file: "src/index.ts", confirm: true, mode: "safe" },
+      },
+    });
+    expect(res.statusCode).toBe(200);
+    await expect(question).resolves.toEqual({
+      action: "accept",
+      content: { file: "src/index.ts", confirm: true, mode: "safe" },
+    });
   });
   it("rejects another session's files and preserves native IDs across a daemon restart", async () => {
     const { engine, fake, thread, config, root } = await setup();

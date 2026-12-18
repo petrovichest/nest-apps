@@ -230,12 +230,14 @@ export function ConnectionProvider({
     for (const [attentionId, draft] of Object.entries(state.userInputDrafts)) {
       const entry = userInputDraftPersistence.current.get(attentionId);
       if (entry && (entry.inFlight || entry.version > entry.savedVersion)) continue;
+      const otherAnswers = cloneUserInputOtherAnswers(draft.otherAnswers);
       userInputDraftPersistence.current.set(attentionId, {
         draft: {
           ...(draft.appliedRecordingIds
             ? { appliedRecordingIds: [...draft.appliedRecordingIds] }
             : {}),
           answers: cloneUserInputAnswers(draft.answers),
+          ...(otherAnswers ? { otherAnswers } : {}),
           currentQuestionId: draft.currentQuestionId,
         },
         version: draft.localVersion,
@@ -1314,16 +1316,19 @@ export function ConnectionProvider({
       input: UpdateUserInputDraftRequest,
       timing: "immediate" | "debounced",
     ): void => {
-      const draft = {
+      const otherAnswers = cloneUserInputOtherAnswers(input.otherAnswers);
+      const draft: UpdateUserInputDraftRequest = {
         ...(input.appliedRecordingIds
           ? { appliedRecordingIds: [...input.appliedRecordingIds] }
           : {}),
         answers: cloneUserInputAnswers(input.answers),
+        ...(otherAnswers ? { otherAnswers } : {}),
         currentQuestionId: input.currentQuestionId,
       };
       let entry = userInputDraftPersistence.current.get(attentionId);
       if (!entry) {
         const current = stateRef.current.userInputDrafts[attentionId];
+        const currentOtherAnswers = cloneUserInputOtherAnswers(current?.otherAnswers);
         entry = {
           draft: current
             ? {
@@ -1331,6 +1336,7 @@ export function ConnectionProvider({
                   ? { appliedRecordingIds: [...current.appliedRecordingIds] }
                   : {}),
                 answers: cloneUserInputAnswers(current.answers),
+                ...(currentOtherAnswers ? { otherAnswers: currentOtherAnswers } : {}),
                 currentQuestionId: current.currentQuestionId,
               }
             : { answers: {}, currentQuestionId: null },
@@ -1794,19 +1800,34 @@ function serverEventThreadId(event: ServerEvent): string | null {
 }
 
 function normalizeUserInputDraft(input: UpdateUserInputDraftRequest): UpdateUserInputDraftRequest {
+  const otherEntries = Object.entries(input.otherAnswers ?? {}).filter(
+    ([, value]) => value.trim().length > 0,
+  );
   return {
     ...(input.appliedRecordingIds ? { appliedRecordingIds: [...input.appliedRecordingIds] } : {}),
     answers: Object.fromEntries(
       Object.entries(input.answers)
-        .filter(([, answers]) => Boolean(answers[0]?.trim()))
-        .map(([questionId, answers]) => [questionId, [answers[0]!]]),
+        .map(
+          ([questionId, answers]) =>
+            [questionId, answers.filter((value) => Boolean(value.trim()))] as const,
+        )
+        .filter(([, answers]) => answers.length > 0),
     ),
+    ...(otherEntries.length > 0 ? { otherAnswers: Object.fromEntries(otherEntries) } : {}),
     currentQuestionId: input.currentQuestionId,
   };
 }
 
 function cloneUserInputAnswers(answers: Record<string, string[]>): Record<string, string[]> {
   return Object.fromEntries(Object.entries(answers).map(([id, values]) => [id, [...values]]));
+}
+
+function cloneUserInputOtherAnswers(
+  otherAnswers: Record<string, string> | undefined,
+): Record<string, string> | undefined {
+  if (!otherAnswers) return undefined;
+  const entries = Object.entries(otherAnswers).filter(([, value]) => value.length > 0);
+  return entries.length > 0 ? Object.fromEntries(entries) : undefined;
 }
 
 function sameUserInputDraft(
@@ -1820,8 +1841,27 @@ function sameUserInputDraft(
     return false;
   const leftEntries = Object.entries(left.answers);
   const rightEntries = Object.entries(right.answers);
+  if (
+    leftEntries.length !== rightEntries.length ||
+    !leftEntries.every(([id, answers]) => {
+      const other = right.answers[id];
+      return (
+        Array.isArray(other) &&
+        answers.length === other.length &&
+        answers.every((value, index) => value === other[index])
+      );
+    })
+  ) {
+    return false;
+  }
+  const leftOtherEntries = Object.entries(left.otherAnswers ?? {});
+  const rightOtherEntries = Object.entries(right.otherAnswers ?? {});
   return (
-    leftEntries.length === rightEntries.length &&
-    leftEntries.every(([id, answers]) => answers[0] === right.answers[id]?.[0])
+    leftOtherEntries.length === rightOtherEntries.length &&
+    leftOtherEntries.every(
+      ([id, value]) =>
+        Boolean(right.otherAnswers && Object.hasOwn(right.otherAnswers, id)) &&
+        right.otherAnswers![id] === value,
+    )
   );
 }
