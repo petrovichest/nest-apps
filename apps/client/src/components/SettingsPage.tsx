@@ -1331,7 +1331,9 @@ function TranscriptionSettingsCard({
                 />
               </SettingsRow>
               <SettingsRow
-                description={t("Как диктовка попадает в поле ввода.")}
+                description={t(
+                  "Распознавать после остановки записи или сразу вводить текст в поле во время речи.",
+                )}
                 label={t("Режим ввода")}
                 labelFor="settings-transcription-input-mode"
               >
@@ -1347,8 +1349,8 @@ function TranscriptionSettingsCard({
                     }))
                   }
                 >
-                  <option value="record">{t("Запись, затем распознавание")}</option>
-                  <option value="realtime">{t("В реальном времени в поле ввода")}</option>
+                  <option value="record">{t("После записи")}</option>
+                  <option value="realtime">{t("В реальном времени")}</option>
                 </select>
               </SettingsRow>
               {form.inputMode !== "realtime" && (

@@ -134,4 +134,10 @@ describe("mobile drawer backdrop and empty workspace header", () => {
     expect(css).toMatch(/\.workspace-actions:empty\s*\{\s*display:\s*none;\s*\}/);
     expect(css).toMatch(/\.new-session-empty button\s*\{\s*margin-top:\s*var\(--space-4\);\s*\}/);
   });
+
+  it("lets the transcription provider region grow naturally without nested scroll clipping", () => {
+    expect(css).not.toMatch(
+      /\.transcription-provider-region\s*\{[^}]*(?:height:\s*340px|scrollbar-gutter:\s*stable)/,
+    );
+  });
 });

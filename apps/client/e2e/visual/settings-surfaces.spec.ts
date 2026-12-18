@@ -196,3 +196,64 @@ for (const theme of ["light", "dark"] as const) {
     });
   }
 }
+
+for (const language of ["ru", "en"] as const) {
+  test(`${language}: speech input mode keeps aligned controls and unclipped labels across widths`, async ({
+    page,
+  }) => {
+    await installVisualFixture(page, { theme: "light", language });
+    await page.goto("/settings?section=application");
+    await waitForVisualReady(page);
+    await page.locator("#settings-transcription-provider").selectOption("local");
+    for (const width of [1440, 1280, 1279, 390, 375, 320]) {
+      await page.setViewportSize({ width, height: 900 });
+      for (const mode of ["record", "realtime"] as const) {
+        await page.locator("#settings-transcription-input-mode").selectOption(mode);
+        const metrics = await page.evaluate(() => {
+          const region = document.querySelector(".transcription-provider-region") as HTMLElement;
+          const provider = document.querySelector(
+            "#settings-transcription-provider",
+          ) as HTMLElement;
+          const select = document.querySelector(
+            "#settings-transcription-input-mode",
+          ) as HTMLSelectElement;
+          const languageInput = document.querySelector(
+            "#settings-transcription-language",
+          ) as HTMLElement;
+          const style = getComputedStyle(select);
+          const available =
+            select.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
+          const ctx = document.createElement("canvas").getContext("2d")!;
+          ctx.font = `${style.fontWeight} ${style.fontSize} ${style.fontFamily}`;
+          const text = select.options[select.selectedIndex]?.textContent ?? "";
+          const textWidth = Math.ceil(ctx.measureText(text).width);
+          return {
+            overflowY: region.scrollHeight - region.clientHeight,
+            rightDiffProvider: Math.abs(
+              select.getBoundingClientRect().right - provider.getBoundingClientRect().right,
+            ),
+            rightDiffLanguage: Math.abs(
+              select.getBoundingClientRect().right - languageInput.getBoundingClientRect().right,
+            ),
+            available: Math.floor(available),
+            textWidth,
+          };
+        });
+        expect(metrics.overflowY, `${language} ${width}px ${mode} overflowY`).toBeLessThanOrEqual(
+          0,
+        );
+        expect(
+          metrics.rightDiffProvider,
+          `${language} ${width}px ${mode} rightDiffProvider`,
+        ).toBeLessThanOrEqual(1);
+        expect(
+          metrics.rightDiffLanguage,
+          `${language} ${width}px ${mode} rightDiffLanguage`,
+        ).toBeLessThanOrEqual(1);
+        expect(metrics.textWidth, `${language} ${width}px ${mode} textWidth`).toBeLessThanOrEqual(
+          metrics.available,
+        );
+      }
+    }
+  });
+}

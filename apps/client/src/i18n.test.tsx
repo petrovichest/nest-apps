@@ -110,8 +110,14 @@ describe("interface localization", () => {
 
   it("localizes realtime speech input mode settings and server errors", () => {
     expect(translate("en", "Режим ввода")).toBe("Input mode");
-    expect(translate("en", "Запись, затем распознавание")).toBe("Record, then transcribe");
-    expect(translate("en", "В реальном времени в поле ввода")).toBe("Real-time into input");
+    expect(
+      translate(
+        "en",
+        "Распознавать после остановки записи или сразу вводить текст в поле во время речи.",
+      ),
+    ).toBe("Transcribe after stopping or stream text directly into the input while speaking.");
+    expect(translate("en", "После записи")).toBe("After recording");
+    expect(translate("en", "В реальном времени")).toBe("Real-time");
     expect(
       localizeKnownServerText("ru", "Realtime speech recognition requires a local STT server"),
     ).toBe("Распознавание речи в реальном времени требует локальный STT-сервер");

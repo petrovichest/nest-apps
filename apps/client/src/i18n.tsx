@@ -949,9 +949,10 @@ const ENGLISH: Record<string, string> = {
   "HTTP-адрес сервиса распознавания на вашем сервере.":
     "HTTP endpoint of the transcription service on your server.",
   "Режим ввода": "Input mode",
-  "Как диктовка попадает в поле ввода.": "How dictation enters the input field.",
-  "Запись, затем распознавание": "Record, then transcribe",
-  "В реальном времени в поле ввода": "Real-time into input",
+  "Распознавать после остановки записи или сразу вводить текст в поле во время речи.":
+    "Transcribe after stopping or stream text directly into the input while speaking.",
+  "После записи": "After recording",
+  "В реальном времени": "Real-time",
   "Аудио остаётся на сервере. В режиме реального времени текст сразу появляется в поле ввода без дополнительной обработки моделью.":
     "Audio stays on the server. In real-time mode, text appears directly in the input field without additional model refinement.",
   "Расставлять пунктуацию и исправлять очевидные ошибки через Codex":

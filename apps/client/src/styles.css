@@ -8532,12 +8532,6 @@ button.composer-card-filter:active {
   border-radius: var(--radius-sm);
 }
 
-.transcription-provider-region {
-  height: 340px;
-  overflow: auto;
-  scrollbar-gutter: stable;
-}
-
 .voice-transcription-status-label {
   flex: 0 1 auto;
   min-width: 0;
