@@ -20,6 +20,7 @@ import type {
   PermissionPreset,
   TaskDefaults,
   TranscriptionConfigResponse,
+  TranscriptionInputMode,
   TranscriptionProvider,
   UiLanguage,
   UpdateTaskDefaultsRequest,
@@ -1194,7 +1195,9 @@ function taskDefaultsPatch(
   };
 }
 
-type TranscriptionForm = Omit<UpdateTranscriptionSettingsRequest, "openAiApiKey">;
+type TranscriptionForm = Omit<UpdateTranscriptionSettingsRequest, "openAiApiKey"> & {
+  inputMode: TranscriptionInputMode;
+};
 
 function TranscriptionSettingsCard({
   config,
@@ -1328,51 +1331,80 @@ function TranscriptionSettingsCard({
                 />
               </SettingsRow>
               <SettingsRow
-                label={t("Расставлять пунктуацию и исправлять очевидные ошибки через Codex")}
+                description={t("Как диктовка попадает в поле ввода.")}
+                label={t("Режим ввода")}
+                labelFor="settings-transcription-input-mode"
               >
-                <label className="check settings-check-control">
-                  <input
-                    checked={form.refineLocal}
-                    disabled={saving}
-                    type="checkbox"
-                    onChange={(event) =>
-                      setForm((current) => ({ ...current, refineLocal: event.target.checked }))
-                    }
-                  />
-                  <span className="sr-only">
-                    {t("Расставлять пунктуацию и исправлять очевидные ошибки через Codex")}
-                  </span>
-                </label>
+                <select
+                  aria-label={t("Режим ввода")}
+                  disabled={saving}
+                  id="settings-transcription-input-mode"
+                  value={form.inputMode}
+                  onChange={(event) =>
+                    setForm((current) => ({
+                      ...current,
+                      inputMode: event.target.value as TranscriptionInputMode,
+                    }))
+                  }
+                >
+                  <option value="record">{t("Запись, затем распознавание")}</option>
+                  <option value="realtime">{t("В реальном времени в поле ввода")}</option>
+                </select>
               </SettingsRow>
-              {form.refineLocal && (
-                <SettingsRow label={t("Модель улучшения")} labelFor="settings-refinement-model">
-                  <select
-                    aria-label={t("Модель улучшения расшифровки")}
-                    disabled={saving}
-                    id="settings-refinement-model"
-                    value={form.refinementModel}
-                    onChange={(event) =>
-                      setForm((current) => ({
-                        ...current,
-                        refinementModel: event.target.value,
-                      }))
-                    }
+              {form.inputMode !== "realtime" && (
+                <>
+                  <SettingsRow
+                    label={t("Расставлять пунктуацию и исправлять очевидные ошибки через Codex")}
                   >
-                    {!models.some((model) => model.id === form.refinementModel) && (
-                      <option value={form.refinementModel}>{form.refinementModel}</option>
-                    )}
-                    {models.map((model) => (
-                      <option value={model.id} key={model.id}>
-                        {model.displayName}
-                      </option>
-                    ))}
-                  </select>
-                </SettingsRow>
+                    <label className="check settings-check-control">
+                      <input
+                        checked={form.refineLocal}
+                        disabled={saving}
+                        type="checkbox"
+                        onChange={(event) =>
+                          setForm((current) => ({ ...current, refineLocal: event.target.checked }))
+                        }
+                      />
+                      <span className="sr-only">
+                        {t("Расставлять пунктуацию и исправлять очевидные ошибки через Codex")}
+                      </span>
+                    </label>
+                  </SettingsRow>
+                  {form.refineLocal && (
+                    <SettingsRow label={t("Модель улучшения")} labelFor="settings-refinement-model">
+                      <select
+                        aria-label={t("Модель улучшения расшифровки")}
+                        disabled={saving}
+                        id="settings-refinement-model"
+                        value={form.refinementModel}
+                        onChange={(event) =>
+                          setForm((current) => ({
+                            ...current,
+                            refinementModel: event.target.value,
+                          }))
+                        }
+                      >
+                        {!models.some((model) => model.id === form.refinementModel) && (
+                          <option value={form.refinementModel}>{form.refinementModel}</option>
+                        )}
+                        {models.map((model) => (
+                          <option value={model.id} key={model.id}>
+                            {model.displayName}
+                          </option>
+                        ))}
+                      </select>
+                    </SettingsRow>
+                  )}
+                </>
               )}
               <div className="settings-notice" role="status">
-                {t(
-                  "Аудио остаётся на сервере. При включённом улучшении в Codex отправляется только распознанный текст.",
-                )}
+                {form.inputMode === "realtime"
+                  ? t(
+                      "Аудио остаётся на сервере. В режиме реального времени текст сразу появляется в поле ввода без дополнительной обработки моделью.",
+                    )
+                  : t(
+                      "Аудио остаётся на сервере. При включённом улучшении в Codex отправляется только распознанный текст.",
+                    )}
               </div>
             </div>
           )}
@@ -1525,6 +1557,7 @@ function transcriptionForm(config: TranscriptionConfigResponse | null): Transcri
   return {
     provider: config?.provider ?? null,
     localUrl: config?.localUrl ?? null,
+    inputMode: config?.inputMode ?? "record",
     openAiModel: config?.openAiModel ?? "gpt-4o-transcribe",
     language: config?.language ?? "ru",
     refineLocal: config?.refineLocal ?? true,

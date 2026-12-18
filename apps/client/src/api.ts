@@ -1186,6 +1186,12 @@ export class ApiClient {
     return url.toString();
   }
 
+  transcriptionStreamUrl(): string {
+    const url = new URL("/api/v1/transcriptions/stream", `${this.settings.baseUrl}/`);
+    url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
+    return url.toString();
+  }
+
   private async request<T>(
     path: string,
     options: {

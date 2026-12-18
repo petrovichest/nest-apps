@@ -1314,12 +1314,121 @@ describe("AttentionPanel", () => {
     expect(container.querySelectorAll(".check small")).toHaveLength(1);
     expect(container.querySelector(".check small")).toHaveTextContent("Короткое пояснение");
   });
+
+  it("streams realtime speech directly into the freeform answer and finalizes on stop", async () => {
+    const sockets: Array<{
+      sent: Array<string | ArrayBuffer>;
+      open(): void;
+      receiveJson(payload: unknown): void;
+    }> = [];
+    class FakeWebSocket extends EventTarget {
+      static CONNECTING = 0;
+      static OPEN = 1;
+      static CLOSING = 2;
+      static CLOSED = 3;
+      readyState = FakeWebSocket.CONNECTING;
+      binaryType = "blob";
+      sent: Array<string | ArrayBuffer> = [];
+      constructor(readonly url: string) {
+        super();
+        sockets.push(this);
+      }
+      send(data: string | ArrayBuffer) {
+        this.sent.push(data);
+      }
+      open() {
+        this.readyState = FakeWebSocket.OPEN;
+        this.dispatchEvent(new Event("open"));
+      }
+      receiveJson(payload: unknown) {
+        this.dispatchEvent(new MessageEvent("message", { data: JSON.stringify(payload) }));
+      }
+      close() {
+        this.readyState = FakeWebSocket.CLOSED;
+      }
+    }
+    class FakeAudioContext {
+      sampleRate = 16_000;
+      state: AudioContextState = "running";
+      destination = {};
+      resume = vi.fn().mockResolvedValue(undefined);
+      close = vi.fn().mockResolvedValue(undefined);
+      createMediaStreamSource = vi.fn(() => ({ connect: vi.fn(), disconnect: vi.fn() }));
+      createGain = vi.fn(() => ({ gain: { value: 1 }, connect: vi.fn(), disconnect: vi.fn() }));
+      createScriptProcessor = vi.fn(() => ({
+        onaudioprocess: null,
+        connect: vi.fn(),
+        disconnect: vi.fn(),
+      }));
+    }
+    const track = { stop: vi.fn() };
+    vi.stubGlobal("MediaRecorder", undefined);
+    vi.stubGlobal("AudioWorkletNode", undefined);
+    vi.stubGlobal("WebSocket", FakeWebSocket);
+    vi.stubGlobal("AudioContext", FakeAudioContext);
+    Object.defineProperty(navigator, "mediaDevices", {
+      configurable: true,
+      value: {
+        getUserMedia: vi
+          .fn()
+          .mockResolvedValue({ getTracks: () => [track] } as unknown as MediaStream),
+      },
+    });
+
+    const transcribe = vi.fn();
+    const queueVoiceRecording = vi.fn();
+    connection.mockReturnValue({
+      api: {
+        settings: { baseUrl: "http://127.0.0.1:4310", token: "tok" },
+        transcriptionStreamUrl: () => "ws://127.0.0.1:4310/api/v1/transcriptions/stream",
+        respond: vi.fn().mockResolvedValue(undefined),
+        transcribe,
+      },
+      queueVoiceRecording,
+    });
+
+    render(
+      <AttentionPanel
+        requests={[freeformRequest()]}
+        transcriptionConfig={{ ...transcriptionConfig, inputMode: "realtime" }}
+        transcriptionProvider="local"
+      />,
+    );
+
+    const input = screen.getByLabelText("Свой ответ");
+    fireEvent.change(input, { target: { value: "Ответ:" } });
+    fireEvent.click(screen.getByRole("button", { name: "Начать запись" }));
+    await waitFor(() => expect(sockets).toHaveLength(1));
+    act(() => {
+      sockets[0]!.open();
+      sockets[0]!.receiveJson({ type: "ready" });
+    });
+
+    const stop = await screen.findByRole("button", { name: "Остановить запись" });
+    act(() => {
+      sockets[0]!.receiveJson({ type: "interim", committed: "", interim: "всё хорошо" });
+    });
+    expect(input).toHaveValue("Ответ: всё хорошо");
+
+    fireEvent.click(stop);
+    act(() => {
+      sockets[0]!.receiveJson({ type: "done", committed: "всё отлично", interim: "" });
+    });
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "Начать запись" })).toBeEnabled(),
+    );
+    expect(input).toHaveValue("Ответ: всё отлично");
+    expect(transcribe).not.toHaveBeenCalled();
+    expect(queueVoiceRecording).not.toHaveBeenCalled();
+    expect(track.stop).toHaveBeenCalledOnce();
+  });
 });
 
 const transcriptionConfig: TranscriptionConfigResponse = {
   providers: ["local"],
   provider: "local",
   localUrl: "http://127.0.0.1:8178/inference",
+  inputMode: "record",
   openAiApiKeyConfigured: false,
   openAiModel: "gpt-4o-transcribe",
   language: "ru",

@@ -70,11 +70,19 @@ import {
 } from "./Icons";
 import { WorkspaceHeader } from "./WorkspaceHeader";
 import {
+  applyRealtimeTranscript,
   formatRecordingTime,
+  isRealtimeSpeechEnabled,
   microphoneUnavailableReason,
   recordingErrorMessage,
   recordingMimeType,
+  type TextSelection,
 } from "./speech-input";
+import {
+  RealtimeSpeechError,
+  startRealtimeSpeechSession,
+  type RealtimeSpeechSession,
+} from "./realtime-speech";
 import "../kanban.css";
 
 /** The task's agent is busy: its card stays where it is. */
@@ -318,7 +326,11 @@ function ProjectKanbanBoard({
     beforeCardId: string | null;
   } | null>(null);
   const [stageDrag, setStageDrag] = useState<string | null>(null);
-  const [headerRetry, setHeaderRetry] = useState<Recording | null>(null);
+  const [headerRetry, setHeaderRetry] = useState<
+    | { kind: "recording"; recording: Recording }
+    | { kind: "transcript"; id: string; text: string }
+    | null
+  >(null);
   const [pendingRecordings, setPendingRecordings] = useState(0);
   const changePendingRecordings: PendingRecordingChange = useCallback((delta) => {
     setPendingRecordings((count) => count + delta);
@@ -646,7 +658,16 @@ function ProjectKanbanBoard({
     changePendingRecordings(1);
     try {
       const ok = await createTask({ id: `voice:${recording.id}`, text: "", images: [], recording });
-      setHeaderRetry(ok ? null : recording);
+      setHeaderRetry(ok ? null : { kind: "recording", recording });
+    } finally {
+      changePendingRecordings(-1);
+    }
+  }
+  async function sendHeaderTranscript(text: string, id = `voice:${uuid()}`) {
+    changePendingRecordings(1);
+    try {
+      const ok = await createTask({ id, text, images: [] });
+      setHeaderRetry(ok ? null : { kind: "transcript", id, text });
     } finally {
       changePendingRecordings(-1);
     }
@@ -1535,6 +1556,7 @@ function ProjectKanbanBoard({
                   config={transcriptionConfig}
                   busy={busy}
                   onRecorded={(recording) => void sendHeaderRecording(recording)}
+                  onTranscribed={(text) => void sendHeaderTranscript(text)}
                   onPendingRecordingChange={changePendingRecordings}
                 />
                 <button
@@ -1579,7 +1601,14 @@ function ProjectKanbanBoard({
                   </div>
                   {headerRetry ? (
                     <span className="kanban-error-actions">
-                      <button disabled={busy} onClick={() => void sendHeaderRecording(headerRetry)}>
+                      <button
+                        disabled={busy}
+                        onClick={() =>
+                          void (headerRetry.kind === "recording"
+                            ? sendHeaderRecording(headerRetry.recording)
+                            : sendHeaderTranscript(headerRetry.text, headerRetry.id))
+                        }
+                      >
                         <RefreshIcon />
                         {t("Отправить запись ещё раз")}
                       </button>
@@ -3056,23 +3085,42 @@ function useReportPendingRecording(pending: boolean, onChange: PendingRecordingC
   }, [pending, onChange]);
 }
 
-/** The board's recorder: the Composer's MIME choice, limits and microphone errors. */
+/** The board's recorder: the Composer's MIME choice, limits, realtime stream and microphone errors. */
 function useRecorder(
   config: TranscriptionConfigResponse | null,
   onRecorded: (recording: Recording) => void,
+  realtimeCallbacks?: {
+    onStart?(): void;
+    onTranscript?(text: string): void;
+    onDone?(finalText: string): void;
+    onCancel?(): void;
+  },
 ) {
-  const { t } = useI18n();
+  const { api } = useConnection();
+  const { language, t } = useI18n();
   const [state, setState] = useState<"idle" | "requesting" | "recording">("idle");
   const [seconds, setSeconds] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const recorder = useRef<MediaRecorder | null>(null);
   const stream = useRef<MediaStream | null>(null);
+  const realtimeSession = useRef<{
+    session: RealtimeSpeechSession | null;
+    abortController: AbortController;
+    cancelled: boolean;
+    stopping: boolean;
+  } | null>(null);
   const discarded = useRef(false);
   const alive = useRef(true);
   const timers = useRef<{ tick?: number; limit?: number }>({});
-  const latest = useRef({ onRecorded, t });
-  latest.current = { onRecorded, t };
-  const unavailable = microphoneUnavailableReason(config, config?.provider ?? null, true, t);
+  const latest = useRef({ onRecorded, realtimeCallbacks, language, t });
+  latest.current = { onRecorded, realtimeCallbacks, language, t };
+  const realtime = isRealtimeSpeechEnabled(config, config?.provider ?? null);
+  const unavailable = microphoneUnavailableReason(
+    config,
+    config?.provider ?? null,
+    realtime ? Boolean(api?.transcriptionStreamUrl) : true,
+    t,
+  );
   const release = () => {
     window.clearInterval(timers.current.tick);
     window.clearTimeout(timers.current.limit);
@@ -3084,6 +3132,12 @@ function useRecorder(
     return () => {
       alive.current = false;
       discarded.current = true;
+      if (realtimeSession.current) {
+        realtimeSession.current.cancelled = true;
+        realtimeSession.current.abortController.abort();
+        realtimeSession.current.session?.cancel();
+        realtimeSession.current = null;
+      }
       if (recorder.current?.state === "recording") recorder.current.stop();
       release();
     };
@@ -3093,6 +3147,69 @@ function useRecorder(
     discarded.current = false;
     setError(null);
     setState("requesting");
+    if (realtime) {
+      latest.current.realtimeCallbacks?.onStart?.();
+      const capture = {
+        session: null as RealtimeSpeechSession | null,
+        abortController: new AbortController(),
+        cancelled: false,
+        stopping: false,
+      };
+      realtimeSession.current = capture;
+      try {
+        const session = await startRealtimeSpeechSession({
+          url: api.transcriptionStreamUrl(),
+          token: api.settings?.token ?? "",
+          language: config?.language ?? null,
+          maxRecordingSeconds: config?.maxRecordingSeconds ?? 300,
+          signal: capture.abortController.signal,
+          onTranscript(text) {
+            if (capture.cancelled || realtimeSession.current !== capture || !alive.current) return;
+            latest.current.realtimeCallbacks?.onTranscript?.(text);
+          },
+          onDone(finalText) {
+            if (capture.cancelled || realtimeSession.current !== capture) return;
+            realtimeSession.current = null;
+            release();
+            if (!alive.current) return;
+            setSeconds(0);
+            setState("idle");
+            latest.current.realtimeCallbacks?.onDone?.(finalText);
+          },
+          onError(message) {
+            if (capture.cancelled || realtimeSession.current !== capture) return;
+            realtimeSession.current = null;
+            release();
+            if (!alive.current) return;
+            setSeconds(0);
+            setState("idle");
+            setError(localizeKnownServerText(latest.current.language, message) ?? message);
+          },
+        });
+        if (capture.cancelled || realtimeSession.current !== capture || !alive.current) {
+          session.cancel();
+          return;
+        }
+        capture.session = session;
+        const started = Date.now();
+        setSeconds(0);
+        setState("recording");
+        timers.current.tick = window.setInterval(() => {
+          if (alive.current) setSeconds(Math.floor((Date.now() - started) / 1000));
+        }, 250);
+      } catch (caught) {
+        if (capture.cancelled) return;
+        if (realtimeSession.current === capture) realtimeSession.current = null;
+        release();
+        if (!alive.current) return;
+        setSeconds(0);
+        setState("idle");
+        if (!(caught instanceof RealtimeSpeechError)) {
+          setError(recordingErrorMessage(caught, latest.current.t));
+        }
+      }
+      return;
+    }
     try {
       const capture = await navigator.mediaDevices.getUserMedia({ audio: true });
       if (!alive.current || discarded.current) {
@@ -3157,13 +3274,35 @@ function useRecorder(
     }
   }
   const stop = () => {
+    const activeRealtime = realtimeSession.current;
+    if (activeRealtime) {
+      if (activeRealtime.stopping || activeRealtime.cancelled || !activeRealtime.session) return;
+      activeRealtime.stopping = true;
+      release();
+      setState("requesting");
+      void activeRealtime.session.stop();
+      return;
+    }
     if (recorder.current?.state === "recording") recorder.current.stop();
   };
   const cancel = () => {
+    const activeRealtime = realtimeSession.current;
+    if (activeRealtime) {
+      activeRealtime.cancelled = true;
+      realtimeSession.current = null;
+      activeRealtime.abortController.abort();
+      activeRealtime.session?.cancel();
+      release();
+      setSeconds(0);
+      setError(null);
+      setState("idle");
+      latest.current.realtimeCallbacks?.onCancel?.();
+      return;
+    }
     discarded.current = true;
     stop();
   };
-  return { state, seconds, error, unavailable, start, stop, cancel };
+  return { state, seconds, error, unavailable, realtime, start, stop, cancel };
 }
 
 const IMAGE_TYPES = /^image\/(png|jpeg|gif|webp)$/;
@@ -3199,9 +3338,24 @@ function TaskComposer({
   const [failedRecording, setFailedRecording] = useState<Recording | null>(null);
   const identity = useRef(uuid());
   const fileInput = useRef<HTMLInputElement>(null);
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const textRef = useRef(text);
+  textRef.current = text;
+  const selectionRef = useRef<TextSelection | null>(null);
+  const realtimeBaseRef = useRef<{ text: string; selection: TextSelection } | null>(null);
   const changed = () => {
     identity.current = uuid();
   };
+  function captureSelection() {
+    const field = textareaRef.current;
+    const current = textRef.current;
+    selectionRef.current = field
+      ? {
+          start: field.selectionStart ?? current.length,
+          end: field.selectionEnd ?? current.length,
+        }
+      : { start: current.length, end: current.length };
+  }
   async function submit(recording?: Recording) {
     if (busy || reading || (!recording && !text.trim() && !images.length)) return;
     if (recording) onPendingRecordingChange(1);
@@ -3222,7 +3376,49 @@ function TaskComposer({
       if (recording) onPendingRecordingChange(-1);
     }
   }
-  const recorder = useRecorder(config, (recording) => void submit(recording));
+  const recorder = useRecorder(config, (recording) => void submit(recording), {
+    onStart() {
+      const current = textRef.current;
+      realtimeBaseRef.current = {
+        text: current,
+        selection: selectionRef.current ?? { start: current.length, end: current.length },
+      };
+    },
+    onTranscript(transcript) {
+      const base = realtimeBaseRef.current;
+      if (!base) return;
+      const applied = applyRealtimeTranscript(base.text, base.selection, transcript, 100_000);
+      setText(applied.value);
+      selectionRef.current = { start: applied.caret, end: applied.caret };
+      changed();
+    },
+    onDone(finalText) {
+      const base = realtimeBaseRef.current;
+      realtimeBaseRef.current = null;
+      if (!base) return;
+      if (finalText.trim()) {
+        const applied = applyRealtimeTranscript(base.text, base.selection, finalText, 100_000);
+        setText(applied.value);
+        changed();
+        window.setTimeout(() => {
+          const field = textareaRef.current;
+          field?.focus();
+          field?.setSelectionRange(applied.caret, applied.caret);
+          selectionRef.current = { start: applied.caret, end: applied.caret };
+        });
+      } else if (textRef.current !== base.text) {
+        setText(base.text);
+        selectionRef.current = base.selection;
+      }
+    },
+    onCancel() {
+      const base = realtimeBaseRef.current;
+      realtimeBaseRef.current = null;
+      if (!base) return;
+      setText(base.text);
+      selectionRef.current = base.selection;
+    },
+  });
   useReportPendingRecording(
     recorder.state !== "idle" || failedRecording !== null,
     onPendingRecordingChange,
@@ -3294,6 +3490,7 @@ function TaskComposer({
         </div>
       )}
       <textarea
+        ref={textareaRef}
         className="kanban-composer-field"
         aria-label={label}
         placeholder={placeholder}
@@ -3302,6 +3499,8 @@ function TaskComposer({
         maxLength={100_000}
         autoFocus
         disabled={busy}
+        readOnly={recording}
+        onSelect={captureSelection}
         onChange={(event) => {
           setText(event.target.value);
           changed();
@@ -3372,7 +3571,9 @@ function TaskComposer({
           className={`composer-action microphone${recording ? " recording timing" : ""}`}
           aria-label={
             recording
-              ? t("Остановить запись и отправить")
+              ? recorder.realtime
+                ? t("Остановить запись")
+                : t("Остановить запись и отправить")
               : (recorder.unavailable ?? t("Начать запись"))
           }
           aria-pressed={recording}
@@ -3382,6 +3583,7 @@ function TaskComposer({
             recorder.state === "requesting" ||
             (!recording && Boolean(recorder.unavailable))
           }
+          onPointerDown={recorder.state === "idle" ? captureSelection : undefined}
           onClick={() => (recording ? recorder.stop() : void recorder.start())}
         >
           {recording ? (
@@ -3435,17 +3637,37 @@ function HeaderRecorder({
   config,
   busy,
   onRecorded,
+  onTranscribed,
   onPendingRecordingChange,
 }: {
   config: TranscriptionConfigResponse | null;
   busy: boolean;
   onRecorded(recording: Recording): void;
+  onTranscribed(text: string): void;
   onPendingRecordingChange: PendingRecordingChange;
 }) {
   const { t } = useI18n();
-  const recorder = useRecorder(config, onRecorded);
+  const [emptyError, setEmptyError] = useState<string | null>(null);
+  const recorder = useRecorder(config, onRecorded, {
+    onStart() {
+      setEmptyError(null);
+    },
+    onDone(finalText) {
+      const clean = finalText.trim();
+      if (!clean) {
+        setEmptyError(t("Распознавание не вернуло текст"));
+        return;
+      }
+      setEmptyError(null);
+      onTranscribed(clean);
+    },
+    onCancel() {
+      setEmptyError(null);
+    },
+  });
   useReportPendingRecording(recorder.state !== "idle", onPendingRecordingChange);
   const recording = recorder.state === "recording";
+  const recorderError = recorder.error ?? emptyError;
   if (recorder.unavailable && !recording) return null;
   return (
     <>
@@ -3478,9 +3700,9 @@ function HeaderRecorder({
           <MicrophoneIcon />
         )}
       </button>
-      {recorder.error && (
+      {recorderError && (
         <span className="sr-only" role="alert">
-          {recorder.error}
+          {recorderError}
         </span>
       )}
     </>

@@ -94,6 +94,7 @@ const voice: TranscriptionConfigResponse = {
   providers: ["local"],
   provider: "local",
   localUrl: null,
+  inputMode: "record",
   openAiApiKeyConfigured: false,
   openAiModel: "test",
   language: "ru",
@@ -178,7 +179,10 @@ beforeEach(() => {
     deleteKanbanStage: vi.fn().mockResolvedValue(board()),
   };
   connection.mockReturnValue({
-    api: Object.assign(api, { settings: { baseUrl: "http://nest.test", token: "token" } }),
+    api: Object.assign(api, {
+      settings: { baseUrl: "http://nest.test", token: "token" },
+      transcriptionStreamUrl: () => "ws://nest.test/api/v1/transcriptions/stream",
+    }),
     state: { snapshot: { models } },
   });
   drafts.clear();
@@ -1409,6 +1413,125 @@ describe("KanbanBoard", () => {
     await act(async () => vi.advanceTimersByTime(12_000));
     expect(api.readKanban).toHaveBeenCalledTimes(2);
     visibility.mockRestore();
+  });
+
+  it("streams realtime speech directly into TaskComposer and HeaderRecorder without uploading audio", async () => {
+    const sockets: Array<{
+      sent: Array<string | ArrayBuffer>;
+      open(): void;
+      receiveJson(payload: unknown): void;
+    }> = [];
+    class FakeWebSocket extends EventTarget {
+      static CONNECTING = 0;
+      static OPEN = 1;
+      static CLOSING = 2;
+      static CLOSED = 3;
+      readyState = FakeWebSocket.CONNECTING;
+      binaryType = "blob";
+      sent: Array<string | ArrayBuffer> = [];
+      constructor(readonly url: string) {
+        super();
+        sockets.push(this);
+      }
+      send(data: string | ArrayBuffer) {
+        this.sent.push(data);
+      }
+      open() {
+        this.readyState = FakeWebSocket.OPEN;
+        this.dispatchEvent(new Event("open"));
+      }
+      receiveJson(payload: unknown) {
+        this.dispatchEvent(new MessageEvent("message", { data: JSON.stringify(payload) }));
+      }
+      close() {
+        this.readyState = FakeWebSocket.CLOSED;
+      }
+    }
+    class FakeAudioContext {
+      sampleRate = 16_000;
+      state: AudioContextState = "running";
+      destination = {};
+      resume = vi.fn().mockResolvedValue(undefined);
+      close = vi.fn().mockResolvedValue(undefined);
+      createMediaStreamSource = vi.fn(() => ({ connect: vi.fn(), disconnect: vi.fn() }));
+      createGain = vi.fn(() => ({ gain: { value: 1 }, connect: vi.fn(), disconnect: vi.fn() }));
+      createScriptProcessor = vi.fn(() => ({
+        onaudioprocess: null,
+        connect: vi.fn(),
+        disconnect: vi.fn(),
+      }));
+    }
+    const stopTrack = vi.fn();
+    vi.stubGlobal("MediaRecorder", undefined);
+    vi.stubGlobal("AudioWorkletNode", undefined);
+    vi.stubGlobal("WebSocket", FakeWebSocket);
+    vi.stubGlobal("AudioContext", FakeAudioContext);
+    Object.defineProperty(navigator, "mediaDevices", {
+      configurable: true,
+      value: {
+        getUserMedia: vi
+          .fn()
+          .mockResolvedValue({ getTracks: () => [{ stop: stopTrack }] } as unknown as MediaStream),
+      },
+    });
+
+    const realtimeVoice: TranscriptionConfigResponse = {
+      ...voice,
+      localUrl: "http://127.0.0.1:8178/inference",
+      inputMode: "realtime",
+    };
+
+    show(realtimeVoice);
+    await screen.findByText("Task one");
+
+    // 1. TaskComposer ("Дописать задачу") streams directly into the textarea.
+    fireEvent.click(await screen.findByRole("button", { name: "Task one" }));
+    const panel = within(screen.getByRole("complementary", { name: "Task one" }));
+    fireEvent.click(panel.getByRole("button", { name: "Дописать" }));
+    const field = panel.getByRole("textbox", { name: "Дополнение к задаче" });
+    fireEvent.change(field, { target: { value: "Детали:" } });
+    fireEvent.click(panel.getByRole("button", { name: "Начать запись" }));
+    await waitFor(() => expect(sockets).toHaveLength(1));
+    act(() => {
+      sockets[0]!.open();
+      sockets[0]!.receiveJson({ type: "ready" });
+    });
+
+    const stopField = await panel.findByRole("button", { name: "Остановить запись" });
+    act(() => {
+      sockets[0]!.receiveJson({ type: "interim", committed: "", interim: "уточнение" });
+    });
+    expect(field).toHaveValue("Детали: уточнение");
+    fireEvent.click(stopField);
+    act(() => {
+      sockets[0]!.receiveJson({ type: "done", committed: "уточнение готово", interim: "" });
+    });
+    await waitFor(() => expect(panel.getByRole("button", { name: "Начать запись" })).toBeEnabled());
+    expect(field).toHaveValue("Детали: уточнение готово");
+    expect(api.kanbanAction).not.toHaveBeenCalled();
+
+    // Close card panel and test HeaderRecorder in realtime mode.
+    fireEvent.click(panel.getByRole("button", { name: "Закрыть" }));
+    fireEvent.click(screen.getByRole("button", { name: "Надиктовать задачу" }));
+    await waitFor(() => expect(sockets).toHaveLength(2));
+    act(() => {
+      sockets[1]!.open();
+      sockets[1]!.receiveJson({ type: "ready" });
+    });
+    const stopHeader = await screen.findByRole("button", {
+      name: "Остановить запись и создать задачу",
+    });
+    fireEvent.click(stopHeader);
+    act(() => {
+      sockets[1]!.receiveJson({ type: "done", committed: "Новая задача голосом", interim: "" });
+    });
+    await waitFor(() =>
+      expect(api.createKanbanCard).toHaveBeenCalledWith(
+        "project",
+        expect.objectContaining({ description: "Новая задача голосом" }),
+      ),
+    );
+    expect(api.createKanbanCard.mock.calls[0]?.[1]).not.toHaveProperty("audio");
   });
 });
 

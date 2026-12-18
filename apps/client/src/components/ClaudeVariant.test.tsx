@@ -1013,6 +1013,7 @@ const transcriptionConfig: TranscriptionConfigResponse = {
   provider: "local",
   providers: ["local"],
   localUrl: "http://127.0.0.1:8178/inference",
+  inputMode: "record",
   openAiModel: "gpt-4o-transcribe",
   openAiApiKeyConfigured: false,
   language: "ru",

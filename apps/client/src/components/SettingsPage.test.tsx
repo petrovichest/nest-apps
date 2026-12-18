@@ -404,6 +404,7 @@ describe("SettingsPage", () => {
       expect(updateTranscriptionSettings).toHaveBeenCalledWith({
         provider: "openai",
         localUrl: "http://127.0.0.1:8178/inference",
+        inputMode: "record",
         openAiModel: "gpt-4o-transcribe",
         language: "ru",
         refineLocal: true,
@@ -414,6 +415,79 @@ describe("SettingsPage", () => {
       ...transcriptionConfig,
       provider: "openai",
     });
+  });
+
+  it("switches local speech recognition between record and realtime input modes", async () => {
+    const updateTranscriptionSettings = vi.fn().mockResolvedValue({
+      ...transcriptionConfig,
+      inputMode: "realtime",
+    });
+    connection.mockReturnValue({
+      api: {
+        settings: { baseUrl: "https://codex.example" },
+        readPermissionSettings: vi.fn().mockResolvedValue({
+          preset: "auto",
+          version: "version-1",
+          overridden: false,
+          message: null,
+        }),
+        updatePermissionSettings: vi.fn(),
+        updateTranscriptionSettings,
+      },
+    });
+    const onTranscriptionConfigChange = vi.fn();
+
+    renderPage("system", vi.fn(), vi.fn(), "left", vi.fn(), "bottom-up", vi.fn(), {
+      config: transcriptionConfig,
+      onChange: onTranscriptionConfigChange,
+    });
+
+    const modeSelect = screen.getByRole("combobox", { name: "Режим ввода" });
+    expect(modeSelect).toHaveValue("record");
+    expect(
+      screen.getByRole("checkbox", {
+        name: "Расставлять пунктуацию и исправлять очевидные ошибки через Codex",
+      }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("combobox", { name: "Модель улучшения расшифровки" }),
+    ).toBeInTheDocument();
+
+    fireEvent.change(modeSelect, { target: { value: "realtime" } });
+    expect(modeSelect).toHaveValue("realtime");
+    expect(
+      screen.queryByRole("checkbox", {
+        name: "Расставлять пунктуацию и исправлять очевидные ошибки через Codex",
+      }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("combobox", { name: "Модель улучшения расшифровки" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.getByText(
+        "Аудио остаётся на сервере. В режиме реального времени текст сразу появляется в поле ввода без дополнительной обработки моделью.",
+      ),
+    ).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Сохранить распознавание" }));
+    await waitFor(() =>
+      expect(updateTranscriptionSettings).toHaveBeenCalledWith({
+        provider: "local",
+        localUrl: "http://127.0.0.1:8178/inference",
+        inputMode: "realtime",
+        openAiModel: "gpt-4o-transcribe",
+        language: "ru",
+        refineLocal: true,
+        refinementModel: "gpt-5.6-luna",
+      }),
+    );
+
+    fireEvent.change(modeSelect, { target: { value: "record" } });
+    expect(
+      screen.getByRole("checkbox", {
+        name: "Расставлять пунктуацию и исправлять очевидные ошибки через Codex",
+      }),
+    ).toBeInTheDocument();
   });
 
   it("masks and removes the OpenAI key without allowing key input over remote HTTP", async () => {
@@ -1052,6 +1126,7 @@ const transcriptionConfig: TranscriptionConfigResponse = {
   providers: ["local", "openai"],
   provider: "local",
   localUrl: "http://127.0.0.1:8178/inference",
+  inputMode: "record",
   openAiApiKeyConfigured: true,
   openAiModel: "gpt-4o-transcribe",
   language: "ru",

@@ -107,6 +107,24 @@ describe("interface localization", () => {
       "The server, web interface, and APK are released from the same verified CI build. If a server update fails, the server automatically returns to the previous version.",
     );
   });
+
+  it("localizes realtime speech input mode settings and server errors", () => {
+    expect(translate("en", "Режим ввода")).toBe("Input mode");
+    expect(translate("en", "Запись, затем распознавание")).toBe("Record, then transcribe");
+    expect(translate("en", "В реальном времени в поле ввода")).toBe("Real-time into input");
+    expect(
+      localizeKnownServerText("ru", "Realtime speech recognition requires a local STT server"),
+    ).toBe("Распознавание речи в реальном времени требует локальный STT-сервер");
+    expect(
+      localizeKnownServerText("en", "Realtime speech recognition requires a local STT server"),
+    ).toBe("Realtime speech recognition requires a local STT server");
+    expect(
+      localizeKnownServerText("ru", "Local STT server does not support realtime streaming"),
+    ).toBe("Локальный STT-сервер не поддерживает потоковое распознавание в реальном времени");
+    expect(
+      localizeKnownServerText("en", "Local STT server does not support realtime streaming"),
+    ).toBe("Local STT server does not support realtime streaming");
+  });
 });
 
 function LanguageProbe() {

@@ -10,6 +10,19 @@ describe("ApiClient", () => {
     vi.unstubAllGlobals();
   });
 
+  it("builds transcription stream WebSocket URLs without credentials in the query string", () => {
+    const httpApi = new ApiClient({ baseUrl: "http://127.0.0.1:4310", token: "secret-token" });
+    expect(httpApi.transcriptionStreamUrl()).toBe(
+      "ws://127.0.0.1:4310/api/v1/transcriptions/stream",
+    );
+
+    const httpsApi = new ApiClient({ baseUrl: "https://nest.example:8443", token: "secret-token" });
+    expect(httpsApi.transcriptionStreamUrl()).toBe(
+      "wss://nest.example:8443/api/v1/transcriptions/stream",
+    );
+    expect(httpsApi.transcriptionStreamUrl()).not.toContain("secret-token");
+  });
+
   it("keeps diagnostic text only for a valid Gemini token error response", async () => {
     const details = "Model discovery failed\n  CLI exited";
     const error = { code: "invalid_request", message: "Could not sign in", details };

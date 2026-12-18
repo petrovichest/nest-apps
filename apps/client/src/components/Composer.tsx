@@ -35,6 +35,7 @@ import type {
   VoiceTranscriptionStatus,
 } from "@codexnest/protocol";
 
+import { useConnection } from "../connection";
 import { localizeKnownServerText, type Translate, useI18n } from "../i18n";
 import { useSkillsCatalog } from "../useSkillsCatalog";
 import {
@@ -53,14 +54,21 @@ import { ImageViewer } from "./ImageViewer";
 import { ContextMeter } from "./ContextMeter";
 import { SettingsPicker } from "./SettingsPicker";
 import {
+  applyRealtimeTranscript,
   formatRecordingTime,
   formatTimerSeconds,
   formatTranscriptionTimer,
   insertTranscriptAtSelection,
+  isRealtimeSpeechEnabled,
   microphoneUnavailableReason,
   recordingErrorMessage,
   recordingMimeType,
 } from "./speech-input";
+import {
+  RealtimeSpeechError,
+  startRealtimeSpeechSession,
+  type RealtimeSpeechSession,
+} from "./realtime-speech";
 
 export type ComposerImage = {
   id: string;
@@ -104,6 +112,17 @@ type RecordingCapture = {
   preserveOnSessionChange: boolean;
   submit?: (recording: ComposerRecording) => Promise<void>;
   transcribe?: (audio: Blob, durationMs: number) => Promise<string>;
+};
+
+type RealtimeCapture = {
+  sessionIdentity: string | undefined;
+  baseInput: string;
+  selection: { start: number; end: number };
+  session: RealtimeSpeechSession | null;
+  startedAt: number;
+  cancelled: boolean;
+  stopping: boolean;
+  abortController: AbortController;
 };
 
 function viewportHeight(): number {
@@ -252,6 +271,7 @@ export function Composer({
   onDeleteAnnotation?(id: string): void;
   children?: ReactNode;
 }) {
+  const { api } = useConnection();
   const { language, t } = useI18n();
   const queueInputLabel = t("Сообщение в очередь");
   const { message: messageFontSize } = useTypography();
@@ -367,6 +387,7 @@ export function Composer({
   const mediaStreamRef = useRef<MediaStream | null>(null);
   const stoppedMediaStreamsRef = useRef(new WeakSet<MediaStream>());
   const activeRecordingRef = useRef<RecordingCapture | null>(null);
+  const realtimeCaptureRef = useRef<RealtimeCapture | null>(null);
   const aliveRef = useRef(true);
   const recordingTimerRef = useRef<number | undefined>(undefined);
   const recordingLimitRef = useRef<number | undefined>(undefined);
@@ -656,10 +677,14 @@ export function Composer({
         ? models.some((model) => model.id === settings.model)
         : (models.find((model) => model.isDefault) ?? models[0]),
     );
+  const realtimeSpeech = isRealtimeSpeechEnabled(transcriptionConfig, transcriptionProvider);
+  const canTranscribeSpeech = realtimeSpeech
+    ? Boolean(api?.transcriptionStreamUrl)
+    : Boolean(onTranscribe || onRecordingReady);
   const speechUnavailable = microphoneUnavailableReason(
     transcriptionConfig,
     transcriptionProvider,
-    Boolean(onTranscribe || onRecordingReady),
+    canTranscribeSpeech,
     t,
   );
   const remoteTranscriptionStatus = transcriptionStatus?.status ?? "transcribing";
@@ -871,6 +896,7 @@ export function Composer({
       aliveRef.current = false;
       clearRecordingTimers();
       clearTranscriptionTimer();
+      cancelActiveRealtimeCapture(false);
       const recorder = mediaRecorderRef.current;
       const recording = activeRecordingRef.current;
       if (recorder && recorder.state !== "inactive") {
@@ -889,6 +915,7 @@ export function Composer({
     setHasRetryRecording(retryRecordingsRef.current.has(sessionIdentity));
     clearRecordingTimers();
     clearTranscriptionTimer();
+    cancelActiveRealtimeCapture(false);
     const recorder = mediaRecorderRef.current;
     const recording = activeRecordingRef.current;
     if (recorder && recorder.state !== "inactive") {
@@ -1180,14 +1207,148 @@ export function Composer({
     ) {
       return;
     }
+    const realtime = isRealtimeSpeechEnabled(transcriptionConfig, transcriptionProvider);
     const unavailable = microphoneUnavailableReason(
       transcriptionConfig,
       transcriptionProvider,
-      Boolean(onTranscribe || onRecordingReady),
+      realtime ? Boolean(api?.transcriptionStreamUrl) : Boolean(onTranscribe || onRecordingReady),
       t,
     );
     if (unavailable) {
       setSpeechError(unavailable);
+      return;
+    }
+    if (!insertionRef.current) {
+      const textarea = textareaRef.current;
+      const latestInput = draftInputRef.current;
+      insertionRef.current = textarea
+        ? { start: textarea.selectionStart, end: textarea.selectionEnd }
+        : { start: latestInput.length, end: latestInput.length };
+    }
+    const recordingIdentity = latestPropsRef.current.sessionIdentity;
+    if (realtime) {
+      const baseInput = draftInputRef.current;
+      const selection = insertionRef.current ?? {
+        start: baseInput.length,
+        end: baseInput.length,
+      };
+      const capture: RealtimeCapture = {
+        sessionIdentity: recordingIdentity,
+        baseInput,
+        selection,
+        session: null,
+        startedAt: Date.now(),
+        cancelled: false,
+        stopping: false,
+        abortController: new AbortController(),
+      };
+      realtimeCaptureRef.current = capture;
+      setSpeechError(null);
+      setSpeechState("requesting");
+      try {
+        const session = await startRealtimeSpeechSession({
+          url: api.transcriptionStreamUrl(),
+          token: api.settings?.token ?? "",
+          language: latestPropsRef.current.transcriptionConfig?.language ?? null,
+          maxRecordingSeconds:
+            latestPropsRef.current.transcriptionConfig?.maxRecordingSeconds ?? 300,
+          signal: capture.abortController.signal,
+          onTranscript(text) {
+            if (
+              capture.cancelled ||
+              realtimeCaptureRef.current !== capture ||
+              !aliveRef.current ||
+              latestPropsRef.current.sessionIdentity !== recordingIdentity
+            ) {
+              return;
+            }
+            const applied = applyRealtimeTranscript(
+              capture.baseInput,
+              capture.selection,
+              text,
+              latestPropsRef.current.goalMode ? 4_000 : undefined,
+            );
+            publishDraft(applied.value);
+            insertionRef.current = { start: applied.caret, end: applied.caret };
+          },
+          onDone(finalText) {
+            if (capture.cancelled || realtimeCaptureRef.current !== capture) return;
+            realtimeCaptureRef.current = null;
+            clearRecordingTimers();
+            clearTranscriptionTimer();
+            if (!aliveRef.current || latestPropsRef.current.sessionIdentity !== recordingIdentity) {
+              return;
+            }
+            if (finalText.trim()) {
+              const applied = applyRealtimeTranscript(
+                capture.baseInput,
+                capture.selection,
+                finalText,
+                latestPropsRef.current.goalMode ? 4_000 : undefined,
+              );
+              publishDraft(applied.value);
+              setSpeechError(null);
+              window.setTimeout(() => {
+                if (
+                  !aliveRef.current ||
+                  latestPropsRef.current.sessionIdentity !== recordingIdentity
+                ) {
+                  return;
+                }
+                const textarea = textareaRef.current;
+                textarea?.focus();
+                textarea?.setSelectionRange(applied.caret, applied.caret);
+                insertionRef.current = { start: applied.caret, end: applied.caret };
+              });
+            } else if (draftInputRef.current !== capture.baseInput) {
+              publishDraft(capture.baseInput);
+              insertionRef.current = capture.selection;
+            }
+            setRecordingSeconds(0);
+            setSpeechState("idle");
+          },
+          onError(message) {
+            if (capture.cancelled || realtimeCaptureRef.current !== capture) return;
+            realtimeCaptureRef.current = null;
+            clearRecordingTimers();
+            clearTranscriptionTimer();
+            if (!aliveRef.current || latestPropsRef.current.sessionIdentity !== recordingIdentity) {
+              return;
+            }
+            const latest = latestPropsRef.current;
+            setRecordingSeconds(0);
+            setSpeechState("idle");
+            setSpeechError(localizeKnownServerText(latest.language, message) ?? message);
+          },
+        });
+        if (
+          capture.cancelled ||
+          realtimeCaptureRef.current !== capture ||
+          !aliveRef.current ||
+          latestPropsRef.current.sessionIdentity !== recordingIdentity
+        ) {
+          session.cancel();
+          return;
+        }
+        capture.session = session;
+        capture.startedAt = Date.now();
+        setRecordingSeconds(0);
+        setSpeechState("recording");
+        recordingTimerRef.current = window.setInterval(() => {
+          setRecordingSeconds(Math.max(0, Math.floor((Date.now() - capture.startedAt) / 1_000)));
+        }, 250);
+      } catch (caught) {
+        if (capture.cancelled) return;
+        if (realtimeCaptureRef.current === capture) realtimeCaptureRef.current = null;
+        clearRecordingTimers();
+        if (aliveRef.current && latestPropsRef.current.sessionIdentity === recordingIdentity) {
+          setRecordingSeconds(0);
+          setSpeechState("idle");
+          if (!(caught instanceof RealtimeSpeechError)) {
+            setSpeechError(recordingErrorMessage(caught, latestPropsRef.current.t));
+          }
+        }
+      }
       return;
     }
     const mimeType = recordingMimeType();
@@ -1195,11 +1356,6 @@ export function Composer({
       setSpeechError(t("Этот браузер не поддерживает запись WebM или MP4"));
       return;
     }
-    if (!insertionRef.current) {
-      const latestInput = draftInputRef.current;
-      insertionRef.current = { start: latestInput.length, end: latestInput.length };
-    }
-    const recordingIdentity = latestPropsRef.current.sessionIdentity;
     setSpeechError(null);
     setSpeechState("requesting");
     try {
@@ -1274,6 +1430,17 @@ export function Composer({
   }
 
   function stopRecording(recording = activeRecordingRef.current) {
+    const realtime = realtimeCaptureRef.current;
+    if (realtime && recording === activeRecordingRef.current) {
+      if (realtime.stopping || realtime.cancelled || !realtime.session) return;
+      realtime.stopping = true;
+      clearRecordingTimers();
+      if (aliveRef.current && latestPropsRef.current.sessionIdentity === realtime.sessionIdentity) {
+        setSpeechState("requesting");
+      }
+      void realtime.session.stop();
+      return;
+    }
     const recorder = recording?.recorder;
     if (!recorder || recorder.state === "inactive") return;
     if (activeRecordingRef.current === recording) clearRecordingTimers();
@@ -1286,10 +1453,31 @@ export function Composer({
       }
     }
     recorder.stop();
-    stopMediaStream(recording.stream);
+  }
+
+  function cancelActiveRealtimeCapture(restoreDraft: boolean) {
+    const realtime = realtimeCaptureRef.current;
+    if (!realtime) return;
+    realtime.cancelled = true;
+    realtimeCaptureRef.current = null;
+    realtime.abortController.abort();
+    realtime.session?.cancel();
+    if (restoreDraft) {
+      publishDraft(realtime.baseInput);
+      insertionRef.current = realtime.selection;
+    }
   }
 
   function cancelRecording() {
+    if (realtimeCaptureRef.current) {
+      clearRecordingTimers();
+      clearTranscriptionTimer();
+      cancelActiveRealtimeCapture(true);
+      setRecordingSeconds(0);
+      setSpeechError(null);
+      setSpeechState("idle");
+      return;
+    }
     const recording = activeRecordingRef.current;
     const recorder = recording?.recorder;
     if (!recorder || recorder.state === "inactive") return;

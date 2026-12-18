@@ -27,15 +27,22 @@ import { useTypography } from "../typography";
 import { UserInputVoiceQueue, type QuestionVoiceRecording } from "./UserInputVoiceQueue";
 import { AlertIcon, MicrophoneIcon, XIcon } from "./Icons";
 import {
+  applyRealtimeTranscript,
   estimatedTranscriptionSeconds,
   formatTranscriptionTimer,
   formatTimerSeconds,
   insertTranscriptAtSelection,
+  isRealtimeSpeechEnabled,
   microphoneUnavailableReason,
   recordingErrorMessage,
   recordingMimeType,
   type TextSelection,
 } from "./speech-input";
+import {
+  RealtimeSpeechError,
+  startRealtimeSpeechSession,
+  type RealtimeSpeechSession,
+} from "./realtime-speech";
 
 export function AttentionPanel({
   requests,
@@ -481,6 +488,17 @@ function UserInputForm({
     selection: TextSelection;
     value: string;
   } | null>(null);
+  const realtimeCaptureRef = useRef<{
+    questionId: string;
+    baseValue: string;
+    selection: TextSelection;
+    session: RealtimeSpeechSession | null;
+    cancelled: boolean;
+    stopping: boolean;
+    abortController: AbortController;
+  } | null>(null);
+  const localizationRef = useRef({ language, t });
+  localizationRef.current = { language, t };
   const serverRecordings = (
     connection.state?.snapshot?.voiceTranscriptions ??
     request.draft?.recordings ??
@@ -586,10 +604,11 @@ function UserInputForm({
   }, [question?.id, showVoiceQueue, nativeFieldSizing, resizeAnswer]);
 
   const speechBusy = speechState !== "idle";
+  const realtimeSpeech = isRealtimeSpeechEnabled(transcriptionConfig, transcriptionProvider);
   const speechUnavailable = microphoneUnavailableReason(
     transcriptionConfig,
     transcriptionProvider,
-    true,
+    realtimeSpeech ? Boolean(api?.transcriptionStreamUrl) : true,
     t,
   );
   const speechTimerText =
@@ -635,6 +654,9 @@ function UserInputForm({
       timing,
     );
   }
+
+  const updateAnswerRef = useRef(updateAnswer);
+  updateAnswerRef.current = updateAnswer;
 
   function toggleOption(questionId: string, answer: string) {
     setValidationInvalid(false);
@@ -770,6 +792,115 @@ function UserInputForm({
 
   async function startRecording() {
     if (!question || speechState !== "idle" || locked || speechUnavailable) return;
+    const realtime = isRealtimeSpeechEnabled(transcriptionConfig, transcriptionProvider);
+    if (realtime) {
+      captureAnswerSelection();
+      const target = recordingTargetRef.current ?? {
+        questionId: question.id,
+        value: freeformAnswer,
+        selection: { start: freeformAnswer.length, end: freeformAnswer.length },
+      };
+      const capture = {
+        questionId: target.questionId,
+        baseValue: target.value,
+        selection: target.selection,
+        session: null as RealtimeSpeechSession | null,
+        cancelled: false,
+        stopping: false,
+        abortController: new AbortController(),
+      };
+      realtimeCaptureRef.current = capture;
+      setSpeechError(null);
+      setSpeechEstimatedTotalSeconds(null);
+      setSpeechState("requesting");
+      try {
+        const session = await startRealtimeSpeechSession({
+          url: api.transcriptionStreamUrl(),
+          token: api.settings?.token ?? "",
+          language: transcriptionConfig?.language ?? null,
+          maxRecordingSeconds: transcriptionConfig?.maxRecordingSeconds ?? 300,
+          signal: capture.abortController.signal,
+          onTranscript(text) {
+            if (
+              capture.cancelled ||
+              realtimeCaptureRef.current !== capture ||
+              !aliveRef.current ||
+              currentQuestionIdRef.current !== capture.questionId
+            ) {
+              return;
+            }
+            const applied = applyRealtimeTranscript(capture.baseValue, capture.selection, text);
+            updateAnswerRef.current(capture.questionId, applied.value, "debounced");
+          },
+          onDone(finalText) {
+            if (capture.cancelled || realtimeCaptureRef.current !== capture) return;
+            realtimeCaptureRef.current = null;
+            clearSpeechTimer();
+            clearRecordingLimit();
+            if (!aliveRef.current) return;
+            if (currentQuestionIdRef.current === capture.questionId) {
+              if (finalText.trim()) {
+                const applied = applyRealtimeTranscript(
+                  capture.baseValue,
+                  capture.selection,
+                  finalText,
+                );
+                updateAnswerRef.current(capture.questionId, applied.value, "debounced");
+                setSpeechError(null);
+                window.setTimeout(() => {
+                  if (!aliveRef.current || currentQuestionIdRef.current !== capture.questionId) {
+                    return;
+                  }
+                  answerInputRef.current?.focus();
+                  answerInputRef.current?.setSelectionRange(applied.caret, applied.caret);
+                });
+              } else {
+                updateAnswerRef.current(capture.questionId, capture.baseValue, "debounced");
+              }
+            }
+            setSpeechSeconds(0);
+            setSpeechState("idle");
+          },
+          onError(message) {
+            if (capture.cancelled || realtimeCaptureRef.current !== capture) return;
+            realtimeCaptureRef.current = null;
+            clearSpeechTimer();
+            clearRecordingLimit();
+            if (!aliveRef.current) return;
+            setSpeechSeconds(0);
+            setSpeechState("idle");
+            setSpeechError(
+              localizeKnownServerText(localizationRef.current.language, message) ?? message,
+            );
+          },
+        });
+        if (
+          capture.cancelled ||
+          realtimeCaptureRef.current !== capture ||
+          !aliveRef.current ||
+          currentQuestionIdRef.current !== capture.questionId
+        ) {
+          session.cancel();
+          return;
+        }
+        capture.session = session;
+        recordingStartedAtRef.current = Date.now();
+        startSpeechTimer(recordingStartedAtRef.current);
+        setSpeechState("recording");
+      } catch (caught) {
+        if (capture.cancelled) return;
+        if (realtimeCaptureRef.current === capture) realtimeCaptureRef.current = null;
+        clearSpeechTimer();
+        if (aliveRef.current) {
+          setSpeechSeconds(0);
+          setSpeechState("idle");
+          if (!(caught instanceof RealtimeSpeechError)) {
+            setSpeechError(recordingErrorMessage(caught, localizationRef.current.t));
+          }
+        }
+      }
+      return;
+    }
     const mimeType = recordingMimeType();
     if (!mimeType) {
       setSpeechError(t("Этот браузер не поддерживает запись WebM или MP4"));
@@ -839,6 +970,16 @@ function UserInputForm({
   }
 
   function stopRecording() {
+    const realtime = realtimeCaptureRef.current;
+    if (realtime) {
+      if (realtime.stopping || realtime.cancelled || !realtime.session) return;
+      realtime.stopping = true;
+      clearSpeechTimer();
+      clearRecordingLimit();
+      setSpeechState("requesting");
+      void realtime.session.stop();
+      return;
+    }
     const recorder = mediaRecorderRef.current;
     if (!recorder || recorder.state === "inactive") return;
     recordingDurationMsRef.current = Math.max(1, Date.now() - recordingStartedAtRef.current);
@@ -854,6 +995,22 @@ function UserInputForm({
   }
 
   function cancelRecording() {
+    const realtime = realtimeCaptureRef.current;
+    if (realtime) {
+      realtime.cancelled = true;
+      realtimeCaptureRef.current = null;
+      realtime.abortController.abort();
+      realtime.session?.cancel();
+      clearSpeechTimer();
+      clearRecordingLimit();
+      if (currentQuestionIdRef.current === realtime.questionId) {
+        updateAnswerRef.current(realtime.questionId, realtime.baseValue, "debounced");
+      }
+      setSpeechSeconds(0);
+      setSpeechError(null);
+      setSpeechState("idle");
+      return;
+    }
     const recorder = mediaRecorderRef.current;
     if (!recorder || recorder.state === "inactive") return;
     discardRecordingRef.current = true;
@@ -968,6 +1125,13 @@ function UserInputForm({
     return () => {
       if (persistDraft) flushUserInputDraft?.(request.id);
       aliveRef.current = false;
+      const realtime = realtimeCaptureRef.current;
+      if (realtime) {
+        realtime.cancelled = true;
+        realtimeCaptureRef.current = null;
+        realtime.abortController.abort();
+        realtime.session?.cancel();
+      }
       const recorder = mediaRecorderRef.current;
       if (!recorder || recorder.state !== "inactive") discardRecordingRef.current = true;
       clearSpeechTimer();

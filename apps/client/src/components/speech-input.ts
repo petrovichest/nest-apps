@@ -13,6 +13,26 @@ export type TextSelection = {
   end: number;
 };
 
+type AudioContextWindow = Window & {
+  webkitAudioContext?: typeof AudioContext;
+};
+
+export function audioContextConstructor(): typeof AudioContext | null {
+  if (typeof AudioContext !== "undefined") return AudioContext;
+  if (typeof window !== "undefined") {
+    const webkit = (window as AudioContextWindow).webkitAudioContext;
+    if (typeof webkit !== "undefined") return webkit;
+  }
+  return null;
+}
+
+export function isRealtimeSpeechEnabled(
+  config: TranscriptionConfigResponse | null,
+  provider: TranscriptionProvider | null,
+): boolean {
+  return Boolean(config && provider === "local" && config.inputMode === "realtime");
+}
+
 export function microphoneUnavailableReason(
   config: TranscriptionConfigResponse | null,
   provider: TranscriptionProvider | null,
@@ -21,6 +41,17 @@ export function microphoneUnavailableReason(
 ): string | null {
   if (!config || !provider || !config.providers.includes(provider) || !canTranscribe) {
     return t("Распознавание речи не настроено");
+  }
+  if (isRealtimeSpeechEnabled(config, provider)) {
+    if (typeof navigator === "undefined" || !navigator.mediaDevices?.getUserMedia) {
+      return typeof window !== "undefined" && window.isSecureContext === false
+        ? t("Для доступа к микрофону откройте CodexNest по HTTPS")
+        : t("Запись с микрофона не поддерживается на этом устройстве");
+    }
+    if (typeof WebSocket === "undefined" || !audioContextConstructor()) {
+      return t("Запись с микрофона не поддерживается на этом устройстве");
+    }
+    return null;
   }
   if (
     typeof navigator === "undefined" ||
@@ -107,4 +138,16 @@ export function insertTranscriptAtSelection(
     value: `${before}${inserted}${after}`,
     caret: before.length + inserted.length - (inserted === completeInsertion ? trailing.length : 0),
   };
+}
+
+export function applyRealtimeTranscript(
+  baseInput: string,
+  selection: TextSelection,
+  transcript: string,
+  maxLength = Number.POSITIVE_INFINITY,
+): { value: string; caret: number } {
+  const inserted = insertTranscriptAtSelection(baseInput, transcript, selection, maxLength);
+  if (inserted) return inserted;
+  const caret = Math.min(selection.start, baseInput.length);
+  return { value: baseInput, caret };
 }
