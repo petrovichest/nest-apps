@@ -1,8 +1,13 @@
+import { execFile, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { mkdir, mkdtemp, readFile, rm, unlink, writeFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { chmod, mkdir, mkdtemp, readFile, rm, unlink, writeFile } from "node:fs/promises";
+import { createServer } from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { TurnView } from "@codexnest/protocol";
 import { writeJsonAtomic } from "../../claude-server/src/io";
@@ -817,4 +822,189 @@ describe("SQLite WAL incremental state store", () => {
     const recreated = await DeliverySnapshot.read(statePath);
     expect(recreated?.threads[crashThread.id]).toBeDefined();
   });
+});
+
+async function allocateFreePort(): Promise<number> {
+  return new Promise((resolvePort, reject) => {
+    const server = createServer();
+    server.unref();
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+      const address = server.address();
+      if (!address || typeof address === "string") {
+        server.close(() => reject(new Error("Could not allocate ephemeral TCP port")));
+        return;
+      }
+      const { port } = address;
+      server.close((error) => (error ? reject(error) : resolvePort(port)));
+    });
+  });
+}
+
+describe("Built dist/daemon.js bundle regression (node:sqlite)", () => {
+  const packageRoot = resolve(fileURLToPath(new URL("..", import.meta.url)));
+  const daemonBundle = join(packageRoot, "dist", "daemon.js");
+  const indexBundle = join(packageRoot, "dist", "index.js");
+
+  it("keeps node:sqlite protocol in dist/daemon.js and boots a real isolated daemon through draining -> ready -> mutation -> SIGTERM export", async () => {
+    if (!existsSync(daemonBundle) || !existsSync(indexBundle)) {
+      await promisify(execFile)(
+        process.platform === "win32" ? "npm.cmd" : "npm",
+        ["run", "build"],
+        { cwd: packageRoot, timeout: 60_000 },
+      );
+    }
+
+    const daemonSource = await readFile(daemonBundle, "utf8");
+    const indexSource = await readFile(indexBundle, "utf8");
+    expect(daemonSource).toMatch(/from\s+["']node:sqlite["']/);
+    expect(daemonSource).not.toMatch(/from\s+["']sqlite["']/);
+    expect(indexSource).not.toMatch(/from\s+["']sqlite["']/);
+
+    const root = await mkdtemp(join(tmpdir(), "gemininest-dist-daemon-"));
+    cleanups.push(() => rm(root, { recursive: true, force: true }));
+    const configDir = join(root, "config");
+    const stateDir = join(root, "state");
+    const runtimeDir = join(root, "run");
+    const dataDir = join(root, "data");
+    const homeDir = join(root, "home");
+    for (const dir of [configDir, stateDir, runtimeDir, dataDir, homeDir]) {
+      await mkdir(dir, { recursive: true, mode: 0o700 });
+      await chmod(dir, 0o700);
+    }
+
+    const token = "d".repeat(48);
+    const tokenPath = join(configDir, "token");
+    await writeFile(tokenPath, `${token}\n`, { mode: 0o600 });
+    await chmod(tokenPath, 0o600);
+    await writeJsonAtomic(join(configDir, "connection.json"), {
+      proxy: "http://unused.example:3128",
+      authenticated: true,
+    });
+
+    const statePath = join(stateDir, "state.json");
+    const seed = makeHeavyState(root, 2, 1);
+    await new DeliverySnapshot().write(statePath, seed);
+    const seedBytes = await readFile(statePath);
+    const seedFp = await readLegacyFingerprint(statePath);
+
+    const port = await allocateFreePort();
+    const baseUrl = `http://127.0.0.1:${port}/api/v1`;
+    const authHeaders = {
+      authorization: `Bearer ${token}`,
+      "content-type": "application/json",
+    };
+
+    const stderrChunks: string[] = [];
+    const child = spawn(process.execPath, [daemonBundle, "--tcp"], {
+      cwd: root,
+      env: {
+        PATH: process.env.PATH ?? "",
+        HOME: homeDir,
+        GEMININEST_CONFIG_DIR: configDir,
+        GEMININEST_STATE_DIR: stateDir,
+        GEMININEST_RUNTIME_DIR: runtimeDir,
+        GEMININEST_DATA_DIR: dataDir,
+        GEMININEST_HOST: "127.0.0.1",
+        GEMININEST_PORT: String(port),
+        GEMININEST_AGY_BIN: "/bin/true",
+        GEMININEST_MANAGED_INSTALL: "0",
+        GEMININEST_START_PAUSED: "1",
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    child.stderr.setEncoding("utf8");
+    child.stderr.on("data", (chunk: string) => stderrChunks.push(chunk));
+
+    let exitInfo: { code: number | null; signal: NodeJS.Signals | null } | undefined;
+    const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(
+      (resolveExit) => {
+        child.once("exit", (code, signal) => {
+          exitInfo = { code, signal };
+          resolveExit(exitInfo);
+        });
+      },
+    );
+    cleanups.push(async () => {
+      if (!exitInfo) {
+        child.kill("SIGKILL");
+        await exited;
+      }
+    });
+
+    const requestJson = async (route: string, options?: { method?: string; body?: unknown }) => {
+      const response = await fetch(`${baseUrl}/${route}`, {
+        method: options?.method ?? "GET",
+        headers: authHeaders,
+        ...(options?.body !== undefined ? { body: JSON.stringify(options.body) } : {}),
+        signal: AbortSignal.timeout(5_000),
+      });
+      const json = await response.json();
+      return { status: response.status, json };
+    };
+
+    // Wait for daemon HTTP server to become reachable in draining state.
+    let health: any;
+    await vi.waitFor(
+      async () => {
+        if (exitInfo) {
+          throw new Error(
+            `dist/daemon.js exited prematurely (code=${exitInfo.code}, signal=${exitInfo.signal}): ${stderrChunks.join("")}`,
+          );
+        }
+        const res = await requestJson("health");
+        expect(res.status).toBe(200);
+        health = res.json;
+        expect(health.status).toBe("ok");
+        expect(health.recoveryState).toBe("draining");
+      },
+      { timeout: 15_000, interval: 100 },
+    );
+
+    // Verify state.sqlite was created and v1 state.json remained untouched while draining.
+    expect(existsSync(join(stateDir, STATE_DB_NAME))).toBe(true);
+    expect(await readFile(statePath)).toEqual(seedBytes);
+    expect(fingerprintsEqual(await readLegacyFingerprint(statePath), seedFp)).toBe(true);
+
+    // Resume accepting work -> transitions to recoveryState: "ready".
+    const resume = await requestJson("internal/restart/resume", { method: "POST", body: {} });
+    expect(resume.status).toBe(200);
+    expect(resume.json).toEqual({ resumed: true });
+
+    const readyHealth = await requestJson("health");
+    expect(readyHealth.status).toBe(200);
+    expect(readyHealth.json.recoveryState).toBe("ready");
+
+    const summary = await requestJson("summary");
+    expect(summary.status).toBe(200);
+    expect(summary.json.threadCount).toBe(2);
+
+    // Apply a persistent mutation through the HTTP API.
+    const langUpdate = await requestJson("settings/ui-language", {
+      method: "PUT",
+      body: { language: "en" },
+    });
+    expect(langUpdate.status).toBe(200);
+    expect(langUpdate.json).toEqual({ language: "en" });
+
+    // Graceful shutdown via SIGTERM must exit cleanly with code 0 and export updated v1 state.json.
+    child.kill("SIGTERM");
+    const exitResult = await Promise.race([
+      exited,
+      new Promise<never>((_, reject) =>
+        setTimeout(
+          () => reject(new Error("Timed out waiting for dist/daemon.js SIGTERM exit")),
+          15_000,
+        ),
+      ),
+    ]);
+    expect(exitResult.code, `stderr: ${stderrChunks.join("")}`).toBe(0);
+    expect(stderrChunks.join("")).not.toContain("ERR_MODULE_NOT_FOUND");
+
+    const exported = await DeliverySnapshot.read(statePath);
+    expect(exported).toBeDefined();
+    expect(exported!.language).toBe("en");
+    expect(exported!.uiLanguage).toBe("en");
+    expect(Object.keys(exported!.threads)).toHaveLength(2);
+  }, 30_000);
 });
