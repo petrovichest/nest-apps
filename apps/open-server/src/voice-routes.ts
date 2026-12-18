@@ -3,6 +3,7 @@ import type {
   TranscriptionProvider,
   UpdateTranscriptionSettingsRequest,
 } from "@codexnest/protocol";
+import { registerVoiceStreamRoute } from "../../claude-server/src/voice-stream";
 import { AppError, type Engine } from "./engine";
 import {
   OpenVoiceJobs,
@@ -46,6 +47,10 @@ export async function registerVoiceRoutes(
   app.put("/api/v1/settings/transcription", (req) =>
     voice.updateConfiguration(req.body as UpdateTranscriptionSettingsRequest),
   );
+  registerVoiceStreamRoute(app, {
+    token: engine.config.token,
+    configuration: () => voice.configuration(),
+  });
   app.post<{
     Querystring: {
       provider?: string;

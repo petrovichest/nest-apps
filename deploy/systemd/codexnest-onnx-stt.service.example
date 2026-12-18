@@ -1,0 +1,18 @@
+[Unit]
+Description=CodexNest local ONNX speech-to-text server (batch + realtime)
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/git/nest-apps
+ExecStart=%h/.local/share/local-stt/.venv-onnx/bin/python deploy/onnx-stt-server.py --model-name gigaam-multilingual-v2-e2e-rnnt --model-dir %h/.local/share/local-stt/gigaam-multilingual-v2-e2e-rnnt --vad-dir %h/.local/share/local-stt/silero-vad-onnx --quantization int8 --host 127.0.0.1 --port 8178 --threads 8
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=20
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+
+[Install]
+WantedBy=default.target

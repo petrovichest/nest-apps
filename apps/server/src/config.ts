@@ -25,6 +25,7 @@ export interface AppConfig {
   websocketAuthTimeoutMs: number;
   sttLocalUrl?: string;
   sttProvider?: "local" | "openai";
+  sttInputMode: "record" | "realtime";
   sttOpenAiApiKey?: string;
   sttOpenAiModel: string;
   sttLanguage?: string;
@@ -88,6 +89,10 @@ export function loadConfig(overrides: Partial<AppConfig> = {}): AppConfig {
   }
   const sttProvider =
     configuredSttProvider ?? (sttLocalUrl ? "local" : sttOpenAiApiKey ? "openai" : undefined);
+  const sttInputMode = env("CODEXNEST_STT_INPUT_MODE") ?? "record";
+  if (sttInputMode !== "record" && sttInputMode !== "realtime") {
+    throw new Error("CODEXNEST_STT_INPUT_MODE must be record or realtime");
+  }
   const configuredSessionLimit = env("CODEXNEST_SESSION_LIMIT");
   const sessionLimit =
     configuredSessionLimit === undefined ? undefined : Number(configuredSessionLimit);
@@ -120,6 +125,7 @@ export function loadConfig(overrides: Partial<AppConfig> = {}): AppConfig {
     websocketAuthTimeoutMs: 5_000,
     sttLocalUrl,
     sttProvider,
+    sttInputMode,
     sttOpenAiApiKey,
     sttOpenAiModel,
     sttLanguage,

@@ -5,6 +5,7 @@ import { join } from "node:path";
 
 import type {
   TranscriptionConfigResponse,
+  TranscriptionInputMode,
   UpdateTranscriptionSettingsRequest,
 } from "@codexnest/protocol";
 import type { ClaudeLaunchAccount } from "./accounts";
@@ -28,6 +29,7 @@ export interface VoiceTimingSample {
 export interface VoiceSettings {
   provider: "local" | null;
   localUrl: string | null;
+  inputMode: TranscriptionInputMode;
   language: string;
   refineLocal: boolean;
   refinementModel: string;
@@ -82,6 +84,7 @@ export class ClaudeVoiceService {
     this.settings = validateSettings(options.settings ?? {}, {
       provider: "local",
       localUrl: "http://127.0.0.1:8178/inference",
+      inputMode: "record",
       language: "ru",
       refineLocal: true,
       refinementModel: "haiku",
@@ -118,6 +121,7 @@ export class ClaudeVoiceService {
       providers: this.settings.localUrl ? ["local"] : [],
       provider: this.settings.provider,
       localUrl: this.settings.localUrl,
+      inputMode: this.settings.inputMode,
       language: this.settings.language,
       refineLocal: this.settings.refineLocal,
       refinementModel: this.settings.refinementModel,
@@ -141,6 +145,7 @@ export class ClaudeVoiceService {
     await this.updateSettings({
       provider: input.provider,
       localUrl: input.localUrl,
+      ...(input.inputMode !== undefined ? { inputMode: input.inputMode } : {}),
       language: input.language ?? "auto",
       refineLocal: input.refineLocal,
       refinementModel: input.refinementModel,
@@ -247,7 +252,12 @@ export class ClaudeVoiceService {
       if (error instanceof VoiceServiceError) throw error;
       throw new VoiceServiceError("failed", "Local speech recognition request failed");
     }
-    if (!active.refineLocal || raw.length > MAX_REFINEMENT_CHARACTERS) return raw;
+    if (
+      active.inputMode === "realtime" ||
+      !active.refineLocal ||
+      raw.length > MAX_REFINEMENT_CHARACTERS
+    )
+      return raw;
     try {
       const refined = await (this.options.refine
         ? this.options.refine(raw, { model: active.refinementModel, signal })
@@ -331,8 +341,11 @@ function validateSettings(patch: Partial<VoiceSettings>, previous: VoiceSettings
   if (!patch || typeof patch !== "object" || Array.isArray(patch))
     throw new VoiceServiceError("validation", "Invalid speech recognition settings");
   const next = { ...previous, ...patch };
+  if (patch.inputMode === undefined) next.inputMode = previous.inputMode;
   if (next.provider !== "local" && next.provider !== null)
     throw new VoiceServiceError("validation", "Only local speech recognition is supported");
+  if (next.inputMode !== "record" && next.inputMode !== "realtime")
+    throw new VoiceServiceError("validation", "inputMode must be record or realtime");
   if (next.localUrl !== null) {
     if (typeof next.localUrl !== "string" || next.localUrl.length > 2048)
       throw new VoiceServiceError("validation", "Invalid local speech recognition URL");
@@ -546,7 +559,7 @@ function parseRefinement(output: string): string {
 }
 
 function timingProfile(settings: VoiceSettings): string {
-  return settings.refineLocal
+  return settings.refineLocal && settings.inputMode !== "realtime"
     ? `local:${settings.localUrl}:refined:${settings.refinementModel}`
     : `local:${settings.localUrl}:raw`;
 }

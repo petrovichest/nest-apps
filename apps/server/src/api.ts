@@ -3596,6 +3596,7 @@ export function registerApi(app: FastifyInstance, services: ApiServices): void {
       parsed.pathname.startsWith("/api/v1/internal/browser-mcp/") ||
       parsed.pathname.startsWith(SESSION_MCP_PATH) ||
       parsed.pathname === "/api/v1/events" ||
+      parsed.pathname === "/api/v1/transcriptions/stream" ||
       parsed.pathname === "/api/v1/browser-extension/events"
     )
       return;
@@ -3784,6 +3785,7 @@ export function registerApi(app: FastifyInstance, services: ApiServices): void {
         providers: [],
         provider: null,
         localUrl: null,
+        inputMode: "record",
         openAiApiKeyConfigured: false,
         openAiModel: "gpt-4o-transcribe",
         language: "ru",

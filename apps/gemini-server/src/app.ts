@@ -33,6 +33,7 @@ import {
   AttachmentValidationError,
 } from "../../claude-server/src/attachments";
 import { readGitChanges } from "../../claude-server/src/git-changes";
+import { registerVoiceStreamRoute } from "../../claude-server/src/voice-stream";
 import { AppManager } from "./app-management";
 import { GeminiCliManager } from "./cli-management";
 import { isInternalContinuationMessageId } from "./command-wait";
@@ -239,6 +240,7 @@ export async function buildApp(engine: Engine, options: BuildAppOptions = {}) {
     if (
       !path?.startsWith("/api/") ||
       path === "/api/v1/ui/events" ||
+      path === "/api/v1/transcriptions/stream" ||
       path === BROWSER_EXTENSION_WEBSOCKET_PATH ||
       path.startsWith("/api/v1/internal/browser-mcp/") ||
       path.startsWith(SESSION_MCP_PATH) ||
@@ -421,6 +423,10 @@ export async function buildApp(engine: Engine, options: BuildAppOptions = {}) {
   app.put("/api/v1/settings/transcription", (req) =>
     voice.updateConfiguration(req.body as UpdateTranscriptionSettingsRequest),
   );
+  registerVoiceStreamRoute(app, {
+    token: config.token,
+    configuration: () => voice.configuration(),
+  });
   app.post<{
     Querystring: {
       provider?: string;

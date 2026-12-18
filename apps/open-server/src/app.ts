@@ -143,6 +143,7 @@ export async function buildApp(engine: Engine) {
     if (
       request.method === "OPTIONS" ||
       path === "/api/v1/ui/events" ||
+      path === "/api/v1/transcriptions/stream" ||
       path === "/api/v1/browser-extension/events" ||
       path.startsWith("/api/v1/downloads/") ||
       path.startsWith("/api/v1/internal/browser-mcp/")

@@ -12,6 +12,7 @@ import { registerApi, type ApiServices } from "./api";
 import { BrowserExtensionServer } from "./browser-extension";
 import type { AppConfig } from "./config";
 import { isAllowedRequestOrigin } from "./origin";
+import { registerTranscriptionStreamWebSocket } from "./transcription-stream";
 import { registerEventsWebSocket } from "./websocket";
 
 export async function buildApp(config: AppConfig, services: ApiServices): Promise<FastifyInstance> {
@@ -111,6 +112,13 @@ export async function buildApp(config: AppConfig, services: ApiServices): Promis
   registerEventsWebSocket(
     app,
     services.projection,
+    services.store,
+    allowedOrigins,
+    config.websocketAuthTimeoutMs,
+  );
+  registerTranscriptionStreamWebSocket(
+    app,
+    services.transcription,
     services.store,
     allowedOrigins,
     config.websocketAuthTimeoutMs,

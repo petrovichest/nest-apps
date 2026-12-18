@@ -30,6 +30,7 @@ describe("TranscriptionService", () => {
       providers: ["local", "openai"],
       provider: "local",
       localUrl: "http://127.0.0.1:8178/inference",
+      inputMode: "record",
       openAiApiKeyConfigured: true,
       openAiModel: "gpt-4o-transcribe",
       language: null,
@@ -212,6 +213,7 @@ describe("TranscriptionService", () => {
     const updated = await service.updateConfiguration({
       provider: "openai",
       localUrl: null,
+      inputMode: "realtime",
       openAiApiKey: "new-secret",
       openAiModel: "gpt-4o-mini-transcribe",
       language: "ru",
@@ -223,6 +225,7 @@ describe("TranscriptionService", () => {
       providers: ["openai"],
       provider: "openai",
       localUrl: null,
+      inputMode: "realtime",
       openAiApiKeyConfigured: true,
       openAiModel: "gpt-4o-mini-transcribe",
       refineLocal: false,
@@ -234,9 +237,10 @@ describe("TranscriptionService", () => {
     expect(persisted).toContain("CODEXNEST_STT_TIMEOUT_MS='1234'");
     expect(persisted).not.toContain("http://old");
     expect(persisted).toContain("CODEXNEST_STT_OPENAI_API_KEY='new-secret'");
+    expect(persisted).toContain("CODEXNEST_STT_INPUT_MODE='realtime'");
     expect((await stat(settingsEnvFile)).mode & 0o777).toBe(0o600);
 
-    await service.updateConfiguration({
+    const preserved = await service.updateConfiguration({
       provider: "openai",
       localUrl: "http://127.0.0.1:8178/inference",
       openAiModel: "gpt-4o-transcribe",
@@ -244,6 +248,7 @@ describe("TranscriptionService", () => {
       refineLocal: true,
       refinementModel: "gpt-5.6-luna",
     });
+    expect(preserved.inputMode).toBe("realtime");
     expect(await readFile(settingsEnvFile, "utf8")).toContain(
       "CODEXNEST_STT_OPENAI_API_KEY='new-secret'",
     );
@@ -307,6 +312,34 @@ describe("TranscriptionService", () => {
         refinementModel: "gpt-5.6-luna",
       }),
     ).rejects.toMatchObject({ kind: "validation" });
+    await expect(
+      empty.updateConfiguration({
+        provider: "local",
+        localUrl: "http://127.0.0.1:8178/inference",
+        inputMode: "invalid" as never,
+        openAiModel: "gpt-4o-transcribe",
+        language: "ru",
+        refineLocal: true,
+        refinementModel: "gpt-5.6-luna",
+      }),
+    ).rejects.toMatchObject({ kind: "validation" });
+  });
+
+  it("skips LLM refinement when inputMode is realtime", async () => {
+    const refiner = { refine: vi.fn(async () => "Should not run") };
+    const service = createService({
+      provider: "local",
+      localUrl: "http://127.0.0.1:8178/inference",
+      inputMode: "realtime",
+      refineLocal: true,
+      refiner,
+      fetch: vi.fn(async () => jsonResponse({ text: "raw realtime text" })),
+    });
+
+    await expect(service.transcribe(Buffer.from("audio"), "audio/webm")).resolves.toBe(
+      "raw realtime text",
+    );
+    expect(refiner.refine).not.toHaveBeenCalled();
   });
 
   it("does not retry a local recording when the provider detects no speech", async () => {

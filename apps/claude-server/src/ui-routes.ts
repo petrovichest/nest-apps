@@ -30,6 +30,7 @@ import { transcriptMatch, turnOccurrences } from "./search";
 import { listClaudeSkills, setClaudeSkillEnabled } from "./skills";
 import { validOpenRouterSlug } from "./openrouter-gateway";
 import { ClaudeVoiceService } from "./voice";
+import { registerVoiceStreamRoute } from "./voice-stream";
 import { UiVoiceJobs } from "./ui-voice";
 import { artifactSessionKey, authorizeArtifactCall, PUBLISH_ARTIFACT_TOOL } from "./artifact-tool";
 
@@ -722,6 +723,10 @@ export async function registerUiRoutes(
   app.put("/api/v1/settings/transcription", async (request) =>
     voice.updateConfiguration(record(request.body) as UpdateTranscriptionSettingsRequest),
   );
+  const closeVoiceStreams = registerVoiceStreamRoute(app, {
+    token: ui.manager.config.token,
+    configuration: () => voice.configuration(),
+  });
   app.post("/api/v1/transcriptions", { bodyLimit: 24 * 1024 * 1024 }, async (request, reply) => {
     const disconnected = new AbortController();
     const abort = () => disconnected.abort(new Error("Recording request disconnected"));
@@ -818,6 +823,7 @@ export async function registerUiRoutes(
     return reply.type("application/octet-stream").send(createReadStream(path));
   });
   return async () => {
+    closeVoiceStreams();
     syncTranscriptions.abort(new Error("ClaudeNest is restarting"));
     await jobs.close();
   };

@@ -84,6 +84,7 @@ describe("loadConfig", () => {
     expect(loadConfig()).toMatchObject({
       sttLocalUrl: undefined,
       sttProvider: undefined,
+      sttInputMode: "record",
       sttOpenAiApiKey: undefined,
       sttOpenAiModel: "gpt-4o-transcribe",
       sttLanguage: "ru",
@@ -95,18 +96,24 @@ describe("loadConfig", () => {
 
   it("loads and validates the global transcription mode", () => {
     vi.stubEnv("CODEXNEST_STT_PROVIDER", "openai");
+    vi.stubEnv("CODEXNEST_STT_INPUT_MODE", "realtime");
     vi.stubEnv("CODEXNEST_STT_OPENAI_MODEL", "gpt-4o-mini-transcribe");
     vi.stubEnv("CODEXNEST_STT_LANGUAGE", "en-US");
     vi.stubEnv("CODEXNEST_STT_REFINE_LOCAL", "false");
     vi.stubEnv("CODEXNEST_STT_REFINEMENT_MODEL", "gpt-5.6-terra");
     expect(loadConfig()).toMatchObject({
       sttProvider: "openai",
+      sttInputMode: "realtime",
       sttOpenAiModel: "gpt-4o-mini-transcribe",
       sttLanguage: "en-US",
       sttRefineLocal: false,
       sttRefinementModel: "gpt-5.6-terra",
     });
 
+    vi.stubEnv("CODEXNEST_STT_INPUT_MODE", "stream");
+    expect(() => loadConfig()).toThrow("CODEXNEST_STT_INPUT_MODE");
+
+    vi.stubEnv("CODEXNEST_STT_INPUT_MODE", "record");
     vi.stubEnv("CODEXNEST_STT_PROVIDER", "device");
     expect(() => loadConfig()).toThrow("CODEXNEST_STT_PROVIDER");
   });

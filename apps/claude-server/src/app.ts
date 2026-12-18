@@ -144,6 +144,7 @@ export async function buildApp(
       !path.startsWith("/api/") ||
       path === "/api/v1/events" ||
       path === "/api/v1/ui/events" ||
+      path === "/api/v1/transcriptions/stream" ||
       path === BROWSER_EXTENSION_WEBSOCKET_PATH ||
       path.startsWith("/api/v1/internal/browser-mcp/") ||
       path.startsWith(SESSION_MCP_PATH)

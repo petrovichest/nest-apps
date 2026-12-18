@@ -399,6 +399,7 @@ accept-all certificate handler). Android-клиент доверяет сист�
 | `CODEXNEST_LOG_LEVEL`            | Уровень логов Fastify                             | `info`                                        |
 | `CODEXNEST_STT_PROVIDER`         | Глобальный режим: `local` или `openai`            | первый настроенный провайдер                  |
 | `CODEXNEST_STT_LOCAL_URL`        | Endpoint локального STT-сервиса                   | локальный провайдер выключен                  |
+| `CODEXNEST_STT_INPUT_MODE`       | Режим голосового ввода: `record` или `realtime`   | `record`                                      |
 | `CODEXNEST_STT_OPENAI_API_KEY`   | Отдельный API-ключ OpenAI для транскрипции        | OpenAI-провайдер выключен                     |
 | `CODEXNEST_STT_OPENAI_MODEL`     | Модель OpenAI speech-to-text                      | `gpt-4o-transcribe`                           |
 | `CODEXNEST_STT_LANGUAGE`         | ISO-код языка записи                              | `ru`                                          |
@@ -456,13 +457,18 @@ API-ключ удаляется из окружения запускаемых C
 В режиме `local` CodexNest может после Whisper консервативно расставить
 пунктуацию, регистр и исправить очевидные ошибки через изолированный поток Codex.
 При ошибке или таймауте улучшения клиент получает исходный локальный текст.
+В режиме ввода `realtime` (`CODEXNEST_STT_INPUT_MODE=realtime`) аудио передаётся
+по WebSocket через `/api/v1/transcriptions/stream` напрямую в локальный STT-сервер
+(endpoint `/stream`, вычисляемый из `CODEXNEST_STT_LOCAL_URL`), а LLM-улучшение не
+вызывается.
 
-Оба поддерживаемых локальных backend принимают `multipart/form-data` с записью и
-языком через `POST /inference` и возвращают JSON с полем `text`. CodexNest
-обращается к выбранному сервису только через общий адрес
-`CODEXNEST_STT_LOCAL_URL`; обычно это
-`http://127.0.0.1:8178/inference`. Выберите один из следующих сервисов и не
-запускайте оба на одном порту одновременно.
+Все поддерживаемые локальные backend принимают `multipart/form-data` с записью и
+языком через `POST /inference` и возвращают JSON с полем `text`. Объединённый
+ONNX-сервер дополнительно обслуживает WebSocket `GET /stream` для потокового
+распознавания в режиме `realtime` в том же процессе с одной копией модели.
+CodexNest обращается к выбранному сервису только через общий адрес
+`CODEXNEST_STT_LOCAL_URL`; обычно это `http://127.0.0.1:8178/inference`. Выберите
+один из следующих сервисов и не запускайте несколько на одном порту одновременно.
 
 #### Локальный backend A: whisper.cpp
 
@@ -540,12 +546,51 @@ systemctl --user status codexnest-faster-whisper.service
 curl --fail --silent http://127.0.0.1:8178/health
 ```
 
-После проверки любого из двух backend добавьте один и тот же endpoint в
+#### Локальный backend C: onnx-asr (GigaAM + Silero VAD, batch + realtime)
+
+В репозитории есть объединённый сервер
+[`onnx-stt-server.py`](./onnx-stt-server.py) (на `aiohttp` + `onnx-asr` + Silero VAD)
+и пример user-systemd unit
+[`systemd/codexnest-onnx-stt.service.example`](./systemd/codexnest-onnx-stt.service.example).
+Один процесс с одной копией модели обслуживает:
+
+- `GET /` и `GET /health` → `{"status": "ok", "model": "...", "streaming": true}`
+- `POST /inference` → batch-распознавание (режим `record`, с декодированием через `ffmpeg` и fallback без ложного `422` при фоновом шуме)
+- `GET /stream` → WebSocket-распознавание в реальном времени (режим `realtime`, бинарный PCM16LE 16 kHz mono)
+
+Создайте отдельный virtual environment и установите зависимости (также нужен `ffmpeg` в `PATH`):
+
+```bash
+mkdir -p "$HOME/.local/share/local-stt"
+python3 -m venv "$HOME/.local/share/local-stt/.venv-onnx"
+"$HOME/.local/share/local-stt/.venv-onnx/bin/python" -m pip install --upgrade pip aiohttp numpy onnx-asr onnxruntime
+```
+
+Разместите файлы ONNX-модели (например, `gigaam-multilingual-v2-e2e-rnnt`) и Silero VAD в
+выбранных каталогах, затем скопируйте и отредактируйте unit:
+
+```bash
+cp deploy/systemd/codexnest-onnx-stt.service.example \
+  "$HOME/.config/systemd/user/codexnest-onnx-stt.service"
+systemctl --user edit --full codexnest-onnx-stt.service
+```
+
+Запустите и проверьте сервис:
+
+```bash
+systemctl --user daemon-reload
+systemctl --user enable --now codexnest-onnx-stt.service
+systemctl --user status codexnest-onnx-stt.service
+curl --fail --silent http://127.0.0.1:8178/health
+```
+
+После проверки любого из backend добавьте один и тот же endpoint в
 `server.env`:
 
 ```dotenv
 CODEXNEST_STT_LOCAL_URL=http://127.0.0.1:8178/inference
 CODEXNEST_STT_PROVIDER=local
+CODEXNEST_STT_INPUT_MODE=record
 CODEXNEST_STT_REFINE_LOCAL=true
 CODEXNEST_STT_REFINEMENT_MODEL=gpt-5.6-luna
 ```

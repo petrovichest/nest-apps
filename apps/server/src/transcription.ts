@@ -11,6 +11,7 @@ import {
 
 import type {
   TranscriptionConfigResponse,
+  TranscriptionInputMode,
   TranscriptionProvider,
   TranscriptionTimingEstimate,
   UpdateTranscriptionSettingsRequest,
@@ -32,6 +33,7 @@ const OPENAI_MODELS = new Set(["gpt-4o-transcribe", "gpt-4o-mini-transcribe"]);
 const MANAGED_ENVIRONMENT_VARIABLES = new Set([
   "CODEXNEST_STT_PROVIDER",
   "CODEXNEST_STT_LOCAL_URL",
+  "CODEXNEST_STT_INPUT_MODE",
   "CODEXNEST_STT_OPENAI_API_KEY",
   "CODEXNEST_STT_OPENAI_MODEL",
   "CODEXNEST_STT_LANGUAGE",
@@ -51,6 +53,7 @@ type FetchLike = (input: string | URL, init?: FetchOptions) => Promise<Response>
 interface TranscriptionSettings {
   provider?: TranscriptionProvider;
   localUrl?: string;
+  inputMode: TranscriptionInputMode;
   openAiApiKey?: string;
   openAiModel: string;
   language?: string;
@@ -63,7 +66,8 @@ export interface TranscriptionTimingSample {
   processingMs: number;
 }
 
-export interface TranscriptionServiceOptions extends TranscriptionSettings {
+export interface TranscriptionServiceOptions extends Omit<TranscriptionSettings, "inputMode"> {
+  inputMode?: TranscriptionInputMode;
   timeoutMs: number;
   proxyEnvFile: string;
   settingsEnvFile: string;
@@ -103,6 +107,7 @@ export class TranscriptionService {
       providers,
       provider: this.settings.provider ?? null,
       localUrl: this.settings.localUrl ?? null,
+      inputMode: this.settings.inputMode,
       openAiApiKeyConfigured: Boolean(this.settings.openAiApiKey),
       openAiModel: this.settings.openAiModel,
       language: this.settings.language ?? null,
@@ -140,7 +145,13 @@ export class TranscriptionService {
     }
 
     const text = await this.requestTranscription(provider, audio, mediaType, extension, signal);
-    if (provider !== "local" || !this.settings.refineLocal || !this.options.refiner) return text;
+    if (
+      provider !== "local" ||
+      this.settings.inputMode === "realtime" ||
+      !this.settings.refineLocal ||
+      !this.options.refiner
+    )
+      return text;
 
     try {
       return await this.options.refiner.refine(text, {
@@ -222,7 +233,7 @@ export class TranscriptionService {
 export function transcriptionTimingProfile(config: TranscriptionConfigResponse): string | null {
   if (config.provider === "openai") return `openai:${config.openAiModel}`;
   if (config.provider !== "local" || !config.localUrl) return null;
-  return config.refineLocal
+  return config.refineLocal && config.inputMode !== "realtime"
     ? `local:${config.localUrl}:refined:${config.refinementModel}`
     : `local:${config.localUrl}:raw`;
 }
@@ -306,6 +317,7 @@ function settingsFromOptions(options: TranscriptionServiceOptions): Transcriptio
   return {
     ...(options.provider ? { provider: options.provider } : {}),
     ...(options.localUrl ? { localUrl: options.localUrl } : {}),
+    inputMode: options.inputMode ?? "record",
     ...(options.openAiApiKey ? { openAiApiKey: options.openAiApiKey } : {}),
     openAiModel: options.openAiModel,
     ...(options.language ? { language: options.language } : {}),
@@ -325,6 +337,7 @@ function validateSettingsUpdate(
   const allowed = new Set([
     "provider",
     "localUrl",
+    "inputMode",
     "openAiApiKey",
     "openAiModel",
     "language",
@@ -339,6 +352,13 @@ function validateSettingsUpdate(
   }
   const localUrl = nullableString(record.localUrl, "localUrl");
   if (localUrl) validateHttpUrl(localUrl, "localUrl");
+  let inputMode: TranscriptionInputMode = current.inputMode;
+  if (record.inputMode !== undefined) {
+    if (record.inputMode !== "record" && record.inputMode !== "realtime") {
+      throw new TranscriptionError("validation", "inputMode must be record or realtime");
+    }
+    inputMode = record.inputMode;
+  }
   const openAiModel = requiredString(record.openAiModel, "openAiModel", 100);
   if (!OPENAI_MODELS.has(openAiModel)) {
     throw new TranscriptionError(
@@ -363,6 +383,7 @@ function validateSettingsUpdate(
   const next: TranscriptionSettings = {
     ...(record.provider ? { provider: record.provider as TranscriptionProvider } : {}),
     ...(localUrl ? { localUrl } : {}),
+    inputMode,
     ...(openAiApiKey ? { openAiApiKey } : {}),
     openAiModel,
     ...(language ? { language } : {}),
@@ -425,6 +446,7 @@ async function persistSettingsEnvironment(
   const managed = [
     ...(settings.provider ? [["CODEXNEST_STT_PROVIDER", settings.provider]] : []),
     ...(settings.localUrl ? [["CODEXNEST_STT_LOCAL_URL", settings.localUrl]] : []),
+    ["CODEXNEST_STT_INPUT_MODE", settings.inputMode],
     ...(settings.openAiApiKey ? [["CODEXNEST_STT_OPENAI_API_KEY", settings.openAiApiKey]] : []),
     ["CODEXNEST_STT_OPENAI_MODEL", settings.openAiModel],
     ...(settings.language ? [["CODEXNEST_STT_LANGUAGE", settings.language]] : []),

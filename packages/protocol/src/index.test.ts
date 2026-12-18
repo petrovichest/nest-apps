@@ -21,6 +21,7 @@ import {
   BROWSER_TOOL_NAMES,
   bearerHeader,
   canonicalServiceTier,
+  deriveLocalTranscriptionStreamUrl,
   modelServiceTier,
   fastServiceTier,
   isFastServiceTier,
@@ -637,5 +638,33 @@ describe("shared project draft edits", () => {
       input: "",
       images: [two],
     });
+  });
+});
+
+describe("deriveLocalTranscriptionStreamUrl", () => {
+  it.each([
+    ["http://127.0.0.1:8178/inference", "ws://127.0.0.1:8178/stream"],
+    ["http://127.0.0.1:8178/inference/", "ws://127.0.0.1:8178/stream"],
+    ["https://stt.example.com/api/inference?lang=ru#frag", "wss://stt.example.com/api/stream"],
+    ["http://127.0.0.1:8178", "ws://127.0.0.1:8178/stream"],
+    ["http://127.0.0.1:8178/", "ws://127.0.0.1:8178/stream"],
+    ["https://stt.example.com/subpath", "wss://stt.example.com/subpath/stream"],
+    ["ws://127.0.0.1:8178/stream", "ws://127.0.0.1:8178/stream"],
+    ["wss://stt.example.com/prefix/stream/", "wss://stt.example.com/prefix/stream"],
+    ["  http://127.0.0.1:8178/inference  ", "ws://127.0.0.1:8178/stream"],
+  ])("maps %s to %s", (input, expected) => {
+    expect(deriveLocalTranscriptionStreamUrl(input)).toBe(expected);
+  });
+
+  it.each([
+    null,
+    undefined,
+    "",
+    "   ",
+    "not a url",
+    "ftp://127.0.0.1:8178/inference",
+    "file:///tmp",
+  ])("returns null for invalid or unsupported input %j", (input) => {
+    expect(deriveLocalTranscriptionStreamUrl(input)).toBeNull();
   });
 });

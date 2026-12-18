@@ -84,6 +84,7 @@ describe("Claude local voice", () => {
     expect(await voice.readSettings()).toEqual({
       provider: "local",
       localUrl: "http://127.0.0.1:8178/inference",
+      inputMode: "record",
       language: "ru",
       refineLocal: true,
       refinementModel: "haiku",
@@ -91,6 +92,7 @@ describe("Claude local voice", () => {
     expect(voice.configuration()).toMatchObject({
       providers: ["local"],
       provider: "local",
+      inputMode: "record",
       openAiApiKeyConfigured: false,
       maxRecordingSeconds: 300,
       maxUploadBytes: 24 * 1024 * 1024,
@@ -149,6 +151,7 @@ describe("Claude local voice", () => {
       {
         provider: "local",
         localUrl: "http://127.0.0.1:8178/inference",
+        inputMode: "record",
         language: "ru",
         refineLocal: false,
         refinementModel: "haiku",
@@ -156,6 +159,7 @@ describe("Claude local voice", () => {
       {
         provider: "local",
         localUrl: "http://127.0.0.1:8178/inference",
+        inputMode: "record",
         language: "ru",
         refineLocal: false,
         refinementModel: "sonnet",
@@ -429,5 +433,40 @@ describe("Claude local voice", () => {
       voice.updateSettings({ localUrl: "http://user:password@localhost" }),
     ).rejects.toThrow("without credentials");
     await expect(voice.updateSettings({ language: "unsupported" })).rejects.toThrow("language");
+    await expect(voice.updateSettings({ inputMode: "invalid" as never })).rejects.toThrow(
+      "inputMode",
+    );
+  });
+
+  it("persists inputMode, preserves it when omitted, and skips refinement in realtime mode", async () => {
+    const refine = vi.fn(async () => "Should not refine");
+    const voice = service({ refine });
+    expect(voice.configuration().inputMode).toBe("record");
+
+    const updated = await voice.updateConfiguration({
+      provider: "local",
+      localUrl: "http://127.0.0.1:8178/inference",
+      inputMode: "realtime",
+      openAiModel: "gpt-4o-transcribe",
+      language: "ru",
+      refineLocal: true,
+      refinementModel: "haiku",
+    });
+    expect(updated.inputMode).toBe("realtime");
+
+    const preserved = await voice.updateConfiguration({
+      provider: "local",
+      localUrl: "http://127.0.0.1:8178/inference",
+      openAiModel: "gpt-4o-transcribe",
+      language: "en",
+      refineLocal: true,
+      refinementModel: "haiku",
+    });
+    expect(preserved.inputMode).toBe("realtime");
+
+    await expect(voice.transcribe(Buffer.from("audio"), "audio/webm")).resolves.toBe(
+      "исходный текст",
+    );
+    expect(refine).not.toHaveBeenCalled();
   });
 });
