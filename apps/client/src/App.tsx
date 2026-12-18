@@ -245,6 +245,9 @@ export function App({
     language,
     state.snapshot,
   );
+  const openNavigation = useCallback(() => {
+    if (mobileDrawer) setDrawer(true);
+  }, [mobileDrawer]);
   const rootHome = location.pathname === "/";
   const snapshotReady = state.snapshot !== null;
   const activeThreadId =
@@ -532,7 +535,7 @@ export function App({
           <PendingForkPage
             key={sessionWorkspaceKey}
             operationId={pendingForkOperationId}
-            onOpenNavigation={() => setDrawer(true)}
+            onOpenNavigation={openNavigation}
             onCloseNavigation={() => setDrawer(false)}
           />
         ) : sessionWorkspace ? (
@@ -543,7 +546,7 @@ export function App({
             transcriptionProvider={activeTranscriptionProvider(transcriptionConfig)}
             transcriptionConfig={transcriptionConfig}
             onTranscriptionTimingEstimateChange={updateTranscriptionTimingEstimate}
-            onOpenNavigation={() => setDrawer(true)}
+            onOpenNavigation={openNavigation}
           />
         ) : (
           <Routes>
@@ -552,13 +555,13 @@ export function App({
               element={
                 <WorkersPage
                   projects={snapshot?.projects ?? []}
-                  onOpenNavigation={() => setDrawer(true)}
+                  onOpenNavigation={openNavigation}
                 />
               }
             />
             <Route
               path="/workers/processes/:processId?"
-              element={<WorkerProcessesPage onOpenNavigation={() => setDrawer(true)} />}
+              element={<WorkerProcessesPage onOpenNavigation={openNavigation} />}
             />
             <Route
               path="/projects/:projectId/kanban"
@@ -568,7 +571,7 @@ export function App({
                   threads={snapshot?.threads ?? []}
                   transcriptionConfig={transcriptionConfig}
                   transcriptionProvider={activeTranscriptionProvider(transcriptionConfig)}
-                  onOpenNavigation={() => setDrawer(true)}
+                  onOpenNavigation={openNavigation}
                 />
               }
             />
@@ -576,9 +579,10 @@ export function App({
               path="/"
               element={
                 <HomeRoute
+                  mobile={mobileDrawer}
                   pendingThreadChecked={pendingThreadChecked}
                   redirecting={homeTargetPath !== null}
-                  onOpenNavigation={() => setDrawer(true)}
+                  onOpenNavigation={openNavigation}
                 />
               }
             />
@@ -586,7 +590,7 @@ export function App({
               path="/settings"
               element={
                 <SettingsPage
-                  onOpenNavigation={() => setDrawer(true)}
+                  onOpenNavigation={openNavigation}
                   onSwitchServer={() =>
                     void stopPushNotifications()
                       .catch(() => undefined)
@@ -939,10 +943,12 @@ function retainSidebarTreeEntries(values: Set<string>, validIds: Set<string>): S
 }
 
 function HomeRoute({
+  mobile,
   pendingThreadChecked,
   redirecting,
   onOpenNavigation,
 }: {
+  mobile: boolean;
   pendingThreadChecked: boolean;
   redirecting: boolean;
   onOpenNavigation(): void;
@@ -963,9 +969,11 @@ function HomeRoute({
           </span>
           <h2>{t("Создайте сессию в проекте")}</h2>
           <p>{t("Откройте список проектов и нажмите + рядом с нужным проектом.")}</p>
-          <button type="button" onClick={onOpenNavigation}>
-            {t("Открыть проекты")}
-          </button>
+          {mobile && (
+            <button type="button" onClick={onOpenNavigation}>
+              {t("Открыть проекты")}
+            </button>
+          )}
         </div>
       </div>
     </div>

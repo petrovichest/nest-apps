@@ -113,3 +113,25 @@ describe("spinner", () => {
     expect(reduced).toMatch(/\.spinner,[^{]*\{\s*animation:\s*none/);
   });
 });
+
+describe("mobile drawer backdrop and empty workspace header", () => {
+  const css = readFileSync(resolve(root, "apps/client/src/styles.css"), "utf8").replace(
+    /\/\*[\s\S]*?\*\//g,
+    "",
+  );
+
+  it("keeps the drawer backdrop transparent and flat across hover, focus-visible and active states", () => {
+    const match = css.match(
+      /button\.drawer-backdrop,\s*button\.drawer-backdrop:not\(:disabled,\s*\[aria-disabled="true"\]\):is\(\s*:hover,\s*:focus-visible,\s*:active\s*\)\s*\{([^}]*)\}/,
+    );
+    expect(match).not.toBeNull();
+    expect(match?.[1]).toMatch(/\bbackground:\s*transparent;/);
+    expect(match?.[1]).toMatch(/\bbox-shadow:\s*none;/);
+    expect(match?.[1]).toMatch(/\bbackdrop-filter:\s*blur\(8px\);/);
+  });
+
+  it("hides empty workspace actions and spaces empty-state action buttons", () => {
+    expect(css).toMatch(/\.workspace-actions:empty\s*\{\s*display:\s*none;\s*\}/);
+    expect(css).toMatch(/\.new-session-empty button\s*\{\s*margin-top:\s*var\(--space-4\);\s*\}/);
+  });
+});

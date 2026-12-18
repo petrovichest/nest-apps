@@ -16,7 +16,7 @@ const DRAWER_GESTURE_EXCLUDED_SELECTOR = [
   "[data-project-drag-handle]",
   ".markdown-table-scroll",
   "a",
-  "button",
+  "button:not(.drawer-backdrop)",
   "input",
   "textarea",
   "select",

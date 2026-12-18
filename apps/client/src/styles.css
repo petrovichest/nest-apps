@@ -2309,6 +2309,10 @@
   gap: 3px;
 }
 
+.workspace-actions:empty {
+  display: none;
+}
+
 .browser-session-status {
   color: var(--muted-strong);
 }
@@ -5725,6 +5729,10 @@ button.composer-card-filter:active {
   line-height: var(--leading-copy);
 }
 
+.new-session-empty button {
+  margin-top: var(--space-4);
+}
+
 .new-session-storage-warning {
   width: min(760px, calc(100% - 32px));
   margin: -6px auto var(--space-2-5);
@@ -7558,8 +7566,12 @@ button.composer-card-filter:active {
     transform: translateX(0);
   }
 
-  .drawer-backdrop,
-  .drawer-backdrop:hover:not(:disabled) {
+  button.drawer-backdrop,
+  button.drawer-backdrop:not(:disabled, [aria-disabled="true"]):is(
+      :hover,
+      :focus-visible,
+      :active
+    ) {
     position: fixed;
     inset: 0;
     z-index: 75;
@@ -7569,6 +7581,7 @@ button.composer-card-filter:active {
     border: 0;
     border-radius: 0;
     background: transparent;
+    box-shadow: none;
     -webkit-backdrop-filter: blur(8px);
     backdrop-filter: blur(8px);
     transition: opacity 180ms ease;

@@ -5563,7 +5563,10 @@ describe("App routing and navigation", () => {
     expect(
       await screen.findByRole("heading", { level: 1, name: "Нет открытых сессий" }),
     ).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Открыть проекты" })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Открыть список задач" }));
     expect(emptyDesktopRoot.container.querySelector(".sidebar")).not.toHaveClass("open");
+    expect(emptyDesktopRoot.container.querySelector(".drawer-backdrop")).toBeNull();
     expect(emptyApi.readKanban).not.toHaveBeenCalled();
   });
 
@@ -5700,6 +5703,7 @@ describe("App routing and navigation", () => {
     expect(
       screen.getByRole("heading", { level: 1, name: "Нет открытых сессий" }),
     ).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Открыть проекты" })).not.toBeInTheDocument();
 
     act(() => emptyViewport.setMobile(true));
 
@@ -5711,6 +5715,7 @@ describe("App routing and navigation", () => {
 
     act(() => emptyViewport.setMobile(false));
     await waitFor(() => expect(emptySidebar).not.toHaveClass("open"));
+    expect(screen.queryByRole("button", { name: "Открыть проекты" })).not.toBeInTheDocument();
   });
 
   it("waits for native pending notification lookup and opens the target thread immediately acknowledged with a closed drawer", async () => {
@@ -5796,7 +5801,12 @@ describe("App routing and navigation", () => {
     expect(
       screen.getByRole("heading", { level: 2, name: "Создайте сессию в проекте" }),
     ).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Открыть проекты" })).toBeInTheDocument();
+    const openProjectsButton = screen.getByRole("button", { name: "Открыть проекты" });
+    expect(openProjectsButton).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Закрыть меню" }));
+    expect(emptySidebar).not.toHaveClass("open");
+    fireEvent.click(openProjectsButton);
+    expect(emptySidebar).toHaveClass("open");
     emptyView.unmount();
 
     localStorage.setItem("codexnest.layoutDefaultsVersion", "1");
@@ -5820,6 +5830,41 @@ describe("App routing and navigation", () => {
       await screen.findByRole("heading", { level: 1, name: baseThread.title }),
     ).toBeInTheDocument();
     expect(directThreadView.container.querySelector(".sidebar")).not.toHaveClass("open");
+  });
+
+  it("closes the open mobile drawer via a swipe starting on the drawer backdrop while keeping tap dismissal", async () => {
+    mockConnection(snapshot([baseThread]));
+    mockMobileViewport();
+
+    const view = renderApp("/");
+    const frame = view.container.querySelector(".app-frame") as HTMLDivElement;
+    const sidebar = view.container.querySelector(".sidebar") as HTMLElement;
+    vi.spyOn(sidebar, "getBoundingClientRect").mockReturnValue({
+      ...sidebar.getBoundingClientRect(),
+      width: 300,
+    });
+    expect(
+      await screen.findByRole("heading", { level: 1, name: baseThread.title }),
+    ).toBeInTheDocument();
+    expect(sidebar).toHaveClass("open");
+
+    const backdrop = view.container.querySelector(".drawer-backdrop") as HTMLButtonElement;
+    expect(backdrop).not.toBeNull();
+    fireEvent.touchStart(backdrop, { touches: [{ clientX: 340, clientY: 200 }] });
+    fireEvent.touchMove(frame, { touches: [{ clientX: 220, clientY: 204 }] });
+    expect(frame).toHaveClass("drawer-dragging");
+    fireEvent.touchEnd(frame, { touches: [] });
+
+    expect(frame).not.toHaveClass("drawer-dragging");
+    expect(sidebar).not.toHaveClass("open");
+
+    fireEvent.click(screen.getByRole("button", { name: "Открыть список задач" }));
+    expect(sidebar).toHaveClass("open");
+    const reopenedBackdrop = view.container.querySelector(".drawer-backdrop") as HTMLButtonElement;
+    fireEvent.touchStart(reopenedBackdrop, { touches: [{ clientX: 340, clientY: 200 }] });
+    fireEvent.touchEnd(frame, { touches: [] });
+    fireEvent.click(reopenedBackdrop);
+    expect(sidebar).not.toHaveClass("open");
   });
 });
 
