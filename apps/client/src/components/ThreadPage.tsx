@@ -202,13 +202,13 @@ const pendingNewSessionLocalSaves = new Map<string, Promise<void>>();
 const pendingNewSessionDraftSaves = new Map<string, Promise<void>>();
 // A reopened project must not recover a submission still owned by its previous workspace.
 const pendingNewSessionSubmissions = new WeakMap<ApiClient, Map<string, Promise<void>>>();
-type StaleProjectDraftGuard = {
+type StaleDraftGuard = {
   supersededPayloads: Map<string, number>;
   supersededUpdatedAts: Set<number>;
 };
-// Suppresses stale project drafts (from a superseded in-flight PUT, WS broadcast, or failed cleanup PUT)
-// when /new is reopened in the same project on the same connection.
-const staleProjectDraftGuards = new WeakMap<ApiClient, Map<string, StaleProjectDraftGuard>>();
+// Suppresses stale drafts (from a superseded in-flight PUT, WS broadcast, or failed cleanup PUT)
+// across both /new project drafts and existing thread drafts on the same connection.
+const staleDraftGuards = new WeakMap<ApiClient, Map<string, StaleDraftGuard>>();
 function newSessionDraftSaveKey(
   settings: ApiClient["settings"],
   projectId: string,
@@ -216,14 +216,17 @@ function newSessionDraftSaveKey(
 ): string {
   return `${settings.baseUrl}\0${settings.token}\0${newSessionScopeKey(projectId, workerId)}`;
 }
-function projectDraftPayloadKey(value: UpdateThreadDraftRequest): string {
+function threadDraftScopeKey(threadId: string): string {
+  return `thread:${threadId}`;
+}
+function draftPayloadKey(value: UpdateThreadDraftRequest): string {
   return JSON.stringify(normalizeNewSessionDraft(value));
 }
-function getOrCreateStaleProjectDraftGuard(api: ApiClient, scope: string): StaleProjectDraftGuard {
-  let byScope = staleProjectDraftGuards.get(api);
+function getOrCreateStaleDraftGuard(api: ApiClient, scope: string): StaleDraftGuard {
+  let byScope = staleDraftGuards.get(api);
   if (!byScope) {
     byScope = new Map();
-    staleProjectDraftGuards.set(api, byScope);
+    staleDraftGuards.set(api, byScope);
   }
   let guard = byScope.get(scope);
   if (!guard) {
@@ -232,51 +235,57 @@ function getOrCreateStaleProjectDraftGuard(api: ApiClient, scope: string): Stale
   }
   return guard;
 }
-function pruneStaleProjectDraftGuard(api: ApiClient, scope: string): void {
-  const byScope = staleProjectDraftGuards.get(api);
+function pruneStaleDraftGuard(api: ApiClient, scope: string): void {
+  const byScope = staleDraftGuards.get(api);
   const guard = byScope?.get(scope);
   if (guard && guard.supersededPayloads.size === 0 && guard.supersededUpdatedAts.size === 0) {
     byScope!.delete(scope);
   }
 }
-function trackSupersededProjectDraftPayload(
+function trackSupersededDraftPayload(
   api: ApiClient,
   scope: string,
   payloadKey: string,
 ): () => void {
-  const guard = getOrCreateStaleProjectDraftGuard(api, scope);
+  const guard = getOrCreateStaleDraftGuard(api, scope);
   guard.supersededPayloads.set(payloadKey, (guard.supersededPayloads.get(payloadKey) ?? 0) + 1);
   let released = false;
   return () => {
     if (released) return;
     released = true;
-    const current = staleProjectDraftGuards.get(api)?.get(scope);
+    const current = staleDraftGuards.get(api)?.get(scope);
     if (!current) return;
     const count = (current.supersededPayloads.get(payloadKey) ?? 1) - 1;
     if (count <= 0) current.supersededPayloads.delete(payloadKey);
     else current.supersededPayloads.set(payloadKey, count);
-    pruneStaleProjectDraftGuard(api, scope);
+    pruneStaleDraftGuard(api, scope);
   };
 }
-function markSupersededProjectDraftUpdatedAt(
-  api: ApiClient,
-  scope: string,
-  updatedAt: number,
-): void {
-  const guard = getOrCreateStaleProjectDraftGuard(api, scope);
+function markSupersededDraftUpdatedAt(api: ApiClient, scope: string, updatedAt: number): void {
+  const guard = getOrCreateStaleDraftGuard(api, scope);
   guard.supersededUpdatedAts.add(updatedAt);
   if (guard.supersededUpdatedAts.size > 32) {
     const oldest = guard.supersededUpdatedAts.values().next().value;
     if (oldest !== undefined) guard.supersededUpdatedAts.delete(oldest);
   }
 }
-function isStaleProjectDraft(api: ApiClient, scope: string, draft: ThreadDraft | null): boolean {
+function isStaleDraftPayload(
+  api: ApiClient,
+  scope: string,
+  value: UpdateThreadDraftRequest | null,
+): boolean {
+  if (!value || !composerDraftHasContent(value)) return false;
+  const guard = staleDraftGuards.get(api)?.get(scope);
+  if (!guard || guard.supersededPayloads.size === 0) return false;
+  return guard.supersededPayloads.has(draftPayloadKey(value));
+}
+function isStaleDraft(api: ApiClient, scope: string, draft: ThreadDraft | null): boolean {
   if (!draft || !composerDraftHasContent(draft)) return false;
-  const guard = staleProjectDraftGuards.get(api)?.get(scope);
+  const guard = staleDraftGuards.get(api)?.get(scope);
   if (!guard) return false;
   if (guard.supersededUpdatedAts.has(draft.updatedAt)) return true;
   if (guard.supersededPayloads.size > 0) {
-    return guard.supersededPayloads.has(projectDraftPayloadKey(draft));
+    return guard.supersededPayloads.has(draftPayloadKey(draft));
   }
   return false;
 }
@@ -923,16 +932,17 @@ export function ThreadPage({
   const threadArtifacts = useMemo(() => sessionArtifacts(artifactResponse), [artifactResponse]);
   const [composerDraftState, setComposerDraftState] = useState<ComposerDraftState>(() => ({
     threadId,
-    value: detail?.draft
-      ? {
-          input: detail.draft.input,
-          ...pastedText(detail.draft),
-          images: detail.draft.images,
-          files: detail.draft.files ?? [],
-          goalMode: detail.draft.goalMode,
-          annotations: detail.draft.annotations,
-        }
-      : emptyComposerDraft(),
+    value:
+      detail?.draft && !isStaleDraft(api, threadDraftScopeKey(threadId), detail.draft)
+        ? {
+            input: detail.draft.input,
+            ...pastedText(detail.draft),
+            images: detail.draft.images,
+            files: detail.draft.files ?? [],
+            goalMode: detail.draft.goalMode,
+            annotations: detail.draft.annotations,
+          }
+        : emptyComposerDraft(),
   }));
   const composerDraftRef = useRef<ComposerDraftState>(composerDraftState);
   const activeComposerDraft =
@@ -1074,6 +1084,8 @@ export function ThreadPage({
   const activeThreadSendsRef = useRef(new Map<string, number>());
   const lastAcceptedSendGenerationRef = useRef(new Map<string, number>());
   const staleServerDraftUpdatedAtRef = useRef(new Map<string, number>());
+  const inFlightThreadDraftSupersedersRef = useRef(new Map<string, Set<() => void>>());
+  const inFlightStaleServerClearsRef = useRef(new Set<string>());
   const flushComposerDraftRef = useRef<
     (targetThreadId?: string, keepalive?: boolean) => Promise<void>
   >(() => Promise.resolve());
@@ -1606,7 +1618,7 @@ export function ThreadPage({
     scope: string,
   ): Promise<void> {
     if (!composerDraftHasContent(stale)) return;
-    markSupersededProjectDraftUpdatedAt(api, scope, stale.updatedAt);
+    markSupersededDraftUpdatedAt(api, scope, stale.updatedAt);
     try {
       const cleared = await api.updateProjectDraft(
         projectId,
@@ -1627,7 +1639,7 @@ export function ThreadPage({
     scope: string,
   ): Promise<void> {
     if (!composerDraftHasContent(stale)) return Promise.resolve();
-    markSupersededProjectDraftUpdatedAt(api, scope, stale.updatedAt);
+    markSupersededDraftUpdatedAt(api, scope, stale.updatedAt);
     const completion = (
       pendingNewSessionDraftSaves.get(saveKey) ?? preparationDraftSaveChainRef.current
     )
@@ -1733,15 +1745,11 @@ export function ThreadPage({
         const base = normalizeNewSessionDraft(snapshot.sharedBase ?? emptyComposerDraft());
         if (JSON.stringify(normalizeNewSessionDraft(value)) !== JSON.stringify(base)) {
           const scope = newSessionScopeKey(snapshot.projectId, draftWorkerId);
-          const payloadKey = projectDraftPayloadKey(value);
+          const payloadKey = draftPayloadKey(value);
           const supersededPayload: { release: (() => void) | null } = { release: null };
           const markInFlightSuperseded = () => {
             if (!supersededPayload.release) {
-              supersededPayload.release = trackSupersededProjectDraftPayload(
-                api,
-                scope,
-                payloadKey,
-              );
+              supersededPayload.release = trackSupersededDraftPayload(api, scope, payloadKey);
             }
           };
           inFlightProjectDraftSupersedersRef.current.add(markInFlightSuperseded);
@@ -1755,7 +1763,7 @@ export function ThreadPage({
               if (draft.updatedAt !== sentProjectDraftUpdatedAtRef.current) {
                 await performClearStaleProjectDraft(snapshot.projectId, draft, scope);
               } else if (composerDraftHasContent(draft)) {
-                markSupersededProjectDraftUpdatedAt(api, scope, draft.updatedAt);
+                markSupersededDraftUpdatedAt(api, scope, draft.updatedAt);
               }
               return saved;
             }
@@ -1772,7 +1780,7 @@ export function ThreadPage({
                 }
               } else if (draft.updatedAt !== sentProjectDraftUpdatedAtRef.current) {
                 if (composerDraftHasContent(draft)) {
-                  markSupersededProjectDraftUpdatedAt(api, scope, draft.updatedAt);
+                  markSupersededDraftUpdatedAt(api, scope, draft.updatedAt);
                 }
                 staleProjectDraftRef.current = draft;
               }
@@ -2153,16 +2161,20 @@ export function ThreadPage({
     setComposerInputSyncRevision((revision) => revision + 1);
   }
 
-  function clearStaleServerDraft(targetThreadId: string, expectedUpdatedAt: number): void {
+  function clearStaleServerDraft(targetThreadId: string, expectedUpdatedAt: number): Promise<void> {
+    markSupersededDraftUpdatedAt(api, threadDraftScopeKey(targetThreadId), expectedUpdatedAt);
     if (
       pendingDraftsRef.current.has(targetThreadId) ||
       (activeThreadSendsRef.current.get(targetThreadId) ?? 0) > 0 ||
       (activeThreadIdRef.current === targetThreadId &&
         composerDraftHasContent(currentComposerDraft(targetThreadId)))
     ) {
-      return;
+      return Promise.resolve();
     }
-    void api
+    const clearKey = `${targetThreadId}:${expectedUpdatedAt}`;
+    if (inFlightStaleServerClearsRef.current.has(clearKey)) return Promise.resolve();
+    inFlightStaleServerClearsRef.current.add(clearKey);
+    return api
       .updateThreadDraft(targetThreadId, emptyComposerDraft(), { expectedUpdatedAt })
       .then((cleared) => {
         if (
@@ -2174,7 +2186,10 @@ export function ThreadPage({
           dispatch({ type: "draft", threadId: targetThreadId, draft: cleared });
         }
       })
-      .catch(() => undefined);
+      .catch(() => undefined)
+      .finally(() => {
+        inFlightStaleServerClearsRef.current.delete(clearKey);
+      });
   }
 
   function persistPendingDraft(targetThreadId: string, keepalive = false): Promise<void> {
@@ -2185,17 +2200,27 @@ export function ThreadPage({
         const pending = pendingDraftsRef.current.get(targetThreadId);
         if (!pending) return;
         const sendGenAtStart = draftSendGenerationRef.current.get(targetThreadId) ?? 0;
+        const threadScope = threadDraftScopeKey(targetThreadId);
+        const payloadKey = draftPayloadKey(pending.value);
+        const supersededPayload: { release: (() => void) | null } = { release: null };
+        const markInFlightSuperseded = () => {
+          if (!supersededPayload.release) {
+            supersededPayload.release = trackSupersededDraftPayload(api, threadScope, payloadKey);
+          }
+        };
+        let threadSuperseders = inFlightThreadDraftSupersedersRef.current.get(targetThreadId);
+        if (!threadSuperseders) {
+          threadSuperseders = new Set();
+          inFlightThreadDraftSupersedersRef.current.set(targetThreadId, threadSuperseders);
+        }
+        threadSuperseders.add(markInFlightSuperseded);
         try {
           await saveLocalDraft(api.settings, targetThreadId, pending.value, pending.localUpdatedAt);
           if (pendingDraftsRef.current.get(targetThreadId)?.revision !== pending.revision) {
             const currentSendGen = draftSendGenerationRef.current.get(targetThreadId) ?? 0;
             if (
               currentSendGen !== sendGenAtStart &&
-              !pendingDraftsRef.current.has(targetThreadId) &&
-              (activeThreadSendsRef.current.get(targetThreadId) ?? 0) === 0 &&
-              (lastAcceptedSendGenerationRef.current.get(targetThreadId) ?? 0) >= currentSendGen &&
-              (activeThreadIdRef.current !== targetThreadId ||
-                !composerDraftHasContent(currentComposerDraft(targetThreadId)))
+              !pendingDraftsRef.current.has(targetThreadId)
             ) {
               await deleteLocalDraft(api.settings, targetThreadId).catch(() => undefined);
             }
@@ -2205,9 +2230,10 @@ export function ThreadPage({
           const currentSendGen = draftSendGenerationRef.current.get(targetThreadId) ?? 0;
           if (currentSendGen !== sendGenAtStart) {
             // A send superseded this in-flight draft save. Never restore sent text into the
-            // composer; if the late PUT left a draft on the server, clear it in the background
-            // once the send is accepted and no newer local draft exists.
+            // composer; mark its updatedAt stale and clear it once the send is accepted and no
+            // newer local draft exists.
             if (saved && composerDraftHasContent(saved)) {
+              markSupersededDraftUpdatedAt(api, threadScope, saved.updatedAt);
               const activeSends = activeThreadSendsRef.current.get(targetThreadId) ?? 0;
               const acceptedGen = lastAcceptedSendGenerationRef.current.get(targetThreadId) ?? 0;
               if (activeSends > 0) {
@@ -2217,15 +2243,18 @@ export function ThreadPage({
                   previous === undefined ? saved.updatedAt : Math.max(previous, saved.updatedAt),
                 );
               } else if (acceptedGen >= currentSendGen) {
-                clearStaleServerDraft(targetThreadId, saved.updatedAt);
+                await clearStaleServerDraft(targetThreadId, saved.updatedAt);
               }
             }
             return;
           }
+          // Always record the server's latest draft updatedAt before checking whether a newer
+          // unsent edit superseded pending.revision locally, so a fast Send passes the real
+          // server updatedAt to POST /queue.
+          savedDraftUpdatedAtRef.current.set(targetThreadId, saved?.updatedAt ?? null);
           if (pendingDraftsRef.current.get(targetThreadId)?.revision !== pending.revision) return;
           pendingDraftsRef.current.delete(targetThreadId);
           await confirmLocalDraft(api.settings, targetThreadId, saved, pending.localUpdatedAt);
-          savedDraftUpdatedAtRef.current.set(targetThreadId, saved?.updatedAt ?? null);
           dispatch({ type: "draft", threadId: targetThreadId, draft: saved });
           if (legacyAnnotationThreadsRef.current.delete(targetThreadId)) {
             try {
@@ -2242,6 +2271,12 @@ export function ThreadPage({
             }, 5_000);
             draftTimerRef.current = { threadId: targetThreadId, timer };
           }
+        } finally {
+          threadSuperseders.delete(markInFlightSuperseded);
+          if (threadSuperseders.size === 0) {
+            inFlightThreadDraftSupersedersRef.current.delete(targetThreadId);
+          }
+          supersededPayload.release?.();
         }
       });
     draftSaveChainRef.current = request;
@@ -2687,7 +2722,7 @@ export function ThreadPage({
     const admitted = initialNewSessionRef.current.admitted;
 
     const filterStaleRemoteDraft = (fetched: ThreadDraft | null): ThreadDraft | null => {
-      if (fetched && isStaleProjectDraft(api, scope, fetched)) {
+      if (fetched && isStaleDraft(api, scope, fetched)) {
         void enqueueClearStaleProjectDraft(projectId, fetched, saveKey, scope);
         return null;
       }
@@ -2873,7 +2908,7 @@ export function ThreadPage({
             if (!active || !preparationGenerationActive(generation)) return;
             const latest = preparationRef.current;
             if (!latest.active || latest.submission || latest.voiceSubmission) return;
-            if (isStaleProjectDraft(api, scope, lateRemote)) return;
+            if (isStaleDraft(api, scope, lateRemote)) return;
             if (lateRemote && (latest.sharedBase?.updatedAt ?? -1) >= lateRemote.updatedAt) return;
             if (!preparationDraftTouchedRef.current) {
               acceptProjectDraft(lateRemote);
@@ -3039,7 +3074,7 @@ export function ThreadPage({
     )
       return;
     const scope = newSessionScopeKey(current.projectId, initialNewSessionRef.current.workerId);
-    if (isStaleProjectDraft(api, scope, remote)) return;
+    if (isStaleDraft(api, scope, remote)) return;
     if (remote && (current.sharedBase?.updatedAt ?? -1) >= remote.updatedAt) return;
     const value = mergeProjectDraft(
       remote ?? emptyComposerDraft(),
@@ -3183,6 +3218,7 @@ export function ThreadPage({
     if (createdInWorkspaceRef.current !== threadId) {
       draftTouchedThreadsRef.current.delete(threadId);
       hydratedDraftSourcesRef.current.delete(threadId);
+      savedDraftUpdatedAtRef.current.delete(threadId);
     }
     return () => {
       if (threadId) void flushComposerDraftEvent(threadId);
@@ -3191,8 +3227,21 @@ export function ThreadPage({
 
   useEffect(() => {
     if (isSubagent || !threadId || preparationRef.current.active) return;
-    if (draftTouchedThreadsRef.current.has(threadId)) return;
-    const detailDraft = detail?.draft ?? null;
+    const rawDetailDraft = detail?.draft ?? null;
+    const threadScope = threadDraftScopeKey(threadId);
+    const detailDraftIsStale = isStaleDraft(api, threadScope, rawDetailDraft);
+    if (detailDraftIsStale && rawDetailDraft) {
+      void clearStaleServerDraft(threadId, rawDetailDraft.updatedAt);
+    }
+    const detailDraft = detailDraftIsStale ? null : rawDetailDraft;
+    if (draftTouchedThreadsRef.current.has(threadId)) {
+      // If the user started typing before the first detail arrived, seed savedDraftUpdatedAtRef
+      // from the server draft so POST /queue can still clear any previously saved server draft.
+      if (detail && !detailDraftIsStale && !savedDraftUpdatedAtRef.current.has(threadId)) {
+        savedDraftUpdatedAtRef.current.set(threadId, detailDraft?.updatedAt ?? null);
+      }
+      return;
+    }
     const localAnnotations = loadPendingAnnotations(threadId);
     const serverSource = detailDraft
       ? {
@@ -3214,7 +3263,9 @@ export function ThreadPage({
         ].sort((a, b) => a.createdAt - b.createdAt),
       };
     };
-    savedDraftUpdatedAtRef.current.set(threadId, detailDraft?.updatedAt ?? null);
+    if (detail) {
+      savedDraftUpdatedAtRef.current.set(threadId, detailDraft?.updatedAt ?? null);
+    }
     if (detail && hydratedDraftSourcesRef.current.get(threadId) !== detailDraft) {
       hydratedDraftSourcesRef.current.set(threadId, detailDraft);
       replaceComposerDraft(
@@ -3226,13 +3277,17 @@ export function ThreadPage({
     let active = true;
     void loadLocalDraft(api.settings, threadId).then((localDraft) => {
       if (!active || draftTouchedThreadsRef.current.has(threadId)) return;
+      if (localDraft && isStaleDraftPayload(api, threadScope, localDraft.value)) {
+        void deleteLocalDraft(api.settings, threadId).catch(() => undefined);
+        return;
+      }
       if (!localDraft || localDraft.updatedAt <= (detailDraft?.updatedAt ?? 0)) return;
       replaceComposerDraft(mergeLegacyAnnotations(localDraft.value), "immediate");
     });
     return () => {
       active = false;
     };
-  }, [api.settings, detail, isSubagent, threadId]);
+  }, [api, api.settings, detail, isSubagent, threadId]);
 
   useEffect(() => {
     const flushBeforePageExit = () => {
@@ -3684,15 +3739,17 @@ export function ThreadPage({
     sentDraftUpdatedAt?: number | null,
   ): Promise<void> {
     const hasPendingLocalDraft = () =>
-      activeThreadIdRef.current === targetThreadId &&
-      (composerEditRevisionRef.current !== clearedEditRevision ||
-        composerDraftHasContent(currentComposerDraft(targetThreadId)));
+      pendingDraftsRef.current.has(targetThreadId) ||
+      (activeThreadIdRef.current === targetThreadId &&
+        (composerEditRevisionRef.current !== clearedEditRevision ||
+          composerDraftHasContent(currentComposerDraft(targetThreadId))));
+    const pendingDraftValue = () =>
+      structuredClone(
+        pendingDraftsRef.current.get(targetThreadId)?.value ?? currentComposerDraft(targetThreadId),
+      );
     if (hasPendingLocalDraft()) {
       staleServerDraftUpdatedAtRef.current.delete(targetThreadId);
-      persistDraftAfterAcceptedSend(
-        targetThreadId,
-        structuredClone(currentComposerDraft(targetThreadId)),
-      );
+      persistDraftAfterAcceptedSend(targetThreadId, pendingDraftValue());
       return;
     }
     try {
@@ -3702,10 +3759,7 @@ export function ThreadPage({
     }
     if (hasPendingLocalDraft()) {
       staleServerDraftUpdatedAtRef.current.delete(targetThreadId);
-      persistDraftAfterAcceptedSend(
-        targetThreadId,
-        structuredClone(currentComposerDraft(targetThreadId)),
-      );
+      persistDraftAfterAcceptedSend(targetThreadId, pendingDraftValue());
       return;
     }
     pendingDraftsRef.current.delete(targetThreadId);
@@ -3715,8 +3769,9 @@ export function ThreadPage({
     const staleUpdatedAt = staleServerDraftUpdatedAtRef.current.get(targetThreadId);
     if (staleUpdatedAt !== undefined) {
       staleServerDraftUpdatedAtRef.current.delete(targetThreadId);
+      markSupersededDraftUpdatedAt(api, threadDraftScopeKey(targetThreadId), staleUpdatedAt);
       if (staleUpdatedAt !== sentDraftUpdatedAt) {
-        clearStaleServerDraft(targetThreadId, staleUpdatedAt);
+        void clearStaleServerDraft(targetThreadId, staleUpdatedAt);
       }
     }
   }
@@ -3872,6 +3927,9 @@ export function ThreadPage({
     pendingDraftsRef.current.delete(targetThreadId);
     const sendGen = (draftSendGenerationRef.current.get(targetThreadId) ?? 0) + 1;
     draftSendGenerationRef.current.set(targetThreadId, sendGen);
+    for (const supersede of inFlightThreadDraftSupersedersRef.current.get(targetThreadId) ?? []) {
+      supersede();
+    }
     activeThreadSendsRef.current.set(
       targetThreadId,
       (activeThreadSendsRef.current.get(targetThreadId) ?? 0) + 1,
@@ -3903,6 +3961,9 @@ export function ThreadPage({
       );
       commitDelivery();
       sendAccepted = true;
+      if (sentDraftUpdatedAt !== null) {
+        markSupersededDraftUpdatedAt(api, threadDraftScopeKey(targetThreadId), sentDraftUpdatedAt);
+      }
       lastAcceptedSendGenerationRef.current.set(
         targetThreadId,
         Math.max(lastAcceptedSendGenerationRef.current.get(targetThreadId) ?? 0, sendGen),
@@ -4249,7 +4310,7 @@ export function ThreadPage({
       const projectScope = newSessionScopeKey(activeProject.id, draftWorkerId);
       const projectSaveKey = newSessionDraftSaveKey(api.settings, activeProject.id, draftWorkerId);
       if (projectDraftUpdatedAt !== undefined) {
-        markSupersededProjectDraftUpdatedAt(api, projectScope, projectDraftUpdatedAt);
+        markSupersededDraftUpdatedAt(api, projectScope, projectDraftUpdatedAt);
       }
       const staleProjectDraft = takeStaleProjectDraft();
       if (staleProjectDraft && staleProjectDraft.updatedAt !== projectDraftUpdatedAt) {

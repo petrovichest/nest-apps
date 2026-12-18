@@ -19,6 +19,7 @@ import type {
   WorkerSessionSummary,
 } from "@codexnest/protocol";
 
+import { subtractSubmittedDraft } from "./composer-draft";
 import type { ConnectionSettings } from "./storage";
 
 const DATABASE_NAME = `${application.storagePrefix}-offline`;
@@ -688,25 +689,22 @@ export async function putOutboxMessage(
         }
         delete preparation.submission;
         drafts.put(preparation);
-      } else if (
-        JSON.stringify(normalizeDraft(current.value)) ===
-        JSON.stringify(normalizeDraft(source.draft))
-      ) {
+      } else if (!draftHasContent(subtractSubmittedDraft(current.value, source.draft))) {
         drafts.delete(key);
       }
     };
   });
 }
 
-function normalizeDraft(draft: UpdateThreadDraftRequest) {
-  return {
-    input: draft.input,
-    ...pastedText(draft),
-    images: draft.images,
-    files: draft.files ?? [],
-    annotations: draft.annotations,
-    goalMode: draft.goalMode,
-  };
+function draftHasContent(draft: UpdateThreadDraftRequest): boolean {
+  return Boolean(
+    draft.input ||
+    draft.pasteBlocks?.length ||
+    draft.images.length ||
+    draft.files?.length ||
+    draft.goalMode ||
+    draft.annotations.length,
+  );
 }
 
 function cachedUserMessageIds(detail: ThreadDetail): Set<string> {

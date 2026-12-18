@@ -5632,6 +5632,255 @@ describe("Activity", () => {
     );
   });
 
+  it("passes the server draftUpdatedAt from an earlier PUT(R1) when R2 is typed during flight and sent immediately (BUG #1)", async () => {
+    const originalSteering = application.supportsSteering;
+    application.supportsSteering = true;
+    try {
+      const api = threadApi();
+      let resolvePutR1!: (value: ThreadDraft | null) => void;
+      api.updateThreadDraft.mockImplementationOnce(
+        () =>
+          new Promise<ThreadDraft | null>((resolve) => {
+            resolvePutR1 = resolve;
+          }),
+      );
+      let serverDraft: ThreadDraft | null = null;
+      const other = { ...summary, id: "other", title: "Другая задача" };
+      const context = mockThreadConnection(api, summary);
+      const details = context.state.details as Record<string, ThreadDetail>;
+      context.state.snapshot.threads = [summary, other];
+      details.other = {
+        summary: other,
+        turns: [],
+        queuedMessages: [],
+        olderTurnsCursor: null,
+        draft: null,
+      };
+      context.sendReliable.mockImplementation(async (_threadId, body, onCommitted?: () => void) => {
+        onCommitted?.();
+        if (serverDraft && body.draftUpdatedAt === serverDraft.updatedAt) {
+          serverDraft = null;
+          details.thread = { ...details.thread!, draft: null };
+        }
+        return "delivered";
+      });
+      render(voiceThreadRoute());
+      const textarea = screen.getByRole("textbox", { name: "Сообщение для Codex" });
+
+      // R1 starts PUT /threads/:id/draft via blur.
+      fireEvent.change(textarea, { target: { value: "Длинное сообщение без" } });
+      fireEvent.blur(textarea);
+      await waitFor(() => expect(api.updateThreadDraft).toHaveBeenCalledTimes(1));
+
+      // While PUT(R1) is in flight, user finishes typing the last 3 words (R2).
+      fireEvent.change(textarea, {
+        target: { value: "Длинное сообщение без последних трёх слов" },
+      });
+
+      // PUT(R1) resolves BEFORE user clicks Send.
+      serverDraft = {
+        input: "Длинное сообщение без",
+        images: [],
+        goalMode: false,
+        annotations: [],
+        updatedAt: 420,
+      };
+      details.thread = { ...details.thread!, draft: serverDraft };
+      await act(async () => {
+        resolvePutR1(serverDraft);
+        await Promise.resolve();
+      });
+
+      // User clicks Send immediately: POST /queue must carry draftUpdatedAt=420 (not null).
+      fireEvent.click(screen.getByRole("button", { name: "Отправить" }));
+      await waitFor(() => expect(context.sendReliable).toHaveBeenCalledOnce());
+      expect(context.sendReliable.mock.calls[0]?.[1]).toMatchObject({
+        input: "Длинное сообщение без последних трёх слов",
+        draftUpdatedAt: 420,
+      });
+      expect(serverDraft).toBeNull();
+      expect(textarea).toHaveValue("");
+
+      // Switch to another thread and return: composer remains empty.
+      fireEvent.click(screen.getByRole("link", { name: "Открыть B" }));
+      await screen.findByRole("heading", { name: "Другая задача" });
+      fireEvent.click(screen.getByRole("link", { name: "Открыть A" }));
+      await screen.findByRole("heading", { name: summary.title });
+      expect(screen.getByRole("textbox", { name: "Сообщение для Codex" })).toHaveValue("");
+    } finally {
+      application.supportsSteering = originalSteering;
+    }
+  });
+
+  it("deletes a superseded in-flight saveLocalDraft even while sendReliable is still active (BUG #3a)", async () => {
+    const api = threadApi();
+    let resolveLocalSave!: () => void;
+    saveLocalDraft.mockImplementationOnce(
+      (_settings, threadId, value, updatedAt) =>
+        new Promise((resolve) => {
+          resolveLocalSave = () =>
+            resolve({ key: "k", connectionKey: "c", threadId, value, updatedAt });
+        }),
+    );
+    let resolveDelivery!: (value: "delivered") => void;
+    const context = mockThreadConnection(api, summary);
+    context.sendReliable.mockImplementation((_threadId, _body, onCommitted?: () => void) => {
+      onCommitted?.();
+      return new Promise<"delivered">((resolve) => {
+        resolveDelivery = resolve;
+      });
+    });
+    renderThread();
+    const textarea = screen.getByRole("textbox", { name: "Сообщение для Codex" });
+
+    fireEvent.change(textarea, { target: { value: "Префикс до отправки" } });
+    fireEvent.blur(textarea);
+    await waitFor(() => expect(saveLocalDraft).toHaveBeenCalledTimes(1));
+
+    fireEvent.change(textarea, { target: { value: "Префикс до отправки полный" } });
+    fireEvent.click(screen.getByRole("button", { name: "Отправить" }));
+    await waitFor(() => expect(context.sendReliable).toHaveBeenCalledOnce());
+    expect(textarea).toHaveValue("");
+
+    // saveLocalDraft finishes while sendReliable is still pending (activeThreadSends > 0):
+    // superseded local draft must be deleted immediately and must never call PUT /draft.
+    await act(async () => {
+      resolveLocalSave();
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(deleteLocalDraft).toHaveBeenCalledWith(api.settings, "thread"));
+    expect(api.updateThreadDraft).not.toHaveBeenCalled();
+
+    await act(async () => resolveDelivery("delivered"));
+  });
+
+  it("keeps composer empty when switching away and back while stale server draft cleanup is still pending (BUG #3b)", async () => {
+    const api = threadApi();
+    let resolvePutR1!: (value: ThreadDraft | null) => void;
+    let resolveClearPut!: (value: ThreadDraft | null) => void;
+    api.updateThreadDraft
+      .mockImplementationOnce(
+        () =>
+          new Promise<ThreadDraft | null>((resolve) => {
+            resolvePutR1 = resolve;
+          }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise<ThreadDraft | null>((resolve) => {
+            resolveClearPut = resolve;
+          }),
+      );
+    const other = { ...summary, id: "other", title: "Другая задача" };
+    const context = mockThreadConnection(api, summary);
+    const details = context.state.details as Record<string, ThreadDetail>;
+    context.state.snapshot.threads = [summary, other];
+    details.other = {
+      summary: other,
+      turns: [],
+      queuedMessages: [],
+      olderTurnsCursor: null,
+      draft: null,
+    };
+    context.sendReliable.mockImplementation(async (_threadId, _body, onCommitted?: () => void) => {
+      onCommitted?.();
+      return "delivered";
+    });
+    render(voiceThreadRoute());
+    const textarea = screen.getByRole("textbox", { name: "Сообщение для Codex" });
+
+    fireEvent.change(textarea, { target: { value: "Устаревший префикс" } });
+    fireEvent.blur(textarea);
+    await waitFor(() => expect(api.updateThreadDraft).toHaveBeenCalledTimes(1));
+
+    fireEvent.change(textarea, { target: { value: "Устаревший префикс и финал" } });
+    fireEvent.click(screen.getByRole("button", { name: "Отправить" }));
+    await waitFor(() => expect(context.sendReliable).toHaveBeenCalledOnce());
+    expect(textarea).toHaveValue("");
+
+    const staleDraft: ThreadDraft = {
+      input: "Устаревший префикс",
+      images: [],
+      goalMode: false,
+      annotations: [],
+      updatedAt: 515,
+    };
+    // Late PUT(R1) resolves on the server and triggers pending clearStaleServerDraft (expectedUpdatedAt: 515).
+    details.thread = { ...details.thread!, draft: staleDraft };
+    await act(async () => {
+      resolvePutR1(staleDraft);
+      await Promise.resolve();
+    });
+    await waitFor(() =>
+      expect(api.updateThreadDraft).toHaveBeenCalledWith(
+        "thread",
+        expect.objectContaining({ input: "" }),
+        { expectedUpdatedAt: 515 },
+      ),
+    );
+
+    // Switch to another thread and immediately come back before clearStaleServerDraft resolves:
+    // detail.draft still carries updatedAt=515, but composer must remain empty.
+    fireEvent.click(screen.getByRole("link", { name: "Открыть B" }));
+    await screen.findByRole("heading", { name: "Другая задача" });
+    fireEvent.click(screen.getByRole("link", { name: "Открыть A" }));
+    await screen.findByRole("heading", { name: summary.title });
+    expect(screen.getByRole("textbox", { name: "Сообщение для Codex" })).toHaveValue("");
+    expect(api.updateThreadDraft).toHaveBeenCalledTimes(2);
+
+    await act(async () => {
+      resolveClearPut(null);
+      await Promise.resolve();
+    });
+  });
+
+  it("seeds savedDraftUpdatedAtRef when detail arrives after the user already started typing (BUG #3c)", async () => {
+    const originalSteering = application.supportsSteering;
+    application.supportsSteering = true;
+    try {
+      const api = threadApi();
+      const context = mockThreadConnection(api, summary);
+      // Initially detail has not arrived yet.
+      delete (context.state.details as Record<string, ThreadDetail | undefined>).thread;
+      context.sendReliable.mockImplementation(
+        async (_threadId, _body, onCommitted?: () => void) => {
+          onCommitted?.();
+          return "delivered";
+        },
+      );
+      const view = render(threadRoute());
+      const textarea = screen.getByRole("textbox", { name: "Сообщение для Codex" });
+      fireEvent.change(textarea, { target: { value: "Напечатал до загрузки detail" } });
+
+      // Detail arrives with a previously saved server draft (updatedAt: 77).
+      (context.state.details as Record<string, ThreadDetail>).thread = {
+        summary,
+        turns: [],
+        queuedMessages: [],
+        olderTurnsCursor: null,
+        draft: {
+          input: "Старый черновик на сервере",
+          images: [],
+          goalMode: false,
+          annotations: [],
+          updatedAt: 77,
+        },
+      };
+      view.rerender(threadRoute());
+
+      // Local input is preserved, and sending passes draftUpdatedAt=77 so the server clears the old draft.
+      expect(textarea).toHaveValue("Напечатал до загрузки detail");
+      fireEvent.click(screen.getByRole("button", { name: "Отправить" }));
+      await waitFor(() => expect(context.sendReliable).toHaveBeenCalledOnce());
+      expect(context.sendReliable.mock.calls[0]?.[1]).toMatchObject({
+        input: "Напечатал до загрузки detail",
+        draftUpdatedAt: 77,
+      });
+    } finally {
+      application.supportsSteering = originalSteering;
+    }
+  });
+
   it.each([
     { modifier: "Meta", keys: { metaKey: true } },
     { modifier: "Control", keys: { ctrlKey: true } },

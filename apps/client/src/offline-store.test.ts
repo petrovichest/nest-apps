@@ -9,11 +9,13 @@ import {
   loadLocalDraft,
   loadNewSessionDraft,
   loadPendingVoiceRecording,
+  putOutboxMessage,
   putPendingVoiceRecording,
   saveBoardTaskDraft,
   saveLocalDraft,
   saveNewSessionDraft,
   connectionCacheKey,
+  type OutboxMessage,
   type PendingVoiceRecording,
 } from "./offline-store";
 
@@ -36,8 +38,15 @@ function installIndexedDb({ refuseBlobs }: { refuseBlobs: boolean }) {
     value instanceof Blob ||
     (typeof value === "object" && value !== null && Object.values(value).some(holdsBlob));
   const request = <T>(result: T) => {
-    const target = Object.assign(new EventTarget(), { result });
-    queueMicrotask(() => target.dispatchEvent(new Event("success")));
+    const target = Object.assign(new EventTarget(), {
+      result,
+      onsuccess: null as ((event: Event) => void) | null,
+    });
+    queueMicrotask(() => {
+      const event = new Event("success");
+      target.onsuccess?.(event);
+      target.dispatchEvent(event);
+    });
     return target;
   };
   vi.stubGlobal("indexedDB", {
@@ -266,5 +275,57 @@ describe("offline store recordings", () => {
     expect((await loadPendingVoiceRecording(legacy.id))?.audio).toBe(unreadable);
     const loaded = await loadNewSessionDraft(settings, "project");
     expect(loaded?.voiceSubmission?.recording.audio).toBe(unreadable);
+  });
+
+  it("removes a saved earlier prefix draft when putOutboxMessage stages the completed message, while preserving newer edits", async () => {
+    installIndexedDb({ refuseBlobs: false });
+    const prefixDraft = {
+      ...draft,
+      input: "Длинное сообщение без",
+    };
+    const submittedDraft = {
+      ...draft,
+      input: "Длинное сообщение без последних трёх слов",
+    };
+    const outboxMessage = (id: string, input: string): OutboxMessage => ({
+      id,
+      connectionKey: connectionCacheKey(settings),
+      threadId: "thread",
+      input,
+      images: [],
+      files: [],
+      goal: false,
+      createdAt: 10,
+      attempts: 0,
+      lastError: null,
+    });
+
+    // Prefix R1 in IndexedDB is removed when completed message R2 is staged in outbox.
+    await saveLocalDraft(settings, "thread", prefixDraft, 100);
+    expect(
+      await putOutboxMessage(outboxMessage("m1", submittedDraft.input), { draft: submittedDraft }),
+    ).toBe(true);
+    expect(await loadLocalDraft(settings, "thread")).toBeNull();
+
+    // Exact match is also removed.
+    await saveLocalDraft(settings, "thread", submittedDraft, 200);
+    expect(
+      await putOutboxMessage(outboxMessage("m2", submittedDraft.input), { draft: submittedDraft }),
+    ).toBe(true);
+    expect(await loadLocalDraft(settings, "thread")).toBeNull();
+
+    // A newer draft typed beyond the submitted text is preserved.
+    const newerDraft = {
+      ...draft,
+      input: "Длинное сообщение без последних трёх слов и новый хвост",
+    };
+    await saveLocalDraft(settings, "thread", newerDraft, 300);
+    expect(
+      await putOutboxMessage(outboxMessage("m3", submittedDraft.input), { draft: submittedDraft }),
+    ).toBe(true);
+    expect(await loadLocalDraft(settings, "thread")).toMatchObject({
+      value: { input: newerDraft.input },
+      updatedAt: 300,
+    });
   });
 });
