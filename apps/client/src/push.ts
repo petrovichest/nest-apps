@@ -1,7 +1,7 @@
 import { application } from "./application";
 import { Capacitor, registerPlugin } from "@capacitor/core";
 import { Preferences } from "@capacitor/preferences";
-import { useCallback, useEffect, useRef } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { NavigateFunction } from "react-router";
 import type { AppSnapshot, ServerEvent, UiLanguage } from "@codexnest/protocol";
 
@@ -64,12 +64,18 @@ export function usePushNotifications(
   navigate: NavigateFunction,
   language: UiLanguage,
   snapshot: AppSnapshot | null = null,
-): () => void {
+): {
+  markManualNavigationIntent: () => void;
+  pendingThreadChecked: boolean;
+} {
   const initialLanguage = useRef(language);
   const languageInitialized = useRef(false);
   const navigateRef = useRef(navigate);
   const manualNavigationGenerationRef = useRef(0);
   const snapshotRef = useRef(snapshot);
+  const [pendingThreadChecked, setPendingThreadChecked] = useState(
+    () => !Capacitor.isNativePlatform(),
+  );
   navigateRef.current = navigate;
   snapshotRef.current = snapshot;
   const markManualNavigationIntent = useCallback(() => {
@@ -115,9 +121,15 @@ export function usePushNotifications(
       .catch(() => undefined);
     void (async () => {
       const manualNavigationGeneration = manualNavigationGenerationRef.current;
-      const pending = await Preferences.get({ key: PENDING_THREAD_KEY });
-      if (pending.value) navigateFromNativeIntent(pending.value, manualNavigationGeneration);
-    })().catch(() => undefined);
+      try {
+        const pending = await Preferences.get({ key: PENDING_THREAD_KEY });
+        if (pending.value) navigateFromNativeIntent(pending.value, manualNavigationGeneration);
+      } catch {
+        // Ignore preference read errors so initial mobile navigation can proceed.
+      } finally {
+        if (active) setPendingThreadChecked(true);
+      }
+    })();
     void (async () => {
       await SelfHostedNotifications.setLanguage({ language: initialLanguage.current }).catch(
         () => undefined,
@@ -138,7 +150,7 @@ export function usePushNotifications(
     };
   }, []);
 
-  return markManualNavigationIntent;
+  return { markManualNavigationIntent, pendingThreadChecked };
 }
 
 export async function acknowledgePendingThread(threadId: string): Promise<void> {

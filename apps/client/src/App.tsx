@@ -226,6 +226,7 @@ export function App({
   const {
     dragging: drawerDragging,
     frameRef,
+    mobile: mobileDrawer,
     sidebarRef,
   } = useDrawerNavigation({
     open: drawer,
@@ -235,7 +236,24 @@ export function App({
     side: sidebarSide,
     setOpen: setDrawer,
   });
-  const markManualNavigationIntent = usePushNotifications(navigate, language, state.snapshot);
+  const { markManualNavigationIntent, pendingThreadChecked } = usePushNotifications(
+    navigate,
+    language,
+    state.snapshot,
+  );
+  const rootHome = location.pathname === "/";
+  const snapshotReady = state.snapshot !== null;
+  const homeDrawerOpenedRef = useRef(false);
+
+  useEffect(() => {
+    if (!mobileDrawer || !rootHome) {
+      homeDrawerOpenedRef.current = false;
+      return;
+    }
+    if (!snapshotReady || !pendingThreadChecked || homeDrawerOpenedRef.current) return;
+    homeDrawerOpenedRef.current = true;
+    setDrawer(true);
+  }, [mobileDrawer, pendingThreadChecked, rootHome, snapshotReady]);
   const localizationRef = useRef({ language, t });
   localizationRef.current = { language, t };
   const acceptAppUpdateStatus = useCallback((next: AppUpdateStatus) => {
@@ -527,6 +545,7 @@ export function App({
               path="/"
               element={
                 <HomeRoute
+                  mobile={mobileDrawer}
                   projects={snapshot?.projects ?? []}
                   threads={snapshot?.threads ?? []}
                   onOpenNavigation={() => setDrawer(true)}
@@ -871,42 +890,51 @@ function retainSidebarTreeEntries(values: Set<string>, validIds: Set<string>): S
 }
 
 function HomeRoute({
+  mobile,
   projects,
   threads,
   onOpenNavigation,
 }: {
+  mobile: boolean;
   projects: Project[];
   threads: ThreadSummary[];
   onOpenNavigation(): void;
 }) {
   const { t } = useI18n();
-  // The application opens on the board shown last, or the first project's.
-  const stored = readStoredText(BOARD_PROJECT_KEY);
-  const project = projects.find((item) => item.id === stored) ?? projects[0];
-  if (project && application.supportsKanban)
-    return <Navigate to={`/projects/${encodeURIComponent(project.id)}/kanban`} replace />;
   const { roots, childrenByParent } = sidebarThreadTree(threads);
   const latest = sortThreadBranchesByActivity(
     roots.filter((thread) => !thread.archived),
     childrenByParent,
   )[0];
-  if (latest) return <Navigate to={`/threads/${encodeURIComponent(latest.id)}`} replace />;
+  if (!mobile) {
+    // The application opens on the board shown last, or the first project's.
+    const stored = readStoredText(BOARD_PROJECT_KEY);
+    const project = projects.find((item) => item.id === stored) ?? projects[0];
+    if (project && application.supportsKanban)
+      return <Navigate to={`/projects/${encodeURIComponent(project.id)}/kanban`} replace />;
+    if (latest) return <Navigate to={`/threads/${encodeURIComponent(latest.id)}`} replace />;
+  }
+  const showSessionPicker = mobile && (projects.length > 0 || latest !== undefined);
   return (
     <div className="thread-workspace">
       <div className="conversation-pane">
         <WorkspaceHeader
           leadingIcon={<NewTaskIcon />}
-          title={t("Нет открытых сессий")}
+          title={showSessionPicker ? t("Сессии") : t("Нет открытых сессий")}
           onOpenNavigation={onOpenNavigation}
         />
         <div className="new-session-empty">
           <span className="new-session-glyph">
             <NewTaskIcon />
           </span>
-          <h2>{t("Создайте сессию в проекте")}</h2>
-          <p>{t("Откройте список проектов и нажмите + рядом с нужным проектом.")}</p>
+          <h2>{showSessionPicker ? t("Выберите сессию") : t("Создайте сессию в проекте")}</h2>
+          <p>
+            {showSessionPicker
+              ? t("Откройте список сессий, чтобы продолжить работу или создать новую.")
+              : t("Откройте список проектов и нажмите + рядом с нужным проектом.")}
+          </p>
           <button type="button" onClick={onOpenNavigation}>
-            {t("Открыть проекты")}
+            {showSessionPicker ? t("Открыть список сессий") : t("Открыть проекты")}
           </button>
         </div>
       </div>

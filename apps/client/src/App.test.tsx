@@ -27,6 +27,21 @@ import { clientReducer, initialState } from "./state";
 
 const connection = vi.hoisted(() => vi.fn());
 const manualNavigationIntent = vi.hoisted(() => vi.fn());
+const usePushNotificationsMock = vi.hoisted(() =>
+  vi.fn<
+    (
+      navigate: (to: string) => void,
+      language: string,
+      snapshot?: AppSnapshot | null,
+    ) => {
+      markManualNavigationIntent: () => void;
+      pendingThreadChecked: boolean;
+    }
+  >(() => ({
+    markManualNavigationIntent: manualNavigationIntent,
+    pendingThreadChecked: true,
+  })),
+);
 const loadLocalDraft = vi.hoisted(() => vi.fn().mockResolvedValue(null));
 const newSessionDrafts = vi.hoisted(() => new Map<string, object>());
 const sharedProjectDrafts = vi.hoisted(() => new Map<string, ThreadDraft>());
@@ -78,7 +93,7 @@ vi.mock("./push", () => ({
   acknowledgePendingThread: vi.fn().mockResolvedValue(undefined),
   releaseActiveThread: vi.fn().mockResolvedValue(undefined),
   stopPushNotifications: vi.fn().mockResolvedValue(undefined),
-  usePushNotifications: vi.fn(() => manualNavigationIntent),
+  usePushNotifications: usePushNotificationsMock,
 }));
 vi.mock("@capacitor/core", async (importOriginal) => ({
   ...(await importOriginal<typeof CapacitorCore>()),
@@ -114,6 +129,10 @@ const baseThread: ThreadSummary = {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  usePushNotificationsMock.mockReset().mockReturnValue({
+    markManualNavigationIntent: manualNavigationIntent,
+    pendingThreadChecked: true,
+  });
   newSessionDrafts.clear();
   sharedProjectDrafts.clear();
   loadLocalDraft.mockReset().mockResolvedValue(null);
@@ -5475,6 +5494,226 @@ describe("App routing and navigation", () => {
 
     expect(capacitor.addListener).not.toHaveBeenCalled();
   });
+
+  it("opens the session drawer on mobile root only after snapshot loads without reading kanban", async () => {
+    const api = mockConnection(null);
+    mockMobileViewport();
+
+    const view = renderApp("/");
+    const sidebar = view.container.querySelector(".sidebar") as HTMLElement;
+    expect(sidebar).not.toHaveClass("open");
+    expect(screen.getByText("Получаем состояние Codex…")).toBeInTheDocument();
+    expect(api.readKanban).not.toHaveBeenCalled();
+
+    const loadedApi = mockConnection(snapshot([baseThread]));
+    view.rerender(
+      <MemoryRouter initialEntries={["/"]} useTransitions={false}>
+        <ThemedApp
+          settings={{ baseUrl: "https://pi.local", token: "secret" }}
+          onDisconnected={() => undefined}
+        />
+      </MemoryRouter>,
+    );
+
+    await waitFor(() => expect(sidebar).toHaveClass("open"));
+    expect(loadedApi.readKanban).not.toHaveBeenCalled();
+    expect(screen.queryByRole("heading", { name: "Доска задач" })).not.toBeInTheDocument();
+    expect(screen.getByRole("heading", { level: 1, name: "Сессии" })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { level: 2, name: "Выберите сессию" })).toBeInTheDocument();
+  });
+
+  it("keeps the mobile root drawer closed across subsequent snapshot updates once dismissed", async () => {
+    mockConnection(snapshot([baseThread]));
+    mockMobileViewport();
+
+    const view = renderApp("/");
+    const sidebar = view.container.querySelector(".sidebar") as HTMLElement;
+    await waitFor(() => expect(sidebar).toHaveClass("open"));
+
+    fireEvent.click(screen.getByRole("button", { name: "Закрыть меню" }));
+    expect(sidebar).not.toHaveClass("open");
+
+    mockConnection(
+      snapshot([
+        { ...baseThread, title: "Обновлённая задача", updatedAt: baseThread.updatedAt + 1 },
+      ]),
+    );
+    view.rerender(
+      <MemoryRouter initialEntries={["/"]} useTransitions={false}>
+        <ThemedApp
+          settings={{ baseUrl: "https://pi.local", token: "secret" }}
+          onDisconnected={() => undefined}
+        />
+      </MemoryRouter>,
+    );
+
+    await act(async () => {});
+    expect(sidebar).not.toHaveClass("open");
+
+    fireEvent.click(screen.getByRole("button", { name: "Открыть список сессий" }));
+    expect(sidebar).toHaveClass("open");
+  });
+
+  it("closes the mobile root drawer when choosing a session or board", async () => {
+    const api = mockConnection(snapshot([baseThread]));
+    mockMobileViewport();
+
+    const sessionView = renderApp("/");
+    const sessionSidebar = sessionView.container.querySelector(".sidebar") as HTMLElement;
+    await waitFor(() => expect(sessionSidebar).toHaveClass("open"));
+    expect(api.readKanban).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("link", { name: baseThread.title }));
+    expect(
+      await screen.findByRole("heading", { level: 1, name: baseThread.title }),
+    ).toBeInTheDocument();
+    expect(sessionSidebar).not.toHaveClass("open");
+    sessionView.unmount();
+
+    const boardApi = mockConnection(snapshot([baseThread]));
+    const boardView = renderApp("/");
+    const boardSidebar = boardView.container.querySelector(".sidebar") as HTMLElement;
+    await waitFor(() => expect(boardSidebar).toHaveClass("open"));
+
+    fireEvent.click(screen.getByRole("link", { name: "Доска проекта Проект" }));
+    expect(await screen.findByRole("heading", { name: "Доска задач" })).toBeInTheDocument();
+    expect(boardSidebar).not.toHaveClass("open");
+    expect(boardApi.readKanban).toHaveBeenCalledOnce();
+  });
+
+  it("closes the drawer and redirects to desktop kanban when resizing past 820px, and opens when shrinking on empty root", async () => {
+    const viewport = mockControllableMobileViewport(true);
+    const api = mockConnection(snapshot([baseThread]));
+
+    const view = renderApp("/");
+    const sidebar = view.container.querySelector(".sidebar") as HTMLElement;
+    await waitFor(() => expect(sidebar).toHaveClass("open"));
+    expect(api.readKanban).not.toHaveBeenCalled();
+
+    act(() => viewport.setMobile(false));
+
+    expect(await screen.findByRole("heading", { name: "Доска задач" })).toBeInTheDocument();
+    expect(sidebar).not.toHaveClass("open");
+    expect(api.readKanban).toHaveBeenCalledOnce();
+    view.unmount();
+
+    const emptyViewport = mockControllableMobileViewport(false);
+    mockConnection(snapshot([], []));
+    const emptyView = renderApp("/");
+    const emptySidebar = emptyView.container.querySelector(".sidebar") as HTMLElement;
+    expect(emptySidebar).not.toHaveClass("open");
+    expect(
+      screen.getByRole("heading", { level: 1, name: "Нет открытых сессий" }),
+    ).toBeInTheDocument();
+
+    act(() => emptyViewport.setMobile(true));
+
+    await waitFor(() => expect(emptySidebar).toHaveClass("open"));
+    expect(
+      screen.getByRole("heading", { level: 1, name: "Нет открытых сессий" }),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Открыть проекты" })).toBeInTheDocument();
+  });
+
+  it("waits for native pending notification lookup and opens the target thread without flashing the drawer", async () => {
+    capacitor.getPlatform.mockReturnValue("android");
+    capacitor.isNativePlatform.mockReturnValue(true);
+    mockConnection(snapshot([baseThread]));
+    mockMobileViewport();
+
+    let pushReady = false;
+    let capturedNavigate: ((to: string) => void) | null = null;
+    usePushNotificationsMock.mockImplementation((navigate) => {
+      capturedNavigate = navigate;
+      return {
+        markManualNavigationIntent: manualNavigationIntent,
+        pendingThreadChecked: pushReady,
+      };
+    });
+
+    const view = renderApp("/");
+    const sidebar = view.container.querySelector(".sidebar") as HTMLElement;
+    const openStates: boolean[] = [sidebar.classList.contains("open")];
+    const observer = new MutationObserver(() => {
+      openStates.push(sidebar.classList.contains("open"));
+    });
+    observer.observe(sidebar, { attributes: true, attributeFilter: ["class"] });
+
+    await act(async () => {});
+    expect(sidebar).not.toHaveClass("open");
+    expect(capturedNavigate).not.toBeNull();
+
+    act(() => {
+      pushReady = true;
+      capturedNavigate?.("/threads/newer");
+    });
+
+    expect(
+      await screen.findByRole("heading", { level: 1, name: baseThread.title }),
+    ).toBeInTheDocument();
+    expect(sidebar).not.toHaveClass("open");
+    expect(openStates.every((open) => !open)).toBe(true);
+    observer.disconnect();
+    view.unmount();
+
+    pushReady = false;
+    const noPendingView = renderApp("/");
+    const noPendingSidebar = noPendingView.container.querySelector(".sidebar") as HTMLElement;
+    await act(async () => {});
+    expect(noPendingSidebar).not.toHaveClass("open");
+
+    pushReady = true;
+    noPendingView.rerender(
+      <MemoryRouter initialEntries={["/"]} useTransitions={false}>
+        <ThemedApp
+          settings={{ baseUrl: "https://pi.local", token: "secret" }}
+          onDisconnected={() => undefined}
+        />
+      </MemoryRouter>,
+    );
+    await waitFor(() => expect(noPendingSidebar).toHaveClass("open"));
+  });
+
+  it("preserves the empty state when mobile root has no projects or open sessions and localizes the picker surface", async () => {
+    mockConnection(snapshot([{ ...baseThread, archived: true }], []));
+    mockMobileViewport();
+
+    const emptyView = renderApp("/");
+    const emptySidebar = emptyView.container.querySelector(".sidebar") as HTMLElement;
+    await waitFor(() => expect(emptySidebar).toHaveClass("open"));
+    expect(
+      screen.getByRole("heading", { level: 1, name: "Нет открытых сессий" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("heading", { level: 2, name: "Создайте сессию в проекте" }),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Открыть проекты" })).toBeInTheDocument();
+    emptyView.unmount();
+
+    localStorage.setItem("codexnest.uiLanguage", "en");
+    localStorage.setItem("codexnest.layoutDefaultsVersion", "1");
+    localStorage.setItem("codexnest.sidebarSide", "right");
+    mockConnection({ ...snapshot([baseThread]), uiLanguage: "en" });
+    const englishView = render(
+      <I18nProvider>
+        <MemoryRouter initialEntries={["/"]} useTransitions={false}>
+          <ThemedApp
+            settings={{ baseUrl: "https://pi.local", token: "secret" }}
+            onDisconnected={() => undefined}
+          />
+        </MemoryRouter>
+      </I18nProvider>,
+    );
+    const englishSidebar = englishView.container.querySelector(".sidebar") as HTMLElement;
+    await waitFor(() => expect(englishSidebar).toHaveClass("open"));
+    expect(englishView.container.querySelector(".app-frame")).toHaveAttribute(
+      "data-sidebar-side",
+      "right",
+    );
+    expect(screen.getByRole("heading", { level: 1, name: "Sessions" })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { level: 2, name: "Choose a session" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Open session list" })).toBeInTheDocument();
+  });
 });
 
 function ThemedApp(props: Omit<React.ComponentProps<typeof App>, "theme" | "onThemeChange">) {
@@ -5516,6 +5755,36 @@ function mockMobileViewport() {
     addEventListener: vi.fn(),
     removeEventListener: vi.fn(),
   } as unknown as MediaQueryList);
+}
+
+function mockControllableMobileViewport(initialMobile: boolean) {
+  const listeners = new Set<(event: MediaQueryListEvent) => void>();
+  const query = {
+    matches: initialMobile,
+    media: "(max-width: 820px)",
+    addEventListener: vi.fn((event: string, listener: (event: MediaQueryListEvent) => void) => {
+      if (event === "change") listeners.add(listener);
+    }),
+    removeEventListener: vi.fn((event: string, listener: (event: MediaQueryListEvent) => void) => {
+      if (event === "change") listeners.delete(listener);
+    }),
+  };
+  vi.mocked(window.matchMedia).mockImplementation((media) => {
+    if (media === "(max-width: 820px)") return query as unknown as MediaQueryList;
+    return {
+      matches: false,
+      media,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    } as unknown as MediaQueryList;
+  });
+  return {
+    setMobile(next: boolean) {
+      query.matches = next;
+      const event = { matches: next, media: query.media } as MediaQueryListEvent;
+      listeners.forEach((listener) => listener(event));
+    },
+  };
 }
 
 function fireProjectPointer(

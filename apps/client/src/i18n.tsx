@@ -642,6 +642,10 @@ const ENGLISH: Record<string, string> = {
   "Не сейчас": "Not now",
   "Запрашиваем…": "Requesting…",
   "Разрешить уведомления": "Allow notifications",
+  "Выберите сессию": "Choose a session",
+  "Откройте список сессий, чтобы продолжить работу или создать новую.":
+    "Open the session list to continue working or start a new one.",
+  "Открыть список сессий": "Open session list",
   "Нет открытых сессий": "No open sessions",
   "Создайте сессию в проекте": "Create a session in a project",
   "Откройте список проектов и нажмите + рядом с нужным проектом.":

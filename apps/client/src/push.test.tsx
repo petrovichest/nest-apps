@@ -119,7 +119,7 @@ describe("native push navigation", () => {
     const view = renderHook(() => usePushNotifications(navigate, "ru"));
     await waitFor(() => expect(resolvePending).toBeDefined());
 
-    act(() => view.result.current());
+    act(() => view.result.current.markManualNavigationIntent());
     await act(async () => resolvePending?.({ value: "old-thread" }));
 
     expect(navigate).not.toHaveBeenCalled();
@@ -149,7 +149,7 @@ describe("native push navigation", () => {
     await waitFor(() => expect(listener).toBeDefined());
 
     act(() => listener?.({ threadId: "notification-thread" }));
-    act(() => view.result.current());
+    act(() => view.result.current.markManualNavigationIntent());
     await act(async () => resolveStored?.());
 
     expect(navigate).not.toHaveBeenCalled();
@@ -240,6 +240,54 @@ describe("native push navigation", () => {
     });
 
     expect(plugin.observeFrame).not.toHaveBeenCalled();
+  });
+
+  it("marks pending thread navigation checked immediately on web without reading Preferences", () => {
+    native.enabled = false;
+    const view = renderHook(() => usePushNotifications(vi.fn(), "ru"));
+
+    expect(view.result.current.pendingThreadChecked).toBe(true);
+    expect(preferences.get).not.toHaveBeenCalled();
+  });
+
+  it("waits for native pending thread lookup and marks checked even if Preferences fails", async () => {
+    let rejectPending: ((reason?: unknown) => void) | undefined;
+    preferences.get.mockImplementationOnce(
+      () =>
+        new Promise<{ value: string | null }>((_resolve, reject) => {
+          rejectPending = reject;
+        }),
+    );
+    const navigate = vi.fn();
+    const view = renderHook(() => usePushNotifications(navigate, "ru"));
+
+    expect(view.result.current.pendingThreadChecked).toBe(false);
+    await waitFor(() => expect(rejectPending).toBeDefined());
+
+    await act(async () => rejectPending?.(new Error("Preferences unavailable")));
+
+    expect(view.result.current.pendingThreadChecked).toBe(true);
+    expect(navigate).not.toHaveBeenCalled();
+  });
+
+  it("navigates to the pending native thread and marks the initial check complete", async () => {
+    let resolvePending: ((value: { value: string | null }) => void) | undefined;
+    preferences.get.mockImplementationOnce(
+      () =>
+        new Promise<{ value: string | null }>((resolve) => {
+          resolvePending = resolve;
+        }),
+    );
+    const navigate = vi.fn();
+    const view = renderHook(() => usePushNotifications(navigate, "ru"));
+
+    expect(view.result.current.pendingThreadChecked).toBe(false);
+    await waitFor(() => expect(resolvePending).toBeDefined());
+
+    await act(async () => resolvePending?.({ value: "pending-thread" }));
+
+    expect(navigate).toHaveBeenCalledWith("/threads/pending-thread");
+    expect(view.result.current.pendingThreadChecked).toBe(true);
   });
 
   it("does not forward notification frames in the browser", () => {

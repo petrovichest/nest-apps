@@ -43,6 +43,7 @@ export function useDrawerNavigation({
   const sidebarRef = useRef<HTMLElement>(null);
   const gestureRef = useRef<Gesture | null>(null);
   const openRef = useRef(open);
+  const previousRouteKeyRef = useRef(routeKey);
   const [mobile, setMobile] = useState(() => window.matchMedia(MOBILE_DRAWER_QUERY).matches);
   const [dragging, setDragging] = useState(false);
 
@@ -173,6 +174,8 @@ export function useDrawerNavigation({
   }, [mobile, setOpen]);
 
   useEffect(() => {
+    if (previousRouteKeyRef.current === routeKey) return;
+    previousRouteKeyRef.current = routeKey;
     gestureRef.current = null;
     setDragging(false);
     setOpen(false);
@@ -211,7 +214,7 @@ export function useDrawerNavigation({
     };
   }, [mobile, open, setOpen, threadActive]);
 
-  return { dragging, frameRef, sidebarRef };
+  return { dragging, frameRef, mobile, sidebarRef };
 }
 
 function blurActiveTextInput() {
