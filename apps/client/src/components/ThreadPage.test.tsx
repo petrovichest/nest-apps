@@ -3159,6 +3159,69 @@ describe("Activity", () => {
     expect(releaseActiveThread).toHaveBeenCalledWith("thread");
   });
 
+  it("defers thread acknowledgement while mobile navigation covers the thread", async () => {
+    mockThreadConnection(threadApi(), summary);
+    const props = {
+      projects: [],
+      onOpenNavigation: vi.fn(),
+    };
+
+    const view = render(
+      <I18nProvider>
+        <MemoryRouter initialEntries={["/threads/thread"]}>
+          <Routes>
+            <Route path="/threads/:threadId" element={<ThreadPage {...props} navigationOpen />} />
+          </Routes>
+        </MemoryRouter>
+      </I18nProvider>,
+    );
+
+    await act(async () => {});
+    expect(acknowledgePendingThread).not.toHaveBeenCalled();
+
+    view.rerender(
+      <I18nProvider>
+        <MemoryRouter initialEntries={["/threads/thread"]}>
+          <Routes>
+            <Route
+              path="/threads/:threadId"
+              element={<ThreadPage {...props} navigationOpen={false} />}
+            />
+          </Routes>
+        </MemoryRouter>
+      </I18nProvider>,
+    );
+
+    await waitFor(() => expect(acknowledgePendingThread).toHaveBeenCalledWith("thread"));
+    expect(acknowledgePendingThread).toHaveBeenCalledOnce();
+
+    view.unmount();
+    expect(releaseActiveThread).toHaveBeenCalledWith("thread");
+  });
+
+  it("never acknowledges a background thread if unmounted before navigation closes", async () => {
+    mockThreadConnection(threadApi(), summary);
+
+    const view = render(
+      <I18nProvider>
+        <MemoryRouter initialEntries={["/threads/thread"]}>
+          <Routes>
+            <Route
+              path="/threads/:threadId"
+              element={<ThreadPage projects={[]} navigationOpen onOpenNavigation={vi.fn()} />}
+            />
+          </Routes>
+        </MemoryRouter>
+      </I18nProvider>,
+    );
+
+    await act(async () => {});
+    view.unmount();
+
+    expect(acknowledgePendingThread).not.toHaveBeenCalled();
+    expect(releaseActiveThread).not.toHaveBeenCalled();
+  });
+
   it.each(["agentMessage", "plan"] as const)(
     "opens a %s annotation from its bubble and synchronizes edits and deletion",
     async (source) => {

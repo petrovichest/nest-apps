@@ -113,6 +113,7 @@ const THREAD_TITLE_SCROLL_PX_PER_SECOND = 45;
 // Keep in sync with --thread-leave-duration in styles.css.
 const THREAD_LEAVE_DURATION_MS = 900;
 const SIDEBAR_TREE_STATE_KEY_PREFIX = `${application.storagePrefix}.sidebarTree.v1:`;
+const LAST_THREAD_KEY_PREFIX = `${application.storagePrefix}.lastThread.v1:`;
 const SESSION_LIST_MODE_KEY = `${application.storagePrefix}.sessionListMode`;
 const BOARD_PROJECT_KEY = `${application.storagePrefix}.boardProject`;
 
@@ -223,6 +224,8 @@ export function App({
   const [installedApkVersion, setInstalledApkVersion] = useState<string | null>(null);
   const appUpdateCheckAttemptedRef = useRef(false);
   const clientReloadQueuedRef = useRef(false);
+  const openDrawerAfterRootRedirectRef = useRef<string | null>(null);
+  const emptyHomeDrawerOpenedRef = useRef(false);
   const {
     dragging: drawerDragging,
     frameRef,
@@ -235,6 +238,7 @@ export function App({
       /^\/threads\/[^/]+\/?$/.test(location.pathname) || pendingForkOperationId !== null,
     side: sidebarSide,
     setOpen: setDrawer,
+    keepOpenRouteKeyRef: openDrawerAfterRootRedirectRef,
   });
   const { markManualNavigationIntent, pendingThreadChecked } = usePushNotifications(
     navigate,
@@ -243,17 +247,43 @@ export function App({
   );
   const rootHome = location.pathname === "/";
   const snapshotReady = state.snapshot !== null;
-  const homeDrawerOpenedRef = useRef(false);
+  const activeThreadId =
+    matchPath("/threads/:threadId", location.pathname)?.params.threadId ?? null;
+  const activeThread = activeThreadId
+    ? state.snapshot?.threads.find((thread) => thread.id === activeThreadId)
+    : undefined;
+  const homeTargetThreadId =
+    rootHome && state.snapshot && pendingThreadChecked
+      ? resolveHomeThreadId(state.snapshot.threads, settings.baseUrl)
+      : null;
+  const homeTargetPath = homeTargetThreadId
+    ? `/threads/${encodeURIComponent(homeTargetThreadId)}`
+    : null;
 
   useEffect(() => {
-    if (!mobileDrawer || !rootHome) {
-      homeDrawerOpenedRef.current = false;
+    if (!activeThread || activeThread.archived) return;
+    if (mobileDrawer && drawer) return;
+    storeText(lastThreadStorageKey(settings.baseUrl), activeThread.id);
+  }, [activeThread, drawer, mobileDrawer, settings.baseUrl]);
+
+  useEffect(() => {
+    if (!rootHome || !mobileDrawer) {
+      emptyHomeDrawerOpenedRef.current = false;
+    }
+    if (!rootHome || !snapshotReady || !pendingThreadChecked) return;
+    if (homeTargetPath) {
+      if (mobileDrawer) {
+        openDrawerAfterRootRedirectRef.current = homeTargetPath;
+        setDrawer(true);
+      }
+      navigate(homeTargetPath, { replace: true });
       return;
     }
-    if (!snapshotReady || !pendingThreadChecked || homeDrawerOpenedRef.current) return;
-    homeDrawerOpenedRef.current = true;
-    setDrawer(true);
-  }, [mobileDrawer, pendingThreadChecked, rootHome, snapshotReady]);
+    if (mobileDrawer && !emptyHomeDrawerOpenedRef.current) {
+      emptyHomeDrawerOpenedRef.current = true;
+      setDrawer(true);
+    }
+  }, [homeTargetPath, mobileDrawer, navigate, pendingThreadChecked, rootHome, snapshotReady]);
   const localizationRef = useRef({ language, t });
   localizationRef.current = { language, t };
   const acceptAppUpdateStatus = useCallback((next: AppUpdateStatus) => {
@@ -508,6 +538,7 @@ export function App({
         ) : sessionWorkspace ? (
           <NewSession
             key={sessionWorkspaceKey}
+            navigationOpen={drawer}
             projects={snapshot?.projects ?? []}
             transcriptionProvider={activeTranscriptionProvider(transcriptionConfig)}
             transcriptionConfig={transcriptionConfig}
@@ -545,9 +576,8 @@ export function App({
               path="/"
               element={
                 <HomeRoute
-                  mobile={mobileDrawer}
-                  projects={snapshot?.projects ?? []}
-                  threads={snapshot?.threads ?? []}
+                  pendingThreadChecked={pendingThreadChecked}
+                  redirecting={homeTargetPath !== null}
                   onOpenNavigation={() => setDrawer(true)}
                 />
               }
@@ -828,6 +858,25 @@ function sidebarTreeStateStorageKey(serverBaseUrl: string): string {
   return `${SIDEBAR_TREE_STATE_KEY_PREFIX}${encodeURIComponent(normalizedBaseUrl)}`;
 }
 
+function lastThreadStorageKey(serverBaseUrl: string): string {
+  const normalizedBaseUrl = serverBaseUrl.replace(/\/+$/u, "");
+  return `${LAST_THREAD_KEY_PREFIX}${encodeURIComponent(normalizedBaseUrl)}`;
+}
+
+function resolveHomeThreadId(threads: ThreadSummary[], serverBaseUrl: string): string | null {
+  const storedThreadId = readStoredText(lastThreadStorageKey(serverBaseUrl));
+  if (storedThreadId) {
+    const remembered = threads.find((thread) => thread.id === storedThreadId && !thread.archived);
+    if (remembered) return remembered.id;
+  }
+  const { roots, childrenByParent } = sidebarThreadTree(threads);
+  const latest = sortThreadBranchesByActivity(
+    roots.filter((thread) => !thread.archived),
+    childrenByParent,
+  )[0];
+  return latest?.id ?? null;
+}
+
 function readSidebarTreeState(serverBaseUrl: string): SidebarTreeState {
   try {
     const serialized = localStorage.getItem(sidebarTreeStateStorageKey(serverBaseUrl));
@@ -890,51 +939,32 @@ function retainSidebarTreeEntries(values: Set<string>, validIds: Set<string>): S
 }
 
 function HomeRoute({
-  mobile,
-  projects,
-  threads,
+  pendingThreadChecked,
+  redirecting,
   onOpenNavigation,
 }: {
-  mobile: boolean;
-  projects: Project[];
-  threads: ThreadSummary[];
+  pendingThreadChecked: boolean;
+  redirecting: boolean;
   onOpenNavigation(): void;
 }) {
   const { t } = useI18n();
-  const { roots, childrenByParent } = sidebarThreadTree(threads);
-  const latest = sortThreadBranchesByActivity(
-    roots.filter((thread) => !thread.archived),
-    childrenByParent,
-  )[0];
-  if (!mobile) {
-    // The application opens on the board shown last, or the first project's.
-    const stored = readStoredText(BOARD_PROJECT_KEY);
-    const project = projects.find((item) => item.id === stored) ?? projects[0];
-    if (project && application.supportsKanban)
-      return <Navigate to={`/projects/${encodeURIComponent(project.id)}/kanban`} replace />;
-    if (latest) return <Navigate to={`/threads/${encodeURIComponent(latest.id)}`} replace />;
-  }
-  const showSessionPicker = mobile && (projects.length > 0 || latest !== undefined);
+  if (!pendingThreadChecked || redirecting) return null;
   return (
     <div className="thread-workspace">
       <div className="conversation-pane">
         <WorkspaceHeader
           leadingIcon={<NewTaskIcon />}
-          title={showSessionPicker ? t("Сессии") : t("Нет открытых сессий")}
+          title={t("Нет открытых сессий")}
           onOpenNavigation={onOpenNavigation}
         />
         <div className="new-session-empty">
           <span className="new-session-glyph">
             <NewTaskIcon />
           </span>
-          <h2>{showSessionPicker ? t("Выберите сессию") : t("Создайте сессию в проекте")}</h2>
-          <p>
-            {showSessionPicker
-              ? t("Откройте список сессий, чтобы продолжить работу или создать новую.")
-              : t("Откройте список проектов и нажмите + рядом с нужным проектом.")}
-          </p>
+          <h2>{t("Создайте сессию в проекте")}</h2>
+          <p>{t("Откройте список проектов и нажмите + рядом с нужным проектом.")}</p>
           <button type="button" onClick={onOpenNavigation}>
-            {showSessionPicker ? t("Открыть список сессий") : t("Открыть проекты")}
+            {t("Открыть проекты")}
           </button>
         </div>
       </div>

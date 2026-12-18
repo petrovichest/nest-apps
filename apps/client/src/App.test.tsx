@@ -27,6 +27,8 @@ import { clientReducer, initialState } from "./state";
 
 const connection = vi.hoisted(() => vi.fn());
 const manualNavigationIntent = vi.hoisted(() => vi.fn());
+const acknowledgePendingThreadMock = vi.hoisted(() => vi.fn().mockResolvedValue(undefined));
+const releaseActiveThreadMock = vi.hoisted(() => vi.fn().mockResolvedValue(undefined));
 const usePushNotificationsMock = vi.hoisted(() =>
   vi.fn<
     (
@@ -90,8 +92,8 @@ vi.mock("./offline-store", async (importOriginal) => ({
   }),
 }));
 vi.mock("./push", () => ({
-  acknowledgePendingThread: vi.fn().mockResolvedValue(undefined),
-  releaseActiveThread: vi.fn().mockResolvedValue(undefined),
+  acknowledgePendingThread: acknowledgePendingThreadMock,
+  releaseActiveThread: releaseActiveThreadMock,
   stopPushNotifications: vi.fn().mockResolvedValue(undefined),
   usePushNotifications: usePushNotificationsMock,
 }));
@@ -129,6 +131,8 @@ const baseThread: ThreadSummary = {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  acknowledgePendingThreadMock.mockReset().mockResolvedValue(undefined);
+  releaseActiveThreadMock.mockReset().mockResolvedValue(undefined);
   usePushNotificationsMock.mockReset().mockReturnValue({
     markManualNavigationIntent: manualNavigationIntent,
     pendingThreadChecked: true,
@@ -282,8 +286,7 @@ describe("App routing and navigation", () => {
         role: null,
       },
     };
-    // With a project the root route opens its board instead.
-    mockConnection(snapshot([older, baseThread, child], []));
+    mockConnection(snapshot([older, baseThread, child]));
 
     renderApp("/");
 
@@ -338,12 +341,15 @@ describe("App routing and navigation", () => {
   });
 
   it("does not open the new-session editor without a project action", async () => {
-    mockConnection(snapshot([]));
+    const api = mockConnection(snapshot([]));
 
     renderApp("/new");
 
-    expect(await screen.findByRole("heading", { name: "Доска задач" })).toBeInTheDocument();
+    expect(
+      await screen.findByRole("heading", { level: 1, name: "Нет открытых сессий" }),
+    ).toBeInTheDocument();
     expect(screen.queryByRole("textbox", { name: "Сообщение для Codex" })).not.toBeInTheDocument();
+    expect(api.readKanban).not.toHaveBeenCalled();
   });
 
   it("removes the sidebar toolbar and keeps the project session action", () => {
@@ -652,18 +658,19 @@ describe("App routing and navigation", () => {
     expect(api.readKanban).toHaveBeenCalledTimes(1);
   });
 
-  it("opens the remembered board from the root route", async () => {
-    localStorage.setItem("codexnest.boardProject", "missing");
-    mockConnection(snapshot([baseThread]));
+  it("opens the latest session from the desktop root route instead of redirecting to kanban", async () => {
+    localStorage.setItem("codexnest.boardProject", "project");
+    const api = mockConnection(snapshot([baseThread]));
     renderApp("/");
-    const nav = screen.getByRole("navigation", { name: "Задачи" });
-    await waitFor(() =>
-      expect(within(nav).getByRole("link", { name: "Доска проекта Проект" })).toHaveAttribute(
-        "aria-current",
-        "page",
-      ),
+    expect(
+      await screen.findByRole("heading", { level: 1, name: baseThread.title }),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole("heading", { name: "Доска задач" })).not.toBeInTheDocument();
+    expect(api.readKanban).not.toHaveBeenCalled();
+    expect(screen.getByRole("link", { name: "Доска задач" })).toHaveAttribute(
+      "href",
+      "/projects/project/kanban",
     );
-    expect(screen.getByRole("heading", { name: "Доска задач" })).toBeInTheDocument();
   });
 
   it("keeps pinned read sessions above running sessions and removes them after unpinning", () => {
@@ -5495,17 +5502,87 @@ describe("App routing and navigation", () => {
     expect(capacitor.addListener).not.toHaveBeenCalled();
   });
 
-  it("opens the session drawer on mobile root only after snapshot loads without reading kanban", async () => {
-    const api = mockConnection(null);
+  it("remembers the last opened non-archived session per server without being cleared by board, workers or settings", async () => {
+    const older = { ...baseThread, id: "older", title: "Старая задача", updatedAt: 10 };
+    const child = {
+      ...baseThread,
+      id: "worker-child",
+      title: "Воркерная сессия",
+      updatedAt: 5,
+      relation: {
+        kind: "subagent" as const,
+        sessionId: "worker-child-session",
+        parentThreadId: older.id,
+        nickname: null,
+        role: null,
+      },
+    };
+    const api = mockConnection(snapshot([older, baseThread, child]));
+
+    const firstServer = renderApp("/threads/worker-child", () => undefined, "https://alpha.local/");
+    expect(
+      await screen.findByRole("heading", { level: 1, name: "Воркерная сессия" }),
+    ).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("link", { name: "Доска задач" }));
+    expect(await screen.findByRole("heading", { name: "Доска задач" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("link", { name: "Настройки" }));
+    expect(await screen.findByRole("heading", { level: 1, name: "Настройки" })).toBeInTheDocument();
+    firstServer.unmount();
+
+    const secondServer = renderApp("/threads/older", () => undefined, "https://beta.local");
+    expect(
+      await screen.findByRole("heading", { level: 1, name: "Старая задача" }),
+    ).toBeInTheDocument();
+    secondServer.unmount();
+
+    api.readKanban.mockClear();
+    const alphaRoot = renderApp("/", () => undefined, "https://alpha.local");
+    expect(
+      await screen.findByRole("heading", { level: 1, name: "Воркерная сессия" }),
+    ).toBeInTheDocument();
+    expect(alphaRoot.container.querySelector(".sidebar")).not.toHaveClass("open");
+    expect(api.readKanban).not.toHaveBeenCalled();
+    alphaRoot.unmount();
+
+    const betaRoot = renderApp("/", () => undefined, "https://beta.local/");
+    expect(
+      await screen.findByRole("heading", { level: 1, name: "Старая задача" }),
+    ).toBeInTheDocument();
+    expect(api.readKanban).not.toHaveBeenCalled();
+    betaRoot.unmount();
+
+    mockConnection(snapshot([older, baseThread, { ...child, archived: true }]));
+    const fallbackRoot = renderApp("/", () => undefined, "https://alpha.local");
+    expect(
+      await screen.findByRole("heading", { level: 1, name: baseThread.title }),
+    ).toBeInTheDocument();
+    fallbackRoot.unmount();
+
+    const emptyApi = mockConnection(snapshot([]));
+    const emptyDesktopRoot = renderApp("/", () => undefined, "https://alpha.local");
+    expect(
+      await screen.findByRole("heading", { level: 1, name: "Нет открытых сессий" }),
+    ).toBeInTheDocument();
+    expect(emptyDesktopRoot.container.querySelector(".sidebar")).not.toHaveClass("open");
+    expect(emptyApi.readKanban).not.toHaveBeenCalled();
+  });
+
+  it("opens the mobile drawer over the remembered session after snapshot loads without reading kanban or acknowledging prematurely", async () => {
+    const older = { ...baseThread, id: "older", title: "Прошлая сессия", updatedAt: 10 };
+    localStorage.setItem(
+      `codexnest.lastThread.v1:${encodeURIComponent("https://pi.local")}`,
+      "older",
+    );
+    const loadingApi = mockConnection(null);
     mockMobileViewport();
 
     const view = renderApp("/");
     const sidebar = view.container.querySelector(".sidebar") as HTMLElement;
     expect(sidebar).not.toHaveClass("open");
     expect(screen.getByText("Получаем состояние Codex…")).toBeInTheDocument();
-    expect(api.readKanban).not.toHaveBeenCalled();
+    expect(loadingApi.readKanban).not.toHaveBeenCalled();
 
-    const loadedApi = mockConnection(snapshot([baseThread]));
+    const loadedApi = mockConnection(snapshot([baseThread, older]));
     view.rerender(
       <MemoryRouter initialEntries={["/"]} useTransitions={false}>
         <ThemedApp
@@ -5515,27 +5592,23 @@ describe("App routing and navigation", () => {
       </MemoryRouter>,
     );
 
-    await waitFor(() => expect(sidebar).toHaveClass("open"));
+    expect(
+      await screen.findByRole("heading", { level: 1, name: "Прошлая сессия" }),
+    ).toBeInTheDocument();
+    expect(sidebar).toHaveClass("open");
     expect(loadedApi.readKanban).not.toHaveBeenCalled();
-    expect(screen.queryByRole("heading", { name: "Доска задач" })).not.toBeInTheDocument();
-    expect(screen.getByRole("heading", { level: 1, name: "Сессии" })).toBeInTheDocument();
-    expect(screen.getByRole("heading", { level: 2, name: "Выберите сессию" })).toBeInTheDocument();
-  });
-
-  it("keeps the mobile root drawer closed across subsequent snapshot updates once dismissed", async () => {
-    mockConnection(snapshot([baseThread]));
-    mockMobileViewport();
-
-    const view = renderApp("/");
-    const sidebar = view.container.querySelector(".sidebar") as HTMLElement;
-    await waitFor(() => expect(sidebar).toHaveClass("open"));
+    expect(acknowledgePendingThreadMock).not.toHaveBeenCalled();
+    expect(screen.getByRole("textbox", { name: "Сообщение для Codex" })).not.toHaveFocus();
 
     fireEvent.click(screen.getByRole("button", { name: "Закрыть меню" }));
     expect(sidebar).not.toHaveClass("open");
+    await waitFor(() => expect(acknowledgePendingThreadMock).toHaveBeenCalledWith("older"));
+    expect(acknowledgePendingThreadMock).toHaveBeenCalledOnce();
 
     mockConnection(
       snapshot([
-        { ...baseThread, title: "Обновлённая задача", updatedAt: baseThread.updatedAt + 1 },
+        baseThread,
+        { ...older, title: "Обновлённая прошлая сессия", updatedAt: older.updatedAt + 1 },
       ]),
     );
     view.rerender(
@@ -5546,59 +5619,81 @@ describe("App routing and navigation", () => {
         />
       </MemoryRouter>,
     );
-
     await act(async () => {});
     expect(sidebar).not.toHaveClass("open");
-
-    fireEvent.click(screen.getByRole("button", { name: "Открыть список сессий" }));
-    expect(sidebar).toHaveClass("open");
   });
 
-  it("closes the mobile root drawer when choosing a session or board", async () => {
-    const api = mockConnection(snapshot([baseThread]));
+  it("closes the starting mobile drawer without acknowledging the background session when picking another session or board", async () => {
+    const other = { ...baseThread, id: "other", title: "Другая сессия", updatedAt: 10 };
+    const api = mockConnection(snapshot([baseThread, other]));
     mockMobileViewport();
 
     const sessionView = renderApp("/");
     const sessionSidebar = sessionView.container.querySelector(".sidebar") as HTMLElement;
-    await waitFor(() => expect(sessionSidebar).toHaveClass("open"));
-    expect(api.readKanban).not.toHaveBeenCalled();
-
-    fireEvent.click(screen.getByRole("link", { name: baseThread.title }));
     expect(
       await screen.findByRole("heading", { level: 1, name: baseThread.title }),
     ).toBeInTheDocument();
+    expect(sessionSidebar).toHaveClass("open");
+    expect(acknowledgePendingThreadMock).not.toHaveBeenCalled();
+    expect(
+      localStorage.getItem(`codexnest.lastThread.v1:${encodeURIComponent("https://pi.local")}`),
+    ).toBeNull();
+
+    fireEvent.click(screen.getByRole("link", { name: "Другая сессия" }));
+    expect(
+      await screen.findByRole("heading", { level: 1, name: "Другая сессия" }),
+    ).toBeInTheDocument();
     expect(sessionSidebar).not.toHaveClass("open");
+    await waitFor(() => expect(acknowledgePendingThreadMock).toHaveBeenCalledWith("other"));
+    expect(acknowledgePendingThreadMock).not.toHaveBeenCalledWith(baseThread.id);
+    expect(
+      localStorage.getItem(`codexnest.lastThread.v1:${encodeURIComponent("https://pi.local")}`),
+    ).toBe("other");
     sessionView.unmount();
 
-    const boardApi = mockConnection(snapshot([baseThread]));
+    acknowledgePendingThreadMock.mockClear();
+    const boardApi = mockConnection(snapshot([baseThread, other]));
     const boardView = renderApp("/");
     const boardSidebar = boardView.container.querySelector(".sidebar") as HTMLElement;
-    await waitFor(() => expect(boardSidebar).toHaveClass("open"));
+    expect(
+      await screen.findByRole("heading", { level: 1, name: "Другая сессия" }),
+    ).toBeInTheDocument();
+    expect(boardSidebar).toHaveClass("open");
 
     fireEvent.click(screen.getByRole("link", { name: "Доска проекта Проект" }));
     expect(await screen.findByRole("heading", { name: "Доска задач" })).toBeInTheDocument();
     expect(boardSidebar).not.toHaveClass("open");
     expect(boardApi.readKanban).toHaveBeenCalledOnce();
+    expect(acknowledgePendingThreadMock).not.toHaveBeenCalled();
+    expect(
+      localStorage.getItem(`codexnest.lastThread.v1:${encodeURIComponent("https://pi.local")}`),
+    ).toBe("other");
+    expect(api.readKanban).not.toHaveBeenCalled();
   });
 
-  it("closes the drawer and redirects to desktop kanban when resizing past 820px, and opens when shrinking on empty root", async () => {
+  it("closes the starting mobile drawer when widening past 820px and opens on empty root when shrinking to 820px", async () => {
     const viewport = mockControllableMobileViewport(true);
     const api = mockConnection(snapshot([baseThread]));
 
     const view = renderApp("/");
     const sidebar = view.container.querySelector(".sidebar") as HTMLElement;
-    await waitFor(() => expect(sidebar).toHaveClass("open"));
+    expect(
+      await screen.findByRole("heading", { level: 1, name: baseThread.title }),
+    ).toBeInTheDocument();
+    expect(sidebar).toHaveClass("open");
+    expect(acknowledgePendingThreadMock).not.toHaveBeenCalled();
     expect(api.readKanban).not.toHaveBeenCalled();
 
     act(() => viewport.setMobile(false));
 
-    expect(await screen.findByRole("heading", { name: "Доска задач" })).toBeInTheDocument();
-    expect(sidebar).not.toHaveClass("open");
-    expect(api.readKanban).toHaveBeenCalledOnce();
+    await waitFor(() => expect(sidebar).not.toHaveClass("open"));
+    await waitFor(() => expect(acknowledgePendingThreadMock).toHaveBeenCalledWith(baseThread.id));
+    expect(screen.getByRole("heading", { level: 1, name: baseThread.title })).toBeInTheDocument();
+    expect(api.readKanban).not.toHaveBeenCalled();
     view.unmount();
 
     const emptyViewport = mockControllableMobileViewport(false);
-    mockConnection(snapshot([], []));
+    mockConnection(snapshot([]));
     const emptyView = renderApp("/");
     const emptySidebar = emptyView.container.querySelector(".sidebar") as HTMLElement;
     expect(emptySidebar).not.toHaveClass("open");
@@ -5613,12 +5708,16 @@ describe("App routing and navigation", () => {
       screen.getByRole("heading", { level: 1, name: "Нет открытых сессий" }),
     ).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Открыть проекты" })).toBeInTheDocument();
+
+    act(() => emptyViewport.setMobile(false));
+    await waitFor(() => expect(emptySidebar).not.toHaveClass("open"));
   });
 
-  it("waits for native pending notification lookup and opens the target thread without flashing the drawer", async () => {
+  it("waits for native pending notification lookup and opens the target thread immediately acknowledged with a closed drawer", async () => {
+    const other = { ...baseThread, id: "other", title: "Уведомление из пуша", updatedAt: 5 };
     capacitor.getPlatform.mockReturnValue("android");
     capacitor.isNativePlatform.mockReturnValue(true);
-    mockConnection(snapshot([baseThread]));
+    mockConnection(snapshot([baseThread, other]));
     mockMobileViewport();
 
     let pushReady = false;
@@ -5641,21 +5740,27 @@ describe("App routing and navigation", () => {
 
     await act(async () => {});
     expect(sidebar).not.toHaveClass("open");
+    expect(screen.queryByRole("heading", { level: 1 })).not.toBeInTheDocument();
+    expect(acknowledgePendingThreadMock).not.toHaveBeenCalled();
     expect(capturedNavigate).not.toBeNull();
 
     act(() => {
       pushReady = true;
-      capturedNavigate?.("/threads/newer");
+      capturedNavigate?.("/threads/other");
     });
 
     expect(
-      await screen.findByRole("heading", { level: 1, name: baseThread.title }),
+      await screen.findByRole("heading", { level: 1, name: "Уведомление из пуша" }),
     ).toBeInTheDocument();
     expect(sidebar).not.toHaveClass("open");
     expect(openStates.every((open) => !open)).toBe(true);
+    await waitFor(() => expect(acknowledgePendingThreadMock).toHaveBeenCalledWith("other"));
+    expect(acknowledgePendingThreadMock).not.toHaveBeenCalledWith(baseThread.id);
     observer.disconnect();
     view.unmount();
 
+    acknowledgePendingThreadMock.mockClear();
+    localStorage.clear();
     pushReady = false;
     const noPendingView = renderApp("/");
     const noPendingSidebar = noPendingView.container.querySelector(".sidebar") as HTMLElement;
@@ -5671,11 +5776,15 @@ describe("App routing and navigation", () => {
         />
       </MemoryRouter>,
     );
-    await waitFor(() => expect(noPendingSidebar).toHaveClass("open"));
+    expect(
+      await screen.findByRole("heading", { level: 1, name: baseThread.title }),
+    ).toBeInTheDocument();
+    expect(noPendingSidebar).toHaveClass("open");
+    expect(acknowledgePendingThreadMock).not.toHaveBeenCalled();
   });
 
-  it("preserves the empty state when mobile root has no projects or open sessions and localizes the picker surface", async () => {
-    mockConnection(snapshot([{ ...baseThread, archived: true }], []));
+  it("opens the drawer over the existing empty state when mobile root has no open sessions and supports right sidebar", async () => {
+    mockConnection(snapshot([{ ...baseThread, archived: true }]));
     mockMobileViewport();
 
     const emptyView = renderApp("/");
@@ -5690,29 +5799,27 @@ describe("App routing and navigation", () => {
     expect(screen.getByRole("button", { name: "Открыть проекты" })).toBeInTheDocument();
     emptyView.unmount();
 
-    localStorage.setItem("codexnest.uiLanguage", "en");
     localStorage.setItem("codexnest.layoutDefaultsVersion", "1");
     localStorage.setItem("codexnest.sidebarSide", "right");
-    mockConnection({ ...snapshot([baseThread]), uiLanguage: "en" });
-    const englishView = render(
-      <I18nProvider>
-        <MemoryRouter initialEntries={["/"]} useTransitions={false}>
-          <ThemedApp
-            settings={{ baseUrl: "https://pi.local", token: "secret" }}
-            onDisconnected={() => undefined}
-          />
-        </MemoryRouter>
-      </I18nProvider>,
-    );
-    const englishSidebar = englishView.container.querySelector(".sidebar") as HTMLElement;
-    await waitFor(() => expect(englishSidebar).toHaveClass("open"));
-    expect(englishView.container.querySelector(".app-frame")).toHaveAttribute(
+    mockConnection(snapshot([baseThread]));
+    const rightView = renderApp("/");
+    const rightSidebar = rightView.container.querySelector(".sidebar") as HTMLElement;
+    expect(
+      await screen.findByRole("heading", { level: 1, name: baseThread.title }),
+    ).toBeInTheDocument();
+    expect(rightSidebar).toHaveClass("open");
+    expect(rightView.container.querySelector(".app-frame")).toHaveAttribute(
       "data-sidebar-side",
       "right",
     );
-    expect(screen.getByRole("heading", { level: 1, name: "Sessions" })).toBeInTheDocument();
-    expect(screen.getByRole("heading", { level: 2, name: "Choose a session" })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Open session list" })).toBeInTheDocument();
+    rightView.unmount();
+
+    // Direct entry / reload on /threads/:id on mobile keeps the drawer closed.
+    const directThreadView = renderApp("/threads/newer");
+    expect(
+      await screen.findByRole("heading", { level: 1, name: baseThread.title }),
+    ).toBeInTheDocument();
+    expect(directThreadView.container.querySelector(".sidebar")).not.toHaveClass("open");
   });
 });
 

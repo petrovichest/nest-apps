@@ -13,12 +13,14 @@ import { ThreadPage } from "./ThreadPage";
  * Composer—and every DOM/internal state detail inside it—survives URL replacement.
  */
 export function NewSession({
+  navigationOpen = false,
   projects,
   transcriptionConfig = null,
   transcriptionProvider = null,
   onTranscriptionTimingEstimateChange,
   onOpenNavigation,
 }: {
+  navigationOpen?: boolean;
   projects: Project[];
   transcriptionConfig?: TranscriptionConfigResponse | null;
   transcriptionProvider?: TranscriptionProvider | null;
@@ -27,6 +29,7 @@ export function NewSession({
 }) {
   return (
     <ThreadPage
+      navigationOpen={navigationOpen}
       projects={projects}
       transcriptionConfig={transcriptionConfig}
       transcriptionProvider={transcriptionProvider}

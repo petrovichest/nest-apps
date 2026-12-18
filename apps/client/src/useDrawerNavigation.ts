@@ -1,6 +1,13 @@
 import { App as CapacitorApp } from "@capacitor/app";
 import { Capacitor } from "@capacitor/core";
-import { type Dispatch, type SetStateAction, useEffect, useRef, useState } from "react";
+import {
+  type Dispatch,
+  type RefObject,
+  type SetStateAction,
+  useEffect,
+  useRef,
+  useState,
+} from "react";
 
 const MOBILE_DRAWER_QUERY = "(max-width: 820px)";
 const DIRECTION_LOCK_DISTANCE = 10;
@@ -32,12 +39,14 @@ export function useDrawerNavigation({
   threadActive,
   side,
   setOpen,
+  keepOpenRouteKeyRef,
 }: {
   open: boolean;
   routeKey: string;
   threadActive: boolean;
   side: "left" | "right";
   setOpen: Dispatch<SetStateAction<boolean>>;
+  keepOpenRouteKeyRef?: RefObject<string | null>;
 }) {
   const frameRef = useRef<HTMLDivElement>(null);
   const sidebarRef = useRef<HTMLElement>(null);
@@ -168,20 +177,26 @@ export function useDrawerNavigation({
 
   useEffect(() => {
     if (mobile) return;
+    if (keepOpenRouteKeyRef) keepOpenRouteKeyRef.current = null;
     gestureRef.current = null;
     setDragging(false);
     setOpen(false);
-  }, [mobile, setOpen]);
+  }, [keepOpenRouteKeyRef, mobile, setOpen]);
 
   useEffect(() => {
     if (previousRouteKeyRef.current === routeKey) return;
     previousRouteKeyRef.current = routeKey;
     gestureRef.current = null;
     setDragging(false);
-    setOpen(false);
     frameRef.current?.style.removeProperty("--drawer-drag-translate");
     frameRef.current?.style.removeProperty("--drawer-drag-progress");
-  }, [routeKey, setOpen]);
+    if (keepOpenRouteKeyRef?.current === routeKey) {
+      keepOpenRouteKeyRef.current = null;
+      return;
+    }
+    if (keepOpenRouteKeyRef) keepOpenRouteKeyRef.current = null;
+    setOpen(false);
+  }, [keepOpenRouteKeyRef, routeKey, setOpen]);
 
   useEffect(() => {
     if (!open) return;

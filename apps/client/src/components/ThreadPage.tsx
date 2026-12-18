@@ -694,12 +694,14 @@ function sessionIsRunning(summary: ThreadSummary): boolean {
 }
 
 export function ThreadPage({
+  navigationOpen = false,
   projects,
   transcriptionConfig = null,
   transcriptionProvider = null,
   onTranscriptionTimingEstimateChange,
   onOpenNavigation,
 }: {
+  navigationOpen?: boolean;
   projects?: Project[];
   transcriptionConfig?: TranscriptionConfigResponse | null;
   transcriptionProvider?: TranscriptionProvider | null;
@@ -3204,11 +3206,12 @@ export function ThreadPage({
   }, [api.settings, refreshDetail, threadId, voiceRemoval]);
 
   useEffect(() => {
+    if (!threadId || navigationOpen) return;
     void acknowledgePendingThread(threadId);
     return () => {
       void releaseActiveThread(threadId);
     };
-  }, [threadId]);
+  }, [navigationOpen, threadId]);
 
   useEffect(() => {
     if (goal) setGoalMode(false);
