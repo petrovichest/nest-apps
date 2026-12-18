@@ -61,6 +61,8 @@ export type SummaryResponse = {
 
 export type TranscriptionProvider = "local" | "openai";
 
+export type TranscriptionInputMode = "record" | "realtime";
+
 export type UiLanguage = "en" | "ru";
 
 export type TranscriptionTimingEstimate = {
@@ -79,6 +81,7 @@ export type TranscriptionConfigResponse = {
   providers: TranscriptionProvider[];
   provider: TranscriptionProvider | null;
   localUrl: string | null;
+  inputMode: TranscriptionInputMode;
   openAiApiKeyConfigured: boolean;
   openAiModel: string;
   language: string | null;
@@ -92,12 +95,60 @@ export type TranscriptionConfigResponse = {
 export type UpdateTranscriptionSettingsRequest = {
   provider: TranscriptionProvider | null;
   localUrl: string | null;
+  inputMode?: TranscriptionInputMode;
   openAiApiKey?: string | null;
   openAiModel: string;
   language: string | null;
   refineLocal: boolean;
   refinementModel: string;
 };
+
+export type TranscriptionStreamClientFrame =
+  | { type: "authenticate"; token: string; language?: string | null }
+  | {
+      type: "config";
+      update_ms?: number;
+      commit_pause_ms?: number;
+      vad_threshold?: number;
+      max_utterance_s?: number;
+    }
+  | { type: "stop" }
+  | { type: "reset" };
+
+export type TranscriptionStreamServerFrame =
+  | { type: "ready"; model?: string }
+  | {
+      type: "interim" | "final" | "done";
+      committed: string;
+      interim: string;
+      infer_ms?: number;
+      buffer_s?: number;
+    }
+  | { type: "error"; message: string };
+
+export function deriveLocalTranscriptionStreamUrl(localUrl: string | null | undefined): string | null {
+  if (!localUrl) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(localUrl.trim());
+  } catch {
+    return null;
+  }
+  if (parsed.protocol === "http:") parsed.protocol = "ws:";
+  else if (parsed.protocol === "https:") parsed.protocol = "wss:";
+  else if (parsed.protocol !== "ws:" && parsed.protocol !== "wss:") return null;
+  const trimmedPath = parsed.pathname.replace(/\/+$/, "");
+  if (trimmedPath.endsWith("/inference")) {
+    parsed.pathname = `${trimmedPath.slice(0, -"/inference".length)}/stream`;
+  } else if (trimmedPath.endsWith("/stream")) {
+    parsed.pathname = trimmedPath;
+  } else {
+    parsed.pathname = `${trimmedPath}/stream`;
+  }
+  parsed.search = "";
+  parsed.hash = "";
+  return parsed.toString();
+}
 
 export type TranscriptionResponse = {
   text: string;
