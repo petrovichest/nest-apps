@@ -482,7 +482,7 @@ describe("NewSession", () => {
     expect(drafts.save.mock.calls.some((call) => call[3]?.voiceSubmission)).toBe(false);
   });
 
-  it("loads the server state before enabling input and persists a fast Enter", async () => {
+  it("renders composer immediately for an admitted new chat without waiting for readProjectDraft and persists a fast Enter", async () => {
     const hydration = deferred<ThreadDraft | null>();
     const creation = deferred<{ thread: ThreadSummary }>();
     const delivery = deferred<"delivered">();
@@ -500,10 +500,8 @@ describe("NewSession", () => {
       }),
     );
     renderNewSession();
-    expect(screen.queryByRole("textbox", { name: "Сообщение для Codex" })).not.toBeInTheDocument();
-    expect(createProjectThread).not.toHaveBeenCalled();
-    await act(async () => hydration.resolve(null));
     const textbox = await screen.findByRole("textbox", { name: "Сообщение для Codex" });
+    expect(createProjectThread).not.toHaveBeenCalled();
     fireEvent.change(textbox, { target: { value: "Быстрое первое сообщение" } });
     fireEvent.keyDown(textbox, { key: "Enter" });
     fireEvent.keyDown(textbox, { key: "Enter" });
@@ -521,11 +519,386 @@ describe("NewSession", () => {
     );
     expect(textbox).toHaveValue("");
     expect(screen.getByText("Быстрое первое сообщение")).toBeInTheDocument();
+    await act(async () => hydration.resolve(null));
     creation.resolve({ thread });
     await waitFor(() => expect(sendReliable).toHaveBeenCalledOnce());
     act(() => commit!());
     delivery.resolve("delivered");
     await waitFor(() => expect(drafts.delete).toHaveBeenCalled());
+  });
+
+  it("applies a late readProjectDraft only when the user has not started typing", async () => {
+    const remote: ThreadDraft = {
+      input: "Черновик с сервера",
+      images: [{ id: "remote-img", name: "remote.png", url: "data:image/png;base64,aGVsbG8=" }],
+      goalMode: false,
+      annotations: [],
+      updatedAt: 15,
+    };
+
+    // Case 1: user has not started typing yet -> late remote draft populates the composer.
+    const untouchedHydration = deferred<ThreadDraft | null>();
+    connection.mockReturnValue(
+      mockConnection({ readProjectDraft: vi.fn().mockReturnValue(untouchedHydration.promise) }),
+    );
+    const untouchedView = renderNewSession();
+    const untouchedTextbox = await screen.findByRole("textbox", { name: "Сообщение для Codex" });
+    expect(untouchedTextbox).toHaveValue("");
+    await act(async () => untouchedHydration.resolve(remote));
+    await waitFor(() => expect(untouchedTextbox).toHaveValue("Черновик с сервера"));
+    expect(screen.getByAltText("remote.png")).toBeInTheDocument();
+    untouchedView.unmount();
+
+    // Case 2: user already started typing -> late remote draft must not overwrite local input.
+    const touchedHydration = deferred<ThreadDraft | null>();
+    connection.mockReturnValue(
+      mockConnection({ readProjectDraft: vi.fn().mockReturnValue(touchedHydration.promise) }),
+    );
+    renderNewSession();
+    const touchedTextbox = await screen.findByRole("textbox", { name: "Сообщение для Codex" });
+    fireEvent.change(touchedTextbox, { target: { value: "Уже печатаю новое" } });
+    await act(async () => touchedHydration.resolve(remote));
+    expect(touchedTextbox).toHaveValue("Уже печатаю новое");
+    expect(screen.queryByAltText("remote.png")).not.toBeInTheDocument();
+  });
+
+  it("stages the first new-chat message immediately without waiting for updateProjectDraft or thread creation", async () => {
+    const inFlightProjectDraft = deferred<ThreadDraft>();
+    const clearedDraft = deferred<ThreadDraft>();
+    const updateProjectDraft = vi
+      .fn()
+      .mockReturnValueOnce(inFlightProjectDraft.promise)
+      .mockReturnValueOnce(clearedDraft.promise);
+    const creation = deferred<{ thread: ThreadSummary }>();
+    const delivery = deferred<"delivered">();
+    let commit: (() => void) | undefined;
+    const sendReliable = vi.fn((_id, _body, onCommitted) => {
+      commit = onCommitted;
+      return delivery.promise;
+    });
+    const context = mockConnection({
+      updateProjectDraft,
+      createProjectThread: vi.fn().mockReturnValue(creation.promise),
+      sendReliable,
+    });
+    connection.mockReturnValue(context);
+
+    renderNewSession();
+    const textbox = await screen.findByRole("textbox", { name: "Сообщение для Codex" });
+    fireEvent.change(textbox, { target: { value: "Мгновенное первое сообщение" } });
+    // Blur starts an in-flight PUT /projects/:id/draft that stays pending while user clicks Send.
+    fireEvent.blur(textbox);
+    await waitFor(() => expect(updateProjectDraft).toHaveBeenCalledTimes(1));
+
+    fireEvent.click(screen.getByRole("button", { name: "Отправить" }));
+
+    // Staging completes via local IndexedDB without waiting for PUT /projects/:id/draft or POST /threads.
+    await waitFor(() => expect(textbox).toHaveValue(""));
+    expect(screen.getByText("Мгновенное первое сообщение")).toBeInTheDocument();
+    expect(updateProjectDraft).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(context.api.createProjectThread).toHaveBeenCalledOnce());
+
+    // Finish session creation & delivery while the old PUT /projects/:id/draft is still hanging.
+    creation.resolve({ thread });
+    await waitFor(() => expect(sendReliable).toHaveBeenCalledOnce());
+    act(() => commit?.());
+    await act(async () => delivery.resolve("delivered"));
+    expect(textbox).toHaveValue("");
+
+    // When the stale in-flight PUT /projects/:id/draft finally resolves after delivery,
+    // it must not restore the sent text and must clear the stale server project draft via CAS.
+    await act(async () =>
+      inFlightProjectDraft.resolve({
+        input: "Мгновенное первое сообщение",
+        images: [],
+        goalMode: false,
+        annotations: [],
+        updatedAt: 99,
+      }),
+    );
+    expect(textbox).toHaveValue("");
+    await waitFor(() =>
+      expect(updateProjectDraft).toHaveBeenCalledWith(
+        project.id,
+        expect.objectContaining({ input: "Мгновенное первое сообщение" }),
+        expect.objectContaining({ input: "", images: [], goalMode: false, annotations: [] }),
+        { expectedUpdatedAt: 99 },
+      ),
+    );
+    await act(async () =>
+      clearedDraft.resolve({
+        input: "",
+        images: [],
+        goalMode: false,
+        annotations: [],
+        updatedAt: 100,
+      }),
+    );
+  });
+
+  it("does not leak a sent message into a reopened /new when slow PUT #1 and WS projectDraft.changed settle after reopening (Variant A)", async () => {
+    const staleDraft: ThreadDraft = {
+      input: "Уже отправленный текст",
+      images: [],
+      goalMode: false,
+      annotations: [],
+      updatedAt: 99,
+    };
+    const emptyClearedDraft: ThreadDraft = {
+      input: "",
+      images: [],
+      goalMode: false,
+      annotations: [],
+      updatedAt: 100,
+    };
+    let serverDraft: ThreadDraft | null = null;
+    const put1 = deferred<ThreadDraft>();
+    const put2 = deferred<ThreadDraft>();
+    const readProjectDraft = vi.fn(async () => serverDraft);
+    const updateProjectDraft = vi
+      .fn()
+      .mockReturnValueOnce(put1.promise)
+      .mockReturnValueOnce(put2.promise);
+    const createProjectThread = vi.fn().mockResolvedValue({ thread });
+    const sendReliable = vi.fn(async (_id, _body, onCommitted) => {
+      onCommitted?.();
+      return "delivered";
+    });
+    const context = mockConnection({
+      readProjectDraft,
+      updateProjectDraft,
+      createProjectThread,
+      sendReliable,
+    });
+    const listeners = new Set<() => void>();
+    const dispatch = vi.fn((action: ClientAction) => {
+      if (action.type === "projectDraft") {
+        Object.assign(context.state, {
+          projectDrafts: {
+            ...(context.state as { projectDrafts?: Record<string, ThreadDraft> }).projectDrafts,
+            [action.projectId]: action.draft,
+          },
+        });
+        for (const listener of listeners) listener();
+      }
+    });
+    context.dispatch = dispatch;
+    connection.mockImplementation(() => {
+      useSyncExternalStore(
+        (listener) => {
+          listeners.add(listener);
+          return () => listeners.delete(listener);
+        },
+        () => (context.state as { projectDrafts?: Record<string, ThreadDraft> }).projectDrafts,
+      );
+      return context;
+    });
+
+    // 1. First /new: type text, start slow PUT #1, send and transition to /threads/created.
+    const firstView = renderNewSession();
+    const firstTextbox = await screen.findByRole("textbox", { name: "Сообщение для Codex" });
+    fireEvent.change(firstTextbox, { target: { value: "Уже отправленный текст" } });
+    fireEvent.blur(firstTextbox);
+    await waitFor(() => expect(updateProjectDraft).toHaveBeenCalledTimes(1));
+
+    fireEvent.click(screen.getByRole("button", { name: "Отправить" }));
+    await screen.findByText("Созданная сессия");
+    firstView.unmount();
+    readProjectDraft.mockClear();
+
+    // 2. Reopen /new in the same project while PUT #1 is still in flight.
+    const secondView = renderNewSession();
+    const secondTextbox = await screen.findByRole("textbox", { name: "Сообщение для Codex" });
+    expect(secondTextbox).toHaveValue("");
+    expect(readProjectDraft).not.toHaveBeenCalled();
+
+    // 3. Server processes PUT #1 and publishes WS projectDraft.changed before PUT #1 HTTP resolves.
+    serverDraft = staleDraft;
+    act(() => {
+      dispatch({ type: "projectDraft", projectId: project.id, draft: staleDraft });
+    });
+    expect(secondTextbox).toHaveValue("");
+
+    // 4. PUT #1 HTTP resolves: must NOT dispatch stale draft and must start cleanup PUT #2 inside
+    // pendingNewSessionDraftSaves, so second /new still waits before issuing GET /projects/:id/draft.
+    const dispatchCallsBeforePut1 = dispatch.mock.calls.length;
+    await act(async () => put1.resolve(staleDraft));
+    await waitFor(() => expect(updateProjectDraft).toHaveBeenCalledTimes(2));
+    expect(dispatch.mock.calls.slice(dispatchCallsBeforePut1)).toEqual([]);
+    expect(readProjectDraft).not.toHaveBeenCalled();
+    expect(secondTextbox).toHaveValue("");
+
+    // 5. Cleanup PUT #2 completes on the server -> GET runs afterwards and composer stays empty.
+    serverDraft = emptyClearedDraft;
+    await act(async () => put2.resolve(emptyClearedDraft));
+    await waitFor(() => expect(readProjectDraft).toHaveBeenCalledOnce());
+    expect(secondTextbox).toHaveValue("");
+    secondView.unmount();
+  });
+
+  it("does not leak a sent message into a reopened /new while cleanup PUT #2 is still in flight (Variant B1)", async () => {
+    const staleDraft: ThreadDraft = {
+      input: "Текст из первого чата",
+      images: [],
+      goalMode: false,
+      annotations: [],
+      updatedAt: 101,
+    };
+    const emptyClearedDraft: ThreadDraft = {
+      input: "",
+      images: [],
+      goalMode: false,
+      annotations: [],
+      updatedAt: 102,
+    };
+    let serverDraft: ThreadDraft | null = null;
+    const put1 = deferred<ThreadDraft>();
+    const put2 = deferred<ThreadDraft>();
+    const readProjectDraft = vi.fn(async () => serverDraft);
+    const updateProjectDraft = vi
+      .fn()
+      .mockReturnValueOnce(put1.promise)
+      .mockReturnValueOnce(put2.promise);
+    const context = mockConnection({
+      readProjectDraft,
+      updateProjectDraft,
+      createProjectThread: vi.fn().mockResolvedValue({ thread }),
+      sendReliable: vi.fn(async (_id, _body, onCommitted) => {
+        onCommitted?.();
+        return "delivered";
+      }),
+    });
+    const listeners = new Set<() => void>();
+    const dispatch = vi.fn((action: ClientAction) => {
+      if (action.type === "projectDraft") {
+        Object.assign(context.state, {
+          projectDrafts: {
+            ...(context.state as { projectDrafts?: Record<string, ThreadDraft> }).projectDrafts,
+            [action.projectId]: action.draft,
+          },
+        });
+        for (const listener of listeners) listener();
+      }
+    });
+    context.dispatch = dispatch;
+    connection.mockImplementation(() => {
+      useSyncExternalStore(
+        (listener) => {
+          listeners.add(listener);
+          return () => listeners.delete(listener);
+        },
+        () => (context.state as { projectDrafts?: Record<string, ThreadDraft> }).projectDrafts,
+      );
+      return context;
+    });
+
+    // 1. Send first message and wait for PUT #1 to settle on /threads/created while PUT #2 stays pending.
+    const firstView = renderNewSession();
+    const firstTextbox = await screen.findByRole("textbox", { name: "Сообщение для Codex" });
+    fireEvent.change(firstTextbox, { target: { value: "Текст из первого чата" } });
+    fireEvent.blur(firstTextbox);
+    await waitFor(() => expect(updateProjectDraft).toHaveBeenCalledTimes(1));
+
+    fireEvent.click(screen.getByRole("button", { name: "Отправить" }));
+    await screen.findByText("Созданная сессия");
+
+    // Server accepted PUT #1 and broadcast WS projectDraft.changed; cleanup PUT #2 is still in flight.
+    serverDraft = staleDraft;
+    act(() => {
+      dispatch({ type: "projectDraft", projectId: project.id, draft: staleDraft });
+    });
+    await act(async () => put1.resolve(staleDraft));
+    await waitFor(() => expect(updateProjectDraft).toHaveBeenCalledTimes(2));
+    firstView.unmount();
+    readProjectDraft.mockClear();
+
+    // 2. Open second /new while PUT #2 is still pending and state.projectDrafts holds WS staleDraft.
+    const secondView = renderNewSession();
+    const secondTextbox = await screen.findByRole("textbox", { name: "Сообщение для Codex" });
+    expect(secondTextbox).toHaveValue("");
+    expect(readProjectDraft).not.toHaveBeenCalled();
+
+    // 3. PUT #2 completes -> GET runs afterwards and composer remains empty.
+    serverDraft = emptyClearedDraft;
+    await act(async () => put2.resolve(emptyClearedDraft));
+    await waitFor(() => expect(readProjectDraft).toHaveBeenCalledOnce());
+    expect(secondTextbox).toHaveValue("");
+    secondView.unmount();
+  });
+
+  it("suppresses a stale sent draft on reopened /new and retries cleanup when cleanup PUT #2 failed (Variant B2)", async () => {
+    const staleDraft: ThreadDraft = {
+      input: "Текст после падения очистки",
+      images: [],
+      goalMode: false,
+      annotations: [],
+      updatedAt: 201,
+    };
+    const emptyClearedDraft: ThreadDraft = {
+      input: "",
+      images: [],
+      goalMode: false,
+      annotations: [],
+      updatedAt: 202,
+    };
+    let serverDraft: ThreadDraft | null = null;
+    const put1 = deferred<ThreadDraft>();
+    const put2 = deferred<ThreadDraft>();
+    const put3 = deferred<ThreadDraft>();
+    const readProjectDraft = vi.fn(async () => serverDraft);
+    const updateProjectDraft = vi
+      .fn()
+      .mockReturnValueOnce(put1.promise)
+      .mockReturnValueOnce(put2.promise)
+      .mockReturnValueOnce(put3.promise);
+    const context = mockConnection({
+      readProjectDraft,
+      updateProjectDraft,
+      createProjectThread: vi.fn().mockResolvedValue({ thread }),
+      sendReliable: vi.fn(async (_id, _body, onCommitted) => {
+        onCommitted?.();
+        return "delivered";
+      }),
+    });
+    connection.mockReturnValue(context);
+
+    // 1. Send first message, PUT #1 resolves, cleanup PUT #2 fails.
+    const firstView = renderNewSession();
+    const firstTextbox = await screen.findByRole("textbox", { name: "Сообщение для Codex" });
+    fireEvent.change(firstTextbox, { target: { value: "Текст после падения очистки" } });
+    fireEvent.blur(firstTextbox);
+    await waitFor(() => expect(updateProjectDraft).toHaveBeenCalledTimes(1));
+
+    fireEvent.click(screen.getByRole("button", { name: "Отправить" }));
+    await screen.findByText("Созданная сессия");
+
+    serverDraft = staleDraft;
+    Object.assign(context.state, { projectDrafts: { [project.id]: staleDraft } });
+    await act(async () => put1.resolve(staleDraft));
+    await waitFor(() => expect(updateProjectDraft).toHaveBeenCalledTimes(2));
+    await act(async () => put2.reject(new Error("Temporary network error")));
+    firstView.unmount();
+    readProjectDraft.mockClear();
+
+    // 2. Reopen /new: server GET and WS state still hold staleDraft (updatedAt: 201).
+    // Composer must stay empty and retry CAS cleanup (PUT #3) in the background.
+    const secondView = renderNewSession();
+    const secondTextbox = await screen.findByRole("textbox", { name: "Сообщение для Codex" });
+    await waitFor(() => expect(readProjectDraft).toHaveBeenCalledOnce());
+    expect(secondTextbox).toHaveValue("");
+    await waitFor(() =>
+      expect(updateProjectDraft).toHaveBeenNthCalledWith(
+        3,
+        project.id,
+        expect.objectContaining({ input: "Текст после падения очистки" }),
+        expect.objectContaining({ input: "", images: [], goalMode: false, annotations: [] }),
+        { expectedUpdatedAt: 201 },
+      ),
+    );
+    serverDraft = emptyClearedDraft;
+    await act(async () => put3.resolve(emptyClearedDraft));
+    expect(secondTextbox).toHaveValue("");
+    secondView.unmount();
   });
 
   it("continues a persisted first submission with its original id after reopening", async () => {
@@ -879,11 +1252,11 @@ describe("NewSession", () => {
     expect(sendReliable.mock.calls[0]?.[1]).toMatchObject({
       input: remote.input,
       images: [expect.stringMatching(/^data:image\/png/)],
-      projectDraft: { projectId: project.id, updatedAt: 8 },
+      projectDraft: { projectId: project.id, updatedAt: 7 },
     });
   });
 
-  it("keeps input unavailable after a failed server load and retries", async () => {
+  it("keeps input unavailable after a failed server load on direct /new visit and retries", async () => {
     const readProjectDraft = vi
       .fn()
       .mockRejectedValueOnce(new Error("Не удалось загрузить черновик"))
@@ -895,7 +1268,16 @@ describe("NewSession", () => {
         updatedAt: 1,
       });
     connection.mockReturnValue(mockConnection({ readProjectDraft }));
-    renderNewSession();
+    render(
+      <MemoryRouter initialEntries={["/new?projectId=project"]}>
+        <Routes>
+          <Route
+            path="*"
+            element={<NewSession projects={[project]} onOpenNavigation={() => undefined} />}
+          />
+        </Routes>
+      </MemoryRouter>,
+    );
     expect(await screen.findByText("Не удалось загрузить черновик")).toBeInTheDocument();
     expect(screen.queryByRole("textbox", { name: "Сообщение для Codex" })).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Повторить" }));
@@ -1254,8 +1636,8 @@ describe("NewSession", () => {
   });
 
   it("strips the submitted message and keeps only a trailing character typed before staging completes", async () => {
-    const projectDraftSave = deferred<ThreadDraft>();
-    const updateProjectDraft = vi.fn().mockReturnValue(projectDraftSave.promise);
+    const stagingSave = deferred<boolean>();
+    drafts.save.mockReturnValueOnce(stagingSave.promise).mockResolvedValue(true);
     const updateThreadDraft = vi.fn().mockResolvedValue(null);
     const delivery = deferred<"delivered">();
     let commit: (() => void) | undefined;
@@ -1265,7 +1647,6 @@ describe("NewSession", () => {
     });
     connection.mockReturnValue(
       mockConnection({
-        updateProjectDraft,
         updateThreadDraft,
         createProjectThread: vi.fn().mockResolvedValue({ thread }),
         sendReliable,
@@ -1281,26 +1662,14 @@ describe("NewSession", () => {
     expect(await screen.findByAltText("gift.png")).toBeInTheDocument();
 
     fireEvent.keyDown(textbox, { key: "Enter" });
-    await waitFor(() => expect(updateProjectDraft).toHaveBeenCalledOnce());
+    await waitFor(() => expect(drafts.save).toHaveBeenCalledOnce());
     expect(textbox).toHaveValue("Я вообще не знаю, помоги пожалуйста");
 
     fireEvent.change(textbox, { target: { value: "Я вообще не знаю, помоги пожалуйстав" } });
     expect(textbox).toHaveValue("Я вообще не знаю, помоги пожалуйстав");
 
     await act(async () => {
-      projectDraftSave.resolve({
-        input: "Я вообще не знаю, помоги пожалуйста",
-        images: [
-          {
-            id: "gift",
-            name: "gift.png",
-            url: "data:image/png;base64,aW1hZ2U=",
-          },
-        ],
-        goalMode: false,
-        annotations: [],
-        updatedAt: 1,
-      });
+      stagingSave.resolve(true);
     });
 
     await waitFor(() => expect(textbox).toHaveValue("в"));
@@ -1359,8 +1728,8 @@ describe("NewSession", () => {
   });
 
   it("restores submitted text merged with a pre-staging keystroke when delivery rejects after commit", async () => {
-    const projectDraftSave = deferred<ThreadDraft>();
-    const updateProjectDraft = vi.fn().mockReturnValue(projectDraftSave.promise);
+    const stagingSave = deferred<boolean>();
+    drafts.save.mockReturnValueOnce(stagingSave.promise).mockResolvedValue(true);
     const delivery = deferred<"delivered">();
     let commit: (() => void) | undefined;
     const sendReliable = vi.fn((_id, _body, onCommitted) => {
@@ -1369,7 +1738,6 @@ describe("NewSession", () => {
     });
     connection.mockReturnValue(
       mockConnection({
-        updateProjectDraft,
         createProjectThread: vi.fn().mockResolvedValue({ thread }),
         sendReliable,
       }),
@@ -1379,17 +1747,11 @@ describe("NewSession", () => {
     const textbox = await screen.findByRole("textbox", { name: "Сообщение для Codex" });
     fireEvent.change(textbox, { target: { value: "Я вообще не знаю, помоги пожалуйста" } });
     fireEvent.keyDown(textbox, { key: "Enter" });
-    await waitFor(() => expect(updateProjectDraft).toHaveBeenCalledOnce());
+    await waitFor(() => expect(drafts.save).toHaveBeenCalledOnce());
     fireEvent.change(textbox, { target: { value: "Я вообще не знаю, помоги пожалуйстав" } });
 
     await act(async () => {
-      projectDraftSave.resolve({
-        input: "Я вообще не знаю, помоги пожалуйста",
-        images: [],
-        goalMode: false,
-        annotations: [],
-        updatedAt: 1,
-      });
+      stagingSave.resolve(true);
     });
 
     await waitFor(() => expect(textbox).toHaveValue("в"));

@@ -2302,12 +2302,11 @@ describe("GeminiNest worker memory sync", () => {
     const expectedHash2 = createHash("sha256").update(currentMemory).digest("hex");
     expect(engine.thread(workerThread.id).lastWorkerMemoryHash).toBe(expectedHash2);
 
-    // Verify persisted state.json contains only the compact sha256 hash, not full memory text.
-    await engine.save();
+    // Verify persisted state.json exported on close contains only the compact sha256 hash, not full memory text.
+    await engine.close();
     const savedState = await readFile(join(config.stateDir, "state.json"), "utf8");
     expect(savedState).toContain(expectedHash2);
     expect(savedState).not.toContain("Use <npm test> cleanly");
-    await engine.close();
 
     // Restart engine from disk: Turn 4 with same memory must NOT re-inject.
     const restarted = new Engine(config, () => fake as unknown as AcpClient);

@@ -5455,6 +5455,183 @@ describe("Activity", () => {
     expect(textarea).toHaveValue("помоги пожалуйста\n\nв");
   });
 
+  it("commits an existing-chat send immediately without waiting for in-flight PUT /draft and cleans up late server draft", async () => {
+    const api = threadApi();
+    let resolveInFlightDraft!: (value: ThreadDraft | null) => void;
+    api.updateThreadDraft
+      .mockImplementationOnce(
+        () =>
+          new Promise<ThreadDraft | null>((resolve) => {
+            resolveInFlightDraft = resolve;
+          }),
+      )
+      .mockResolvedValue(null);
+    let resolveDelivery!: (value: "delivered") => void;
+    const context = mockThreadConnection(api, summary);
+    context.sendReliable.mockImplementation((_threadId, _body, onCommitted?: () => void) => {
+      onCommitted?.();
+      return new Promise<"delivered">((resolve) => {
+        resolveDelivery = resolve;
+      });
+    });
+    renderThread();
+    const textarea = screen.getByRole("textbox", { name: "Сообщение для Codex" });
+
+    fireEvent.change(textarea, { target: { value: "Отправить мгновенно" } });
+    // Blur starts an in-flight PUT /threads/:id/draft right before clicking Send.
+    fireEvent.blur(textarea);
+    await waitFor(() => expect(api.updateThreadDraft).toHaveBeenCalledTimes(1));
+
+    fireEvent.click(screen.getByRole("button", { name: "Отправить" }));
+
+    // Optimistic message appears and composer clears immediately without awaiting PUT /draft.
+    await waitFor(() => expect(context.sendReliable).toHaveBeenCalledOnce());
+    expect(textarea).toHaveValue("");
+    expect(context.dispatch).toHaveBeenCalledWith({
+      type: "optimistic.add",
+      message: expect.objectContaining({ text: "Отправить мгновенно" }),
+    });
+
+    await act(async () => resolveDelivery("delivered"));
+    expect(textarea).toHaveValue("");
+
+    // Late resolution of the superseded PUT /draft must neither repopulate the composer
+    // nor leave a stale draft on the server.
+    await act(async () => {
+      resolveInFlightDraft({
+        input: "Отправить мгновенно",
+        images: [],
+        goalMode: false,
+        annotations: [],
+        updatedAt: 200,
+      });
+      await Promise.resolve();
+    });
+    expect(textarea).toHaveValue("");
+    expect(
+      context.dispatch.mock.calls.some(
+        ([action]) => action.type === "draft" && action.draft?.input === "Отправить мгновенно",
+      ),
+    ).toBe(false);
+    await waitFor(() =>
+      expect(api.updateThreadDraft).toHaveBeenCalledWith(
+        "thread",
+        expect.objectContaining({ input: "", images: [], goalMode: false, annotations: [] }),
+        { expectedUpdatedAt: 200 },
+      ),
+    );
+  });
+
+  it("does not wipe a newer draft when an older in-flight PUT /draft resolves after send", async () => {
+    const api = threadApi();
+    let resolveInFlightDraft!: (value: ThreadDraft | null) => void;
+    api.updateThreadDraft
+      .mockImplementationOnce(
+        () =>
+          new Promise<ThreadDraft | null>((resolve) => {
+            resolveInFlightDraft = resolve;
+          }),
+      )
+      .mockImplementation(async (_id, draft) => ({ ...draft, updatedAt: 300 }));
+    const context = mockThreadConnection(api, summary);
+    context.sendReliable.mockImplementation(async (_threadId, _body, onCommitted?: () => void) => {
+      onCommitted?.();
+      return "delivered";
+    });
+    renderThread();
+    const textarea = screen.getByRole("textbox", { name: "Сообщение для Codex" });
+
+    fireEvent.change(textarea, { target: { value: "Первое сообщение" } });
+    fireEvent.blur(textarea);
+    await waitFor(() => expect(api.updateThreadDraft).toHaveBeenCalledTimes(1));
+
+    fireEvent.click(screen.getByRole("button", { name: "Отправить" }));
+    await waitFor(() => expect(textarea).toHaveValue(""));
+
+    // User immediately starts typing the next message while old PUT /draft is still in flight.
+    fireEvent.change(textarea, { target: { value: "Новое следующее сообщение" } });
+
+    await act(async () => {
+      resolveInFlightDraft({
+        input: "Первое сообщение",
+        images: [],
+        goalMode: false,
+        annotations: [],
+        updatedAt: 200,
+      });
+      await Promise.resolve();
+    });
+
+    expect(textarea).toHaveValue("Новое следующее сообщение");
+    expect(
+      api.updateThreadDraft.mock.calls.some(
+        ([, draft, options]) => draft?.input === "" && options?.expectedUpdatedAt === 200,
+      ),
+    ).toBe(false);
+    await waitFor(() =>
+      expect(api.updateThreadDraft).toHaveBeenCalledWith(
+        "thread",
+        expect.objectContaining({ input: "Новое следующее сообщение" }),
+        { keepalive: false },
+      ),
+    );
+  });
+
+  it("clears a stale server draft when an in-flight PUT /draft resolves while sendReliable is still pending", async () => {
+    const api = threadApi();
+    let resolveInFlightDraft!: (value: ThreadDraft | null) => void;
+    api.updateThreadDraft
+      .mockImplementationOnce(
+        () =>
+          new Promise<ThreadDraft | null>((resolve) => {
+            resolveInFlightDraft = resolve;
+          }),
+      )
+      .mockResolvedValue(null);
+    let resolveDelivery!: (value: "delivered") => void;
+    const context = mockThreadConnection(api, summary);
+    context.sendReliable.mockImplementation((_threadId, _body, onCommitted?: () => void) => {
+      onCommitted?.();
+      return new Promise<"delivered">((resolve) => {
+        resolveDelivery = resolve;
+      });
+    });
+    renderThread();
+    const textarea = screen.getByRole("textbox", { name: "Сообщение для Codex" });
+
+    fireEvent.change(textarea, { target: { value: "Текст до доставки" } });
+    fireEvent.blur(textarea);
+    await waitFor(() => expect(api.updateThreadDraft).toHaveBeenCalledTimes(1));
+
+    fireEvent.click(screen.getByRole("button", { name: "Отправить" }));
+    await waitFor(() => expect(context.sendReliable).toHaveBeenCalledOnce());
+    expect(textarea).toHaveValue("");
+
+    // In-flight PUT /draft resolves BEFORE sendReliable finishes: must wait for send acceptance
+    // before clearing, and must not restore the text.
+    await act(async () => {
+      resolveInFlightDraft({
+        input: "Текст до доставки",
+        images: [],
+        goalMode: false,
+        annotations: [],
+        updatedAt: 250,
+      });
+      await Promise.resolve();
+    });
+    expect(textarea).toHaveValue("");
+    expect(api.updateThreadDraft).toHaveBeenCalledTimes(1);
+
+    await act(async () => resolveDelivery("delivered"));
+    await waitFor(() =>
+      expect(api.updateThreadDraft).toHaveBeenCalledWith(
+        "thread",
+        expect.objectContaining({ input: "", images: [], goalMode: false, annotations: [] }),
+        { expectedUpdatedAt: 250 },
+      ),
+    );
+  });
+
   it.each([
     { modifier: "Meta", keys: { metaKey: true } },
     { modifier: "Control", keys: { ctrlKey: true } },

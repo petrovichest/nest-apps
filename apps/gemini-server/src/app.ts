@@ -105,12 +105,12 @@ export async function buildApp(engine: Engine, options: BuildAppOptions = {}) {
       loadSettings: async () => engine.data.voiceSettings,
       saveSettings: async (settings) => {
         engine.data.voiceSettings = settings;
-        await engine.save();
+        await engine.saveRootKeys(["voiceSettings"]);
       },
       loadTimings: (profile) => engine.data.voiceTimings?.[profile],
       saveTimings: async (profile, samples) => {
         (engine.data.voiceTimings ??= {})[profile] = samples;
-        await engine.save();
+        await engine.saveRootKeys(["voiceTimings"]);
       },
     });
   await voice.readSettings();
@@ -374,7 +374,7 @@ export async function buildApp(engine: Engine, options: BuildAppOptions = {}) {
       throw new AppError("Настройки изменились. Обновите страницу.", 409, "conflict");
     engine.data.permission = body.preset;
     engine.data.permissionVersion++;
-    await engine.save();
+    await engine.saveRootKeys(["permission", "permissionVersion"]);
     engine.publish({ type: "permissions.changed", permissionSettings: engine.permissions() });
     return engine.permissions();
   });
@@ -397,7 +397,7 @@ export async function buildApp(engine: Engine, options: BuildAppOptions = {}) {
         engine.data.taskDefaults.classifyTasks = body.classifyTasks;
       else throw new AppError("Invalid classifyTasks");
     }
-    await engine.save();
+    await engine.saveRootKeys(["taskDefaults"]);
     engine.publish({ type: "taskDefaults.changed", taskDefaults: engine.data.taskDefaults });
     return engine.data.taskDefaults;
   });
@@ -405,7 +405,8 @@ export async function buildApp(engine: Engine, options: BuildAppOptions = {}) {
     const language = object(req.body).language;
     if (language !== "ru" && language !== "en") throw new AppError("Invalid language");
     engine.data.language = language;
-    await engine.save();
+    engine.data.uiLanguage = language;
+    await engine.saveRootKeys(["language", "uiLanguage"]);
     engine.publish({ type: "uiLanguage.changed", language });
     return { language };
   });
@@ -514,7 +515,7 @@ export async function buildApp(engine: Engine, options: BuildAppOptions = {}) {
     });
     (engine.data.skillOverrides ??= {})[targetPath] = body.enabled;
     await syncNativeSkillsConfig(config.nativeDir, engine.data.skillOverrides);
-    await engine.save();
+    await engine.saveRootKeys(["skillOverrides"]);
     engine.publish({ type: "skills.changed" });
     return { path: targetPath, enabled: body.enabled };
   });
@@ -559,12 +560,14 @@ export async function buildApp(engine: Engine, options: BuildAppOptions = {}) {
     if (engine.hasActiveRuns(req.params.id))
       throw new AppError("В проекте выполняются задачи.", 409, "conflict");
     engine.data.projects = engine.data.projects.filter((p) => p.id !== req.params.id);
+    const detachedThreads: string[] = [];
     for (const thread of Object.values(engine.data.threads))
       if (thread.detail.summary.projectId === req.params.id) {
         thread.detail.summary.projectId = null;
+        detachedThreads.push(thread.detail.summary.id);
         engine.changed(thread.detail.summary.id);
       }
-    await engine.save();
+    await engine.saveThreads(detachedThreads, ["projects"]);
     engine.publish({ type: "project.removed", projectId: req.params.id });
     return { deleted: true };
   });
@@ -577,7 +580,7 @@ export async function buildApp(engine: Engine, options: BuildAppOptions = {}) {
       throw new AppError("Invalid project position");
     engine.data.projects.splice(from, 1);
     engine.data.projects.splice(to, 0, project);
-    await engine.save();
+    await engine.saveRootKeys(["projects"]);
     engine.publish({ type: "projects.reordered", projects: engine.data.projects });
     return engine.data.projects;
   });
@@ -611,7 +614,7 @@ export async function buildApp(engine: Engine, options: BuildAppOptions = {}) {
         updatedAt: Date.now(),
       };
       engine.data.projectDrafts[req.params.id] = next;
-      await engine.save();
+      await engine.saveProjectDraft(req.params.id);
       engine.publish({ type: "projectDraft.changed", projectId: req.params.id, draft: next });
       return next;
     },
@@ -796,7 +799,7 @@ export async function buildApp(engine: Engine, options: BuildAppOptions = {}) {
         summary.unseen = false;
         if (action === "read") summary.unread = false;
       }
-      await engine.save();
+      await engine.saveThread(req.params.id);
       engine.changed(summary.id);
       return summary;
     });
@@ -811,7 +814,7 @@ export async function buildApp(engine: Engine, options: BuildAppOptions = {}) {
       )
         throw new AppError("Черновик изменился на другом устройстве.", 409, "draft_conflict");
       detail.draft = draft(req.body);
-      await engine.save();
+      await engine.saveThread(req.params.id);
       return detail.draft;
     },
   );
@@ -910,7 +913,7 @@ export async function buildApp(engine: Engine, options: BuildAppOptions = {}) {
       updatedAt: Date.now(),
     };
     (engine.data.userInputDrafts ??= {})[req.params.id] = saved;
-    await engine.save();
+    await engine.saveUserInputDraft(req.params.id);
     return saved;
   });
   app.addContentTypeParser("application/octet-stream", (_req, stream, done) => done(null, stream));

@@ -197,16 +197,88 @@ type LocalImageLoader = (path: string) => Promise<Blob>;
 type LocalArtifactOpener = (artifact: ArtifactDescriptor, opener: HTMLElement | null) => void;
 
 const ORCHESTRATION_CHANGED_PATH_LIMIT = 20;
-// A reopened project must await the previous workspace's final draft write.
+// A reopened project must await the previous workspace's final local/remote draft write.
+const pendingNewSessionLocalSaves = new Map<string, Promise<void>>();
 const pendingNewSessionDraftSaves = new Map<string, Promise<void>>();
 // A reopened project must not recover a submission still owned by its previous workspace.
 const pendingNewSessionSubmissions = new WeakMap<ApiClient, Map<string, Promise<void>>>();
+type StaleProjectDraftGuard = {
+  supersededPayloads: Map<string, number>;
+  supersededUpdatedAts: Set<number>;
+};
+// Suppresses stale project drafts (from a superseded in-flight PUT, WS broadcast, or failed cleanup PUT)
+// when /new is reopened in the same project on the same connection.
+const staleProjectDraftGuards = new WeakMap<ApiClient, Map<string, StaleProjectDraftGuard>>();
 function newSessionDraftSaveKey(
   settings: ApiClient["settings"],
   projectId: string,
   workerId?: string,
 ): string {
   return `${settings.baseUrl}\0${settings.token}\0${newSessionScopeKey(projectId, workerId)}`;
+}
+function projectDraftPayloadKey(value: UpdateThreadDraftRequest): string {
+  return JSON.stringify(normalizeNewSessionDraft(value));
+}
+function getOrCreateStaleProjectDraftGuard(api: ApiClient, scope: string): StaleProjectDraftGuard {
+  let byScope = staleProjectDraftGuards.get(api);
+  if (!byScope) {
+    byScope = new Map();
+    staleProjectDraftGuards.set(api, byScope);
+  }
+  let guard = byScope.get(scope);
+  if (!guard) {
+    guard = { supersededPayloads: new Map(), supersededUpdatedAts: new Set() };
+    byScope.set(scope, guard);
+  }
+  return guard;
+}
+function pruneStaleProjectDraftGuard(api: ApiClient, scope: string): void {
+  const byScope = staleProjectDraftGuards.get(api);
+  const guard = byScope?.get(scope);
+  if (guard && guard.supersededPayloads.size === 0 && guard.supersededUpdatedAts.size === 0) {
+    byScope!.delete(scope);
+  }
+}
+function trackSupersededProjectDraftPayload(
+  api: ApiClient,
+  scope: string,
+  payloadKey: string,
+): () => void {
+  const guard = getOrCreateStaleProjectDraftGuard(api, scope);
+  guard.supersededPayloads.set(payloadKey, (guard.supersededPayloads.get(payloadKey) ?? 0) + 1);
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    const current = staleProjectDraftGuards.get(api)?.get(scope);
+    if (!current) return;
+    const count = (current.supersededPayloads.get(payloadKey) ?? 1) - 1;
+    if (count <= 0) current.supersededPayloads.delete(payloadKey);
+    else current.supersededPayloads.set(payloadKey, count);
+    pruneStaleProjectDraftGuard(api, scope);
+  };
+}
+function markSupersededProjectDraftUpdatedAt(
+  api: ApiClient,
+  scope: string,
+  updatedAt: number,
+): void {
+  const guard = getOrCreateStaleProjectDraftGuard(api, scope);
+  guard.supersededUpdatedAts.add(updatedAt);
+  if (guard.supersededUpdatedAts.size > 32) {
+    const oldest = guard.supersededUpdatedAts.values().next().value;
+    if (oldest !== undefined) guard.supersededUpdatedAts.delete(oldest);
+  }
+}
+function isStaleProjectDraft(api: ApiClient, scope: string, draft: ThreadDraft | null): boolean {
+  if (!draft || !composerDraftHasContent(draft)) return false;
+  const guard = staleProjectDraftGuards.get(api)?.get(scope);
+  if (!guard) return false;
+  if (guard.supersededUpdatedAts.has(draft.updatedAt)) return true;
+  if (guard.supersededPayloads.size > 0) {
+    return guard.supersededPayloads.has(projectDraftPayloadKey(draft));
+  }
+  return false;
 }
 const QUESTION_REPLY_MESSAGE_ID_PREFIXES = ["user-input:", "async-answer:"] as const;
 
@@ -742,7 +814,13 @@ export function ThreadPage({
   const preparationDraftTouchedRef = useRef(false);
   const savedWorkerDraftUpdatedAtRef = useRef(0);
   const preparationDraftTimerRef = useRef<number | null>(null);
+  const preparationLocalSaveChainRef = useRef<Promise<void>>(Promise.resolve());
   const preparationDraftSaveChainRef = useRef<Promise<void>>(Promise.resolve());
+  const projectSubmissionSentRef = useRef(false);
+  const projectSubmissionAcceptedRef = useRef(false);
+  const sentProjectDraftUpdatedAtRef = useRef<number | undefined>(undefined);
+  const staleProjectDraftRef = useRef<ThreadDraft | null>(null);
+  const inFlightProjectDraftSupersedersRef = useRef(new Set<() => void>());
   const preparationHydrationRef = useRef<Promise<void> | null>(null);
   const preparationSendRetryRef = useRef<number | null>(null);
   const preparationSendAttemptsRef = useRef(0);
@@ -992,6 +1070,10 @@ export function ThreadPage({
   const savedDraftUpdatedAtRef = useRef(new Map<string, number | null>());
   const draftRevisionRef = useRef(0);
   const draftSaveChainRef = useRef<Promise<void>>(Promise.resolve());
+  const draftSendGenerationRef = useRef(new Map<string, number>());
+  const activeThreadSendsRef = useRef(new Map<string, number>());
+  const lastAcceptedSendGenerationRef = useRef(new Map<string, number>());
+  const staleServerDraftUpdatedAtRef = useRef(new Map<string, number>());
   const flushComposerDraftRef = useRef<
     (targetThreadId?: string, keepalive?: boolean) => Promise<void>
   >(() => Promise.resolve());
@@ -1512,72 +1594,190 @@ export function ThreadPage({
       .catch(() => undefined);
   }
 
+  function takeStaleProjectDraft(): ThreadDraft | null {
+    const stale = staleProjectDraftRef.current;
+    staleProjectDraftRef.current = null;
+    return stale;
+  }
+
+  async function performClearStaleProjectDraft(
+    projectId: string,
+    stale: ThreadDraft,
+    scope: string,
+  ): Promise<void> {
+    if (!composerDraftHasContent(stale)) return;
+    markSupersededProjectDraftUpdatedAt(api, scope, stale.updatedAt);
+    try {
+      const cleared = await api.updateProjectDraft(
+        projectId,
+        normalizeNewSessionDraft(stale),
+        emptyComposerDraft(),
+        { expectedUpdatedAt: stale.updatedAt },
+      );
+      dispatch({ type: "projectDraft", projectId, draft: cleared });
+    } catch {
+      // Keep stale.updatedAt guarded so reopening /new ignores it and retries cleanup.
+    }
+  }
+
+  function enqueueClearStaleProjectDraft(
+    projectId: string,
+    stale: ThreadDraft,
+    saveKey: string,
+    scope: string,
+  ): Promise<void> {
+    if (!composerDraftHasContent(stale)) return Promise.resolve();
+    markSupersededProjectDraftUpdatedAt(api, scope, stale.updatedAt);
+    const completion = (
+      pendingNewSessionDraftSaves.get(saveKey) ?? preparationDraftSaveChainRef.current
+    )
+      .catch(() => undefined)
+      .then(() => performClearStaleProjectDraft(projectId, stale, scope))
+      .finally(() => {
+        if (pendingNewSessionDraftSaves.get(saveKey) === completion) {
+          pendingNewSessionDraftSaves.delete(saveKey);
+        }
+      });
+    preparationDraftSaveChainRef.current = completion;
+    pendingNewSessionDraftSaves.set(saveKey, completion);
+    return completion;
+  }
+
+  function enqueuePreparationLocalSave(snapshot: NewSessionPreparation): Promise<boolean> {
+    const draftWorkerId = initialNewSessionRef.current.workerId;
+    const key = newSessionDraftSaveKey(api.settings, snapshot.projectId, draftWorkerId);
+    const request = (pendingNewSessionLocalSaves.get(key) ?? preparationLocalSaveChainRef.current)
+      .catch(() => undefined)
+      .then(async () => {
+        if (!draftWorkerId && !snapshot.submission && !snapshot.voiceSubmission) return true;
+        const saved = await saveNewSessionDraft(
+          api.settings,
+          snapshot.projectId,
+          snapshot.value,
+          {
+            ...(draftWorkerId ? { workerId: draftWorkerId } : {}),
+            ...(!draftWorkerId && snapshot.workerId ? { selectedWorkerId: snapshot.workerId } : {}),
+            ...(!draftWorkerId && snapshot.workerSession
+              ? { selectedWorkerSession: snapshot.workerSession }
+              : {}),
+            clientCreationId: snapshot.clientCreationId,
+            phase: snapshot.phase,
+            threadId: snapshot.threadId,
+            thread: snapshot.thread,
+            ...(snapshot.threadDraftUpdatedAt !== undefined
+              ? { threadDraftUpdatedAt: snapshot.threadDraftUpdatedAt }
+              : {}),
+            revision: snapshot.revision,
+            settings: snapshot.settings,
+            submission: snapshot.submission,
+            voiceSubmission: snapshot.voiceSubmission,
+            sharedDraftUpdatedAt: snapshot.sharedDraftUpdatedAt,
+            attachments: snapshot.attachments,
+          },
+          ...(snapshot.workerDraftUpdatedAt === undefined
+            ? ([] as const)
+            : ([snapshot.workerDraftUpdatedAt] as const)),
+        );
+        if (saved && snapshot.workerDraftUpdatedAt !== undefined) {
+          savedWorkerDraftUpdatedAtRef.current = Math.max(
+            savedWorkerDraftUpdatedAtRef.current,
+            snapshot.workerDraftUpdatedAt,
+          );
+        }
+        if (!saved && preparationAliveRef.current) setStorageWarning(true);
+        return saved;
+      });
+    const completion = request
+      .then(
+        () => undefined,
+        () => undefined,
+      )
+      .finally(() => {
+        if (pendingNewSessionLocalSaves.get(key) === completion)
+          pendingNewSessionLocalSaves.delete(key);
+      });
+    preparationLocalSaveChainRef.current = completion;
+    pendingNewSessionLocalSaves.set(key, completion);
+    return request;
+  }
+
   function enqueuePreparationSave(
     snapshot: NewSessionPreparation,
     keepalive = false,
   ): Promise<boolean> {
+    // Staging and voice submissions must persist locally right away without waiting
+    // behind any in-flight network PUT /projects/:id/draft.
+    if (
+      snapshot.submission?.staged ||
+      snapshot.voiceSubmission ||
+      snapshot.sharedBase === undefined
+    ) {
+      return enqueuePreparationLocalSave(snapshot);
+    }
     const draftWorkerId = initialNewSessionRef.current.workerId;
     const key = newSessionDraftSaveKey(api.settings, snapshot.projectId, draftWorkerId);
+    const localSave = enqueuePreparationLocalSave(snapshot);
     const request = (pendingNewSessionDraftSaves.get(key) ?? preparationDraftSaveChainRef.current)
       .catch(() => undefined)
       .then(async () => {
-        const persistSubmission = async () => {
-          if (!draftWorkerId && !snapshot.submission && !snapshot.voiceSubmission) return true;
-          const saved = await saveNewSessionDraft(
-            api.settings,
-            snapshot.projectId,
-            snapshot.value,
-            {
-              ...(draftWorkerId ? { workerId: draftWorkerId } : {}),
-              ...(!draftWorkerId && snapshot.workerId
-                ? { selectedWorkerId: snapshot.workerId }
-                : {}),
-              ...(!draftWorkerId && snapshot.workerSession
-                ? { selectedWorkerSession: snapshot.workerSession }
-                : {}),
-              clientCreationId: snapshot.clientCreationId,
-              phase: snapshot.phase,
-              threadId: snapshot.threadId,
-              thread: snapshot.thread,
-              ...(snapshot.threadDraftUpdatedAt !== undefined
-                ? { threadDraftUpdatedAt: snapshot.threadDraftUpdatedAt }
-                : {}),
-              revision: snapshot.revision,
-              settings: snapshot.settings,
-              submission: snapshot.submission,
-              voiceSubmission: snapshot.voiceSubmission,
-              sharedDraftUpdatedAt: snapshot.sharedDraftUpdatedAt,
-              attachments: snapshot.attachments,
-            },
-            ...(snapshot.workerDraftUpdatedAt === undefined
-              ? ([] as const)
-              : ([snapshot.workerDraftUpdatedAt] as const)),
-          );
-          if (saved && snapshot.workerDraftUpdatedAt !== undefined) {
-            savedWorkerDraftUpdatedAtRef.current = Math.max(
-              savedWorkerDraftUpdatedAtRef.current,
-              snapshot.workerDraftUpdatedAt,
-            );
-          }
-          return saved;
-        };
-        let saved = await persistSubmission();
-        if (!saved && preparationAliveRef.current) setStorageWarning(true);
-        if (!saved && snapshot.voiceSubmission) return false;
-        // Staging clears the local composer, but the shared draft remains until enqueue succeeds.
+        let saved = await localSave;
         if (
-          !snapshot.submission?.staged &&
-          !snapshot.voiceSubmission &&
-          snapshot.sharedBase !== undefined
+          earlySubmissionRef.current?.staged ||
+          preparationRef.current.submission?.staged ||
+          preparationRef.current.voiceSubmission ||
+          preparationDiscardRef.current
         ) {
-          const value = snapshot.submission?.draft ?? snapshot.value;
-          const base = normalizeNewSessionDraft(snapshot.sharedBase ?? emptyComposerDraft());
-          if (JSON.stringify(normalizeNewSessionDraft(value)) !== JSON.stringify(base)) {
+          return saved;
+        }
+        const value = snapshot.submission?.draft ?? snapshot.value;
+        const base = normalizeNewSessionDraft(snapshot.sharedBase ?? emptyComposerDraft());
+        if (JSON.stringify(normalizeNewSessionDraft(value)) !== JSON.stringify(base)) {
+          const scope = newSessionScopeKey(snapshot.projectId, draftWorkerId);
+          const payloadKey = projectDraftPayloadKey(value);
+          const supersededPayload: { release: (() => void) | null } = { release: null };
+          const markInFlightSuperseded = () => {
+            if (!supersededPayload.release) {
+              supersededPayload.release = trackSupersededProjectDraftPayload(
+                api,
+                scope,
+                payloadKey,
+              );
+            }
+          };
+          inFlightProjectDraftSupersedersRef.current.add(markInFlightSuperseded);
+          try {
             const draft = await api.updateProjectDraft(snapshot.projectId, base, value, {
               keepalive,
             });
             snapshot.sharedDraftUpdatedAt = draft.updatedAt;
             snapshot.sharedBase = draft;
+            if (projectSubmissionAcceptedRef.current) {
+              if (draft.updatedAt !== sentProjectDraftUpdatedAtRef.current) {
+                await performClearStaleProjectDraft(snapshot.projectId, draft, scope);
+              } else if (composerDraftHasContent(draft)) {
+                markSupersededProjectDraftUpdatedAt(api, scope, draft.updatedAt);
+              }
+              return saved;
+            }
+            if (
+              earlySubmissionRef.current?.staged ||
+              preparationRef.current.submission?.staged ||
+              preparationRef.current.voiceSubmission ||
+              preparationDiscardRef.current
+            ) {
+              if (!projectSubmissionSentRef.current) {
+                if (preparationRef.current.projectId === snapshot.projectId) {
+                  preparationRef.current.sharedBase = draft;
+                  preparationRef.current.sharedDraftUpdatedAt = draft.updatedAt;
+                }
+              } else if (draft.updatedAt !== sentProjectDraftUpdatedAtRef.current) {
+                if (composerDraftHasContent(draft)) {
+                  markSupersededProjectDraftUpdatedAt(api, scope, draft.updatedAt);
+                }
+                staleProjectDraftRef.current = draft;
+              }
+              return saved;
+            }
             dispatch({ type: "projectDraft", projectId: snapshot.projectId, draft });
             if (
               preparationGenerationActive(preparationGenerationRef.current) &&
@@ -1603,11 +1803,20 @@ export function ThreadPage({
                 }
                 snapshot.submission = current.submission;
               } else if (!current.submission) {
-                current.value = mergeProjectDraft(draft, value, current.value);
-                commitComposerDraft({ threadId, value: current.value });
+                const merged = mergeProjectDraft(draft, value, current.value);
+                const changed =
+                  JSON.stringify(normalizeNewSessionDraft(merged)) !==
+                  JSON.stringify(normalizeNewSessionDraft(current.value));
+                current.value = merged;
+                if (changed) commitComposerDraft({ threadId, value: merged });
               }
             }
-            saved = (await persistSubmission()) && saved;
+            if (draftWorkerId || snapshot.submission || snapshot.voiceSubmission) {
+              saved = (await enqueuePreparationLocalSave(snapshot)) && saved;
+            }
+          } finally {
+            inFlightProjectDraftSupersedersRef.current.delete(markInFlightSuperseded);
+            supersededPayload.release?.();
           }
         }
         return saved;
@@ -1944,6 +2153,30 @@ export function ThreadPage({
     setComposerInputSyncRevision((revision) => revision + 1);
   }
 
+  function clearStaleServerDraft(targetThreadId: string, expectedUpdatedAt: number): void {
+    if (
+      pendingDraftsRef.current.has(targetThreadId) ||
+      (activeThreadSendsRef.current.get(targetThreadId) ?? 0) > 0 ||
+      (activeThreadIdRef.current === targetThreadId &&
+        composerDraftHasContent(currentComposerDraft(targetThreadId)))
+    ) {
+      return;
+    }
+    void api
+      .updateThreadDraft(targetThreadId, emptyComposerDraft(), { expectedUpdatedAt })
+      .then((cleared) => {
+        if (
+          !pendingDraftsRef.current.has(targetThreadId) &&
+          (activeThreadIdRef.current !== targetThreadId ||
+            !composerDraftHasContent(currentComposerDraft(targetThreadId)))
+        ) {
+          savedDraftUpdatedAtRef.current.set(targetThreadId, cleared?.updatedAt ?? null);
+          dispatch({ type: "draft", threadId: targetThreadId, draft: cleared });
+        }
+      })
+      .catch(() => undefined);
+  }
+
   function persistPendingDraft(targetThreadId: string, keepalive = false): Promise<void> {
     if (!pendingDraftsRef.current.has(targetThreadId)) return draftSaveChainRef.current;
     const request = draftSaveChainRef.current
@@ -1951,10 +2184,44 @@ export function ThreadPage({
       .then(async () => {
         const pending = pendingDraftsRef.current.get(targetThreadId);
         if (!pending) return;
+        const sendGenAtStart = draftSendGenerationRef.current.get(targetThreadId) ?? 0;
         try {
           await saveLocalDraft(api.settings, targetThreadId, pending.value, pending.localUpdatedAt);
-          if (pendingDraftsRef.current.get(targetThreadId)?.revision !== pending.revision) return;
+          if (pendingDraftsRef.current.get(targetThreadId)?.revision !== pending.revision) {
+            const currentSendGen = draftSendGenerationRef.current.get(targetThreadId) ?? 0;
+            if (
+              currentSendGen !== sendGenAtStart &&
+              !pendingDraftsRef.current.has(targetThreadId) &&
+              (activeThreadSendsRef.current.get(targetThreadId) ?? 0) === 0 &&
+              (lastAcceptedSendGenerationRef.current.get(targetThreadId) ?? 0) >= currentSendGen &&
+              (activeThreadIdRef.current !== targetThreadId ||
+                !composerDraftHasContent(currentComposerDraft(targetThreadId)))
+            ) {
+              await deleteLocalDraft(api.settings, targetThreadId).catch(() => undefined);
+            }
+            return;
+          }
           const saved = await api.updateThreadDraft(targetThreadId, pending.value, { keepalive });
+          const currentSendGen = draftSendGenerationRef.current.get(targetThreadId) ?? 0;
+          if (currentSendGen !== sendGenAtStart) {
+            // A send superseded this in-flight draft save. Never restore sent text into the
+            // composer; if the late PUT left a draft on the server, clear it in the background
+            // once the send is accepted and no newer local draft exists.
+            if (saved && composerDraftHasContent(saved)) {
+              const activeSends = activeThreadSendsRef.current.get(targetThreadId) ?? 0;
+              const acceptedGen = lastAcceptedSendGenerationRef.current.get(targetThreadId) ?? 0;
+              if (activeSends > 0) {
+                const previous = staleServerDraftUpdatedAtRef.current.get(targetThreadId);
+                staleServerDraftUpdatedAtRef.current.set(
+                  targetThreadId,
+                  previous === undefined ? saved.updatedAt : Math.max(previous, saved.updatedAt),
+                );
+              } else if (acceptedGen >= currentSendGen) {
+                clearStaleServerDraft(targetThreadId, saved.updatedAt);
+              }
+            }
+            return;
+          }
           if (pendingDraftsRef.current.get(targetThreadId)?.revision !== pending.revision) return;
           pendingDraftsRef.current.delete(targetThreadId);
           await confirmLocalDraft(api.settings, targetThreadId, saved, pending.localUpdatedAt);
@@ -1988,6 +2255,7 @@ export function ThreadPage({
   ): void {
     const revision = ++draftRevisionRef.current;
     const localUpdatedAt = Date.now();
+    staleServerDraftUpdatedAtRef.current.delete(targetThreadId);
     pendingDraftsRef.current.set(targetThreadId, { revision, value, localUpdatedAt });
     if (draftTimerRef.current) {
       window.clearTimeout(draftTimerRef.current.timer);
@@ -2274,15 +2542,13 @@ export function ThreadPage({
         delete preparationRef.current.voiceSubmission;
         await deletePreparationPersistence(activeProject.id);
         if (projectDraftBase) {
-          void api
-            .updateProjectDraft(
-              activeProject.id,
-              normalizeNewSessionDraft(projectDraftBase),
-              emptyComposerDraft(),
-              { expectedUpdatedAt: projectDraftBase.updatedAt },
-            )
-            .then((draft) => dispatch({ type: "projectDraft", projectId: activeProject.id, draft }))
-            .catch(() => undefined);
+          const voiceWorkerId = initialNewSessionRef.current.workerId;
+          void enqueueClearStaleProjectDraft(
+            activeProject.id,
+            projectDraftBase,
+            newSessionDraftSaveKey(api.settings, activeProject.id, voiceWorkerId),
+            newSessionScopeKey(activeProject.id, voiceWorkerId),
+          );
         }
       } catch (caught) {
         if (caught === PREPARATION_SUPERSEDED) return;
@@ -2415,10 +2681,30 @@ export function ThreadPage({
     if (workerId && newSessionHydrated) return;
     let active = true;
     const generation = preparationGenerationRef.current;
+    const projectId = newSessionProject.id;
+    const scope = newSessionScopeKey(projectId, workerId);
+    const saveKey = newSessionDraftSaveKey(api.settings, projectId, workerId);
+    const admitted = initialNewSessionRef.current.admitted;
+
+    const filterStaleRemoteDraft = (fetched: ThreadDraft | null): ThreadDraft | null => {
+      if (fetched && isStaleProjectDraft(api, scope, fetched)) {
+        void enqueueClearStaleProjectDraft(projectId, fetched, saveKey, scope);
+        return null;
+      }
+      return fetched;
+    };
+
+    const readRemoteProjectDraft = async (): Promise<ThreadDraft | null> => {
+      while (true) {
+        const previousRemoteSave = pendingNewSessionDraftSaves.get(saveKey);
+        if (!previousRemoteSave) break;
+        await previousRemoteSave.catch(() => undefined);
+      }
+      return filterStaleRemoteDraft((await api.readProjectDraft(projectId)) ?? null);
+    };
+
     const hydration = (async () => {
-      const submission = pendingNewSessionSubmissions
-        .get(api)
-        ?.get(newSessionScopeKey(newSessionProject.id, workerId));
+      const submission = pendingNewSessionSubmissions.get(api)?.get(scope);
       if (
         submission !== preparationOperationRef.current &&
         submission !== preparationVoiceOperationRef.current
@@ -2426,25 +2712,63 @@ export function ThreadPage({
         await submission?.catch(() => undefined);
       }
       if (!active || !preparationGenerationActive(generation)) return;
-      await pendingNewSessionDraftSaves.get(
-        newSessionDraftSaveKey(api.settings, newSessionProject.id, workerId),
-      );
-      const remote = workerId ? undefined : await api.readProjectDraft(newSessionProject.id);
-      if (!active || !preparationGenerationActive(generation)) return;
+
       if (preparationRef.current.sharedBase !== undefined) {
-        acceptProjectDraft(remote ?? null);
+        if (!workerId) {
+          void readRemoteProjectDraft()
+            .then((remote) => {
+              if (!active || !preparationGenerationActive(generation)) return;
+              acceptProjectDraft(remote);
+            })
+            .catch(() => undefined);
+        }
         return;
       }
-      const local = await loadNewSessionDraft(api.settings, newSessionProject.id, workerId);
+
+      const previousLocalSave = pendingNewSessionLocalSaves.get(saveKey);
+      if (previousLocalSave) await previousLocalSave.catch(() => undefined);
+      if (!active || !preparationGenerationActive(generation)) return;
+
+      let remote: ThreadDraft | null | undefined;
+      let backgroundRemotePromise: Promise<ThreadDraft | null> | null = null;
+      const remoteState: { settled: boolean; value: ThreadDraft | null } = {
+        settled: false,
+        value: null,
+      };
+
+      if (!workerId) {
+        if (admitted) {
+          const previousRemoteSave = pendingNewSessionDraftSaves.get(saveKey);
+          const rawRemote = previousRemoteSave
+            ? readRemoteProjectDraft()
+            : Promise.resolve(api.readProjectDraft(projectId));
+          backgroundRemotePromise = rawRemote.then((value) => {
+            const normalized = filterStaleRemoteDraft(value ?? null);
+            remoteState.settled = true;
+            remoteState.value = normalized;
+            return normalized;
+          });
+          void backgroundRemotePromise.catch(() => undefined);
+        } else {
+          remote = await readRemoteProjectDraft();
+          if (!active || !preparationGenerationActive(generation)) return;
+        }
+      }
+
+      const local = await loadNewSessionDraft(api.settings, projectId, workerId);
       const stored =
         local && (local.submission || local.voiceSubmission || (workerId && !local.threadId))
           ? local
           : null;
       if (!active || !preparationGenerationActive(generation)) return;
-      if (!workerId && !stored && !remote && !initialNewSessionRef.current.admitted) {
+      if (!workerId && !stored && !remote && !admitted) {
         setNewSessionRejected(true);
         setNewSessionHydrated(true);
         return;
+      }
+
+      if (admitted && !workerId) {
+        remote = remoteState.settled ? remoteState.value : null;
       }
 
       const current = preparationRef.current;
@@ -2496,7 +2820,7 @@ export function ThreadPage({
       if (recoveredSession) setRecoveredWorkerSession(recoveredSession);
       preparationRef.current = {
         ...current,
-        projectId: newSessionProject.id,
+        projectId,
         workerId: current.workerId ?? recoveredWorkerId,
         workerSession: current.workerSession ?? recoveredSession,
         workerDraftUpdatedAt: workerId
@@ -2508,7 +2832,7 @@ export function ThreadPage({
             : (stored?.clientCreationId ?? current.clientCreationId),
         value,
         settings,
-        sharedBase: remote,
+        sharedBase: workerId ? undefined : (remote ?? null),
         sharedDraftUpdatedAt: stored?.sharedDraftUpdatedAt ?? remote?.updatedAt,
         phase: storedThreadId ? "transferring" : "creating",
         threadId: storedThreadId,
@@ -2540,8 +2864,26 @@ export function ThreadPage({
         });
       }
       setNewSessionAdmitted(true);
-      await enqueuePreparationSave(snapshotPreparation());
+      await enqueuePreparationLocalSave(snapshotPreparation());
       if (active && preparationGenerationActive(generation)) setNewSessionHydrated(true);
+
+      if (backgroundRemotePromise && !remoteState.settled) {
+        void backgroundRemotePromise
+          .then((lateRemote) => {
+            if (!active || !preparationGenerationActive(generation)) return;
+            const latest = preparationRef.current;
+            if (!latest.active || latest.submission || latest.voiceSubmission) return;
+            if (isStaleProjectDraft(api, scope, lateRemote)) return;
+            if (lateRemote && (latest.sharedBase?.updatedAt ?? -1) >= lateRemote.updatedAt) return;
+            if (!preparationDraftTouchedRef.current) {
+              acceptProjectDraft(lateRemote);
+            } else if (lateRemote) {
+              latest.sharedBase = lateRemote;
+              latest.sharedDraftUpdatedAt = lateRemote.updatedAt;
+            }
+          })
+          .catch(() => undefined);
+      }
     })();
     preparationHydrationRef.current = hydration;
     void hydration.catch((caught: unknown) => {
@@ -2696,16 +3038,21 @@ export function ThreadPage({
       current.sharedBase === undefined
     )
       return;
+    const scope = newSessionScopeKey(current.projectId, initialNewSessionRef.current.workerId);
+    if (isStaleProjectDraft(api, scope, remote)) return;
     if (remote && (current.sharedBase?.updatedAt ?? -1) >= remote.updatedAt) return;
     const value = mergeProjectDraft(
       remote ?? emptyComposerDraft(),
       current.sharedBase ?? emptyComposerDraft(),
       current.value,
     );
+    const changed =
+      JSON.stringify(normalizeNewSessionDraft(value)) !==
+      JSON.stringify(normalizeNewSessionDraft(current.value));
     current.sharedBase = remote;
     current.sharedDraftUpdatedAt = remote?.updatedAt;
     current.value = value;
-    commitComposerDraft({ threadId, value });
+    if (changed) commitComposerDraft({ threadId, value });
   }
 
   useEffect(() => {
@@ -2898,7 +3245,10 @@ export function ThreadPage({
       const revision = composerEditRevisionRef.current;
       await flushComposerDraftEvent();
       await draftSaveChainRef.current;
-      await Promise.all(pendingNewSessionDraftSaves.values());
+      await Promise.all([
+        ...pendingNewSessionLocalSaves.values(),
+        ...pendingNewSessionDraftSaves.values(),
+      ]);
       if (pendingDraftsRef.current.size || composerEditRevisionRef.current !== revision)
         throw new Error("Composer draft is not saved");
     });
@@ -3331,12 +3681,14 @@ export function ThreadPage({
   async function cleanupAcceptedDraft(
     targetThreadId: string,
     clearedEditRevision: number,
+    sentDraftUpdatedAt?: number | null,
   ): Promise<void> {
     const hasPendingLocalDraft = () =>
       activeThreadIdRef.current === targetThreadId &&
       (composerEditRevisionRef.current !== clearedEditRevision ||
         composerDraftHasContent(currentComposerDraft(targetThreadId)));
     if (hasPendingLocalDraft()) {
+      staleServerDraftUpdatedAtRef.current.delete(targetThreadId);
       persistDraftAfterAcceptedSend(
         targetThreadId,
         structuredClone(currentComposerDraft(targetThreadId)),
@@ -3349,6 +3701,7 @@ export function ThreadPage({
       // Delivery is authoritative; local cleanup is best-effort.
     }
     if (hasPendingLocalDraft()) {
+      staleServerDraftUpdatedAtRef.current.delete(targetThreadId);
       persistDraftAfterAcceptedSend(
         targetThreadId,
         structuredClone(currentComposerDraft(targetThreadId)),
@@ -3359,6 +3712,13 @@ export function ThreadPage({
     savedDraftUpdatedAtRef.current.set(targetThreadId, null);
     dispatch({ type: "draft", threadId: targetThreadId, draft: null });
     clearLegacyAnnotations(targetThreadId);
+    const staleUpdatedAt = staleServerDraftUpdatedAtRef.current.get(targetThreadId);
+    if (staleUpdatedAt !== undefined) {
+      staleServerDraftUpdatedAtRef.current.delete(targetThreadId);
+      if (staleUpdatedAt !== sentDraftUpdatedAt) {
+        clearStaleServerDraft(targetThreadId, staleUpdatedAt);
+      }
+    }
   }
 
   async function preserveAcceptedDraft(
@@ -3386,7 +3746,7 @@ export function ThreadPage({
 
   async function deletePreparationPersistence(projectId: string): Promise<void> {
     try {
-      await preparationDraftSaveChainRef.current.catch(() => undefined);
+      await preparationLocalSaveChainRef.current.catch(() => undefined);
       await deleteNewSessionDraft(api.settings, projectId, initialNewSessionRef.current.workerId);
     } catch {
       // The created thread and its local draft are already authoritative.
@@ -3483,6 +3843,7 @@ export function ThreadPage({
       deliveryCommitted = true;
       dispatch({ type: "optimistic.add", message: optimisticMessage });
       if (activeThreadIdRef.current === targetThreadId) {
+        draftTouchedThreadsRef.current.add(targetThreadId);
         const remaining =
           composerEditRevisionRef.current === submittedEditRevision
             ? emptyComposerDraft()
@@ -3504,8 +3865,20 @@ export function ThreadPage({
     setBusy(true);
     setError(null);
     scrollTargetMessageId.current = clientMessageId;
+    if (draftTimerRef.current?.threadId === targetThreadId) {
+      window.clearTimeout(draftTimerRef.current.timer);
+      draftTimerRef.current = null;
+    }
+    pendingDraftsRef.current.delete(targetThreadId);
+    const sendGen = (draftSendGenerationRef.current.get(targetThreadId) ?? 0) + 1;
+    draftSendGenerationRef.current.set(targetThreadId, sendGen);
+    activeThreadSendsRef.current.set(
+      targetThreadId,
+      (activeThreadSendsRef.current.get(targetThreadId) ?? 0) + 1,
+    );
+    const sentDraftUpdatedAt = savedDraftUpdatedAtRef.current.get(targetThreadId) ?? null;
+    let sendAccepted = false;
     try {
-      await flushComposerDraftEvent(targetThreadId);
       const delivery = await sendReliable(
         targetThreadId,
         {
@@ -3513,7 +3886,7 @@ export function ThreadPage({
           ...(application.supportsSteering
             ? {
                 deliveryMode: steering ? "steer" : "queue",
-                draftUpdatedAt: savedDraftUpdatedAtRef.current.get(targetThreadId) ?? null,
+                draftUpdatedAt: sentDraftUpdatedAt,
               }
             : {}),
           ...pastedText(trimPastedMessage(submittedDraft.input, submittedDraft)),
@@ -3529,6 +3902,11 @@ export function ThreadPage({
         { draft: submittedDraft },
       );
       commitDelivery();
+      sendAccepted = true;
+      lastAcceptedSendGenerationRef.current.set(
+        targetThreadId,
+        Math.max(lastAcceptedSendGenerationRef.current.get(targetThreadId) ?? 0, sendGen),
+      );
       releaseSubmittedMessageClaim(messageClaimKey);
       if (intent === "immediate" && !steering && delivery === "delivered") {
         try {
@@ -3562,9 +3940,14 @@ export function ThreadPage({
       );
       setBusy(false);
       return;
+    } finally {
+      const remaining = Math.max(0, (activeThreadSendsRef.current.get(targetThreadId) ?? 1) - 1);
+      if (remaining === 0) activeThreadSendsRef.current.delete(targetThreadId);
+      else activeThreadSendsRef.current.set(targetThreadId, remaining);
+      if (!sendAccepted) staleServerDraftUpdatedAtRef.current.delete(targetThreadId);
     }
     try {
-      await cleanupAcceptedDraft(targetThreadId, clearedEditRevision);
+      await cleanupAcceptedDraft(targetThreadId, clearedEditRevision, sentDraftUpdatedAt);
     } finally {
       setBusy(false);
     }
@@ -3646,13 +4029,23 @@ export function ThreadPage({
       window.clearTimeout(preparationSendRetryRef.current);
       preparationSendRetryRef.current = null;
     }
+    if (preparationDraftTimerRef.current !== null) {
+      window.clearTimeout(preparationDraftTimerRef.current);
+      preparationDraftTimerRef.current = null;
+    }
     earlySubmitRef.current = true;
     preparationClaimedForSubmitRef.current = true;
+    projectSubmissionSentRef.current = false;
+    projectSubmissionAcceptedRef.current = false;
+    sentProjectDraftUpdatedAtRef.current = undefined;
+    staleProjectDraftRef.current = null;
+    for (const supersede of inFlightProjectDraftSupersedersRef.current) supersede();
     setBusy(true);
     setError(null);
     const submittedAttachmentScope = attachmentScopeRef.current;
     attachmentScopeRef.current += 1;
     setAttachmentScope(attachmentScopeRef.current);
+    const hasPendingAttachments = pendingAttachmentScopesRef.current.has(submittedAttachmentScope);
     earlySubmissionRef.current = {
       id: clientMessageId,
       intent,
@@ -3666,7 +4059,7 @@ export function ThreadPage({
         JSON.stringify(submittedDraft) !== JSON.stringify(preparationRef.current.value)
           ? -1
           : composerEditRevisionRef.current,
-      staged: recoveredSubmission?.staged,
+      staged: recoveredSubmission?.staged || !hasPendingAttachments,
       composerCleared: recoveredSubmission?.staged === true,
     };
     preparationRef.current.submission = {
@@ -3674,29 +4067,46 @@ export function ThreadPage({
       intent,
       input: submittedInput,
       draft: submittedDraft,
+      ...(recoveredSubmission?.staged ? { staged: true } : {}),
     };
-    // Persist the submission identity before any asynchronous creation or navigation.
-    const preparationFlush = flushComposerDraftEvent();
+    // Persist the submission locally right away without awaiting network PUT /projects/:id/draft.
+    const initialLocalSave = enqueuePreparationLocalSave(snapshotPreparation());
 
     let activatedThreadId: string | null = null;
     let accepted = false;
     let deliveryCommitted = false;
     let stagedInPreparation = recoveredSubmission?.staged === true;
     try {
-      await preparationFlush;
-      await waitForPendingAttachments(submittedAttachmentScope);
-      assertPreparationGeneration(generation);
       const submission = earlySubmissionRef.current;
-      let completeDraft = structuredClone(submission?.draft ?? submittedDraft);
-      const completeInput = submission?.input ?? submittedInput;
-      preparationRef.current.submission = {
-        id: clientMessageId,
-        intent,
-        input: completeInput,
-        draft: completeDraft,
-      };
-      if (submission) submission.staged = true;
-      const staged = await enqueuePreparationSave(snapshotPreparation());
+      let completeDraft: UpdateThreadDraftRequest;
+      let completeInput: string;
+      let staged: boolean;
+      if (hasPendingAttachments) {
+        await initialLocalSave;
+        await waitForPendingAttachments(submittedAttachmentScope);
+        assertPreparationGeneration(generation);
+        completeDraft = structuredClone(submission?.draft ?? submittedDraft);
+        completeInput = submission?.input ?? submittedInput;
+        preparationRef.current.submission = {
+          id: clientMessageId,
+          intent,
+          input: completeInput,
+          draft: completeDraft,
+        };
+        if (submission) submission.staged = true;
+        staged = await enqueuePreparationLocalSave(snapshotPreparation());
+      } else {
+        staged = await initialLocalSave;
+        assertPreparationGeneration(generation);
+        completeDraft = structuredClone(submission?.draft ?? submittedDraft);
+        completeInput = submission?.input ?? submittedInput;
+        preparationRef.current.submission = {
+          id: clientMessageId,
+          intent,
+          input: completeInput,
+          draft: completeDraft,
+        };
+      }
       assertPreparationGeneration(generation);
       if (staged) {
         stagedInPreparation = true;
@@ -3797,6 +4207,9 @@ export function ThreadPage({
       // preparation -> outbox transfer, before the URL changes to the real thread.
       await flushPreparation();
       assertPreparationGeneration(generation);
+      const projectDraftUpdatedAt = preparationRef.current.sharedDraftUpdatedAt;
+      projectSubmissionSentRef.current = true;
+      sentProjectDraftUpdatedAtRef.current = projectDraftUpdatedAt;
       const delivery = await sendReliable(
         thread.id,
         {
@@ -3811,11 +4224,11 @@ export function ThreadPage({
           ...(completeDraft.files?.length ? { files: completeDraft.files } : {}),
           ...(completeDraft.goalMode ? { goal: true } : {}),
           clientMessageId,
-          ...(preparationRef.current.sharedDraftUpdatedAt !== undefined
+          ...(projectDraftUpdatedAt !== undefined
             ? {
                 projectDraft: {
                   projectId: activeProject.id,
-                  updatedAt: preparationRef.current.sharedDraftUpdatedAt,
+                  updatedAt: projectDraftUpdatedAt,
                 },
               }
             : {}),
@@ -3831,6 +4244,22 @@ export function ThreadPage({
       );
       commitDelivery();
       accepted = true;
+      projectSubmissionAcceptedRef.current = true;
+      const draftWorkerId = initialNewSessionRef.current.workerId;
+      const projectScope = newSessionScopeKey(activeProject.id, draftWorkerId);
+      const projectSaveKey = newSessionDraftSaveKey(api.settings, activeProject.id, draftWorkerId);
+      if (projectDraftUpdatedAt !== undefined) {
+        markSupersededProjectDraftUpdatedAt(api, projectScope, projectDraftUpdatedAt);
+      }
+      const staleProjectDraft = takeStaleProjectDraft();
+      if (staleProjectDraft && staleProjectDraft.updatedAt !== projectDraftUpdatedAt) {
+        void enqueueClearStaleProjectDraft(
+          activeProject.id,
+          staleProjectDraft,
+          projectSaveKey,
+          projectScope,
+        );
+      }
       preparationSendAttemptsRef.current = 0;
       delete preparationRef.current.submission;
       releaseSubmittedMessageClaim(messageClaimKey);
@@ -3863,6 +4292,9 @@ export function ThreadPage({
       }
     } catch (caught) {
       if (accepted) return;
+      projectSubmissionSentRef.current = false;
+      sentProjectDraftUpdatedAtRef.current = undefined;
+      staleProjectDraftRef.current = null;
       releaseSubmittedMessageClaim(messageClaimKey, clientMessageId);
       if (caught === PREPARATION_SUPERSEDED) return;
       await waitForPendingAttachments();
@@ -4054,7 +4486,6 @@ export function ThreadPage({
     setQueueAction({ messageId, kind: "send" });
     setError(null);
     try {
-      await flushComposerDraftEvent(threadId);
       const editRevision = composerEditRevisionRef.current;
       const message = queuedMessages.find((item) => item.id === messageId);
       const retryUnconfirmed = message?.status === "dispatching" && Boolean(message.deliveryError);
@@ -4064,11 +4495,12 @@ export function ThreadPage({
       if (result?.thread && result.thread.id !== threadId) {
         dispatch({ type: "thread", thread: result.thread });
         if (preparationAliveRef.current && activeThreadIdRef.current === threadId) {
-          if (composerEditRevisionRef.current !== editRevision) {
-            persistDraftAfterAcceptedSend(
-              result.thread.id,
-              structuredClone(currentComposerDraft()),
-            );
+          const currentDraft = currentComposerDraft();
+          if (
+            composerEditRevisionRef.current !== editRevision ||
+            (pendingDraftsRef.current.has(threadId) && composerDraftHasContent(currentDraft))
+          ) {
+            persistDraftAfterAcceptedSend(result.thread.id, structuredClone(currentDraft));
           }
           navigate(`/threads/${encodeURIComponent(result.thread.id)}`, {
             state: { focusComposer: true },

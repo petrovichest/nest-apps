@@ -74,11 +74,19 @@ import {
 } from "./background-followup";
 import {
   applyDispatchIntent,
+  journalName,
   replayDeliveryJournal,
   retireDeliveryJournal,
   type DeliveryWatermark,
 } from "./delivery-journal";
 import { DeliverySnapshot, DeliveryWriter, type DeliveryEntry } from "./delivery-writer";
+import {
+  GeminiStateStore,
+  pathExists,
+  readLegacyFingerprint,
+  type SaveThreadOptions,
+  type StoreWriteStats,
+} from "./state-store";
 import { readGeminiModels } from "./models";
 import { readGeminiUsage } from "./rate-limits";
 import { SessionReplayGuard, toToolActivityItem, type SyncedReplayItem } from "./replay-guard";
@@ -418,6 +426,8 @@ export class Engine extends EventEmitter {
   private stagingCheckpoint?: { captured: boolean; done: Promise<void> };
   private publishing = Promise.resolve();
   private deliveryWriter?: DeliveryWriter;
+  private stateStore?: GeminiStateStore;
+  private hasResumedAccepting = false;
   private readonly commandWaits = new Map<string, CommandWaitRuntime>();
   private readonly serviceChecks = new Map<string, ServiceCheck>();
   private readonly readSystemdService: typeof readSystemdService;
@@ -576,7 +586,7 @@ export class Engine extends EventEmitter {
         }
       }
       if (!status.autoSwitch) {
-        let updatedRecovery = false;
+        const updatedRecoveryIds: string[] = [];
         for (const [id, thread] of Object.entries(this.data.threads)) {
           const recovery = thread.quotaRecovery;
           if (!recovery || thread.detail.summary.archived) continue;
@@ -586,11 +596,11 @@ export class Engine extends EventEmitter {
           ) {
             recovery.state = "waiting";
             this.rootQuotaWaiters.delete(id);
-            updatedRecovery = true;
+            updatedRecoveryIds.push(id);
           }
         }
-        if (updatedRecovery) {
-          void this.save().catch(() => undefined);
+        if (updatedRecoveryIds.length) {
+          void this.saveThreads(updatedRecoveryIds).catch(() => undefined);
         }
         const current = this.accounts.currentAccount();
         if (!this.changingConnection && current?.authenticated && current.proxyConfigured) {
@@ -724,26 +734,13 @@ export class Engine extends EventEmitter {
     return this.runPrompt({ prompt, model: this.data.taskDefaults.model });
   }
 
-  async initialize() {
-    await ensureGeminiBuiltinSkills(this.config.nativeDir).catch((error: unknown) => {
-      const detail = error instanceof Error ? error.message : String(error);
-      process.stderr.write(
-        `GeminiNest: Could not materialize built-in grilling skill: ${detail}\n`,
-      );
-    });
-    const saved = await DeliverySnapshot.read(join(this.config.stateDir, "state.json"));
-    if (saved) {
-      const lang = saved.language ?? saved.uiLanguage ?? "ru";
-      this.data = {
-        ...initial(),
-        ...saved,
-        language: lang,
-        uiLanguage: lang,
-      };
-    }
-    const recoveredJournal = await replayDeliveryJournal(this.config.stateDir, this.data);
+  private normalizeLoadedState(
+    state: State,
+    recoveredJournal: boolean,
+  ): { mutated: boolean; lostCommandWait: boolean } {
+    let mutated = false;
     let lostCommandWait = false;
-    for (const thread of Object.values(this.data.threads)) {
+    for (const thread of Object.values(state.threads)) {
       const summary = thread.detail.summary;
       if (summary.currentTurnId) {
         const turn = thread.detail.turns.find((turn) => turn.id === summary.currentTurnId);
@@ -761,20 +758,24 @@ export class Engine extends EventEmitter {
         }
         summary.state = "interrupted";
         summary.currentTurnId = null;
+        mutated = true;
       }
       if (
         thread.quotaRecovery &&
         ["pending", "waiting", "resuming"].includes(thread.quotaRecovery.state)
       ) {
         thread.quotaRecovery.state = "cancelled";
+        mutated = true;
       }
       if (thread.commandWait) {
         this.discardCommandWait(summary.id, { state: "cancelled", reason: "restart" });
         lostCommandWait = true;
+        mutated = true;
       } else if (!summary.currentTurnId && summary.state === "running") {
         // In-memory background follow-ups do not survive a daemon restart.
         summary.state = "interrupted";
         lostCommandWait = true;
+        mutated = true;
       }
       for (const message of thread.detail.queuedMessages) {
         if (message.status !== "dispatching") continue;
@@ -783,18 +784,88 @@ export class Engine extends EventEmitter {
         if (origin && origin.backgroundCommand?.state === "exited") {
           this.setBackgroundCommand(thread, origin.id, { state: "cancelled", reason: "restart" });
           lostCommandWait = true;
+          mutated = true;
         }
-        message.deliveryError = {
+        const nextError = {
           message: "Доставка прервана. Сообщение автоматически повторно не отправлялось.",
           retryable: false,
         };
+        if (
+          !message.deliveryError ||
+          message.deliveryError.message !== nextError.message ||
+          message.deliveryError.retryable !== nextError.retryable
+        ) {
+          message.deliveryError = nextError;
+          mutated = true;
+        }
         if (recoveredJournal && Object.hasOwn(thread.receipts, message.id)) {
           thread.receipts[message.id]!.message.deliveryError = message.deliveryError;
+          mutated = true;
         }
       }
     }
-    if (recoveredJournal || lostCommandWait) await this.save();
-    if (recoveredJournal) await retireDeliveryJournal(this.config.stateDir);
+    return { mutated, lostCommandWait };
+  }
+
+  async initialize() {
+    await ensureGeminiBuiltinSkills(this.config.nativeDir).catch((error: unknown) => {
+      const detail = error instanceof Error ? error.message : String(error);
+      process.stderr.write(
+        `GeminiNest: Could not materialize built-in grilling skill: ${detail}\n`,
+      );
+    });
+    const statePath = join(this.config.stateDir, "state.json");
+    const journalPath = join(this.config.stateDir, journalName);
+    if (this.writeState || (await pathExists(journalPath))) {
+      const saved = await DeliverySnapshot.read(statePath);
+      if (saved) {
+        const lang = saved.language ?? saved.uiLanguage ?? "ru";
+        this.data = {
+          ...initial(),
+          ...saved,
+          language: lang,
+          uiLanguage: lang,
+        };
+      }
+      const recoveredJournal = await replayDeliveryJournal(this.config.stateDir, this.data);
+      const { lostCommandWait } = this.normalizeLoadedState(this.data, recoveredJournal);
+      if (recoveredJournal || lostCommandWait) {
+        if (this.writeState) {
+          await this.save();
+        } else {
+          this.data.uiLanguage = this.data.language;
+          await new DeliverySnapshot().write(statePath, this.data);
+        }
+      }
+      if (recoveredJournal) await retireDeliveryJournal(this.config.stateDir);
+      if (!this.writeState) {
+        const fingerprint = await readLegacyFingerprint(statePath);
+        const { store, state } = await GeminiStateStore.openOrImport({
+          stateDir: this.config.stateDir,
+          initial,
+          ...(fingerprint ? { recoveredState: { state: this.data, fingerprint } } : {}),
+          normalizeState: (loaded) => {
+            this.data = loaded;
+            return this.normalizeLoadedState(loaded, false).mutated;
+          },
+          startPaused: this.config.startPaused,
+        });
+        this.data = state;
+        this.stateStore = store;
+      }
+    } else {
+      const { store, state } = await GeminiStateStore.openOrImport({
+        stateDir: this.config.stateDir,
+        initial,
+        normalizeState: (loaded) => {
+          this.data = loaded;
+          return this.normalizeLoadedState(loaded, false).mutated;
+        },
+        startPaused: this.config.startPaused,
+      });
+      this.data = state;
+      this.stateStore = store;
+    }
     await this.accounts.initialize();
     if (!this.customReadRateLimits) {
       this.rateLimits = this.accounts.currentRateLimits();
@@ -871,6 +942,11 @@ export class Engine extends EventEmitter {
 
   resumeAccepting() {
     this.accepting = true;
+    this.hasResumedAccepting = true;
+  }
+
+  get stateStoreStats(): StoreWriteStats | undefined {
+    return this.stateStore?.stats;
   }
 
   private onWorkerCompletion?: WorkerCompletionObserver;
@@ -907,7 +983,7 @@ export class Engine extends EventEmitter {
     fn(thread);
     thread.detail.summary.browserStatus =
       this.browserStatusProvider?.(id) ?? (thread.browserEnabled ? "disconnected" : "disabled");
-    await this.save();
+    await this.saveThread(id);
   }
 
   resetOwner(id: string): void {
@@ -922,7 +998,7 @@ export class Engine extends EventEmitter {
     this.data.voice ??= {};
     this.data.voiceUploads ??= {};
     fn(this.data.voice, this.data.voiceUploads);
-    await this.save();
+    await this.saveVoice();
   }
 
   async patchThread(
@@ -1135,7 +1211,7 @@ export class Engine extends EventEmitter {
         if (!models.length || this.closing) return this.data.models;
         if (JSON.stringify(this.data.models) !== JSON.stringify(models)) {
           this.data.models = models;
-          await this.save();
+          await this.saveRootKeys(["models"]);
           this.publish({ type: "models.changed", models });
         }
         return models;
@@ -1288,8 +1364,21 @@ export class Engine extends EventEmitter {
     await writer.write(path, snapshot);
   }
 
-  saveThread(id: string): Promise<void> {
+  private useSqliteStore(): boolean {
+    return Boolean(this.stateStore && !this.deliveryWriter && !this.writeState);
+  }
+
+  saveThread(id: string, options?: SaveThreadOptions): Promise<void> {
     if (this.storageFailure) return Promise.reject(this.storageFailure);
+    if (this.useSqliteStore()) {
+      return this.commit(async () => {
+        if (this.useSqliteStore()) {
+          this.stateStore!.saveThread(this.data, id, options);
+        } else {
+          await this.writeCheckpoint();
+        }
+      });
+    }
     if (this.deliveryWriter) this.checkpointThreads.set(id, Symbol());
     if (
       !this.deliveryWriter ||
@@ -1335,11 +1424,87 @@ export class Engine extends EventEmitter {
     return promise;
   }
 
+  saveThreads(ids: Iterable<string>, rootKeys?: readonly string[]): Promise<void> {
+    if (this.storageFailure) return Promise.reject(this.storageFailure);
+    if (this.useSqliteStore()) {
+      const targetIds = [...ids];
+      return this.commit(async () => {
+        if (this.useSqliteStore()) {
+          this.stateStore!.saveThreads(this.data, targetIds, rootKeys);
+        } else {
+          await this.writeCheckpoint();
+        }
+      });
+    }
+    return this.save();
+  }
+
+  saveRootKeys(keys: readonly string[]): Promise<void> {
+    if (this.storageFailure) return Promise.reject(this.storageFailure);
+    if (this.useSqliteStore()) {
+      const targetKeys = [...keys];
+      return this.commit(async () => {
+        if (this.useSqliteStore()) {
+          this.stateStore!.saveRootKeys(this.data, targetKeys);
+        } else {
+          await this.writeCheckpoint();
+        }
+      });
+    }
+    return this.save();
+  }
+
+  saveProjectDraft(projectId: string): Promise<void> {
+    if (this.storageFailure) return Promise.reject(this.storageFailure);
+    if (this.useSqliteStore()) {
+      return this.commit(async () => {
+        if (this.useSqliteStore()) {
+          this.stateStore!.saveProjectDraft(this.data, projectId);
+        } else {
+          await this.writeCheckpoint();
+        }
+      });
+    }
+    return this.save();
+  }
+
+  saveUserInputDraft(attentionId: string): Promise<void> {
+    if (this.storageFailure) return Promise.reject(this.storageFailure);
+    if (this.useSqliteStore()) {
+      return this.commit(async () => {
+        if (this.useSqliteStore()) {
+          this.stateStore!.saveUserInputDraft(this.data, attentionId);
+        } else {
+          await this.writeCheckpoint();
+        }
+      });
+    }
+    return this.save();
+  }
+
+  saveVoice(): Promise<void> {
+    if (this.storageFailure) return Promise.reject(this.storageFailure);
+    if (this.useSqliteStore()) {
+      return this.commit(async () => {
+        if (this.useSqliteStore()) {
+          this.stateStore!.saveVoice(this.data);
+        } else {
+          await this.writeCheckpoint();
+        }
+      });
+    }
+    return this.save();
+  }
+
   save(): Promise<void> {
     if (this.storageFailure) return Promise.reject(this.storageFailure);
     if (this.pendingWrite) return this.pendingWrite;
     this.pendingWrite = this.commit(async () => {
       this.pendingWrite = undefined;
+      if (this.useSqliteStore()) {
+        this.stateStore!.saveAll(this.data);
+        return;
+      }
       await this.writeCheckpoint();
       if (this.deliveryWriter?.needsRetirement) await this.deliveryWriter.retire();
     });
@@ -1352,6 +1517,10 @@ export class Engine extends EventEmitter {
     const writer = new DeliveryWriter(this.config.stateDir);
     await this.commit(async () => {
       if (this.closing) return;
+      if (this.stateStore) {
+        this.stateStore.close();
+        this.stateStore = undefined;
+      }
       await this.startJournal(writer);
       this.deliveryWriter = writer;
     }, true);
@@ -1405,7 +1574,7 @@ export class Engine extends EventEmitter {
       updatedAt: time,
     };
     this.data.projects.push(project);
-    await this.save();
+    await this.saveRootKeys(["projects"]);
     this.publish({ type: "project.upserted", project });
     return project;
   }
@@ -1527,7 +1696,7 @@ export class Engine extends EventEmitter {
       ...(options?.workerContext ? { initialWorkerContext: options.workerContext } : {}),
     };
     this.data.creations[key] = id;
-    await this.saveThread(id);
+    await this.saveThread(id, { creationKey: key });
     this.changed(id);
     return { thread: summary, draft: draft ?? null };
   }
@@ -2603,7 +2772,12 @@ export class Engine extends EventEmitter {
         !isDeepStrictEqual(options, thread.options)
       ) {
         if (this.deliveryWriter) this.deliveryBindings.add(id);
-        if (!bindingInAdmission) await sendPhase(timing, "sessionSave", () => this.save());
+        if (!bindingInAdmission) {
+          const modelsChanged = models !== this.data.models;
+          await sendPhase(timing, "sessionSave", () =>
+            this.saveThread(id, modelsChanged ? { models: true } : undefined),
+          );
+        }
       }
     })().finally(() => {
       this.loading.delete(id);
@@ -2730,7 +2904,7 @@ export class Engine extends EventEmitter {
         await this.applySettings(thread, loadedEntry.client, next, strictEffort);
       }
       thread.detail.summary.settings = next;
-      await this.save();
+      await this.saveThread(id, { models: true });
       this.changed(id);
       return thread.detail.summary;
     } finally {
@@ -2881,10 +3055,10 @@ export class Engine extends EventEmitter {
     return task;
   }
 
-  private async saveAdmission(message: QueuedMessage) {
+  private async saveAdmission(id: string, message: QueuedMessage, projectDraftId?: string) {
     // Keep the receipt on failure so a retry can persist the same queue entry.
     this.unsavedAdmissions.add(message);
-    await this.save();
+    await this.saveThread(id, projectDraftId ? { projectDraftId } : undefined);
     this.unsavedAdmissions.delete(message);
   }
 
@@ -3208,7 +3382,9 @@ export class Engine extends EventEmitter {
       );
     } else {
       admitMessage();
-      await sendPhase(timing, "queueSave", () => this.saveAdmission(message));
+      await sendPhase(timing, "queueSave", () =>
+        this.saveAdmission(id, message, clearedProject?.projectId),
+      );
     }
     if (clearedProject) {
       this.publish({
@@ -3282,7 +3458,7 @@ export class Engine extends EventEmitter {
     const thread = this.thread(id);
     const detail = thread.detail;
     if (this.unsavedAdmissions.has(message))
-      await sendPhase(timing, "queueSave", () => this.saveAdmission(message));
+      await sendPhase(timing, "queueSave", () => this.saveAdmission(id, message));
     let skillPrefix = "";
     if (
       !commandWait &&
@@ -3396,7 +3572,7 @@ export class Engine extends EventEmitter {
       await sendPhase(timing, "dispatchSave", () => this.commitDelivery(id, prepare));
     } else if (prepare()) {
       try {
-        await sendPhase(timing, "dispatchSave", () => this.save());
+        await sendPhase(timing, "dispatchSave", () => this.saveThread(id));
       } catch (error) {
         message.status = "queued";
         message.deliveryError = {
@@ -3429,7 +3605,7 @@ export class Engine extends EventEmitter {
     }
     if (journaled && !entry.loaded.has(id)) {
       this.markUnknownPrompts(id);
-      await this.save();
+      await this.saveThread(id);
       throw new AppError(
         "Доставка прервана. Сообщение автоматически повторно не отправлялось.",
         409,
@@ -3759,12 +3935,12 @@ export class Engine extends EventEmitter {
     if (Object.hasOwn(thread.receipts, recovery.continuationId)) {
       recovery.state = "continued";
       delete recovery.error;
-      await this.save();
+      await this.saveThread(id);
       return;
     }
     recovery.state = "continued";
     delete recovery.error;
-    await this.save();
+    await this.saveThread(id);
 
     const continuationText =
       recovery.reason === "authentication" ? AUTH_CONTINUATION_MESSAGE : QUOTA_CONTINUATION_MESSAGE;
@@ -3788,7 +3964,7 @@ export class Engine extends EventEmitter {
           error instanceof Error
             ? error.message
             : "Не удалось продолжить задачу на другом аккаунте.";
-        await this.save().catch(() => undefined);
+        await this.saveThread(id).catch(() => undefined);
       }
       throw error;
     }
@@ -3826,7 +4002,7 @@ export class Engine extends EventEmitter {
             error instanceof Error
               ? error.message
               : "Не удалось продолжить задачу на другом аккаунте.";
-          await this.save().catch(() => undefined);
+          await this.saveThread(id).catch(() => undefined);
         }
       }
     })().finally(() => {
@@ -3853,7 +4029,7 @@ export class Engine extends EventEmitter {
     if (!this.accounts.status().autoSwitch) {
       if (recovery.state === "pending" || recovery.state === "resuming") {
         recovery.state = "waiting";
-        void this.save().catch(() => undefined);
+        void this.saveThread(id).catch(() => undefined);
       }
       return;
     }
@@ -3882,7 +4058,7 @@ export class Engine extends EventEmitter {
       const state: StoredQuotaRecovery["state"] = recovery.state;
       if (state !== "waiting") {
         recovery.state = "waiting";
-        await this.save().catch(() => undefined);
+        await this.saveThread(id).catch(() => undefined);
       }
     };
 
@@ -3954,7 +4130,7 @@ export class Engine extends EventEmitter {
               if (!allowed()) return;
             } else if (!check.exhausted) {
               recovery.state = "cancelled";
-              await this.save();
+              await this.saveThread(id);
               return;
             } else {
               recovery.confirmed = true;
@@ -3968,7 +4144,7 @@ export class Engine extends EventEmitter {
           return;
         }
         recovery.state = "resuming";
-        await this.save();
+        await this.saveThread(id);
 
         const canReuseFailed =
           authOutcome === "recovered" ||
@@ -3987,7 +4163,7 @@ export class Engine extends EventEmitter {
         if (!next) {
           recovery.state = "waiting";
           recovery.wasWaiting = true;
-          await this.save();
+          await this.saveThread(id);
           return;
         }
         if (
@@ -4009,7 +4185,7 @@ export class Engine extends EventEmitter {
           error instanceof Error
             ? error.message
             : "Не удалось продолжить задачу на другом аккаунте.";
-        await this.save().catch(() => undefined);
+        await this.saveThread(id).catch(() => undefined);
       }
     })().finally(() => {
       this.recoveries.delete(id);
@@ -4967,7 +5143,7 @@ export class Engine extends EventEmitter {
     ) {
       thread.quotaRecovery.state = "cancelled";
       this.rootQuotaWaiters.delete(id);
-      void this.save().catch(() => undefined);
+      void this.saveThread(id).catch(() => undefined);
     }
     const cancelledWait = this.discardCommandWait(id, { state: "cancelled", reason: "stopped" });
     const cancelledFollowUp = this.discardBackgroundFollowUp(id, "interrupted");
@@ -5079,7 +5255,26 @@ export class Engine extends EventEmitter {
       await entry.connection.close().catch(() => undefined);
     }
     this.clients.clear();
-    await this.save();
-    if (this.deliveryWriter) await this.commit(() => this.deliveryWriter!.retire(), true);
+    if (this.useSqliteStore()) {
+      const store = this.stateStore!;
+      try {
+        await this.save();
+        await this.commit(async () => {
+          await store.closeAndExportLegacy({
+            skipExportIfClean: this.config.startPaused && !this.hasResumedAccepting,
+          });
+        });
+      } finally {
+        store.close();
+        if (this.stateStore === store) this.stateStore = undefined;
+      }
+    } else {
+      await this.save();
+      if (this.deliveryWriter) await this.commit(() => this.deliveryWriter!.retire(), true);
+      if (this.stateStore) {
+        this.stateStore.close();
+        this.stateStore = undefined;
+      }
+    }
   }
 }

@@ -1,8 +1,4 @@
-import { execFile } from "node:child_process";
-import { chmod, lstat, realpath, unlink } from "node:fs/promises";
-import { join } from "node:path";
-import { fileURLToPath } from "node:url";
-import { promisify } from "node:util";
+import { chmod, lstat, unlink } from "node:fs/promises";
 import { connect } from "node:net";
 import { loadConfig } from "./config";
 import { Engine } from "./engine";
@@ -59,18 +55,3 @@ process.on("SIGTERM", () => {
 process.on("SIGINT", () => {
   void stop();
 });
-
-async function enableJournalFromManagedUpdate() {
-  if (!config.managedInstall || tcp) return;
-  const ownRelease = await realpath(fileURLToPath(new URL("../../../", import.meta.url)));
-  if (ownRelease !== config.releasePath) return;
-  // The installed updater holds the lock until it has observed this daemon
-  // ready. Waiting in a separate process leaves the readiness path independent.
-  const { stdout } = await promisify(execFile)(
-    process.execPath,
-    [join(ownRelease, "apps/gemini-server/scripts/manage.mjs"), "delivery-writer-proof"],
-    { timeout: 250_000, maxBuffer: 4096 },
-  );
-  if (!stopping && stdout.trim() === "verified") await engine.enableDeliveryJournal();
-}
-void enableJournalFromManagedUpdate().catch(() => undefined);

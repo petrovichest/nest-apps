@@ -660,8 +660,9 @@ describe("the shared Claude interface", () => {
       expect(context.sendReliable.mock.calls[0]?.[1]).toMatchObject({
         input: "Уточнение",
         deliveryMode: mode,
-        draftUpdatedAt: 100,
+        draftUpdatedAt: null,
       });
+      expect(context.api.updateThreadDraft).not.toHaveBeenCalled();
       expect(context.api.interrupt).not.toHaveBeenCalled();
       expect(context.api.sendQueuedNow).not.toHaveBeenCalled();
       expect(context.dispatch).toHaveBeenCalledWith({
