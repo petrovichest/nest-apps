@@ -77,11 +77,14 @@ export type UiLanguageSettings = {
 
 export type UpdateUiLanguageRequest = UiLanguageSettings;
 
+export const MAX_TRANSCRIPTION_VOCABULARY_BYTES = 16 * 1024;
+
 export type TranscriptionConfigResponse = {
   providers: TranscriptionProvider[];
   provider: TranscriptionProvider | null;
   localUrl: string | null;
   inputMode: TranscriptionInputMode;
+  vocabulary: string;
   openAiApiKeyConfigured: boolean;
   openAiModel: string;
   language: string | null;
@@ -96,6 +99,7 @@ export type UpdateTranscriptionSettingsRequest = {
   provider: TranscriptionProvider | null;
   localUrl: string | null;
   inputMode?: TranscriptionInputMode;
+  vocabulary?: string;
   openAiApiKey?: string | null;
   openAiModel: string;
   language: string | null;
@@ -111,6 +115,7 @@ export type TranscriptionStreamClientFrame =
       commit_pause_ms?: number;
       vad_threshold?: number;
       max_utterance_s?: number;
+      vocabulary?: string;
     }
   | { type: "stop" }
   | { type: "reset" };
