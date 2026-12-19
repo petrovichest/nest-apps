@@ -2588,6 +2588,7 @@ const voiceConfig = {
   providers: ["local"],
   provider: "local",
   inputMode: "record",
+  vocabulary: "",
   maxRecordingSeconds: 300,
   maxUploadBytes: 24 * 1024 * 1024,
 } as TranscriptionConfigResponse;

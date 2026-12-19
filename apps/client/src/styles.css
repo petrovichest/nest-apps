@@ -1494,6 +1494,14 @@
   padding-top: 0;
 }
 
+.settings-row.settings-row-multiline {
+  align-items: start;
+}
+
+.settings-row.settings-row-multiline .settings-row-copy {
+  padding-top: var(--space-2);
+}
+
 .settings-row-copy {
   min-width: 0;
 }
@@ -1522,14 +1530,29 @@
   justify-self: end;
 }
 
-.settings-row-control > :where(input, select) {
+.settings-row-control > :where(input, select, textarea) {
   width: 100%;
 }
 
 .settings-row-control select,
-.settings-row-control input {
+.settings-row-control input,
+.settings-row-control textarea {
   min-height: var(--control-height);
   background-color: var(--color-surface);
+}
+
+.settings-row-control textarea {
+  min-width: 0;
+  max-width: 100%;
+  min-height: 112px;
+  padding-block: var(--space-2-5);
+  padding-inline: var(--space-4);
+  border-radius: var(--chat-radius-control);
+  color: var(--color-ink-strong);
+  font-weight: var(--weight-regular);
+  line-height: var(--leading-copy);
+  resize: vertical;
+  overflow-wrap: break-word;
 }
 
 .settings-row-control input[type="checkbox"] {
@@ -7415,6 +7438,10 @@ button.composer-card-filter:active {
   .settings-row {
     grid-template-columns: minmax(0, 1fr);
     gap: var(--space-2);
+  }
+
+  .settings-row.settings-row-multiline .settings-row-copy {
+    padding-top: 0;
   }
 
   .settings-row-control {

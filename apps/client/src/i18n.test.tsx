@@ -131,6 +131,34 @@ describe("interface localization", () => {
       localizeKnownServerText("en", "Local STT server does not support realtime streaming"),
     ).toBe("Local STT server does not support realtime streaming");
   });
+
+  it("localizes speech term dictionary settings and size errors", () => {
+    expect(translate("en", "Словарь терминов")).toBe("Term dictionary");
+    expect(translate("en", "Словарь терминов распознавания речи")).toBe(
+      "Speech recognition term dictionary",
+    );
+    expect(
+      translate(
+        "en",
+        "По одному на строку. Для замены вариантов укажите их через «=», например: MEXC = мекс, мэкс.",
+      ),
+    ).toBe('One term per line. Add spoken variants after "=", e.g. MEXC = meks.');
+    expect(translate("en", "MEXC = мекс, мэкс\nOpenRouter\nNest Apps")).toBe(
+      "MEXC = meks\nOpenRouter\nNest Apps",
+    );
+    expect(localizeKnownServerText("ru", "Vocabulary is too large")).toBe(
+      "Словарь терминов слишком большой (максимум 16 КБ). Сократите список и сохраните снова.",
+    );
+    expect(localizeKnownServerText("en", "Vocabulary is too large")).toBe(
+      "Term dictionary is too large (maximum 16 KiB). Shorten the list and save again.",
+    );
+    expect(localizeKnownServerText("ru", "Vocabulary must be at most 16 KiB")).toBe(
+      "Словарь терминов слишком большой (максимум 16 КБ). Сократите список и сохраните снова.",
+    );
+    expect(localizeKnownServerText("en", "Vocabulary must be at most 16 KiB")).toBe(
+      "Term dictionary is too large (maximum 16 KiB). Shorten the list and save again.",
+    );
+  });
 });
 
 function LanguageProbe() {

@@ -1197,6 +1197,7 @@ function taskDefaultsPatch(
 
 type TranscriptionForm = Omit<UpdateTranscriptionSettingsRequest, "openAiApiKey"> & {
   inputMode: TranscriptionInputMode;
+  vocabulary: string;
 };
 
 function TranscriptionSettingsCard({
@@ -1352,6 +1353,27 @@ function TranscriptionSettingsCard({
                   <option value="record">{t("После записи")}</option>
                   <option value="realtime">{t("В реальном времени")}</option>
                 </select>
+              </SettingsRow>
+              <SettingsRow
+                className="settings-row-multiline"
+                description={t(
+                  "По одному на строку. Для замены вариантов укажите их через «=», например: MEXC = мекс, мэкс.",
+                )}
+                label={t("Словарь терминов")}
+                labelFor="settings-transcription-vocabulary"
+              >
+                <textarea
+                  aria-label={t("Словарь терминов распознавания речи")}
+                  disabled={saving}
+                  id="settings-transcription-vocabulary"
+                  placeholder={t("MEXC = мекс, мэкс\nOpenRouter\nNest Apps")}
+                  rows={4}
+                  spellCheck={false}
+                  value={form.vocabulary}
+                  onChange={(event) =>
+                    setForm((current) => ({ ...current, vocabulary: event.target.value }))
+                  }
+                />
               </SettingsRow>
               {form.inputMode !== "realtime" && (
                 <>
@@ -1560,6 +1582,7 @@ function transcriptionForm(config: TranscriptionConfigResponse | null): Transcri
     provider: config?.provider ?? null,
     localUrl: config?.localUrl ?? null,
     inputMode: config?.inputMode ?? "record",
+    vocabulary: config?.vocabulary ?? "",
     openAiModel: config?.openAiModel ?? "gpt-4o-transcribe",
     language: config?.language ?? "ru",
     refineLocal: config?.refineLocal ?? true,

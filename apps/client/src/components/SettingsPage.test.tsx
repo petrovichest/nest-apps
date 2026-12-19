@@ -405,6 +405,7 @@ describe("SettingsPage", () => {
         provider: "openai",
         localUrl: "http://127.0.0.1:8178/inference",
         inputMode: "record",
+        vocabulary: "",
         openAiModel: "gpt-4o-transcribe",
         language: "ru",
         refineLocal: true,
@@ -475,6 +476,7 @@ describe("SettingsPage", () => {
         provider: "local",
         localUrl: "http://127.0.0.1:8178/inference",
         inputMode: "realtime",
+        vocabulary: "",
         openAiModel: "gpt-4o-transcribe",
         language: "ru",
         refineLocal: true,
@@ -487,6 +489,119 @@ describe("SettingsPage", () => {
       screen.getByRole("checkbox", {
         name: "Расставлять пунктуацию и исправлять очевидные ошибки через Codex",
       }),
+    ).toBeInTheDocument();
+  });
+
+  it("reads, edits, clears, and toggles visibility of the local speech term dictionary", async () => {
+    const initialConfig: TranscriptionConfigResponse = {
+      ...transcriptionConfig,
+      vocabulary: "MEXC = мекс, мэкс\nNest Apps",
+    };
+    const updatedVocabulary = "MEXC = мекс, мэкс\nOpenRouter = опенроутер\nNest Apps";
+    const updateTranscriptionSettings = vi
+      .fn()
+      .mockResolvedValueOnce({ ...initialConfig, vocabulary: updatedVocabulary })
+      .mockResolvedValueOnce({ ...initialConfig, vocabulary: "" });
+    connection.mockReturnValue({
+      api: {
+        settings: { baseUrl: "https://codex.example" },
+        readPermissionSettings: vi.fn().mockResolvedValue({
+          preset: "auto",
+          version: "version-1",
+          overridden: false,
+          message: null,
+        }),
+        updatePermissionSettings: vi.fn(),
+        updateTranscriptionSettings,
+      },
+    });
+    const onTranscriptionConfigChange = vi.fn();
+
+    renderPage("system", vi.fn(), vi.fn(), "left", vi.fn(), "bottom-up", vi.fn(), {
+      config: initialConfig,
+      onChange: onTranscriptionConfigChange,
+    });
+
+    const vocabularyField = screen.getByRole("textbox", {
+      name: "Словарь терминов распознавания речи",
+    });
+    expect(vocabularyField).toHaveValue("MEXC = мекс, мэкс\nNest Apps");
+
+    fireEvent.change(vocabularyField, { target: { value: updatedVocabulary } });
+    expect(vocabularyField).toHaveValue(updatedVocabulary);
+
+    // Visible in both record and realtime modes while preserving unsaved edits.
+    const modeSelect = screen.getByRole("combobox", { name: "Режим ввода" });
+    fireEvent.change(modeSelect, { target: { value: "realtime" } });
+    expect(
+      screen.getByRole("textbox", { name: "Словарь терминов распознавания речи" }),
+    ).toHaveValue(updatedVocabulary);
+
+    fireEvent.change(modeSelect, { target: { value: "record" } });
+    fireEvent.click(screen.getByRole("button", { name: "Сохранить распознавание" }));
+    await waitFor(() =>
+      expect(updateTranscriptionSettings).toHaveBeenCalledWith({
+        provider: "local",
+        localUrl: "http://127.0.0.1:8178/inference",
+        inputMode: "record",
+        vocabulary: updatedVocabulary,
+        openAiModel: "gpt-4o-transcribe",
+        language: "ru",
+        refineLocal: true,
+        refinementModel: "gpt-5.6-luna",
+      }),
+    );
+
+    // Clearing the dictionary sends an empty string so the server clears it.
+    fireEvent.change(vocabularyField, { target: { value: "" } });
+    fireEvent.click(screen.getByRole("button", { name: "Сохранить распознавание" }));
+    await waitFor(() =>
+      expect(updateTranscriptionSettings).toHaveBeenLastCalledWith(
+        expect.objectContaining({ vocabulary: "" }),
+      ),
+    );
+
+    // Hidden when switching provider to OpenAI.
+    fireEvent.change(screen.getByRole("combobox", { name: "Провайдер распознавания речи" }), {
+      target: { value: "openai" },
+    });
+    expect(
+      screen.queryByRole("textbox", { name: "Словарь терминов распознавания речи" }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("localizes server validation error when the term dictionary is too large", async () => {
+    const updateTranscriptionSettings = vi
+      .fn()
+      .mockRejectedValue(new ApiClientError("invalid_request", "Vocabulary is too large", 400));
+    connection.mockReturnValue({
+      api: {
+        settings: { baseUrl: "https://codex.example" },
+        readPermissionSettings: vi.fn().mockResolvedValue({
+          preset: "auto",
+          version: "version-1",
+          overridden: false,
+          message: null,
+        }),
+        updatePermissionSettings: vi.fn(),
+        updateTranscriptionSettings,
+      },
+    });
+
+    renderPage("system", vi.fn(), vi.fn(), "left", vi.fn(), "bottom-up", vi.fn(), {
+      config: transcriptionConfig,
+      onChange: vi.fn(),
+    });
+
+    fireEvent.change(screen.getByRole("textbox", { name: "Словарь терминов распознавания речи" }), {
+      target: { value: "x".repeat(20_000) },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Сохранить распознавание" }));
+
+    expect(
+      await screen.findByText(
+        "Словарь терминов слишком большой (максимум 16 КБ). Сократите список и сохраните снова.",
+      ),
     ).toBeInTheDocument();
   });
 
@@ -1127,6 +1242,7 @@ const transcriptionConfig: TranscriptionConfigResponse = {
   provider: "local",
   localUrl: "http://127.0.0.1:8178/inference",
   inputMode: "record",
+  vocabulary: "",
   openAiApiKeyConfigured: true,
   openAiModel: "gpt-4o-transcribe",
   language: "ru",

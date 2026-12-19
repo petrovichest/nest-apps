@@ -95,6 +95,7 @@ const voice: TranscriptionConfigResponse = {
   provider: "local",
   localUrl: null,
   inputMode: "record",
+  vocabulary: "",
   openAiApiKeyConfigured: false,
   openAiModel: "test",
   language: "ru",

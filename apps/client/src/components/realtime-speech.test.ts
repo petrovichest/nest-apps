@@ -22,6 +22,7 @@ const baseConfig: TranscriptionConfigResponse = {
   provider: "local",
   localUrl: "http://127.0.0.1:8178/inference",
   inputMode: "realtime",
+  vocabulary: "",
   openAiApiKeyConfigured: true,
   openAiModel: "gpt-4o-transcribe",
   language: "ru",

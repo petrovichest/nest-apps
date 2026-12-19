@@ -22,6 +22,7 @@ for (const theme of ["light", "dark"] as const) {
       language,
       page.locator(".sidebar"),
       page.locator(".settings-group").first(),
+      page.locator("#settings-transcription-vocabulary"),
     ]) {
       await expect(element).toHaveCSS("background-color", surface);
     }
@@ -205,11 +206,25 @@ for (const language of ["ru", "en"] as const) {
     await page.goto("/settings?section=application");
     await waitForVisualReady(page);
     await page.locator("#settings-transcription-provider").selectOption("local");
-    for (const width of [1440, 1280, 1279, 390, 375, 320]) {
+    const vocabulary = page.locator("#settings-transcription-vocabulary");
+    const restingVocabShadow = await vocabulary.evaluate((el) => getComputedStyle(el).boxShadow);
+    await vocabulary.fill("MEXC = мекс, мэкс\nOpenRouter = опенроутер\nNest Apps");
+    await vocabulary.focus();
+    await expect(vocabulary).toBeFocused();
+    await expect(vocabulary).toHaveCSS("outline-style", "none");
+    await expect(vocabulary).not.toHaveCSS("box-shadow", restingVocabShadow);
+    await expect(vocabulary).toHaveCSS("border-top-left-radius", "16px");
+    await expect(vocabulary).toHaveCSS("resize", "vertical");
+    await expect(vocabulary).toHaveCSS("font-weight", "400");
+    await vocabulary.blur();
+    await expect(vocabulary).toHaveCSS("box-shadow", restingVocabShadow);
+    for (const width of [1440, 1280, 1279, 820, 390, 375, 320]) {
       await page.setViewportSize({ width, height: 900 });
       for (const mode of ["record", "realtime"] as const) {
         await page.locator("#settings-transcription-input-mode").selectOption(mode);
+        await expect(vocabulary).toBeVisible();
         const metrics = await page.evaluate(() => {
+          const scroll = document.querySelector(".settings-scroll") as HTMLElement;
           const region = document.querySelector(".transcription-provider-region") as HTMLElement;
           const provider = document.querySelector(
             "#settings-transcription-provider",
@@ -217,6 +232,9 @@ for (const language of ["ru", "en"] as const) {
           const select = document.querySelector(
             "#settings-transcription-input-mode",
           ) as HTMLSelectElement;
+          const vocab = document.querySelector(
+            "#settings-transcription-vocabulary",
+          ) as HTMLTextAreaElement;
           const languageInput = document.querySelector(
             "#settings-transcription-language",
           ) as HTMLElement;
@@ -227,18 +245,27 @@ for (const language of ["ru", "en"] as const) {
           ctx.font = `${style.fontWeight} ${style.fontSize} ${style.fontFamily}`;
           const text = select.options[select.selectedIndex]?.textContent ?? "";
           const textWidth = Math.ceil(ctx.measureText(text).width);
+          const providerRect = provider.getBoundingClientRect();
+          const selectRect = select.getBoundingClientRect();
+          const vocabRect = vocab.getBoundingClientRect();
+          const languageRect = languageInput.getBoundingClientRect();
           return {
+            scrollOverflowX: scroll.scrollWidth - scroll.clientWidth,
             overflowY: region.scrollHeight - region.clientHeight,
-            rightDiffProvider: Math.abs(
-              select.getBoundingClientRect().right - provider.getBoundingClientRect().right,
-            ),
-            rightDiffLanguage: Math.abs(
-              select.getBoundingClientRect().right - languageInput.getBoundingClientRect().right,
-            ),
+            rightDiffProvider: Math.abs(selectRect.right - providerRect.right),
+            rightDiffLanguage: Math.abs(selectRect.right - languageRect.right),
+            vocabRightDiffProvider: Math.abs(vocabRect.right - providerRect.right),
+            vocabRightDiffLanguage: Math.abs(vocabRect.right - languageRect.right),
+            vocabWidthDiffSelect: Math.abs(vocabRect.width - selectRect.width),
+            vocabOverflowX: vocab.scrollWidth - vocab.clientWidth,
             available: Math.floor(available),
             textWidth,
           };
         });
+        expect(
+          metrics.scrollOverflowX,
+          `${language} ${width}px ${mode} scrollOverflowX`,
+        ).toBeLessThanOrEqual(0);
         expect(metrics.overflowY, `${language} ${width}px ${mode} overflowY`).toBeLessThanOrEqual(
           0,
         );
@@ -250,6 +277,22 @@ for (const language of ["ru", "en"] as const) {
           metrics.rightDiffLanguage,
           `${language} ${width}px ${mode} rightDiffLanguage`,
         ).toBeLessThanOrEqual(1);
+        expect(
+          metrics.vocabRightDiffProvider,
+          `${language} ${width}px ${mode} vocabRightDiffProvider`,
+        ).toBeLessThanOrEqual(1);
+        expect(
+          metrics.vocabRightDiffLanguage,
+          `${language} ${width}px ${mode} vocabRightDiffLanguage`,
+        ).toBeLessThanOrEqual(1);
+        expect(
+          metrics.vocabWidthDiffSelect,
+          `${language} ${width}px ${mode} vocabWidthDiffSelect`,
+        ).toBeLessThanOrEqual(1);
+        expect(
+          metrics.vocabOverflowX,
+          `${language} ${width}px ${mode} vocabOverflowX`,
+        ).toBeLessThanOrEqual(0);
         expect(metrics.textWidth, `${language} ${width}px ${mode} textWidth`).toBeLessThanOrEqual(
           metrics.available,
         );

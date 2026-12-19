@@ -953,6 +953,11 @@ const ENGLISH: Record<string, string> = {
     "Transcribe after stopping or stream text directly into the input while speaking.",
   "После записи": "After recording",
   "В реальном времени": "Real-time",
+  "Словарь терминов": "Term dictionary",
+  "Словарь терминов распознавания речи": "Speech recognition term dictionary",
+  "По одному на строку. Для замены вариантов укажите их через «=», например: MEXC = мекс, мэкс.":
+    'One term per line. Add spoken variants after "=", e.g. MEXC = meks.',
+  "MEXC = мекс, мэкс\nOpenRouter\nNest Apps": "MEXC = meks\nOpenRouter\nNest Apps",
   "Аудио остаётся на сервере. В режиме реального времени текст сразу появляется в поле ввода без дополнительной обработки моделью.":
     "Audio stays on the server. In real-time mode, text appears directly in the input field without additional model refinement.",
   "Расставлять пунктуацию и исправлять очевидные ошибки через Codex":
@@ -1759,6 +1764,16 @@ export function localizeKnownServerText(
     return language === "ru"
       ? "В записи не обнаружена речь. Проверьте микрофон и запишите ещё раз."
       : "No speech was detected. Check your microphone and record again.";
+  }
+  if (
+    value === "Vocabulary is too large" ||
+    value === "Vocabulary must be at most 16 KiB" ||
+    value === "Vocabulary exceeds the 16 KiB limit" ||
+    /^Vocabulary\b.*(?:too large|16\s*(?:KiB|KB)|16384)/i.test(value)
+  ) {
+    return language === "ru"
+      ? "Словарь терминов слишком большой (максимум 16 КБ). Сократите список и сохраните снова."
+      : "Term dictionary is too large (maximum 16 KiB). Shorten the list and save again.";
   }
   if (language === "ru") {
     if (value === "Search result changed; search again")
