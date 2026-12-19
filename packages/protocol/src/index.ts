@@ -126,7 +126,9 @@ export type TranscriptionStreamServerFrame =
     }
   | { type: "error"; message: string };
 
-export function deriveLocalTranscriptionStreamUrl(localUrl: string | null | undefined): string | null {
+export function deriveLocalTranscriptionStreamUrl(
+  localUrl: string | null | undefined,
+): string | null {
   if (!localUrl) return null;
   let parsed: URL;
   try {
