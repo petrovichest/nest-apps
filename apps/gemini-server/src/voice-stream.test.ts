@@ -289,4 +289,98 @@ describe("GeminiNest realtime transcription stream and inputMode", () => {
     });
     await errClosed;
   });
+
+  it("persists vocabulary, validates >16KiB, forwards to local /inference, and injects WS config", async () => {
+    const forms: FormData[] = [];
+    const voice = new GeminiVoiceService({
+      settings: { refineLocal: false },
+      fetch: async (_input, init) => {
+        forms.push(init?.body as FormData);
+        return Response.json({ text: "ok" });
+      },
+    });
+    const upstream = await startUpstreamStt();
+    const { app, headers, token, wsUrl } = await createGeminiApp(voice);
+
+    const initial = await app.inject({ url: "/api/v1/transcriptions/config", headers });
+    expect(initial.statusCode).toBe(200);
+    expect(initial.json().vocabulary).toBe("");
+
+    await voice.transcribe(Buffer.from("audio"), "audio/webm");
+    expect(forms.at(-1)?.get("vocabulary")).toBeNull();
+
+    const invalid = await app.inject({
+      method: "PUT",
+      url: "/api/v1/settings/transcription",
+      headers,
+      payload: {
+        provider: "local",
+        localUrl: upstream.localUrl,
+        vocabulary: "я".repeat(8 * 1024 + 1),
+        openAiModel: "gpt-4o-transcribe",
+        language: "ru",
+        refineLocal: false,
+        refinementModel: "gemini-3.8-flash",
+      },
+    });
+    expect(invalid.statusCode).toBe(400);
+
+    const vocabulary = "GeminiNest = джемини нест\nAntigravity : 2.3";
+    const saved = await app.inject({
+      method: "PUT",
+      url: "/api/v1/settings/transcription",
+      headers,
+      payload: {
+        provider: "local",
+        localUrl: upstream.localUrl,
+        inputMode: "realtime",
+        vocabulary,
+        openAiModel: "gpt-4o-transcribe",
+        language: "ru",
+        refineLocal: false,
+        refinementModel: "gemini-3.8-flash",
+      },
+    });
+    expect(saved.statusCode).toBe(200);
+    expect(saved.json().vocabulary).toBe(vocabulary);
+
+    // Preserves vocabulary when omitted
+    const preserved = await app.inject({
+      method: "PUT",
+      url: "/api/v1/settings/transcription",
+      headers,
+      payload: {
+        provider: "local",
+        localUrl: upstream.localUrl,
+        openAiModel: "gpt-4o-transcribe",
+        language: "en",
+        refineLocal: false,
+        refinementModel: "gemini-3.8-flash",
+      },
+    });
+    expect(preserved.statusCode).toBe(200);
+    expect(preserved.json().vocabulary).toBe(vocabulary);
+
+    await voice.transcribe(Buffer.from("audio"), "audio/webm");
+    expect(forms.at(-1)?.get("vocabulary")).toBe(vocabulary);
+
+    const ws = new WebSocket(wsUrl);
+    await new Promise<void>((resolve) => ws.once("open", resolve));
+    const readyPromise = nextMessage(ws);
+    ws.send(JSON.stringify({ type: "authenticate", token }));
+    ws.send(JSON.stringify({ type: "config", update_ms: 450 }));
+    await readyPromise;
+
+    const donePromise = nextMessage(ws);
+    const closedPromise = waitClose(ws);
+    ws.send(JSON.stringify({ type: "stop" }));
+    await donePromise;
+    await closedPromise;
+
+    expect(upstream.received.map((f) => (f.isBinary ? "binary" : f.data))).toEqual([
+      JSON.stringify({ type: "config", vocabulary }),
+      JSON.stringify({ type: "config", update_ms: 450 }),
+      JSON.stringify({ type: "stop" }),
+    ]);
+  });
 });

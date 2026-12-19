@@ -126,6 +126,7 @@ const transcription = new TranscriptionService({
   provider: config.sttProvider,
   localUrl: config.sttLocalUrl,
   inputMode: config.sttInputMode,
+  vocabulary: config.sttVocabulary,
   openAiApiKey: config.sttOpenAiApiKey,
   openAiModel: config.sttOpenAiModel,
   language: config.sttLanguage,

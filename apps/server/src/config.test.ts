@@ -2,7 +2,12 @@ import { homedir } from "node:os";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { childProcessEnvironment, loadConfig } from "./config";
+import {
+  childProcessEnvironment,
+  decodeSttVocabulary,
+  encodeSttVocabulary,
+  loadConfig,
+} from "./config";
 
 afterEach(() => vi.unstubAllEnvs());
 
@@ -85,6 +90,7 @@ describe("loadConfig", () => {
       sttLocalUrl: undefined,
       sttProvider: undefined,
       sttInputMode: "record",
+      sttVocabulary: "",
       sttOpenAiApiKey: undefined,
       sttOpenAiModel: "gpt-4o-transcribe",
       sttLanguage: "ru",
@@ -139,9 +145,29 @@ describe("loadConfig", () => {
     expect(() => loadConfig()).toThrow("CODEXNEST_STT_TIMEOUT_MS");
   });
 
-  it("does not pass the transcription API key to child processes", () => {
+  it("does not pass the transcription API key or vocabulary to child processes", () => {
     vi.stubEnv("CODEXNEST_STT_OPENAI_API_KEY", "secret");
+    vi.stubEnv("CODEXNEST_STT_VOCABULARY", encodeSttVocabulary("CodexNest = кодекс нест"));
     expect(childProcessEnvironment({ EXTRA_VALUE: "kept" })).toMatchObject({ EXTRA_VALUE: "kept" });
     expect(childProcessEnvironment()).not.toHaveProperty("CODEXNEST_STT_OPENAI_API_KEY");
+    expect(childProcessEnvironment()).not.toHaveProperty("CODEXNEST_STT_VOCABULARY");
+  });
+
+  it("decodes base64 and plain CODEXNEST_STT_VOCABULARY and rejects invalid or oversized values", () => {
+    const multiline = "CodexNest = кодекс нест\n\"quote\" 'single' = 1\nbase64:literal";
+    vi.stubEnv("CODEXNEST_STT_VOCABULARY", encodeSttVocabulary(multiline));
+    expect(loadConfig().sttVocabulary).toBe(multiline);
+
+    vi.stubEnv("CODEXNEST_STT_VOCABULARY", "PlainTerm = термин");
+    expect(loadConfig().sttVocabulary).toBe("PlainTerm = термин");
+
+    vi.stubEnv("CODEXNEST_STT_VOCABULARY", "base64:not!valid");
+    expect(() => loadConfig()).toThrow("CODEXNEST_STT_VOCABULARY");
+
+    vi.stubEnv("CODEXNEST_STT_VOCABULARY", encodeSttVocabulary("я".repeat(9_000)));
+    expect(() => loadConfig()).toThrow("CODEXNEST_STT_VOCABULARY");
+
+    expect(decodeSttVocabulary(undefined)).toBe("");
+    expect(decodeSttVocabulary("")).toBe("");
   });
 });

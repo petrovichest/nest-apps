@@ -3,6 +3,7 @@ import { chmod, mkdir, open, readFile, rename, unlink } from "node:fs/promises";
 import { join } from "node:path";
 import {
   formatAnnotatedMessage,
+  MAX_TRANSCRIPTION_VOCABULARY_BYTES,
   pastedText,
   replacePasteRanges,
   trimPastedMessage,
@@ -36,6 +37,7 @@ export interface VoiceSettings {
   provider: TranscriptionProvider | null;
   localUrl: string | null;
   inputMode: TranscriptionInputMode;
+  vocabulary: string;
   language: string;
   refineLocal: boolean;
   refinementModel: string;
@@ -113,6 +115,7 @@ export class OpenVoiceService {
       provider: "local",
       localUrl: "http://127.0.0.1:8178/inference",
       inputMode: "record",
+      vocabulary: "",
       language: "ru",
       refineLocal: true,
       refinementModel: "default",
@@ -155,6 +158,7 @@ export class OpenVoiceService {
       provider: this.settings.provider,
       localUrl: this.settings.localUrl,
       inputMode: this.settings.inputMode,
+      vocabulary: this.settings.vocabulary,
       language: this.settings.language,
       refineLocal: this.settings.refineLocal,
       refinementModel: this.settings.refinementModel,
@@ -177,6 +181,7 @@ export class OpenVoiceService {
     if (input.localUrl !== undefined)
       patch.localUrl = input.localUrl ? input.localUrl.trim() : null;
     if (input.inputMode !== undefined) patch.inputMode = input.inputMode;
+    if (input.vocabulary !== undefined) patch.vocabulary = input.vocabulary;
     if (input.language !== undefined) patch.language = input.language?.trim() || "auto";
     if (input.refineLocal !== undefined) patch.refineLocal = input.refineLocal;
     if (input.refinementModel !== undefined) patch.refinementModel = input.refinementModel;
@@ -317,6 +322,9 @@ export class OpenVoiceService {
     );
     form.append("language", active.language);
     form.append("response_format", "json");
+    if (active.vocabulary.trim().length > 0) {
+      form.append("vocabulary", active.vocabulary);
+    }
     const timeout = AbortSignal.timeout(this.timeoutMs);
     const requestSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
     let raw: string;
@@ -912,10 +920,18 @@ function validateSettings(patch: Partial<VoiceSettings>, previous: VoiceSettings
     throw new VoiceServiceError("validation", "Invalid speech recognition settings");
   const next = { ...previous, ...patch };
   if (patch.inputMode === undefined) next.inputMode = previous.inputMode;
+  if (patch.vocabulary === undefined) next.vocabulary = previous.vocabulary;
   if (next.provider !== "local" && next.provider !== "openai" && next.provider !== null)
     throw new VoiceServiceError("validation", "Invalid speech recognition provider");
   if (next.inputMode !== "record" && next.inputMode !== "realtime")
     throw new VoiceServiceError("validation", "inputMode must be record or realtime");
+  if (typeof next.vocabulary !== "string")
+    throw new VoiceServiceError("validation", "vocabulary must be a string");
+  if (Buffer.byteLength(next.vocabulary, "utf8") > MAX_TRANSCRIPTION_VOCABULARY_BYTES)
+    throw new VoiceServiceError(
+      "validation",
+      `vocabulary must be at most ${MAX_TRANSCRIPTION_VOCABULARY_BYTES} bytes`,
+    );
   if (next.localUrl !== null) {
     if (typeof next.localUrl !== "string" || next.localUrl.length > 2048)
       throw new VoiceServiceError("validation", "Invalid local speech recognition URL");

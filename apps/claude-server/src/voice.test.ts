@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { PassThrough } from "node:stream";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { MAX_TRANSCRIPTION_VOCABULARY_BYTES } from "@codexnest/protocol";
 import type { ClaudeLaunchAccount } from "./accounts";
 
 import {
@@ -85,6 +86,7 @@ describe("Claude local voice", () => {
       provider: "local",
       localUrl: "http://127.0.0.1:8178/inference",
       inputMode: "record",
+      vocabulary: "",
       language: "ru",
       refineLocal: true,
       refinementModel: "haiku",
@@ -93,6 +95,7 @@ describe("Claude local voice", () => {
       providers: ["local"],
       provider: "local",
       inputMode: "record",
+      vocabulary: "",
       openAiApiKeyConfigured: false,
       maxRecordingSeconds: 300,
       maxUploadBytes: 24 * 1024 * 1024,
@@ -152,6 +155,7 @@ describe("Claude local voice", () => {
         provider: "local",
         localUrl: "http://127.0.0.1:8178/inference",
         inputMode: "record",
+        vocabulary: "",
         language: "ru",
         refineLocal: false,
         refinementModel: "haiku",
@@ -160,6 +164,7 @@ describe("Claude local voice", () => {
         provider: "local",
         localUrl: "http://127.0.0.1:8178/inference",
         inputMode: "record",
+        vocabulary: "",
         language: "ru",
         refineLocal: false,
         refinementModel: "sonnet",
@@ -468,5 +473,55 @@ describe("Claude local voice", () => {
       "исходный текст",
     );
     expect(refine).not.toHaveBeenCalled();
+  });
+
+  it("persists, validates, and forwards vocabulary to local /inference", async () => {
+    const forms: FormData[] = [];
+    const voice = service({
+      settings: { refineLocal: false },
+      fetch: async (_input, init) => {
+        forms.push(init?.body as FormData);
+        return Response.json({ text: "ok" });
+      },
+    });
+
+    await voice.transcribe(Buffer.from("audio"), "audio/webm");
+    expect(forms.at(-1)?.get("vocabulary")).toBeNull();
+
+    const vocab = "ClaudeNest = клод нест\nFastify : 2.0";
+    const updated = await voice.updateConfiguration({
+      provider: "local",
+      localUrl: "http://127.0.0.1:8178/inference",
+      vocabulary: vocab,
+      openAiModel: "gpt-4o-transcribe",
+      language: "ru",
+      refineLocal: false,
+      refinementModel: "haiku",
+    });
+    expect(updated.vocabulary).toBe(vocab);
+
+    await voice.transcribe(Buffer.from("audio"), "audio/webm");
+    expect(forms.at(-1)?.get("vocabulary")).toBe(vocab);
+
+    // Preserved when omitted
+    const preserved = await voice.updateConfiguration({
+      provider: "local",
+      localUrl: "http://127.0.0.1:8178/inference",
+      openAiModel: "gpt-4o-transcribe",
+      language: "en",
+      refineLocal: false,
+      refinementModel: "haiku",
+    });
+    expect(preserved.vocabulary).toBe(vocab);
+
+    // Rejects non-string and >16KiB UTF-8
+    await expect(
+      voice.updateSettings({ vocabulary: 42 as unknown as string }),
+    ).rejects.toMatchObject({ kind: "validation", statusCode: 400 });
+    await expect(
+      voice.updateSettings({
+        vocabulary: "я".repeat(MAX_TRANSCRIPTION_VOCABULARY_BYTES / 2 + 1),
+      }),
+    ).rejects.toMatchObject({ kind: "validation", statusCode: 400 });
   });
 });

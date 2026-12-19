@@ -9,15 +9,17 @@ import {
   type RequestInit as UndiciRequestInit,
 } from "undici";
 
-import type {
-  TranscriptionConfigResponse,
-  TranscriptionInputMode,
-  TranscriptionProvider,
-  TranscriptionTimingEstimate,
-  UpdateTranscriptionSettingsRequest,
+import {
+  MAX_TRANSCRIPTION_VOCABULARY_BYTES,
+  type TranscriptionConfigResponse,
+  type TranscriptionInputMode,
+  type TranscriptionProvider,
+  type TranscriptionTimingEstimate,
+  type UpdateTranscriptionSettingsRequest,
 } from "@codexnest/protocol";
 
 import { readProxyUrl } from "./codex-management";
+import { encodeSttVocabulary } from "./config";
 import type { TranscriptRefiner } from "./transcript-refiner";
 
 export const MAX_TRANSCRIPTION_BYTES = 24 * 1024 * 1024;
@@ -34,6 +36,7 @@ const MANAGED_ENVIRONMENT_VARIABLES = new Set([
   "CODEXNEST_STT_PROVIDER",
   "CODEXNEST_STT_LOCAL_URL",
   "CODEXNEST_STT_INPUT_MODE",
+  "CODEXNEST_STT_VOCABULARY",
   "CODEXNEST_STT_OPENAI_API_KEY",
   "CODEXNEST_STT_OPENAI_MODEL",
   "CODEXNEST_STT_LANGUAGE",
@@ -54,6 +57,7 @@ interface TranscriptionSettings {
   provider?: TranscriptionProvider;
   localUrl?: string;
   inputMode: TranscriptionInputMode;
+  vocabulary: string;
   openAiApiKey?: string;
   openAiModel: string;
   language?: string;
@@ -66,8 +70,12 @@ export interface TranscriptionTimingSample {
   processingMs: number;
 }
 
-export interface TranscriptionServiceOptions extends Omit<TranscriptionSettings, "inputMode"> {
+export interface TranscriptionServiceOptions extends Omit<
+  TranscriptionSettings,
+  "inputMode" | "vocabulary"
+> {
   inputMode?: TranscriptionInputMode;
+  vocabulary?: string;
   timeoutMs: number;
   proxyEnvFile: string;
   settingsEnvFile: string;
@@ -108,6 +116,7 @@ export class TranscriptionService {
       provider: this.settings.provider ?? null,
       localUrl: this.settings.localUrl ?? null,
       inputMode: this.settings.inputMode,
+      vocabulary: this.settings.vocabulary,
       openAiApiKeyConfigured: Boolean(this.settings.openAiApiKey),
       openAiModel: this.settings.openAiModel,
       language: this.settings.language ?? null,
@@ -182,6 +191,9 @@ export class TranscriptionService {
       if (this.settings.language) form.append("language", this.settings.language);
     } else {
       form.append("language", this.settings.language ?? "auto");
+      if (this.settings.vocabulary.trim().length > 0) {
+        form.append("vocabulary", this.settings.vocabulary);
+      }
     }
 
     let dispatcher: ProxyAgent | undefined;
@@ -318,6 +330,7 @@ function settingsFromOptions(options: TranscriptionServiceOptions): Transcriptio
     ...(options.provider ? { provider: options.provider } : {}),
     ...(options.localUrl ? { localUrl: options.localUrl } : {}),
     inputMode: options.inputMode ?? "record",
+    vocabulary: options.vocabulary ?? "",
     ...(options.openAiApiKey ? { openAiApiKey: options.openAiApiKey } : {}),
     openAiModel: options.openAiModel,
     ...(options.language ? { language: options.language } : {}),
@@ -338,6 +351,7 @@ function validateSettingsUpdate(
     "provider",
     "localUrl",
     "inputMode",
+    "vocabulary",
     "openAiApiKey",
     "openAiModel",
     "language",
@@ -358,6 +372,19 @@ function validateSettingsUpdate(
       throw new TranscriptionError("validation", "inputMode must be record or realtime");
     }
     inputMode = record.inputMode;
+  }
+  let vocabulary = current.vocabulary;
+  if (record.vocabulary !== undefined) {
+    if (typeof record.vocabulary !== "string") {
+      throw new TranscriptionError("validation", "vocabulary must be a string");
+    }
+    if (Buffer.byteLength(record.vocabulary, "utf8") > MAX_TRANSCRIPTION_VOCABULARY_BYTES) {
+      throw new TranscriptionError(
+        "validation",
+        `vocabulary must be at most ${MAX_TRANSCRIPTION_VOCABULARY_BYTES} bytes`,
+      );
+    }
+    vocabulary = record.vocabulary;
   }
   const openAiModel = requiredString(record.openAiModel, "openAiModel", 100);
   if (!OPENAI_MODELS.has(openAiModel)) {
@@ -384,6 +411,7 @@ function validateSettingsUpdate(
     ...(record.provider ? { provider: record.provider as TranscriptionProvider } : {}),
     ...(localUrl ? { localUrl } : {}),
     inputMode,
+    vocabulary,
     ...(openAiApiKey ? { openAiApiKey } : {}),
     openAiModel,
     ...(language ? { language } : {}),
@@ -447,6 +475,9 @@ async function persistSettingsEnvironment(
     ...(settings.provider ? [["CODEXNEST_STT_PROVIDER", settings.provider]] : []),
     ...(settings.localUrl ? [["CODEXNEST_STT_LOCAL_URL", settings.localUrl]] : []),
     ["CODEXNEST_STT_INPUT_MODE", settings.inputMode],
+    ...(settings.vocabulary
+      ? [["CODEXNEST_STT_VOCABULARY", encodeSttVocabulary(settings.vocabulary)]]
+      : []),
     ...(settings.openAiApiKey ? [["CODEXNEST_STT_OPENAI_API_KEY", settings.openAiApiKey]] : []),
     ["CODEXNEST_STT_OPENAI_MODEL", settings.openAiModel],
     ...(settings.language ? [["CODEXNEST_STT_LANGUAGE", settings.language]] : []),

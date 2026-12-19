@@ -3786,6 +3786,7 @@ export function registerApi(app: FastifyInstance, services: ApiServices): void {
         provider: null,
         localUrl: null,
         inputMode: "record",
+        vocabulary: "",
         openAiApiKeyConfigured: false,
         openAiModel: "gpt-4o-transcribe",
         language: "ru",

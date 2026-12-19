@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""Expose a local onnx-asr + Silero VAD model over HTTP (/inference) and WebSocket (/stream)."""
+"""Expose a local onnx-asr + Silero VAD model over HTTP (/inference) and WebSocket (/stream).
+
+Supports RNN-T contextual biasing (character-trie hotwords via modified beam search)
+and fast post-decode term normalization from a server-side --vocabulary-file and/or
+per-request vocabulary text.
+"""
 
 from __future__ import annotations
 
@@ -8,6 +13,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import subprocess
 import tempfile
 import threading
@@ -22,10 +28,16 @@ from aiohttp import WSMsgType, web
 
 MAX_AUDIO_BYTES = 24 * 1024 * 1024
 MAX_REQUEST_BYTES = MAX_AUDIO_BYTES + 64 * 1024
+MAX_VOCABULARY_BYTES = 16 * 1024
 SAMPLE_RATE = 16000
 EDGE_PAD_S = 0.35
 STREAM_EDGE_PAD_S = 0.30
 PRE_ROLL_S = 0.40
+DEFAULT_HOTWORD_BOOST = 1.8
+DEFAULT_BEAM_SIZE = 4
+DEFAULT_TOP_K = 12
+DEFAULT_BLANK_PENALTY = 0.65
+WORD_BOUNDARY_CHARS = set(" \t\n\r.,!?;:\"'()[]{}—-/\u00ab\u00bb")
 LOG = logging.getLogger("codexnest-stt-onnx")
 
 
@@ -102,12 +114,377 @@ def join_segments(results: Any) -> str:
     return " ".join(parts).strip()
 
 
+@dataclass(frozen=True)
+class VocabEntry:
+    canonical: str
+    aliases: tuple[str, ...]
+    boost: float
+
+
+def parse_vocabulary(text: str, default_boost: float = DEFAULT_HOTWORD_BOOST) -> list[VocabEntry]:
+    """Parse line-oriented vocabulary.
+
+    Supported formats per non-empty, non-# line:
+      Term
+      Canonical = alias1, alias2
+      Canonical = alias1, alias2 : 2.2
+      Term : 2.2
+    """
+    entries_by_key: dict[str, VocabEntry] = {}
+    order: list[str] = []
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        boost = default_boost
+        m_boost = re.search(r"\s+:\s*([0-9]+(?:\.[0-9]+)?)\s*$", line)
+        if m_boost:
+            try:
+                boost = max(0.0, min(5.0, float(m_boost.group(1))))
+            except ValueError:
+                boost = default_boost
+            line = line[: m_boost.start()].strip()
+        if "=" in line:
+            left, right = line.split("=", 1)
+            canonical = left.strip()
+            aliases = tuple(a.strip() for a in right.split(",") if a.strip())
+        else:
+            canonical = line.strip()
+            aliases = ()
+        if not canonical:
+            continue
+        key = canonical.lower()
+        if key not in entries_by_key:
+            order.append(key)
+            entries_by_key[key] = VocabEntry(canonical=canonical, aliases=aliases, boost=boost)
+        else:
+            prev = entries_by_key[key]
+            merged_aliases = list(prev.aliases)
+            seen = {a.lower() for a in merged_aliases}
+            for alias in aliases:
+                if alias.lower() not in seen:
+                    merged_aliases.append(alias)
+                    seen.add(alias.lower())
+            entries_by_key[key] = VocabEntry(
+                canonical=canonical,
+                aliases=tuple(merged_aliases),
+                boost=boost,
+            )
+    return [entries_by_key[k] for k in order]
+
+
+class _TrieNode:
+    __slots__ = ("children", "potential", "end_bonus", "depth")
+
+    def __init__(self, depth: int = 0):
+        self.children: dict[str, _TrieNode] = {}
+        self.potential: float = 0.0
+        self.end_bonus: float = 0.0
+        self.depth: int = depth
+
+
+class MultiWordHotwordTrie:
+    """BPE-segmentation-invariant character prefix trie with rollback-on-mismatch potential."""
+
+    def __init__(self, phrases: list[tuple[str, float]], vocab: dict[int, str] | None = None):
+        self.root = _TrieNode(0)
+        self.has_phrases = False
+        for phrase, score in phrases:
+            clean = " ".join(phrase.strip().lower().split())
+            if len(clean) < 2 or score <= 0.0:
+                continue
+            self.has_phrases = True
+            node = self.root
+            n = len(clean)
+            for idx, ch in enumerate(clean, 1):
+                nxt = node.children.get(ch)
+                if nxt is None:
+                    nxt = _TrieNode(idx)
+                    node.children[ch] = nxt
+                pot = score * 0.85 * (idx / n)
+                if pot > nxt.potential:
+                    nxt.potential = pot
+                node = nxt
+            if score > node.end_bonus:
+                node.end_bonus = score
+
+        self.tokens_by_first_char: dict[str, list[int]] = {}
+        if vocab:
+            for tid, tstr in vocab.items():
+                if not tstr or tstr in ("<blk>", "<unk>"):
+                    continue
+                self.tokens_by_first_char.setdefault(tstr[0].lower(), []).append(tid)
+
+    def candidate_continuation_ids(self, node: _TrieNode) -> list[int]:
+        if node is self.root or not node.children:
+            return []
+        ids: list[int] = []
+        for ch in node.children:
+            ids.extend(self.tokens_by_first_char.get(ch, ()))
+        return ids
+
+    def advance(
+        self, node: _TrieNode, at_boundary: bool, token_text: str
+    ) -> tuple[_TrieNode, bool, float]:
+        delta = 0.0
+        cur = node
+        boundary = at_boundary
+        for ch in token_text.lower():
+            if ch == " " and cur is not self.root and " " in cur.children:
+                nxt = cur.children[" "]
+                delta += nxt.potential - cur.potential
+                cur = nxt
+                boundary = True
+                continue
+            if ch in WORD_BOUNDARY_CHARS:
+                if cur is not self.root:
+                    delta += (
+                        (cur.end_bonus - cur.potential)
+                        if cur.end_bonus > 0.0
+                        else -cur.potential
+                    )
+                    cur = self.root
+                boundary = True
+                continue
+            if cur is self.root:
+                if boundary:
+                    nxt = self.root.children.get(ch)
+                    if nxt is not None:
+                        delta += nxt.potential
+                        cur = nxt
+                    boundary = False
+            else:
+                nxt = cur.children.get(ch)
+                if nxt is not None:
+                    delta += nxt.potential - cur.potential
+                    cur = nxt
+                else:
+                    delta -= cur.potential
+                    cur = self.root
+                    if boundary:
+                        nxt2 = self.root.children.get(ch)
+                        if nxt2 is not None:
+                            delta += nxt2.potential
+                            cur = nxt2
+                boundary = False
+        return cur, boundary, delta
+
+    def finalize(self, node: _TrieNode) -> float:
+        if node is self.root:
+            return 0.0
+        return (node.end_bonus - node.potential) if node.end_bonus > 0.0 else -node.potential
+
+
+class TermNormalizer:
+    """Fast boundary-aware post-decode normalizer from aliases/case variants to canonical spelling."""
+
+    def __init__(self, entries: list[VocabEntry]):
+        mapping: dict[str, str] = {}
+        for entry in entries:
+            if len(entry.canonical) >= 3:
+                mapping[entry.canonical.lower()] = entry.canonical
+            for alias in entry.aliases:
+                if len(alias) >= 2:
+                    mapping[alias.lower()] = entry.canonical
+        self._mapping = mapping
+        if not mapping:
+            self._regex = None
+            return
+        keys = sorted(mapping.keys(), key=len, reverse=True)
+        pattern = r"(?<![\w])(?:" + "|".join(re.escape(k) for k in keys) + r")(?![\w])"
+        self._regex = re.compile(pattern, re.IGNORECASE | re.UNICODE)
+
+    def normalize(self, text: str) -> str:
+        if not self._regex or not text:
+            return text
+        return self._regex.sub(lambda m: self._mapping.get(m.group(0).lower(), m.group(0)), text)
+
+
+class VocabularyMatcher:
+    def __init__(
+        self,
+        entries: list[VocabEntry],
+        vocab: dict[int, str] | None = None,
+    ):
+        self.entries = entries
+        phrases: list[tuple[str, float]] = []
+        for entry in entries:
+            phrases.append((entry.canonical, entry.boost))
+            for alias in entry.aliases:
+                phrases.append((alias, entry.boost * 0.9))
+        self.trie = MultiWordHotwordTrie(phrases, vocab=vocab)
+        self.normalizer = TermNormalizer(entries)
+
+    @property
+    def active(self) -> bool:
+        return bool(self.entries)
+
+    def normalize(self, text: str) -> str:
+        return self.normalizer.normalize(text)
+
+
+def _log_softmax(x: np.ndarray) -> np.ndarray:
+    mx = np.max(x)
+    shifted = x - mx
+    return shifted - np.log(np.sum(np.exp(shifted)))
+
+
+@dataclass
+class _BeamHyp:
+    tokens: list[int]
+    score: float
+    state: list[np.ndarray]
+    trie_node: _TrieNode
+    at_boundary: bool
+    dec_out: np.ndarray | None = None
+    next_state: list[np.ndarray] | None = None
+
+
+def decode_rnnt_with_hotwords(
+    asr: Any,
+    samples: np.ndarray,
+    trie: MultiWordHotwordTrie,
+    *,
+    beam_size: int = DEFAULT_BEAM_SIZE,
+    top_k: int = DEFAULT_TOP_K,
+    blank_penalty: float = DEFAULT_BLANK_PENALTY,
+) -> str:
+    """Run RNN-T encoder + 1-symbol-per-frame modified beam search with character-trie hotwords."""
+    if len(samples) == 0:
+        return ""
+    feats, feat_lens = asr._preprocessor(
+        samples[None, :].astype(np.float32, copy=False),
+        np.array([len(samples)], dtype=np.int64),
+    )
+    enc_batch, enc_lens = asr._encode(feats, feat_lens)
+    if getattr(asr, "clamp_encoder_out_lens", False):
+        enc_lens = np.minimum(enc_lens, enc_batch.shape[1])
+    encoder_out = enc_batch[0]
+    encoder_out_len = int(enc_lens[0])
+    if encoder_out_len <= 0:
+        return ""
+
+    blank = asr._blank_idx
+    vocab = asr._vocab
+
+    def ensure_dec(hyp: _BeamHyp) -> tuple[np.ndarray, list[np.ndarray]]:
+        if hyp.dec_out is None:
+            last_tok = hyp.tokens[-1] if hyp.tokens else blank
+            dec_out, h, c = asr._decoder.run(
+                ["dec", "h", "c"],
+                {"x": [[last_tok]], "h.1": hyp.state[0], "c.1": hyp.state[1]},
+            )
+            hyp.dec_out = dec_out.transpose(0, 2, 1)
+            hyp.next_state = [h, c]
+        return hyp.dec_out, hyp.next_state  # type: ignore[return-value]
+
+    beams: list[_BeamHyp] = [
+        _BeamHyp(
+            tokens=[],
+            score=0.0,
+            state=asr._create_state(),
+            trie_node=trie.root,
+            at_boundary=True,
+        )
+    ]
+
+    for t in range(encoder_out_len):
+        enc_t = encoder_out[t][None, :, None]
+        candidates: list[_BeamHyp] = []
+
+        for hyp in beams:
+            dec_t, next_st = ensure_dec(hyp)
+            (joint,) = asr._joiner.run(["joint"], {"enc": enc_t, "dec": dec_t})
+            logits = np.squeeze(joint)
+            lp = _log_softmax(logits)
+            blank_lp = float(lp[blank])
+
+            if blank_lp > -0.005 and hyp.trie_node is trie.root:
+                candidates.append(
+                    _BeamHyp(
+                        tokens=hyp.tokens,
+                        score=hyp.score + blank_lp - blank_penalty,
+                        state=hyp.state,
+                        trie_node=hyp.trie_node,
+                        at_boundary=hyp.at_boundary,
+                        dec_out=hyp.dec_out,
+                        next_state=hyp.next_state,
+                    )
+                )
+                continue
+
+            k = min(top_k, logits.shape[0])
+            top_ids = {int(i) for i in np.argpartition(lp, -k)[-k:]}
+            top_ids.add(blank)
+            for cid in trie.candidate_continuation_ids(hyp.trie_node):
+                if cid < logits.shape[0] and lp[cid] > -7.0:
+                    top_ids.add(cid)
+
+            for tok_id in top_ids:
+                if tok_id == blank:
+                    candidates.append(
+                        _BeamHyp(
+                            tokens=hyp.tokens,
+                            score=hyp.score + blank_lp - blank_penalty,
+                            state=hyp.state,
+                            trie_node=hyp.trie_node,
+                            at_boundary=hyp.at_boundary,
+                            dec_out=hyp.dec_out,
+                            next_state=hyp.next_state,
+                        )
+                    )
+                else:
+                    tok_str = vocab[tok_id]
+                    new_node, new_bnd, bonus_delta = trie.advance(
+                        hyp.trie_node, hyp.at_boundary, tok_str
+                    )
+                    candidates.append(
+                        _BeamHyp(
+                            tokens=hyp.tokens + [tok_id],
+                            score=hyp.score + float(lp[tok_id]) + bonus_delta,
+                            state=next_st,
+                            trie_node=new_node,
+                            at_boundary=new_bnd,
+                        )
+                    )
+
+        best_by_seq: dict[tuple[int, ...], _BeamHyp] = {}
+        for hyp in candidates:
+            key = tuple(hyp.tokens)
+            prev = best_by_seq.get(key)
+            if prev is None or hyp.score > prev.score:
+                best_by_seq[key] = hyp
+        beams = sorted(best_by_seq.values(), key=lambda h: h.score, reverse=True)[:beam_size]
+
+    best_hyp = max(beams, key=lambda h: h.score + trie.finalize(h.trie_node))
+    return "".join(vocab[i] for i in best_hyp.tokens).lstrip(" ").strip()
+
+
+def _supports_rnnt_hotwords(model: Any) -> bool:
+    asr = getattr(model, "asr", None)
+    if asr is None:
+        return False
+    return all(
+        hasattr(asr, attr)
+        for attr in (
+            "_preprocessor",
+            "_encode",
+            "_decoder",
+            "_joiner",
+            "_vocab",
+            "_blank_idx",
+            "_create_state",
+        )
+    )
+
+
 @dataclass
 class StreamConfig:
     update_ms: int = 500
     commit_pause_ms: int = 750
     vad_threshold: float = 0.40
     max_utterance_s: float = 15.0
+    vocabulary: str = ""
 
 
 class OnnxSttEngine:
@@ -122,6 +499,10 @@ class OnnxSttEngine:
         single_pass_max_s: float = 22.0,
         edge_pad_s: float = EDGE_PAD_S,
         decoder: Any = decode_audio_to_f32,
+        vocabulary_file: Path | None = None,
+        hotword_boost: float = DEFAULT_HOTWORD_BOOST,
+        beam_size: int = DEFAULT_BEAM_SIZE,
+        blank_penalty: float = DEFAULT_BLANK_PENALTY,
     ):
         self.model = model
         self.vad = vad
@@ -130,9 +511,77 @@ class OnnxSttEngine:
         self.single_pass_max_s = single_pass_max_s
         self.edge_pad_s = edge_pad_s
         self.decoder = decoder
+        self.vocabulary_file = vocabulary_file
+        self.hotword_boost = hotword_boost
+        self.beam_size = beam_size
+        self.blank_penalty = blank_penalty
         self.lock = threading.Lock()
+        self._rnnt_hotwords_supported = _supports_rnnt_hotwords(model)
+        self._vocab_dict: dict[int, str] | None = (
+            getattr(getattr(model, "asr", None), "_vocab", None)
+            if self._rnnt_hotwords_supported
+            else None
+        )
+        self._file_vocab_sig: tuple[int, int] | None = None
+        self._file_vocab_text: str = ""
+        self._matcher_cache: dict[str, VocabularyMatcher] = {}
+        self._matcher_lock = threading.Lock()
 
-    def transcribe_batch(self, samples: np.ndarray) -> dict[str, Any]:
+    def _read_server_vocabulary(self) -> str:
+        if not self.vocabulary_file:
+            return ""
+        try:
+            st = self.vocabulary_file.stat()
+            sig = (st.st_mtime_ns, st.st_size)
+            if sig != self._file_vocab_sig:
+                self._file_vocab_text = self.vocabulary_file.read_text(
+                    encoding="utf-8", errors="replace"
+                )
+                self._file_vocab_sig = sig
+                LOG.info(
+                    "Loaded STT vocabulary file %s (%d bytes)",
+                    self.vocabulary_file,
+                    st.st_size,
+                )
+            return self._file_vocab_text
+        except OSError:
+            return ""
+
+    def resolve_matcher(self, request_vocabulary: str = "") -> VocabularyMatcher:
+        with self._matcher_lock:
+            base_text = self._read_server_vocabulary()
+            extra = (request_vocabulary or "").strip()
+            combined = f"{base_text}\n{extra}".strip() if extra else base_text.strip()
+            cached = self._matcher_cache.get(combined)
+            if cached is not None:
+                return cached
+            entries = parse_vocabulary(combined, default_boost=self.hotword_boost)
+            matcher = VocabularyMatcher(entries, vocab=self._vocab_dict)
+            if len(self._matcher_cache) >= 32:
+                self._matcher_cache.clear()
+            self._matcher_cache[combined] = matcher
+            return matcher
+
+    def server_vocabulary_count(self) -> int:
+        return len(self.resolve_matcher("").entries)
+
+    def _recognize_clip(self, clip: np.ndarray, matcher: VocabularyMatcher) -> str:
+        if self._rnnt_hotwords_supported and matcher.trie.has_phrases:
+            text = decode_rnnt_with_hotwords(
+                self.model.asr,
+                clip,
+                matcher.trie,
+                beam_size=self.beam_size,
+                blank_penalty=self.blank_penalty,
+            )
+        else:
+            raw = self.model.recognize(clip, sample_rate=SAMPLE_RATE)
+            text = join_segments([raw]) if not isinstance(raw, str) else raw.strip()
+        return matcher.normalize(text)
+
+    def transcribe_batch(
+        self, samples: np.ndarray, vocabulary: str = ""
+    ) -> dict[str, Any]:
         started = time.monotonic()
         dur = len(samples) / float(SAMPLE_RATE)
         if len(samples) == 0:
@@ -145,6 +594,7 @@ class OnnxSttEngine:
                 "used_fallback": False,
             }
 
+        matcher = self.resolve_matcher(vocabulary)
         peak = float(np.max(np.abs(samples)))
         rms = float(np.sqrt(np.mean(samples * samples)))
         pad = np.zeros(int(self.edge_pad_s * SAMPLE_RATE), dtype=np.float32)
@@ -175,11 +625,32 @@ class OnnxSttEngine:
                     # fall back to direct recognition instead of dropping the recording.
                     used_fallback = True
                     clip = padded
-                raw = self.model.recognize(clip, sample_rate=SAMPLE_RATE)
-                text = join_segments([raw]) if not isinstance(raw, str) else raw.strip()
+                text = self._recognize_clip(clip, matcher)
             else:
-                segments = list(self.model_vad.recognize(padded, sample_rate=SAMPLE_RATE))
-                text = join_segments(segments)
+                if self._rnnt_hotwords_supported and matcher.trie.has_phrases:
+                    speech_spans = list(
+                        self.vad.segment(
+                            padded,
+                            sample_rate=SAMPLE_RATE,
+                            threshold=0.40,
+                            min_speech_duration_ms=180.0,
+                            min_silence_duration_ms=700.0,
+                            max_speech_duration_s=self.single_pass_max_s,
+                            speech_pad_ms=250.0,
+                        )
+                    )
+                    parts_vad: list[str] = []
+                    for s0, s1 in speech_spans:
+                        seg = padded[int(max(0.0, s0) * SAMPLE_RATE) : int(s1 * SAMPLE_RATE)]
+                        if len(seg) >= int(0.15 * SAMPLE_RATE):
+                            part = self._recognize_clip(seg, matcher)
+                            if part:
+                                parts_vad.append(part)
+                    text = " ".join(parts_vad).strip()
+                else:
+                    segments = list(self.model_vad.recognize(padded, sample_rate=SAMPLE_RATE))
+                    text = matcher.normalize(join_segments(segments))
+
                 if not text:
                     # Long noisy recording where VAD missed speech: chunk into fixed 20s windows.
                     used_fallback = True
@@ -190,8 +661,7 @@ class OnnxSttEngine:
                         chunk = padded[offset : offset + chunk_samples]
                         if len(chunk) < int(0.4 * SAMPLE_RATE):
                             break
-                        raw = self.model.recognize(chunk, sample_rate=SAMPLE_RATE)
-                        part = join_segments([raw]) if not isinstance(raw, str) else raw.strip()
+                        part = self._recognize_clip(chunk, matcher)
                         if part:
                             parts.append(part)
                     text = " ".join(parts).strip()
@@ -217,6 +687,7 @@ class OnnxSttEngine:
         peak = float(np.max(np.abs(samples))) if len(samples) else 0.0
         pad = np.zeros(int(STREAM_EDGE_PAD_S * SAMPLE_RATE), dtype=np.float32)
         padded = np.concatenate([pad, samples, pad])
+        matcher = self.resolve_matcher(cfg.vocabulary)
 
         with self.lock:
             if peak < 0.002:
@@ -238,8 +709,7 @@ class OnnxSttEngine:
             )
             if not spans:
                 if stopping and peak >= 0.004:
-                    raw = self.model.recognize(padded, sample_rate=SAMPLE_RATE)
-                    text = join_segments([raw]) if not isinstance(raw, str) else raw.strip()
+                    text = self._recognize_clip(padded, matcher)
                     return {
                         "has_speech": bool(text),
                         "text": text,
@@ -263,8 +733,7 @@ class OnnxSttEngine:
             clip_end_s = min(len(padded) / float(SAMPLE_RATE), spans[-1][1] + STREAM_EDGE_PAD_S)
             clip = padded[int(clip_start_s * SAMPLE_RATE) : int(clip_end_s * SAMPLE_RATE)]
 
-            raw = self.model.recognize(clip, sample_rate=SAMPLE_RATE)
-            text = join_segments([raw]) if not isinstance(raw, str) else raw.strip()
+            text = self._recognize_clip(clip, matcher)
             should_commit = (
                 stopping
                 or trailing_silence_ms >= cfg.commit_pause_ms
@@ -283,7 +752,7 @@ class OnnxSttEngine:
             }
 
 
-async def read_multipart_inference(request: web.Request) -> tuple[bytes, str, str]:
+async def read_multipart_inference(request: web.Request) -> tuple[bytes, str, str, str]:
     content_type = request.headers.get("Content-Type", "")
     if not content_type.lower().startswith("multipart/form-data"):
         raise RequestError(415, "Expected multipart form data")
@@ -299,6 +768,7 @@ async def read_multipart_inference(request: web.Request) -> tuple[bytes, str, st
     audio: bytes | None = None
     suffix = ".webm"
     language = "auto"
+    vocabulary = ""
 
     while True:
         part = await reader.next()
@@ -321,6 +791,11 @@ async def read_multipart_inference(request: web.Request) -> tuple[bytes, str, st
             raw_lang = await part.read(decode=True)
             parsed = raw_lang.decode("utf-8", errors="replace").strip().lower()
             language = parsed or "auto"
+        elif part.name == "vocabulary":
+            raw_vocab = await part.read(decode=True)
+            if len(raw_vocab) > MAX_VOCABULARY_BYTES:
+                raise RequestError(400, "Vocabulary is too large")
+            vocabulary = raw_vocab.decode("utf-8", errors="replace")
         else:
             await part.release()
 
@@ -328,26 +803,31 @@ async def read_multipart_inference(request: web.Request) -> tuple[bytes, str, st
         raise RequestError(400, "Audio file is required")
     if language not in ("auto", "ru", "en"):
         raise RequestError(400, "language must be auto, ru, or en")
-    return audio, suffix, language
+    return audio, suffix, language, vocabulary
 
 
 async def handle_health(request: web.Request) -> web.Response:
     engine = request.app[ENGINE_KEY]
     return web.json_response(
-        {"status": "ok", "model": engine.model_name, "streaming": True}
+        {
+            "status": "ok",
+            "model": engine.model_name,
+            "streaming": True,
+            "vocabulary_entries": engine.server_vocabulary_count(),
+        }
     )
 
 
 async def handle_inference(request: web.Request) -> web.Response:
     engine = request.app[ENGINE_KEY]
     try:
-        audio, suffix, _language = await read_multipart_inference(request)
+        audio, suffix, _language, vocabulary = await read_multipart_inference(request)
     except RequestError as error:
         return web.json_response({"error": error.message}, status=error.status)
 
     try:
         samples = await asyncio.to_thread(engine.decoder, audio, suffix)
-        result = await asyncio.to_thread(engine.transcribe_batch, samples)
+        result = await asyncio.to_thread(engine.transcribe_batch, samples, vocabulary)
     except Exception:
         LOG.exception("Transcription failed")
         return web.json_response({"error": "Transcription failed"}, status=500)
@@ -499,6 +979,10 @@ async def handle_stream(request: web.Request) -> web.WebSocketResponse:
                             cfg.max_utterance_s = max(
                                 6.0, min(22.0, float(data["max_utterance_s"]))
                             )
+                        if isinstance(data.get("vocabulary"), str):
+                            raw_v = data["vocabulary"]
+                            if len(raw_v.encode("utf-8")) <= MAX_VOCABULARY_BYTES:
+                                cfg.vocabulary = raw_v
                     except (TypeError, ValueError):
                         pass
                 elif kind == "reset":
@@ -552,6 +1036,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--vad-min-silence-ms", type=float, default=700.0)
     parser.add_argument("--vad-max-speech-s", type=float, default=22.0)
     parser.add_argument("--vad-pad-ms", type=float, default=250.0)
+    parser.add_argument("--vocabulary-file", type=Path, default=None)
+    parser.add_argument("--hotword-boost", type=float, default=DEFAULT_HOTWORD_BOOST)
+    parser.add_argument("--beam-size", type=int, default=DEFAULT_BEAM_SIZE)
+    parser.add_argument("--blank-penalty", type=float, default=DEFAULT_BLANK_PENALTY)
     return parser.parse_args()
 
 
@@ -608,7 +1096,12 @@ def main() -> None:
         model_vad=model_vad,
         model_name=args.model_name,
         single_pass_max_s=args.vad_max_speech_s,
+        vocabulary_file=args.vocabulary_file,
+        hotword_boost=args.hotword_boost,
+        beam_size=args.beam_size,
+        blank_penalty=args.blank_penalty,
     )
+    LOG.info("Server vocabulary entries loaded: %d", engine.server_vocabulary_count())
     app = create_app(engine)
     LOG.info(
         "Local ONNX STT listening at http://%s:%d (/inference + /stream)",

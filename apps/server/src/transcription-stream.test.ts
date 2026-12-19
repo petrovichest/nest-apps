@@ -381,4 +381,58 @@ describe("CodexNest realtime transcription stream and inputMode", () => {
     expect((await closePromise).code).toBe(1008);
     await vi.waitFor(() => expect(upstream.wasClosed()).toBe(true));
   });
+
+  it("injects server vocabulary config on upstream open and preserves client config frames", async () => {
+    const upstream = await startUpstreamStt();
+    const vocabulary = "CodexNest = кодекс нест\nFastify : 2.0";
+    const { app, headers, wsUrl } = await createStreamApp({
+      provider: "local",
+      localUrl: upstream.localUrl,
+      vocabulary,
+    });
+
+    const cfgRes = await app.inject({ url: "/api/v1/transcriptions/config", headers });
+    expect(cfgRes.statusCode).toBe(200);
+    expect(cfgRes.json().vocabulary).toBe(vocabulary);
+
+    const ws = new WebSocket(wsUrl, { headers: { origin: "http://localhost" } });
+    await new Promise<void>((resolve) => ws.once("open", resolve));
+    const readyPromise = nextMessage(ws);
+    ws.send(JSON.stringify({ type: "authenticate", token: "secret-token" }));
+    ws.send(JSON.stringify({ type: "config", update_ms: 400 }));
+    ws.send(JSON.stringify({ type: "config", vocabulary: "Custom = кастом" }));
+    await readyPromise;
+
+    const donePromise = nextMessage(ws);
+    const closedPromise = waitClose(ws);
+    ws.send(JSON.stringify({ type: "stop" }));
+    await donePromise;
+    await closedPromise;
+
+    expect(upstream.received.map((f) => (f.isBinary ? "binary" : f.data))).toEqual([
+      JSON.stringify({ type: "config", vocabulary }),
+      JSON.stringify({ type: "config", update_ms: 400 }),
+      JSON.stringify({ type: "config", vocabulary: "Custom = кастом" }),
+      JSON.stringify({ type: "stop" }),
+    ]);
+  });
+
+  it("validates vocabulary size on PUT /api/v1/settings/transcription", async () => {
+    const { app, headers } = await createStreamApp();
+    const res = await app.inject({
+      method: "PUT",
+      url: "/api/v1/settings/transcription",
+      headers,
+      payload: {
+        provider: "local",
+        localUrl: "http://127.0.0.1:8178/inference",
+        vocabulary: "x".repeat(16 * 1024 + 1),
+        openAiModel: "gpt-4o-transcribe",
+        language: "ru",
+        refineLocal: true,
+        refinementModel: "gpt-5.6-luna",
+      },
+    });
+    expect(res.statusCode).toBe(400);
+  });
 });

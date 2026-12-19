@@ -16,7 +16,7 @@ const MAX_PENDING_BYTES = 2 * 1024 * 1024;
 const UPSTREAM_CONNECT_TIMEOUT_MS = 10_000;
 
 interface StreamConfigSource {
-  configuration(): Pick<TranscriptionConfigResponse, "provider" | "localUrl">;
+  configuration(): Pick<TranscriptionConfigResponse, "provider" | "localUrl" | "vocabulary">;
 }
 
 export function registerTranscriptionStreamWebSocket(
@@ -139,6 +139,10 @@ export function registerTranscriptionStreamWebSocket(
           closeClient(socket, 1008, "Local STT required");
           return;
         }
+        const serverVocabulary =
+          typeof config?.vocabulary === "string" && config.vocabulary.trim().length > 0
+            ? config.vocabulary
+            : null;
 
         const nextUpstream = new WebSocket(streamUrl);
         upstream = nextUpstream;
@@ -158,6 +162,9 @@ export function registerTranscriptionStreamWebSocket(
           if (connectTimer) {
             clearTimeout(connectTimer);
             connectTimer = undefined;
+          }
+          if (serverVocabulary !== null && nextUpstream.readyState === WebSocket.OPEN) {
+            nextUpstream.send(JSON.stringify({ type: "config", vocabulary: serverVocabulary }));
           }
           for (const queued of pendingFrames) {
             if (nextUpstream.readyState !== WebSocket.OPEN) break;

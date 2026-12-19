@@ -3,10 +3,11 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import type {
-  TranscriptionConfigResponse,
-  TranscriptionInputMode,
-  UpdateTranscriptionSettingsRequest,
+import {
+  MAX_TRANSCRIPTION_VOCABULARY_BYTES,
+  type TranscriptionConfigResponse,
+  type TranscriptionInputMode,
+  type UpdateTranscriptionSettingsRequest,
 } from "@codexnest/protocol";
 import type { ClaudeLaunchAccount } from "./accounts";
 import { createClaudeProxyEnvironment, type ClaudeProxyEnvironment } from "./proxy";
@@ -30,6 +31,7 @@ export interface VoiceSettings {
   provider: "local" | null;
   localUrl: string | null;
   inputMode: TranscriptionInputMode;
+  vocabulary: string;
   language: string;
   refineLocal: boolean;
   refinementModel: string;
@@ -85,6 +87,7 @@ export class ClaudeVoiceService {
       provider: "local",
       localUrl: "http://127.0.0.1:8178/inference",
       inputMode: "record",
+      vocabulary: "",
       language: "ru",
       refineLocal: true,
       refinementModel: "haiku",
@@ -122,6 +125,7 @@ export class ClaudeVoiceService {
       provider: this.settings.provider,
       localUrl: this.settings.localUrl,
       inputMode: this.settings.inputMode,
+      vocabulary: this.settings.vocabulary,
       language: this.settings.language,
       refineLocal: this.settings.refineLocal,
       refinementModel: this.settings.refinementModel,
@@ -146,6 +150,7 @@ export class ClaudeVoiceService {
       provider: input.provider,
       localUrl: input.localUrl,
       ...(input.inputMode !== undefined ? { inputMode: input.inputMode } : {}),
+      ...(input.vocabulary !== undefined ? { vocabulary: input.vocabulary } : {}),
       language: input.language ?? "auto",
       refineLocal: input.refineLocal,
       refinementModel: input.refinementModel,
@@ -220,6 +225,9 @@ export class ClaudeVoiceService {
     );
     form.append("language", active.language);
     form.append("response_format", "json");
+    if (active.vocabulary.trim().length > 0) {
+      form.append("vocabulary", active.vocabulary);
+    }
     const timeout = AbortSignal.timeout(this.timeoutMs);
     const requestSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
     let raw: string;
@@ -342,10 +350,18 @@ function validateSettings(patch: Partial<VoiceSettings>, previous: VoiceSettings
     throw new VoiceServiceError("validation", "Invalid speech recognition settings");
   const next = { ...previous, ...patch };
   if (patch.inputMode === undefined) next.inputMode = previous.inputMode;
+  if (patch.vocabulary === undefined) next.vocabulary = previous.vocabulary;
   if (next.provider !== "local" && next.provider !== null)
     throw new VoiceServiceError("validation", "Only local speech recognition is supported");
   if (next.inputMode !== "record" && next.inputMode !== "realtime")
     throw new VoiceServiceError("validation", "inputMode must be record or realtime");
+  if (typeof next.vocabulary !== "string")
+    throw new VoiceServiceError("validation", "vocabulary must be a string");
+  if (Buffer.byteLength(next.vocabulary, "utf8") > MAX_TRANSCRIPTION_VOCABULARY_BYTES)
+    throw new VoiceServiceError(
+      "validation",
+      `vocabulary must be at most ${MAX_TRANSCRIPTION_VOCABULARY_BYTES} bytes`,
+    );
   if (next.localUrl !== null) {
     if (typeof next.localUrl !== "string" || next.localUrl.length > 2048)
       throw new VoiceServiceError("validation", "Invalid local speech recognition URL");

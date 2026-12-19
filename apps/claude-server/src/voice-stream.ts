@@ -13,7 +13,7 @@ const UPSTREAM_CONNECT_TIMEOUT_MS = 10_000;
 
 export interface VoiceStreamRouteOptions {
   token: string;
-  configuration: () => Pick<TranscriptionConfigResponse, "provider" | "localUrl">;
+  configuration: () => Pick<TranscriptionConfigResponse, "provider" | "localUrl" | "vocabulary">;
   authTimeoutMs?: number;
 }
 
@@ -130,6 +130,10 @@ export function registerVoiceStreamRoute(
           closeClient(socket, 1008, "Local STT required");
           return;
         }
+        const serverVocabulary =
+          typeof config.vocabulary === "string" && config.vocabulary.trim().length > 0
+            ? config.vocabulary
+            : null;
 
         const nextUpstream = new WebSocket(streamUrl);
         upstream = nextUpstream;
@@ -149,6 +153,9 @@ export function registerVoiceStreamRoute(
           if (connectTimer) {
             clearTimeout(connectTimer);
             connectTimer = undefined;
+          }
+          if (serverVocabulary !== null && nextUpstream.readyState === WebSocket.OPEN) {
+            nextUpstream.send(JSON.stringify({ type: "config", vocabulary: serverVocabulary }));
           }
           for (const queued of pendingFrames) {
             if (nextUpstream.readyState !== WebSocket.OPEN) break;

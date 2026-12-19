@@ -380,32 +380,33 @@ accept-all certificate handler). Android-клиент доверяет сист�
 
 ### Переменные окружения
 
-| Переменная                       | Назначение                                        | Значение по умолчанию                         |
-| -------------------------------- | ------------------------------------------------- | --------------------------------------------- |
-| `CODEXNEST_HOST`                 | Адрес прослушивания                               | `127.0.0.1`                                   |
-| `CODEXNEST_PORT`                 | HTTP/API порт                                     | `4310`                                        |
-| `CODEXNEST_ALLOWED_ORIGINS`      | Разрешённые browser/Android origins через запятую | локальные origins для разработки              |
-| `CODEXNEST_EMBED_ORIGINS`        | Сайты, которым разрешено встраивать окно          | встраивание запрещено                         |
-| `CODEXNEST_STATE_PATH`           | Rollback JSON и внешний verifier токена           | `~/.local/state/codexnest/state.json`         |
-| `CODEXNEST_DATABASE_PATH`        | Основная SQLite-база состояния                    | `state.sqlite` рядом с `CODEXNEST_STATE_PATH` |
-| `CODEXNEST_PROJECT_ROOT`         | Корень выбора и создания каталогов проектов       | домашняя папка пользователя сервиса           |
-| `CODEXNEST_CODEX_BIN`            | Полный путь к Codex CLI                           | `codex` из `PATH`                             |
-| `CODEXNEST_CODEX_MANAGEMENT_BIN` | Путь к fail-closed wrapper для doctor/update      | `~/bin/codex`                                 |
-| `CODEXNEST_CODEX_PROXY_ENV_FILE` | Приватный env-файл proxy для wrapper              | `~/.config/codex/app-server.env`              |
-| `CODEXNEST_SERVER_ENV_FILE`      | Env-файл, обновляемый серверными настройками      | `~/.config/codexnest/server.env`              |
-| `CODEXNEST_CODEX_TRANSPORT`      | `daemon` сохраняет активные turn при рестарте     | `stdio`                                       |
-| `CODEXNEST_CLIENT_DIST`          | Собранный браузерный интерфейс                    | `apps/client/dist` относительно рабочей папки |
-| `CODEXNEST_UPDATE_CHANNEL`       | Канал обновлений: `rolling` или `stable`          | `rolling`                                     |
-| `CODEXNEST_LOG_LEVEL`            | Уровень логов Fastify                             | `info`                                        |
-| `CODEXNEST_STT_PROVIDER`         | Глобальный режим: `local` или `openai`            | первый настроенный провайдер                  |
-| `CODEXNEST_STT_LOCAL_URL`        | Endpoint локального STT-сервиса                   | локальный провайдер выключен                  |
-| `CODEXNEST_STT_INPUT_MODE`       | Режим голосового ввода: `record` или `realtime`   | `record`                                      |
-| `CODEXNEST_STT_OPENAI_API_KEY`   | Отдельный API-ключ OpenAI для транскрипции        | OpenAI-провайдер выключен                     |
-| `CODEXNEST_STT_OPENAI_MODEL`     | Модель OpenAI speech-to-text                      | `gpt-4o-transcribe`                           |
-| `CODEXNEST_STT_LANGUAGE`         | ISO-код языка записи                              | `ru`                                          |
-| `CODEXNEST_STT_REFINE_LOCAL`     | Улучшать локальный текст через Codex              | `true`                                        |
-| `CODEXNEST_STT_REFINEMENT_MODEL` | Модель улучшения локального текста                | `gpt-5.6-luna`                                |
-| `CODEXNEST_STT_TIMEOUT_MS`       | Timeout одного распознавания                      | `600000`                                      |
+| Переменная                       | Назначение                                                     | Значение по умолчанию                         |
+| -------------------------------- | -------------------------------------------------------------- | --------------------------------------------- |
+| `CODEXNEST_HOST`                 | Адрес прослушивания                                            | `127.0.0.1`                                   |
+| `CODEXNEST_PORT`                 | HTTP/API порт                                                  | `4310`                                        |
+| `CODEXNEST_ALLOWED_ORIGINS`      | Разрешённые browser/Android origins через запятую              | локальные origins для разработки              |
+| `CODEXNEST_EMBED_ORIGINS`        | Сайты, которым разрешено встраивать окно                       | встраивание запрещено                         |
+| `CODEXNEST_STATE_PATH`           | Rollback JSON и внешний verifier токена                        | `~/.local/state/codexnest/state.json`         |
+| `CODEXNEST_DATABASE_PATH`        | Основная SQLite-база состояния                                 | `state.sqlite` рядом с `CODEXNEST_STATE_PATH` |
+| `CODEXNEST_PROJECT_ROOT`         | Корень выбора и создания каталогов проектов                    | домашняя папка пользователя сервиса           |
+| `CODEXNEST_CODEX_BIN`            | Полный путь к Codex CLI                                        | `codex` из `PATH`                             |
+| `CODEXNEST_CODEX_MANAGEMENT_BIN` | Путь к fail-closed wrapper для doctor/update                   | `~/bin/codex`                                 |
+| `CODEXNEST_CODEX_PROXY_ENV_FILE` | Приватный env-файл proxy для wrapper                           | `~/.config/codex/app-server.env`              |
+| `CODEXNEST_SERVER_ENV_FILE`      | Env-файл, обновляемый серверными настройками                   | `~/.config/codexnest/server.env`              |
+| `CODEXNEST_CODEX_TRANSPORT`      | `daemon` сохраняет активные turn при рестарте                  | `stdio`                                       |
+| `CODEXNEST_CLIENT_DIST`          | Собранный браузерный интерфейс                                 | `apps/client/dist` относительно рабочей папки |
+| `CODEXNEST_UPDATE_CHANNEL`       | Канал обновлений: `rolling` или `stable`                       | `rolling`                                     |
+| `CODEXNEST_LOG_LEVEL`            | Уровень логов Fastify                                          | `info`                                        |
+| `CODEXNEST_STT_PROVIDER`         | Глобальный режим: `local` или `openai`                         | первый настроенный провайдер                  |
+| `CODEXNEST_STT_LOCAL_URL`        | Endpoint локального STT-сервиса                                | локальный провайдер выключен                  |
+| `CODEXNEST_STT_INPUT_MODE`       | Режим голосового ввода: `record` или `realtime`                | `record`                                      |
+| `CODEXNEST_STT_VOCABULARY`       | Пользовательский словарь STT (plain или `base64:…`, до 16 KiB) | пусто                                         |
+| `CODEXNEST_STT_OPENAI_API_KEY`   | Отдельный API-ключ OpenAI для транскрипции                     | OpenAI-провайдер выключен                     |
+| `CODEXNEST_STT_OPENAI_MODEL`     | Модель OpenAI speech-to-text                                   | `gpt-4o-transcribe`                           |
+| `CODEXNEST_STT_LANGUAGE`         | ISO-код языка записи                                           | `ru`                                          |
+| `CODEXNEST_STT_REFINE_LOCAL`     | Улучшать локальный текст через Codex                           | `true`                                        |
+| `CODEXNEST_STT_REFINEMENT_MODEL` | Модель улучшения локального текста                             | `gpt-5.6-luna`                                |
+| `CODEXNEST_STT_TIMEOUT_MS`       | Timeout одного распознавания                                   | `600000`                                      |
 
 Установите `CODEXNEST_CODEX_USE_SHARED_DAEMON=true`, если CodexNest подключается к
 существующему daemon другого системного пользователя через настроенный доступ к
@@ -554,9 +555,27 @@ curl --fail --silent http://127.0.0.1:8178/health
 [`systemd/codexnest-onnx-stt.service.example`](./systemd/codexnest-onnx-stt.service.example).
 Один процесс с одной копией модели обслуживает:
 
-- `GET /` и `GET /health` → `{"status": "ok", "model": "...", "streaming": true}`
-- `POST /inference` → batch-распознавание (режим `record`, с декодированием через `ffmpeg` и fallback без ложного `422` при фоновом шуме)
-- `GET /stream` → WebSocket-распознавание в реальном времени (режим `realtime`, бинарный PCM16LE 16 kHz mono)
+- `GET /` и `GET /health` → `{"status": "ok", "model": "...", "streaming": true, "vocabulary_entries": N}`
+- `POST /inference` → batch-распознавание (режим `record`, с декодированием через `ffmpeg`, поддержкой multipart-поля `vocabulary` и fallback без ложного `422` при фоновом шуме)
+- `GET /stream` → WebSocket-распознавание в реальном времени (режим `realtime`, бинарный PCM16LE 16 kHz mono, поддержка `vocabulary` в JSON-фрейме `config`)
+
+Для точного распознавания редких терминов, имён и англоязычных названий поддерживается
+контекстный словарь (RNN-T hotwords + пост-нормализация границ слов). Сервер может
+читать базовый словарь из файла `--vocabulary-file` (автоматически перечитывается при
+изменении) и объединять его со словарём, переданным из настроек Nest:
+
+```text
+# Комментарии начинаются с #
+CodexNest = кодекс нест, кодекснест
+ClaudeNest = клод нест, клауд нест : 2.2
+Fastify : 2.0
+```
+
+При сохранении словаря через UI/API `apps/server` кодирует многострочное значение в
+однострочный формат `CODEXNEST_STT_VOCABULARY='base64:...'` внутри `server.env`.
+При локальном `POST /inference` непустой словарь отправляется полем `vocabulary`, а в
+режиме `realtime` автоматически инжектируется в upstream `/stream` фреймом
+`{"type": "config", "vocabulary": "..."}` сразу после открытия соединения.
 
 Создайте отдельный virtual environment и установите зависимости (также нужен `ffmpeg` в `PATH`):
 

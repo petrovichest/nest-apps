@@ -1,10 +1,13 @@
 import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { parseEnv } from "node:util";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { FormData as UndiciFormData, Request as UndiciRequest } from "undici";
+import { MAX_TRANSCRIPTION_VOCABULARY_BYTES } from "@codexnest/protocol";
 
+import { loadConfig } from "./config";
 import {
   appendTranscriptionTimingSample,
   transcriptionTimingEstimate,
@@ -31,6 +34,7 @@ describe("TranscriptionService", () => {
       provider: "local",
       localUrl: "http://127.0.0.1:8178/inference",
       inputMode: "record",
+      vocabulary: "",
       openAiApiKeyConfigured: true,
       openAiModel: "gpt-4o-transcribe",
       language: null,
@@ -157,6 +161,7 @@ describe("TranscriptionService", () => {
     expect(form.get("response_format")).toBe("json");
     expect(form.get("language")).toBe("ru");
     expect(form.get("prompt")).toContain("Docker");
+    expect(form.get("vocabulary")).toBeNull();
     expect(form.get("file")).toBeInstanceOf(Blob);
     expect(refiner.refine).not.toHaveBeenCalled();
   });
@@ -365,6 +370,116 @@ describe("TranscriptionService", () => {
       kind: "failed",
       message: "Local transcription failed (500)",
     });
+  });
+
+  it("round-trips multiline vocabulary in server.env safely, validates size/type, and forwards to local /inference", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "codexnest-stt-vocab-test-"));
+    directories.push(directory);
+    const settingsEnvFile = join(directory, "server.env");
+    const forms: UndiciFormData[] = [];
+    const service = createService({
+      provider: "local",
+      localUrl: "http://127.0.0.1:8178/inference",
+      refineLocal: false,
+      settingsEnvFile,
+      fetch: vi.fn(async (_input, init) => {
+        forms.push(init?.body as UndiciFormData);
+        return jsonResponse({ text: "ok" });
+      }),
+    });
+
+    // Empty vocabulary is not forwarded
+    await service.transcribe(Buffer.from("audio"), "audio/webm");
+    expect(forms.at(-1)?.get("vocabulary")).toBeNull();
+
+    const vocab = [
+      "# Проект Nest Apps",
+      "CodexNest = кодекс нест, кодекснест : 2.2",
+      "Quoted = \"двойные\", 'одинарные', path\\dir",
+      "Eq = a=b, c=d",
+    ].join("\n");
+
+    const updated = await service.updateConfiguration({
+      provider: "local",
+      localUrl: "http://127.0.0.1:8178/inference",
+      vocabulary: vocab,
+      openAiModel: "gpt-4o-transcribe",
+      language: "ru",
+      refineLocal: false,
+      refinementModel: "gpt-5.6-luna",
+    });
+    expect(updated.vocabulary).toBe(vocab);
+
+    // Every line in server.env must remain single-line KEY=VALUE without raw newlines inside the value
+    const rawEnv = await readFile(settingsEnvFile, "utf8");
+    const vocabLines = rawEnv
+      .split("\n")
+      .filter((line) => line.startsWith("CODEXNEST_STT_VOCABULARY="));
+    expect(vocabLines).toHaveLength(1);
+    expect(rawEnv).not.toContain("кодекс нест");
+
+    const parsed = parseEnv(rawEnv);
+    vi.stubEnv("CODEXNEST_STT_VOCABULARY", parsed.CODEXNEST_STT_VOCABULARY ?? "");
+    try {
+      expect(loadConfig().sttVocabulary).toBe(vocab);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+
+    // Local POST /inference receives vocabulary multipart field
+    await service.transcribe(Buffer.from("audio"), "audio/webm");
+    expect(forms.at(-1)?.get("vocabulary")).toBe(vocab);
+
+    // Omitting vocabulary preserves the current value
+    const preserved = await service.updateConfiguration({
+      provider: "local",
+      localUrl: "http://127.0.0.1:8178/inference",
+      openAiModel: "gpt-4o-transcribe",
+      language: "en",
+      refineLocal: false,
+      refinementModel: "gpt-5.6-luna",
+    });
+    expect(preserved.vocabulary).toBe(vocab);
+
+    // Non-string or >16KiB UTF-8 vocabulary fails validation
+    await expect(
+      service.updateConfiguration({
+        provider: "local",
+        localUrl: "http://127.0.0.1:8178/inference",
+        vocabulary: 123 as unknown as string,
+        openAiModel: "gpt-4o-transcribe",
+        language: "ru",
+        refineLocal: false,
+        refinementModel: "gpt-5.6-luna",
+      }),
+    ).rejects.toMatchObject({ kind: "validation" });
+
+    // Cyrillic char is 2 bytes in UTF-8: 8193 chars = 16386 bytes > 16384
+    const oversized = "я".repeat(MAX_TRANSCRIPTION_VOCABULARY_BYTES / 2 + 1);
+    await expect(
+      service.updateConfiguration({
+        provider: "local",
+        localUrl: "http://127.0.0.1:8178/inference",
+        vocabulary: oversized,
+        openAiModel: "gpt-4o-transcribe",
+        language: "ru",
+        refineLocal: false,
+        refinementModel: "gpt-5.6-luna",
+      }),
+    ).rejects.toMatchObject({ kind: "validation" });
+
+    // Clearing vocabulary removes CODEXNEST_STT_VOCABULARY from server.env
+    const cleared = await service.updateConfiguration({
+      provider: "local",
+      localUrl: "http://127.0.0.1:8178/inference",
+      vocabulary: "",
+      openAiModel: "gpt-4o-transcribe",
+      language: "ru",
+      refineLocal: false,
+      refinementModel: "gpt-5.6-luna",
+    });
+    expect(cleared.vocabulary).toBe("");
+    expect(await readFile(settingsEnvFile, "utf8")).not.toContain("CODEXNEST_STT_VOCABULARY");
   });
 });
 

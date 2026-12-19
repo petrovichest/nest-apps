@@ -1,6 +1,8 @@
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, resolve } from "node:path";
 
+import { MAX_TRANSCRIPTION_VOCABULARY_BYTES } from "@codexnest/protocol";
+
 const releaseDirectory = basename(process.cwd());
 export const SERVER_VERSION = /^v\d+\.\d+\.\d+$/.test(releaseDirectory)
   ? releaseDirectory.slice(1)
@@ -26,6 +28,7 @@ export interface AppConfig {
   sttLocalUrl?: string;
   sttProvider?: "local" | "openai";
   sttInputMode: "record" | "realtime";
+  sttVocabulary: string;
   sttOpenAiApiKey?: string;
   sttOpenAiModel: string;
   sttLanguage?: string;
@@ -93,6 +96,7 @@ export function loadConfig(overrides: Partial<AppConfig> = {}): AppConfig {
   if (sttInputMode !== "record" && sttInputMode !== "realtime") {
     throw new Error("CODEXNEST_STT_INPUT_MODE must be record or realtime");
   }
+  const sttVocabulary = decodeSttVocabulary(process.env.CODEXNEST_STT_VOCABULARY);
   const configuredSessionLimit = env("CODEXNEST_SESSION_LIMIT");
   const sessionLimit =
     configuredSessionLimit === undefined ? undefined : Number(configuredSessionLimit);
@@ -126,6 +130,7 @@ export function loadConfig(overrides: Partial<AppConfig> = {}): AppConfig {
     sttLocalUrl,
     sttProvider,
     sttInputMode,
+    sttVocabulary,
     sttOpenAiApiKey,
     sttOpenAiModel,
     sttLanguage,
@@ -180,7 +185,34 @@ function envBoolean(name: string, fallback: boolean): boolean {
 export function childProcessEnvironment(overrides: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
   const result = { ...process.env, ...overrides };
   delete result.CODEXNEST_STT_OPENAI_API_KEY;
+  delete result.CODEXNEST_STT_VOCABULARY;
   return result;
+}
+
+const STT_VOCABULARY_BASE64_PREFIX = "base64:";
+
+export function encodeSttVocabulary(vocabulary: string): string {
+  return `${STT_VOCABULARY_BASE64_PREFIX}${Buffer.from(vocabulary, "utf8").toString("base64")}`;
+}
+
+export function decodeSttVocabulary(raw: string | undefined): string {
+  if (!raw) return "";
+  let decoded: string;
+  if (raw.startsWith(STT_VOCABULARY_BASE64_PREFIX)) {
+    const payload = raw.slice(STT_VOCABULARY_BASE64_PREFIX.length);
+    if (!/^[A-Za-z0-9+/]*={0,2}$/.test(payload) || payload.length % 4 !== 0) {
+      throw new Error("CODEXNEST_STT_VOCABULARY has invalid base64 encoding");
+    }
+    decoded = Buffer.from(payload, "base64").toString("utf8");
+  } else {
+    decoded = raw;
+  }
+  if (Buffer.byteLength(decoded, "utf8") > MAX_TRANSCRIPTION_VOCABULARY_BYTES) {
+    throw new Error(
+      `CODEXNEST_STT_VOCABULARY must be at most ${MAX_TRANSCRIPTION_VOCABULARY_BYTES} bytes`,
+    );
+  }
+  return decoded;
 }
 
 function validateHttpUrl(value: string, name: string): void {

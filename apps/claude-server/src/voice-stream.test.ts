@@ -301,4 +301,65 @@ describe("ClaudeNest realtime transcription stream and inputMode", () => {
     });
     await errClosed;
   });
+
+  it("persists vocabulary, validates >16KiB, and injects config.vocabulary on upstream WS open", async () => {
+    const upstream = await startUpstreamStt();
+    const { app, headers, token, wsUrl } = await createClaudeApp();
+    const vocabulary = "ClaudeNest = клод нест\nKanban : 2.1";
+
+    const invalid = await app.inject({
+      method: "PUT",
+      url: "/api/v1/settings/transcription",
+      headers,
+      payload: {
+        provider: "local",
+        localUrl: upstream.localUrl,
+        vocabulary: "x".repeat(16 * 1024 + 1),
+        openAiModel: "gpt-4o-transcribe",
+        language: "ru",
+        refineLocal: true,
+        refinementModel: "haiku",
+      },
+    });
+    expect(invalid.statusCode).toBe(400);
+
+    const saved = await app.inject({
+      method: "PUT",
+      url: "/api/v1/settings/transcription",
+      headers,
+      payload: {
+        provider: "local",
+        localUrl: upstream.localUrl,
+        inputMode: "realtime",
+        vocabulary,
+        openAiModel: "gpt-4o-transcribe",
+        language: "ru",
+        refineLocal: true,
+        refinementModel: "haiku",
+      },
+    });
+    expect(saved.statusCode).toBe(200);
+    expect(saved.json().vocabulary).toBe(vocabulary);
+
+    const ws = new WebSocket(wsUrl);
+    await new Promise<void>((resolve) => ws.once("open", resolve));
+    const readyPromise = nextMessage(ws);
+    ws.send(JSON.stringify({ type: "authenticate", token }));
+    ws.send(JSON.stringify({ type: "config", update_ms: 350 }));
+    ws.send(JSON.stringify({ type: "config", vocabulary: "Override = оверрайд" }));
+    await readyPromise;
+
+    const donePromise = nextMessage(ws);
+    const closedPromise = waitClose(ws);
+    ws.send(JSON.stringify({ type: "stop" }));
+    await donePromise;
+    await closedPromise;
+
+    expect(upstream.received.map((f) => (f.isBinary ? "binary" : f.data))).toEqual([
+      JSON.stringify({ type: "config", vocabulary }),
+      JSON.stringify({ type: "config", update_ms: 350 }),
+      JSON.stringify({ type: "config", vocabulary: "Override = оверрайд" }),
+      JSON.stringify({ type: "stop" }),
+    ]);
+  });
 });
