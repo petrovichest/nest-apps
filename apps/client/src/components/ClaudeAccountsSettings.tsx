@@ -70,6 +70,7 @@ export function ClaudeAccountsSettings({ provider = "Claude" }: { provider?: Acc
   const status = provider === "Gemini" ? snapshotStatus : localStatus;
   const [loading, setLoading] = useState(!snapshotStatus);
   const [busy, setBusy] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [dialog, setDialog] = useState<AccountDialog | null>(null);
   const headingId = useId();
@@ -207,8 +208,9 @@ export function ClaudeAccountsSettings({ provider = "Claude" }: { provider?: Acc
     setDialog({ mode: "add" });
   }
 
-  async function perform(task: () => Promise<AccountsStatus>) {
+  async function perform(task: () => Promise<AccountsStatus>, options?: { refreshing?: boolean }) {
     setBusy(true);
+    if (options?.refreshing) setRefreshing(true);
     setError(null);
     const request = beginStatusRequest();
     try {
@@ -230,10 +232,12 @@ export function ClaudeAccountsSettings({ provider = "Claude" }: { provider?: Acc
       );
     } finally {
       setBusy(false);
+      if (options?.refreshing) setRefreshing(false);
     }
   }
 
   const accounts = status?.accounts ?? [];
+  const limitsRefreshing = refreshing || accounts.some((account) => account.rateLimits.refreshing);
 
   function closeWizard(saved: boolean) {
     const opener = wizardReturnFocusRef.current;
@@ -287,18 +291,21 @@ export function ClaudeAccountsSettings({ provider = "Claude" }: { provider?: Acc
             type="button"
             className="icon-button"
             aria-label={t("Обновить лимиты аккаунтов")}
-            disabled={loading || busy}
+            aria-busy={limitsRefreshing}
+            disabled={loading || busy || limitsRefreshing}
             onClick={() =>
-              void perform(() =>
-                provider === "Gemini"
-                  ? api.refreshGeminiAccounts()
-                  : provider === "Codex"
-                    ? api.refreshCodexAccounts()
-                    : api.refreshClaudeAccounts(),
+              void perform(
+                () =>
+                  provider === "Gemini"
+                    ? api.refreshGeminiAccounts()
+                    : provider === "Codex"
+                      ? api.refreshCodexAccounts()
+                      : api.refreshClaudeAccounts(),
+                { refreshing: true },
               )
             }
           >
-            <RefreshIcon />
+            {limitsRefreshing ? <span className="spinner small" /> : <RefreshIcon />}
           </button>
           <button
             type="button"
@@ -427,12 +434,14 @@ export function ClaudeAccountsSettings({ provider = "Claude" }: { provider?: Acc
             setDialog({ mode: "login", account });
           }}
           onRefresh={() =>
-            void perform(() =>
-              provider === "Gemini"
-                ? api.refreshGeminiAccounts(account.id)
-                : provider === "Codex"
-                  ? api.refreshCodexAccounts(account.id)
-                  : api.refreshClaudeAccounts(account.id),
+            void perform(
+              () =>
+                provider === "Gemini"
+                  ? api.refreshGeminiAccounts(account.id)
+                  : provider === "Codex"
+                    ? api.refreshCodexAccounts(account.id)
+                    : api.refreshClaudeAccounts(account.id),
+              { refreshing: true },
             )
           }
           onSelect={() =>
@@ -545,7 +554,6 @@ export function AccountCard({
     account.authenticated && Boolean(account.connectionError || account.rateLimits.refreshError);
 
   function closeMenuFromAction(event: MouseEvent<HTMLButtonElement>) {
-    if (provider !== "Gemini") return;
     const menu = event.currentTarget.closest("details");
     if (!menu) return;
     menu.querySelector("summary")?.focus();
@@ -616,17 +624,39 @@ export function AccountCard({
                       : "Войти в Claude",
               )}
             </button>
-            <button type="button" disabled={busy || !account.authenticated} onClick={onRefresh}>
+            <button
+              type="button"
+              disabled={busy || !account.authenticated}
+              onClick={(event) => {
+                closeMenuFromAction(event);
+                onRefresh();
+              }}
+            >
               {t("Обновить лимиты")}
             </button>
-            <button type="button" className="danger" disabled={busy} onClick={onRemove}>
+            <button
+              type="button"
+              className="danger"
+              disabled={busy}
+              onClick={(event) => {
+                closeMenuFromAction(event);
+                onRemove();
+              }}
+            >
               {t("Удалить аккаунт")}
             </button>
           </div>
         </details>
       </header>
       <div className="claude-account-quota-group" role="group" aria-label={t("Остаток лимитов")}>
-        <p className="claude-account-meta">{t("Остаток лимитов")}</p>
+        <p className="claude-account-meta claude-account-quota-header">
+          <span>{t("Остаток лимитов")}</span>
+          {hasKnownLimits && account.rateLimits.refreshing && (
+            <span className="working-text" role="status">
+              {t("Обновляем…")}
+            </span>
+          )}
+        </p>
         <div className="claude-account-quotas">
           <Quota
             label={t("5 часов")}

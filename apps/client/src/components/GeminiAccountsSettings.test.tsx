@@ -254,6 +254,98 @@ describe("GeminiAccountsSettings", () => {
     );
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
   });
+
+  it("closes the account menu on refresh and remove and shows a header spinner while refreshing", async () => {
+    const h = mock();
+    let resolveRefresh!: (status: GeminiAccountsStatus) => void;
+    h.api.refreshGeminiAccounts.mockReturnValueOnce(
+      new Promise<GeminiAccountsStatus>((resolve) => {
+        resolveRefresh = resolve;
+      }),
+    );
+    const confirmSpy = vi.spyOn(window, "confirm").mockReturnValue(false);
+    try {
+      render(<GeminiAccountsSettings />);
+      const firstCard = await screen.findByRole("article", { name: "main@gmail.com" });
+      const menu = firstCard.querySelector<HTMLDetailsElement>(".claude-account-menu")!;
+      const summary = menu.querySelector("summary")!;
+      const headerRefresh = screen.getByRole("button", { name: "Обновить лимиты аккаунтов" });
+
+      expect(headerRefresh).toHaveAttribute("aria-busy", "false");
+      expect(headerRefresh.querySelector(".spinner.small")).toBeNull();
+      expect(headerRefresh.querySelector("svg")).not.toBeNull();
+
+      fireEvent.click(summary);
+      expect(menu.open).toBe(true);
+      fireEvent.click(within(firstCard).getByRole("button", { name: "Обновить лимиты" }));
+
+      expect(menu.open).toBe(false);
+      expect(summary).toHaveFocus();
+      expect(h.api.refreshGeminiAccounts).toHaveBeenCalledExactlyOnceWith("first");
+      expect(headerRefresh).toHaveAttribute("aria-busy", "true");
+      expect(headerRefresh).toBeDisabled();
+      expect(headerRefresh.querySelector(".spinner.small")).not.toBeNull();
+      expect(headerRefresh.querySelector("svg")).toBeNull();
+
+      await act(async () => resolveRefresh(h.initial));
+
+      expect(headerRefresh).toHaveAttribute("aria-busy", "false");
+      expect(headerRefresh).toBeEnabled();
+      expect(headerRefresh.querySelector(".spinner.small")).toBeNull();
+      expect(headerRefresh.querySelector("svg")).not.toBeNull();
+
+      fireEvent.click(summary);
+      expect(menu.open).toBe(true);
+      fireEvent.click(within(firstCard).getByRole("button", { name: "Удалить аккаунт" }));
+
+      expect(menu.open).toBe(false);
+      expect(confirmSpy).toHaveBeenCalledOnce();
+      expect(h.api.removeGeminiAccount).not.toHaveBeenCalled();
+    } finally {
+      confirmSpy.mockRestore();
+    }
+  });
+
+  it("shows refreshing feedback on the header and known-limit cards without duplicating unknown-limit loading", async () => {
+    const h = mock();
+    const knownRefreshing: GeminiAccount = {
+      ...h.initial.accounts[0]!,
+      rateLimits: { ...h.initial.accounts[0]!.rateLimits, refreshing: true },
+    };
+    const unknownRefreshing: GeminiAccount = {
+      ...h.initial.accounts[1]!,
+      rateLimits: { limits: null, updatedAt: null, refreshing: true, refreshError: false },
+    };
+    const refreshingStatus: GeminiAccountsStatus = {
+      ...h.initial,
+      accounts: [knownRefreshing, unknownRefreshing],
+    };
+    h.state.snapshot.geminiAccounts = refreshingStatus;
+    h.api.readGeminiAccounts.mockResolvedValueOnce(refreshingStatus);
+
+    const { rerender } = render(<GeminiAccountsSettings />);
+    const headerRefresh = screen.getByRole("button", { name: "Обновить лимиты аккаунтов" });
+    expect(headerRefresh).toHaveAttribute("aria-busy", "true");
+    expect(headerRefresh).toBeDisabled();
+    expect(headerRefresh.querySelector(".spinner.small")).not.toBeNull();
+
+    const firstCard = within(screen.getByRole("article", { name: "main@gmail.com" }));
+    const firstStatus = firstCard.getByRole("status");
+    expect(firstStatus).toHaveTextContent("Обновляем…");
+    expect(firstStatus).toHaveClass("working-text");
+    expect(firstCard.queryByText("Получаем лимиты…")).not.toBeInTheDocument();
+
+    const secondCard = within(screen.getByRole("article", { name: "reserve@gmail.com" }));
+    expect(secondCard.getByText("Получаем лимиты…")).toBeInTheDocument();
+    expect(secondCard.queryByText("Обновляем…")).not.toBeInTheDocument();
+
+    h.state.snapshot.geminiAccounts = h.initial;
+    rerender(<GeminiAccountsSettings />);
+    expect(headerRefresh).toHaveAttribute("aria-busy", "false");
+    expect(headerRefresh).toBeEnabled();
+    expect(headerRefresh.querySelector(".spinner.small")).toBeNull();
+    expect(firstCard.queryByText("Обновляем…")).not.toBeInTheDocument();
+  });
 });
 
 function account(id: string, email: string): GeminiAccount {

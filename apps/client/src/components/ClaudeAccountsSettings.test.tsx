@@ -407,6 +407,85 @@ describe("ClaudeAccountsSettings", () => {
     expect(api.readClaudeAccounts).toHaveBeenCalledOnce();
     expect(api.refreshClaudeAccounts).not.toHaveBeenCalled();
   });
+
+  it("closes the account menu on refresh and remove and indicates refresh progress in the header", async () => {
+    const initial = status();
+    const api = mockApi(initial);
+    let resolveRefresh!: (value: ClaudeAccountsStatus) => void;
+    api.refreshClaudeAccounts.mockReturnValueOnce(
+      new Promise<ClaudeAccountsStatus>((resolve) => {
+        resolveRefresh = resolve;
+      }),
+    );
+    const confirmSpy = vi.spyOn(window, "confirm").mockReturnValue(false);
+
+    render(<ClaudeAccountsSettings />);
+    const card = await screen.findByRole("article", { name: "person@example.com" });
+    const menu = card.querySelector<HTMLDetailsElement>(".claude-account-menu")!;
+    const summary = menu.querySelector("summary")!;
+    const headerRefresh = screen.getByRole("button", { name: "Обновить лимиты аккаунтов" });
+
+    expect(headerRefresh).toHaveAttribute("aria-busy", "false");
+    expect(headerRefresh.querySelector(".spinner.small")).toBeNull();
+
+    fireEvent.click(summary);
+    expect(menu.open).toBe(true);
+    fireEvent.click(within(card).getByRole("button", { name: "Обновить лимиты" }));
+
+    expect(menu.open).toBe(false);
+    expect(summary).toHaveFocus();
+    expect(api.refreshClaudeAccounts).toHaveBeenCalledExactlyOnceWith("account");
+    expect(headerRefresh).toHaveAttribute("aria-busy", "true");
+    expect(headerRefresh).toBeDisabled();
+    expect(headerRefresh.querySelector(".spinner.small")).not.toBeNull();
+    expect(headerRefresh.querySelector("svg")).toBeNull();
+
+    await act(async () => resolveRefresh(initial));
+
+    expect(headerRefresh).toHaveAttribute("aria-busy", "false");
+    expect(headerRefresh).toBeEnabled();
+    expect(headerRefresh.querySelector(".spinner.small")).toBeNull();
+    expect(headerRefresh.querySelector("svg")).not.toBeNull();
+
+    fireEvent.click(summary);
+    expect(menu.open).toBe(true);
+    fireEvent.click(within(card).getByRole("button", { name: "Удалить аккаунт" }));
+
+    expect(menu.open).toBe(false);
+    expect(confirmSpy).toHaveBeenCalledOnce();
+    expect(api.removeClaudeAccount).not.toHaveBeenCalled();
+  });
+
+  it("shows refreshing status on cards with known quotas without duplicating unknown-quota loading", async () => {
+    const refreshing = status({
+      accounts: [
+        account({ rateLimits: { ...limits(62, 38), refreshing: true } }),
+        account({
+          id: "unknown",
+          email: "unknown@example.com",
+          rateLimits: { limits: null, updatedAt: null, refreshing: true, refreshError: false },
+        }),
+      ],
+    });
+    const api = mockApi(refreshing);
+    connection.mockReturnValue({ api, state: { snapshot: { claudeAccounts: refreshing } } });
+
+    render(<ClaudeAccountsSettings />);
+    const headerRefresh = screen.getByRole("button", { name: "Обновить лимиты аккаунтов" });
+    expect(headerRefresh).toHaveAttribute("aria-busy", "true");
+    expect(headerRefresh).toBeDisabled();
+    expect(headerRefresh.querySelector(".spinner.small")).not.toBeNull();
+
+    const knownCard = within(await screen.findByRole("article", { name: "person@example.com" }));
+    const knownStatus = knownCard.getByRole("status");
+    expect(knownStatus).toHaveTextContent("Обновляем…");
+    expect(knownStatus).toHaveClass("working-text");
+    expect(knownCard.queryByText("Получаем лимиты…")).not.toBeInTheDocument();
+
+    const unknownCard = within(screen.getByRole("article", { name: "unknown@example.com" }));
+    expect(unknownCard.getByText("Получаем лимиты…")).toBeInTheDocument();
+    expect(unknownCard.queryByText("Обновляем…")).not.toBeInTheDocument();
+  });
 });
 
 async function openAccountDialog() {

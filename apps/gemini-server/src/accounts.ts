@@ -1,7 +1,7 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { access, mkdir, mkdtemp, open, readdir, rm, stat } from "node:fs/promises";
+import { access, mkdir, mkdtemp, open, readdir, readFile, rm, stat } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import type {
   ClaudeProxyInput,
@@ -49,6 +49,8 @@ const TRANSIENT_REFRESH_ERROR = "Не удалось обновить лимит
 const TERMINAL_OAUTH_ERROR_PATTERN =
   /\b(?:invalid_grant|unauthorized_client|invalid_client|deleted_client|invalid_rapt)\b/i;
 const MAX_LOG_SCAN_BYTES = 256 * 1024;
+const READ_ONLY_USAGE_EXPIRY_SKEW_MS = 15_000;
+const READ_ONLY_PARSE_RETRY_MS = 50;
 const IMPORTED_PROXY_ERROR =
   "Исходный прокси Gemini требует настройки. Выберите корректный прокси или прямое подключение.";
 
@@ -95,8 +97,10 @@ export type StoredOAuthFile = {
   token?: {
     access_token?: string;
     refresh_token?: string;
+    refreshToken?: string;
     id_token?: string;
     expiry?: string;
+    expires_at?: number | string;
   };
 };
 
@@ -141,6 +145,7 @@ export type GeminiAccountsOptions = {
   warmupModel?: () => string | undefined;
   readVersion?: () => Promise<string | null>;
   readUsage?: (account: GeminiAccountProfile) => Promise<GeminiUsageDetails>;
+  readUsageReadOnly?: (account: GeminiAccountProfile) => Promise<GeminiUsageDetails | null>;
   readProfile?: (
     account: GeminiAccountProfile,
     credential: StoredOAuthFile | undefined,
@@ -491,6 +496,82 @@ function mergeRefreshedCredential(
   };
 }
 
+function parseTokenExpiryMs(token: StoredOAuthFile["token"]): number | null {
+  if (!token) return null;
+  const parseField = (value: unknown): number | null => {
+    if (typeof value === "number" && Number.isFinite(value)) {
+      if (value <= 0) return value;
+      return value < 1e12 ? value * 1_000 : value;
+    }
+    if (typeof value === "string") {
+      const trimmed = value.trim();
+      if (!trimmed) return null;
+      if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+        const numeric = Number(trimmed);
+        if (Number.isFinite(numeric)) {
+          if (numeric <= 0) return numeric;
+          return numeric < 1e12 ? numeric * 1_000 : numeric;
+        }
+      }
+      const parsed = Date.parse(trimmed);
+      return Number.isFinite(parsed) ? parsed : null;
+    }
+    return null;
+  };
+  const expiry = parseField(token.expiry);
+  const expiresAt = parseField(token.expires_at);
+  if (expiry !== null && expiresAt !== null) return Math.min(expiry, expiresAt);
+  return expiry ?? expiresAt;
+}
+
+function stripRefreshTokenFields(record: Record<string, unknown>): Record<string, unknown> {
+  const result: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(record)) {
+    if (/^refresh_?token$/i.test(key)) continue;
+    result[key] = value;
+  }
+  return result;
+}
+
+function sanitizeReadOnlyOAuthSnapshot(stored: StoredOAuthFile): StoredOAuthFile | null {
+  const token = stored.token;
+  if (!token || typeof token !== "object" || Array.isArray(token)) return null;
+  const accessToken = typeof token.access_token === "string" ? token.access_token.trim() : "";
+  if (!accessToken) return null;
+  return {
+    ...(stripRefreshTokenFields(stored as Record<string, unknown>) as StoredOAuthFile),
+    token: {
+      ...(stripRefreshTokenFields(token as Record<string, unknown>) as NonNullable<
+        StoredOAuthFile["token"]
+      >),
+      access_token: accessToken,
+    },
+  };
+}
+
+async function readStoredOAuthSnapshot(path: string): Promise<StoredOAuthFile | null> {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    let raw: string;
+    try {
+      raw = await readFile(path, "utf8");
+    } catch {
+      return null;
+    }
+    try {
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+      return parsed as StoredOAuthFile;
+    } catch {
+      if (attempt === 0) {
+        await new Promise((resolve) => setTimeout(resolve, READ_ONLY_PARSE_RETRY_MS));
+        continue;
+      }
+      return null;
+    }
+  }
+  return null;
+}
+
 /**
  * Multi-account registry, per-account proxy isolation, staggered 5-hour warm-up,
  * and automatic failover on quota exhaustion or expired Google authorization.
@@ -508,7 +589,8 @@ export class GeminiAccounts extends EventEmitter {
   private initialized?: Promise<void>;
   private updates: Promise<unknown> = Promise.resolve();
   private rotation: Promise<unknown> = Promise.resolve();
-  private refreshes = new Map<string, Promise<void>>();
+  private refreshes = new Map<string, { manual: boolean; promise: Promise<void> }>();
+  private readOnlyAttemptAt = new Map<string, number>();
   private authVerifications = new Map<
     string,
     { credentialPath: string | null; promise: Promise<GeminiAuthRecoveryOutcome> }
@@ -1185,17 +1267,22 @@ export class GeminiAccounts extends EventEmitter {
     if (this.options.poll === false || this.closed) return;
     this.planWarmups();
     const now = this.now();
+    const canReadOnlyRefresh = !this.options.readUsage || Boolean(this.options.readUsageReadOnly);
     const scheduled = this.registry.accounts
       .filter(
         (account) =>
           account.authenticated &&
           account.proxyConfigured &&
           !account.rateLimits.refreshing &&
-          this.options.canRefresh?.(account.id) !== false,
+          (this.options.canRefresh?.(account.id) !== false || canReadOnlyRefresh),
       )
       .map((account) => {
+        const isReadOnly = this.options.canRefresh?.(account.id) === false;
         const resetAt = this.quotaResetAt(account);
-        const checkedAt = account.rateLimits.updatedAt ?? now;
+        const lastReadOnlyAttempt = isReadOnly
+          ? (this.readOnlyAttemptAt.get(account.id) ?? -Infinity)
+          : -Infinity;
+        const checkedAt = Math.max(account.rateLimits.updatedAt ?? now, lastReadOnlyAttempt);
         let at =
           resetAt !== undefined && resetAt > now
             ? resetAt
@@ -1254,13 +1341,13 @@ export class GeminiAccounts extends EventEmitter {
     }
   }
 
-  async refresh(accountId?: string): Promise<GeminiAccountsStatus> {
+  async refresh(accountId?: string, options?: { manual?: boolean }): Promise<GeminiAccountsStatus> {
     await this.initialize();
     if (this.closed) {
       throw new GeminiAccountError("unavailable", "Сервис аккаунтов Gemini завершает работу.", 503);
     }
     const accounts = accountId ? [this.findAccount(accountId)] : [...this.registry.accounts];
-    await Promise.all(accounts.map((account) => this.refreshAccount(account)));
+    await Promise.all(accounts.map((account) => this.refreshAccount(account, options)));
     if (this.warmArmed && this.registry.warmLimits) {
       await this.warmAccounts(accounts);
     }
@@ -1268,15 +1355,15 @@ export class GeminiAccounts extends EventEmitter {
     return this.status();
   }
 
-  private refreshAccount(account: SavedAccount): Promise<void> {
+  private refreshAccount(account: SavedAccount, options: { manual?: boolean } = {}): Promise<void> {
+    const manual = options.manual === true;
     const pending = this.refreshes.get(account.id);
-    if (pending) return pending;
+    if (pending) {
+      if (manual) pending.manual = true;
+      return pending.promise;
+    }
     if (this.warming && account.rateLimits.refreshing) return this.warming;
-    if (
-      !account.authenticated ||
-      account.connectionError === AUTH_EXPIRED ||
-      this.options.canRefresh?.(account.id) === false
-    ) {
+    if (!account.authenticated || account.connectionError === AUTH_EXPIRED) {
       return Promise.resolve();
     }
     if (!account.proxyConfigured) {
@@ -1285,9 +1372,7 @@ export class GeminiAccounts extends EventEmitter {
       return Promise.resolve();
     }
 
-    account.rateLimits = { ...account.rateLimits, refreshing: true, refreshError: false };
-    this.emitChanged();
-
+    const readOnly = this.options.canRefresh?.(account.id) === false;
     const initialCredentialPath = account.credentialPath;
     const initialProxyUrl = account.proxy?.url ?? null;
     const fingerprint = proxyFingerprint(account);
@@ -1298,7 +1383,101 @@ export class GeminiAccounts extends EventEmitter {
       account.connectionError !== AUTH_EXPIRED &&
       proxyFingerprint(account) === fingerprint;
 
-    const request = (async () => {
+    if (readOnly) {
+      if (!this.options.readUsageReadOnly && this.options.readUsage) {
+        if (!manual) return Promise.resolve();
+        return this.edit(async () => {
+          if (!unchanged()) return;
+          account.rateLimits = { ...account.rateLimits, refreshing: false, refreshError: true };
+          await this.save();
+          this.emitChanged();
+        });
+      }
+
+      const entry = { manual, promise: Promise.resolve() };
+      let startedRefreshing = false;
+      if (this.options.readUsageReadOnly) {
+        startedRefreshing = true;
+        account.rateLimits = { ...account.rateLimits, refreshing: true, refreshError: false };
+        this.emitChanged();
+      }
+
+      entry.promise = (async () => {
+        let shouldPersist = startedRefreshing;
+        try {
+          let snapshot: StoredOAuthFile | undefined;
+          if (!this.options.readUsageReadOnly) {
+            const loaded = await this.loadReadOnlyOAuthSnapshot(account);
+            if (!unchanged()) return;
+            if (!loaded) {
+              this.readOnlyAttemptAt.set(account.id, this.now());
+              if (entry.manual) {
+                account.rateLimits = {
+                  ...account.rateLimits,
+                  refreshing: false,
+                  refreshError: true,
+                };
+                shouldPersist = true;
+              }
+              return;
+            }
+            snapshot = loaded;
+            startedRefreshing = true;
+            shouldPersist = true;
+            account.rateLimits = { ...account.rateLimits, refreshing: true, refreshError: false };
+            this.emitChanged();
+          }
+
+          const usage = await this.readUsageReadOnlyForAccount(account, snapshot);
+          if (!unchanged()) return;
+          if (!usage) {
+            this.readOnlyAttemptAt.set(account.id, this.now());
+            account.rateLimits = {
+              ...account.rateLimits,
+              refreshing: false,
+              refreshError: entry.manual,
+            };
+            return;
+          }
+          this.readOnlyAttemptAt.delete(account.id);
+          this.applyUsage(account, usage);
+          if (!account.email) {
+            await this.populateAccountProfile(account).catch(() => undefined);
+          }
+        } catch {
+          if (!unchanged()) return;
+          this.readOnlyAttemptAt.set(account.id, this.now());
+          account.rateLimits = {
+            ...account.rateLimits,
+            refreshing: false,
+            refreshError: entry.manual,
+          };
+        } finally {
+          if (account.rateLimits.refreshing) {
+            account.rateLimits = { ...account.rateLimits, refreshing: false };
+          }
+          if (shouldPersist) {
+            await this.edit(async () => {
+              await this.save();
+              this.emitChanged();
+            });
+          }
+        }
+      })().finally(() => {
+        if (this.refreshes.get(account.id) === entry) {
+          this.refreshes.delete(account.id);
+        }
+      });
+      this.refreshes.set(account.id, entry);
+      return entry.promise;
+    }
+
+    this.readOnlyAttemptAt.delete(account.id);
+    account.rateLimits = { ...account.rateLimits, refreshing: true, refreshError: false };
+    this.emitChanged();
+
+    const entry = { manual, promise: Promise.resolve() };
+    entry.promise = (async () => {
       try {
         const usage = await this.readUsageForAccount(account);
         if (!unchanged()) return;
@@ -1374,10 +1553,71 @@ export class GeminiAccounts extends EventEmitter {
         });
       }
     })().finally(() => {
-      this.refreshes.delete(account.id);
+      if (this.refreshes.get(account.id) === entry) {
+        this.refreshes.delete(account.id);
+      }
     });
-    this.refreshes.set(account.id, request);
-    return request;
+    this.refreshes.set(account.id, entry);
+    return entry.promise;
+  }
+
+  private async loadReadOnlyOAuthSnapshot(account: SavedAccount): Promise<StoredOAuthFile | null> {
+    const credPath = account.credentialPath ?? nativeCredentialPath(this.config.nativeDir);
+    const stored = await readStoredOAuthSnapshot(credPath);
+    if (!stored) return null;
+    const sanitized = sanitizeReadOnlyOAuthSnapshot(stored);
+    if (!sanitized) return null;
+    const expiryMs = parseTokenExpiryMs(sanitized.token);
+    if (expiryMs !== null && expiryMs <= this.now() + READ_ONLY_USAGE_EXPIRY_SKEW_MS) {
+      return null;
+    }
+    return sanitized;
+  }
+
+  private async readUsageReadOnlyForAccount(
+    account: SavedAccount,
+    preloadedSnapshot?: StoredOAuthFile,
+  ): Promise<GeminiUsageDetails | null> {
+    const profile: GeminiAccountProfile = {
+      id: account.id,
+      email: account.email,
+      plan: account.plan,
+      proxy: account.proxy,
+      credentialPath: account.credentialPath,
+      ...(account.legacy ? { legacy: true } : {}),
+    };
+    if (this.options.readUsageReadOnly) {
+      return this.options.readUsageReadOnly(profile);
+    }
+    if (this.options.readUsage) {
+      return null;
+    }
+    const snapshot = preloadedSnapshot ?? (await this.loadReadOnlyOAuthSnapshot(account));
+    if (!snapshot) return null;
+
+    await mkdir(this.config.stateDir, { recursive: true, mode: 0o700 });
+    const tempNativeDir = await mkdtemp(join(this.config.stateDir, "usage-readonly-"));
+    let connection: Awaited<ReturnType<typeof nativeConnection>> | undefined;
+    try {
+      await writeJsonAtomic(nativeCredentialPath(tempNativeDir), snapshot);
+      connection = await nativeConnection(
+        account.proxy,
+        { agyBin: this.config.agyBin, nativeDir: tempNativeDir },
+        undefined,
+        {
+          isolateNetwork: false,
+          disableDbus: true,
+          routeMode: "google-only",
+        },
+      );
+      return await readGeminiUsageDetailed(connection.native, {
+        ...connection.env,
+        DBUS_SESSION_BUS_ADDRESS: "unix:path=/dev/null",
+      });
+    } finally {
+      await connection?.close().catch(() => undefined);
+      await rm(tempNativeDir, { recursive: true, force: true }).catch(() => undefined);
+    }
   }
 
   private async readUsageForAccount(account: SavedAccount): Promise<GeminiUsageDetails> {
@@ -2184,6 +2424,7 @@ export class GeminiAccounts extends EventEmitter {
       this.registry.accounts = this.registry.accounts.filter((item) => item !== account);
       this.retired.set(account.id, account);
       this.clearConfirmedQuota(account.id);
+      this.readOnlyAttemptAt.delete(account.id);
       if (this.registry.currentAccountId === id) {
         this.registry.currentAccountId =
           this.registry.accounts.find((item) => item.authenticated)?.id ??
@@ -2277,6 +2518,7 @@ export class GeminiAccounts extends EventEmitter {
           this.registry.accounts.push(nextAccount);
         }
         this.clearConfirmedQuota(accountId);
+        this.readOnlyAttemptAt.delete(accountId);
 
         if (
           !this.registry.currentAccountId ||
@@ -2713,7 +2955,7 @@ export class GeminiAccounts extends EventEmitter {
     }
     await this.disconnectAll();
     await Promise.allSettled([
-      ...this.refreshes.values(),
+      ...[...this.refreshes.values()].map((entry) => entry.promise),
       ...[...this.authVerifications.values()].map((entry) => entry.promise),
       this.warming,
       this.updates,

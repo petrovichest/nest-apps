@@ -320,7 +320,7 @@ export async function buildApp(engine: Engine, options: BuildAppOptions = {}) {
     const body = req.body === undefined ? {} : object(req.body);
     if (body.accountId !== undefined && typeof body.accountId !== "string")
       throw new AppError("invalid_request", "accountId must be text");
-    return engine.accounts.refresh(body.accountId as string | undefined);
+    return engine.accounts.refresh(body.accountId as string | undefined, { manual: true });
   });
   app.patch<{ Params: { id: string } }>(`${accountsPrefix}/:id`, (req) => {
     const body = object(req.body);

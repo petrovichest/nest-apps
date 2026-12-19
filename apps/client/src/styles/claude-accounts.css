@@ -85,8 +85,14 @@
 
 .claude-accounts .icon-button,
 .claude-account-dialog .icon-button {
+  width: var(--control-height);
+  height: var(--control-height);
   padding: 0;
   flex: 0 0 var(--control-height);
+}
+
+.claude-accounts .icon-button[aria-busy="true"]:disabled {
+  opacity: 1;
 }
 
 .claude-account-primary {
@@ -350,6 +356,15 @@
   display: grid;
   gap: var(--space-2);
   min-width: 0;
+}
+
+.claude-account-quota-header {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-1) var(--space-2);
+  font-weight: var(--weight-regular);
 }
 
 .claude-account-quotas {

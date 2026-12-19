@@ -1,6 +1,6 @@
 import { EventEmitter, once } from "node:events";
 import { existsSync } from "node:fs";
-import { chmod, mkdtemp, readFile, readlink, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, readdir, readFile, readlink, rm, stat, writeFile } from "node:fs/promises";
 import { createServer, request as httpRequest } from "node:http";
 import { connect as tcpConnect, createServer as createTcpServer } from "node:net";
 import { tmpdir } from "node:os";
@@ -32,6 +32,7 @@ import {
   nativeConnection,
   nativeCredentialPath,
   spawnNative,
+  withNativeCredentialLock,
 } from "./native-process";
 import { parseGeminiUsageDetailed, type GeminiUsageDetails } from "./rate-limits";
 
@@ -1568,4 +1569,591 @@ process.stdin.once("data", () => {
       }
     },
   );
+});
+
+describe("Gemini read-only live rate limits refresh for busy accounts", () => {
+  const usagePayload = (usedFractionRemaining: number) =>
+    JSON.stringify({
+      status: "SUCCESS",
+      command: {
+        name: "usage",
+        data: {
+          plan: "AI Pro",
+          groups: [
+            {
+              name: "Gemini Models",
+              buckets: [
+                {
+                  id: "gemini-5h",
+                  window: "5h",
+                  remaining_fraction: usedFractionRemaining,
+                  reset_time: "2027-01-01T05:00:00Z",
+                },
+                {
+                  id: "gemini-weekly",
+                  window: "weekly",
+                  remaining_fraction: 0.75,
+                  reset_time: "2027-01-07T00:00:00Z",
+                },
+              ],
+            },
+          ],
+        },
+      },
+    });
+
+  async function writeFakeUsageAgy(
+    scriptPath: string,
+    inspectFile: string,
+    modeFile: string,
+  ): Promise<void> {
+    await writeFile(
+      scriptPath,
+      `#!${process.execPath}
+import { appendFileSync, readFileSync, statSync } from "node:fs";
+import { join } from "node:path";
+
+const geminiDirIndex = process.argv.indexOf("--gemini_dir");
+const geminiDir = geminiDirIndex >= 0 ? process.argv[geminiDirIndex + 1] : "";
+const tokenPath = join(geminiDir, "gemininest", "antigravity-oauth-token");
+const raw = readFileSync(tokenPath, "utf8");
+const parsed = JSON.parse(raw);
+const info = statSync(tokenPath);
+const record = {
+  geminiDir,
+  tokenPath,
+  mode: info.mode & 0o777,
+  dbus: process.env.DBUS_SESSION_BUS_ADDRESS ?? null,
+  raw,
+  parsed,
+};
+appendFileSync(${JSON.stringify(inspectFile)}, JSON.stringify(record) + "\\n");
+const mode = readFileSync(${JSON.stringify(modeFile)}, "utf8").trim();
+if (mode === "auth-401") {
+  process.stderr.write("HTTP 401 Unauthenticated: invalid credentials\\n");
+  process.exit(1);
+}
+if (mode === "error") {
+  process.stderr.write("Temporary upstream failure\\n");
+  process.exit(1);
+}
+process.stdout.write(mode + "\\n");
+`,
+      { mode: 0o755 },
+    );
+  }
+
+  async function listReadOnlyTempDirs(stateDir: string): Promise<string[]> {
+    try {
+      return (await readdir(stateDir)).filter((name) => name.startsWith("usage-readonly-"));
+    } catch {
+      return [];
+    }
+  }
+
+  it("refreshes busy rootWorkingAcp account via read-only snapshot without refresh_token, flock, or closing active client (settings + sidebar routes)", async () => {
+    const now = Date.parse("2027-01-01T00:00:00Z");
+    const root = await mkdtemp(join(tmpdir(), "gemininest-readonly-live-"));
+    cleanups.push(() => rm(root, { recursive: true, force: true }));
+    const fakeAgy = join(root, "fake-agy.mjs");
+    const inspectFile = join(root, "inspect.jsonl");
+    const modeFile = join(root, "mode.txt");
+    await writeFile(modeFile, usagePayload(0.6));
+    await writeFakeUsageAgy(fakeAgy, inspectFile, modeFile);
+
+    const config = {
+      ...paths({
+        GEMININEST_CONFIG_DIR: join(root, "config"),
+        GEMININEST_STATE_DIR: join(root, "state"),
+        GEMININEST_RUNTIME_DIR: join(root, "run"),
+        GEMININEST_AGY_BIN: fakeAgy,
+        GEMININEST_ROOT_WORKING_ACP: "1",
+      }),
+      token: "t".repeat(48),
+    };
+
+    const clients: Array<{ fake: MultiAccountFakeAcp; closed: boolean }> = [];
+    const beforeOrdinaryCliCalls: string[] = [];
+    const engine = new Engine(
+      config,
+      (connection) => {
+        const fake = new MultiAccountFakeAcp(connection.accountId);
+        const record = { fake, closed: false };
+        const origClose = fake.close.bind(fake);
+        fake.close = () => {
+          record.closed = true;
+          origClose();
+        };
+        clients.push(record);
+        return fake as unknown as AcpClient;
+      },
+      {
+        pollRateLimits: false,
+        pollModels: false,
+        accounts: {
+          now: () => now,
+          poll: false,
+          readVersion: async () => "1.5.29",
+          verifyToken: async (token) => ({
+            auth_method: "consumer",
+            email: "busy@example.test",
+            token: {
+              access_token: "ya29.fresh-live-token",
+              refresh_token: token,
+              refreshToken: "camel-secret-refresh",
+              expiry: "2027-01-01T01:00:00Z",
+            },
+          }),
+          beforeOrdinaryCli: async (accountId) => {
+            beforeOrdinaryCliCalls.push(accountId);
+          },
+        },
+      },
+    );
+    await engine.initialize();
+    cleanups.push(() => engine.close());
+
+    const app = await buildApp(engine, config);
+    cleanups.push(() => app.close());
+    const headers = { authorization: `Bearer ${config.token}` };
+
+    const imported = await engine.accounts.importRefreshToken({
+      refreshToken: "1//do-not-copy-this-refresh",
+      proxy: { enabled: false, protocol: "http", value: "" },
+    });
+    const accId = imported.accounts[0]!.id;
+    const credPath = engine.accounts.profileFor(accId)!.credentialPath!;
+
+    const project = await engine.addProject(root);
+    const { thread } = await engine.createThread(project.id, "busy-thread");
+    await engine.send(thread.id, { input: "Long task", clientMessageId: "m-busy-1" });
+    expect(clients).toHaveLength(1);
+    const activeClient = clients[0]!;
+    expect(engine.isAccountBusy(accId)).toBe(true);
+
+    const refreshingStates: boolean[] = [];
+    const sidebarRefreshingStates: boolean[] = [];
+    engine.on("frame", (frame: ServerFrame) => {
+      if (frame.type !== "event") return;
+      if (frame.event.type === "geminiAccounts.changed") {
+        const acc = frame.event.geminiAccounts.accounts.find((item) => item.id === accId);
+        if (acc) refreshingStates.push(acc.rateLimits.refreshing);
+      }
+      if (frame.event.type === "codexRateLimits.changed") {
+        sidebarRefreshingStates.push(frame.event.codexRateLimits.refreshing);
+      }
+    });
+
+    // Hold an exclusive flock on the canonical credential file just like gemininest-working-acp does!
+    await withNativeCredentialLock(credPath, async () => {
+      // 1. Settings manual refresh button: POST /api/v1/settings/gemini/accounts/refresh
+      const settingsRes = await app.inject({
+        method: "POST",
+        url: "/api/v1/settings/gemini/accounts/refresh",
+        headers,
+        payload: { accountId: accId },
+      });
+      expect(settingsRes.statusCode).toBe(200);
+      const refreshedAccount = settingsRes
+        .json()
+        .accounts.find((item: { id: string }) => item.id === accId);
+      expect(refreshedAccount.rateLimits).toMatchObject({
+        refreshing: false,
+        refreshError: false,
+        limits: {
+          primary: { usedPercent: 40, windowDurationMins: 300 },
+          secondary: { usedPercent: 25, windowDurationMins: 10_080 },
+        },
+      });
+      expect(refreshedAccount.authenticated).toBe(true);
+      expect(refreshedAccount.connectionError).toBeNull();
+
+      // 2. Sidebar refresh button: GET /api/v1/codex/rate-limits
+      await writeFile(modeFile, usagePayload(0.5));
+      const sidebarRes = await app.inject({
+        method: "GET",
+        url: "/api/v1/codex/rate-limits",
+        headers,
+      });
+      expect(sidebarRes.statusCode).toBe(200);
+      expect(sidebarRes.json()).toMatchObject({
+        primary: { usedPercent: 50, windowDurationMins: 300 },
+        secondary: { usedPercent: 25, windowDurationMins: 10_080 },
+      });
+    });
+
+    // Active rootWorkingAcp client was never closed and beforeOrdinaryCli was never called.
+    expect(activeClient.closed).toBe(false);
+    expect(beforeOrdinaryCliCalls).toEqual([]);
+
+    // Spinner states (refreshing: true -> false) were emitted for both settings and sidebar.
+    expect(refreshingStates).toContain(true);
+    expect(refreshingStates.at(-1)).toBe(false);
+    expect(sidebarRefreshingStates).toContain(true);
+    expect(sidebarRefreshingStates.at(-1)).toBe(false);
+
+    // Inspect what fake agy actually saw: NO refresh_token, mode 0o600, DBus disabled, canonical untouched.
+    const invocations = (await readFile(inspectFile, "utf8"))
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line));
+    expect(invocations).toHaveLength(2);
+    for (const inv of invocations) {
+      expect(inv.geminiDir).toContain(join(config.stateDir, "usage-readonly-"));
+      expect(inv.mode).toBe(0o600);
+      expect(inv.dbus).toBe("unix:path=/dev/null");
+      expect(inv.parsed.token.access_token).toBe("ya29.fresh-live-token");
+      expect("refresh_token" in inv.parsed.token).toBe(false);
+      expect("refreshToken" in inv.parsed.token).toBe(false);
+      expect(inv.raw).not.toContain("1//do-not-copy-this-refresh");
+      expect(inv.raw).not.toContain("camel-secret-refresh");
+    }
+
+    // Canonical OAuth file still has its original refresh_token intact.
+    const canonical = JSON.parse(await readFile(credPath, "utf8"));
+    expect(canonical.token.refresh_token).toBe("1//do-not-copy-this-refresh");
+
+    // Temp directories are always cleaned up.
+    expect(await listReadOnlyTempDirs(config.stateDir)).toEqual([]);
+
+    activeClient.fake.pending[0]!.resolve({ stopReason: "end_turn" });
+  });
+
+  it("never triggers AUTH_EXPIRED on 401/error in read-only mode, sets refreshError only for manual refresh, and cleans up temp dir", async () => {
+    const now = Date.parse("2027-01-01T00:00:00Z");
+    const root = await mkdtemp(join(tmpdir(), "gemininest-readonly-401-"));
+    cleanups.push(() => rm(root, { recursive: true, force: true }));
+    const fakeAgy = join(root, "fake-agy.mjs");
+    const inspectFile = join(root, "inspect.jsonl");
+    const modeFile = join(root, "mode.txt");
+    await writeFile(modeFile, usagePayload(0.8));
+    await writeFakeUsageAgy(fakeAgy, inspectFile, modeFile);
+
+    const config = {
+      ...paths({
+        GEMININEST_CONFIG_DIR: join(root, "config"),
+        GEMININEST_STATE_DIR: join(root, "state"),
+        GEMININEST_RUNTIME_DIR: join(root, "run"),
+        GEMININEST_AGY_BIN: fakeAgy,
+      }),
+      token: "t".repeat(48),
+    };
+
+    const refreshAccountToken = vi.fn(async () => ({ status: "invalidated" as const }));
+    const beforeOrdinaryCli = vi.fn(async () => undefined);
+    const accounts = new GeminiAccounts(config, {
+      now: () => now,
+      poll: false,
+      canRefresh: () => false,
+      beforeOrdinaryCli,
+      refreshAccountToken,
+      readVersion: async () => "1.5.29",
+      verifyToken: async (token) => ({
+        auth_method: "consumer",
+        email: "auth401@example.test",
+        token: {
+          access_token: "ya29.valid-snapshot",
+          refresh_token: token,
+          expiry: "2027-01-01T02:00:00Z",
+        },
+      }),
+    });
+    await accounts.initialize();
+    cleanups.push(() => accounts.close());
+
+    const added = await accounts.importRefreshToken({
+      refreshToken: "1//keep-me-alive",
+      proxy: { enabled: false, protocol: "http", value: "" },
+    });
+    const accId = added.accounts[0]!.id;
+
+    // Seed previous valid limits via read-only success.
+    await accounts.refresh(accId, { manual: true });
+    const seededLimits = accounts.status().accounts[0]!.rateLimits.limits;
+    expect(seededLimits).toMatchObject({
+      primary: { usedPercent: 20, windowDurationMins: 300 },
+    });
+
+    // Now simulate HTTP 401 from agy in read-only mode.
+    await writeFile(modeFile, "auth-401");
+
+    // 1. Background refresh (!manual): resets refreshing: false, does NOT set refreshError or AUTH_EXPIRED.
+    await accounts.refresh(accId);
+    const afterBg = accounts.status().accounts[0]!;
+    expect(afterBg.authenticated).toBe(true);
+    expect(afterBg.connectionError).toBeNull();
+    expect(afterBg.rateLimits).toMatchObject({
+      limits: seededLimits,
+      refreshing: false,
+      refreshError: false,
+    });
+    expect(refreshAccountToken).not.toHaveBeenCalled();
+    expect(beforeOrdinaryCli).not.toHaveBeenCalled();
+    expect(await listReadOnlyTempDirs(config.stateDir)).toEqual([]);
+
+    // 2. Manual refresh (manual: true): sets refreshError: true, preserves previous limits, NEVER sets AUTH_EXPIRED.
+    await accounts.refresh(accId, { manual: true });
+    const afterManual = accounts.status().accounts[0]!;
+    expect(afterManual.authenticated).toBe(true);
+    expect(afterManual.connectionError).toBeNull();
+    expect(afterManual.rateLimits).toMatchObject({
+      limits: seededLimits,
+      refreshing: false,
+      refreshError: true,
+    });
+    expect(refreshAccountToken).not.toHaveBeenCalled();
+    expect(beforeOrdinaryCli).not.toHaveBeenCalled();
+    expect(await listReadOnlyTempDirs(config.stateDir)).toEqual([]);
+  });
+
+  it("skips spawning agy when canonical access_token is expired or expires within 15s (returns 503 on sidebar manual refresh, silent on background)", async () => {
+    const now = Date.parse("2027-01-01T00:00:00Z");
+    const root = await mkdtemp(join(tmpdir(), "gemininest-readonly-expired-"));
+    cleanups.push(() => rm(root, { recursive: true, force: true }));
+    const fakeAgy = join(root, "fake-agy.mjs");
+    const inspectFile = join(root, "inspect.jsonl");
+    const modeFile = join(root, "mode.txt");
+    await writeFile(modeFile, usagePayload(0.9));
+    await writeFakeUsageAgy(fakeAgy, inspectFile, modeFile);
+
+    const config = {
+      ...paths({
+        GEMININEST_CONFIG_DIR: join(root, "config"),
+        GEMININEST_STATE_DIR: join(root, "state"),
+        GEMININEST_RUNTIME_DIR: join(root, "run"),
+        GEMININEST_AGY_BIN: fakeAgy,
+      }),
+      token: "t".repeat(48),
+    };
+
+    const engine = new Engine(config, undefined, {
+      pollRateLimits: false,
+      pollModels: false,
+      accounts: {
+        now: () => now,
+        poll: false,
+        canRefresh: () => false,
+        readVersion: async () => "1.5.29",
+        verifyToken: async (token) => ({
+          auth_method: "consumer",
+          email: "expiring@example.test",
+          token: {
+            access_token: "ya29.fresh-first",
+            refresh_token: token,
+            expiry: "2027-01-01T01:00:00Z",
+          },
+        }),
+      },
+    });
+    await engine.initialize();
+    cleanups.push(() => engine.close());
+    const app = await buildApp(engine, config);
+    cleanups.push(() => app.close());
+    const headers = { authorization: `Bearer ${config.token}` };
+
+    const added = await engine.accounts.importRefreshToken({
+      refreshToken: "1//expiring-refresh",
+      proxy: { enabled: false, protocol: "http", value: "" },
+    });
+    const accId = added.accounts[0]!.id;
+    const credPath = engine.accounts.profileFor(accId)!.credentialPath!;
+
+    // Seed previous valid limits first.
+    await engine.accounts.refresh(accId, { manual: true });
+    const priorLimits = engine.accounts.status().accounts[0]!.rateLimits.limits;
+    expect(priorLimits).toMatchObject({ primary: { usedPercent: 10, windowDurationMins: 300 } });
+    expect((await readFile(inspectFile, "utf8")).trim().split("\n")).toHaveLength(1);
+
+    // Case 1: expiry is 10s in the future (< 15s skew) -> must NOT spawn agy.
+    await writeJsonAtomic(credPath, {
+      auth_method: "consumer",
+      token: {
+        access_token: "ya29.almost-expired",
+        refresh_token: "1//expiring-refresh",
+        expiry: new Date(now + 10_000).toISOString(),
+      },
+    });
+
+    // Background poll silently skips without setting refreshError.
+    await engine.accounts.refresh(accId);
+    expect(engine.accounts.status().accounts[0]!.rateLimits).toMatchObject({
+      limits: priorLimits,
+      refreshing: false,
+      refreshError: false,
+    });
+    expect((await readFile(inspectFile, "utf8")).trim().split("\n")).toHaveLength(1);
+
+    // Sidebar manual refresh returns HTTP 503 with refreshError: true and preserves prior limits + auth.
+    const sidebarRes = await app.inject({
+      method: "GET",
+      url: "/api/v1/codex/rate-limits",
+      headers,
+    });
+    expect(sidebarRes.statusCode).toBe(503);
+    const afterExpired = engine.accounts.status().accounts[0]!;
+    expect(afterExpired.authenticated).toBe(true);
+    expect(afterExpired.connectionError).toBeNull();
+    expect(afterExpired.rateLimits).toMatchObject({
+      limits: priorLimits,
+      refreshing: false,
+      refreshError: true,
+    });
+    expect((await readFile(inspectFile, "utf8")).trim().split("\n")).toHaveLength(1);
+
+    // Case 2: numeric expires_at in Unix seconds in the past -> must NOT spawn agy.
+    await writeJsonAtomic(credPath, {
+      auth_method: "consumer",
+      token: {
+        access_token: "ya29.past-seconds",
+        refresh_token: "1//expiring-refresh",
+        expires_at: Math.floor((now - 60_000) / 1_000),
+      },
+    });
+    await engine.accounts.refresh(accId, { manual: true });
+    expect((await readFile(inspectFile, "utf8")).trim().split("\n")).toHaveLength(1);
+    expect(engine.accounts.status().accounts[0]!.rateLimits.refreshError).toBe(true);
+    expect(await listReadOnlyTempDirs(config.stateDir)).toEqual([]);
+  });
+
+  it("supports readUsageReadOnly callback for unit tests without invoking readUsage or beforeOrdinaryCli", async () => {
+    const now = 1_800_000_000_000;
+    const { config } = await makeConfig("gemininest-readonly-hook-");
+    const readUsage = vi.fn(async () => ({
+      primary: { usedPercent: 99, windowDurationMins: 300, resetsAt: now + 3_600_000 },
+      secondary: { usedPercent: 99, windowDurationMins: 10_080, resetsAt: now + 86_400_000 },
+    }));
+    const beforeOrdinaryCli = vi.fn(async () => undefined);
+    let resolveReadOnly!: (value: GeminiUsageDetails | null) => void;
+    const readUsageReadOnly = vi.fn(
+      () =>
+        new Promise<GeminiUsageDetails | null>((resolve) => {
+          resolveReadOnly = resolve;
+        }),
+    );
+
+    const accounts = new GeminiAccounts(config, {
+      now: () => now,
+      poll: false,
+      canRefresh: () => false,
+      beforeOrdinaryCli,
+      readUsage,
+      readUsageReadOnly,
+      readVersion: async () => "1.5.29",
+      verifyToken: async (token) => ({
+        auth_method: "consumer",
+        email: "hook@example.test",
+        token: { access_token: "a", refresh_token: token },
+      }),
+    });
+    await accounts.initialize();
+    cleanups.push(() => accounts.close());
+
+    const added = await accounts.importRefreshToken({
+      refreshToken: "1//hook-token",
+      proxy: { enabled: false, protocol: "http", value: "" },
+    });
+    const accId = added.accounts[0]!.id;
+
+    const pending = accounts.refresh(accId, { manual: true });
+    try {
+      await vi.waitFor(() =>
+        expect(accounts.status().accounts[0]!.rateLimits.refreshing).toBe(true),
+      );
+    } finally {
+      resolveReadOnly({
+        primary: { usedPercent: 33, windowDurationMins: 300, resetsAt: now + 3_600_000 },
+        secondary: { usedPercent: 12, windowDurationMins: 10_080, resetsAt: now + 86_400_000 },
+      });
+    }
+    await pending;
+
+    expect(readUsageReadOnly).toHaveBeenCalledTimes(1);
+    expect(readUsage).not.toHaveBeenCalled();
+    expect(beforeOrdinaryCli).not.toHaveBeenCalled();
+    expect(accounts.status().accounts[0]!.rateLimits).toMatchObject({
+      refreshing: false,
+      refreshError: false,
+      limits: {
+        primary: { usedPercent: 33, windowDurationMins: 300 },
+        secondary: { usedPercent: 12, windowDurationMins: 10_080 },
+      },
+    });
+  });
+
+  it("retries reading canonical OAuth snapshot once after 50ms if truncated mid-write", async () => {
+    const now = Date.parse("2027-01-01T00:00:00Z");
+    const root = await mkdtemp(join(tmpdir(), "gemininest-readonly-retry-"));
+    cleanups.push(() => rm(root, { recursive: true, force: true }));
+    const fakeAgy = join(root, "fake-agy.mjs");
+    const inspectFile = join(root, "inspect.jsonl");
+    const modeFile = join(root, "mode.txt");
+    await writeFile(modeFile, usagePayload(0.7));
+    await writeFakeUsageAgy(fakeAgy, inspectFile, modeFile);
+
+    const config = {
+      ...paths({
+        GEMININEST_CONFIG_DIR: join(root, "config"),
+        GEMININEST_STATE_DIR: join(root, "state"),
+        GEMININEST_RUNTIME_DIR: join(root, "run"),
+        GEMININEST_AGY_BIN: fakeAgy,
+      }),
+      token: "t".repeat(48),
+    };
+
+    const accounts = new GeminiAccounts(config, {
+      now: () => now,
+      poll: false,
+      canRefresh: () => false,
+      readVersion: async () => "1.5.29",
+      verifyToken: async (token) => ({
+        auth_method: "consumer",
+        email: "retry@example.test",
+        token: {
+          access_token: "ya29.before-truncate",
+          refresh_token: token,
+          expiry: "2027-01-01T01:00:00Z",
+        },
+      }),
+    });
+    await accounts.initialize();
+    cleanups.push(() => accounts.close());
+
+    const added = await accounts.importRefreshToken({
+      refreshToken: "1//retry-refresh",
+      proxy: { enabled: false, protocol: "http", value: "" },
+    });
+    const accId = added.accounts[0]!.id;
+    const credPath = accounts.profileFor(accId)!.credentialPath!;
+
+    // Simulate CredentialSyncer truncating the file right before the first read, then finishing 20ms later.
+    await writeFile(credPath, '{"token": {"access_token":');
+    const rewriteTimer = setTimeout(() => {
+      void writeJsonAtomic(credPath, {
+        auth_method: "consumer",
+        token: {
+          access_token: "ya29.recovered-after-retry",
+          refresh_token: "1//retry-refresh",
+          expiry: "2027-01-01T01:00:00Z",
+        },
+      });
+    }, 20);
+    try {
+      await accounts.refresh(accId, { manual: true });
+    } finally {
+      clearTimeout(rewriteTimer);
+    }
+
+    expect(accounts.status().accounts[0]!.rateLimits).toMatchObject({
+      refreshing: false,
+      refreshError: false,
+      limits: {
+        primary: { usedPercent: 30, windowDurationMins: 300 },
+        secondary: { usedPercent: 25, windowDurationMins: 10_080 },
+      },
+    });
+    const inv = JSON.parse((await readFile(inspectFile, "utf8")).trim());
+    expect(inv.parsed.token.access_token).toBe("ya29.recovered-after-retry");
+    expect("refresh_token" in inv.parsed.token).toBe(false);
+    expect(await listReadOnlyTempDirs(config.stateDir)).toEqual([]);
+  });
 });

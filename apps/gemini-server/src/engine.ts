@@ -1149,7 +1149,7 @@ export class Engine extends EventEmitter {
     if (this.customReadRateLimits) return this.customReadRateLimits();
     const current = this.accounts.currentAccount();
     if (current) {
-      await this.accounts.refresh(current.id);
+      await this.accounts.refresh(current.id, { manual: true });
       const updated = this.accounts.currentRateLimits();
       if (updated.refreshError) {
         throw new AppError("unavailable", "Не удалось обновить лимиты Gemini.", 503);
