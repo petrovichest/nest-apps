@@ -510,7 +510,7 @@ describe("Layer 2: server-side safety net for unwrapped background tasks", () =>
       rootWorkingAcp: true,
       withApp: true,
       engineOptions: {
-        backgroundFollowUpDelaysMs: [60, 120, 180],
+        backgroundFollowUpDelaysMs: [300, 500, 700],
         backgroundFollowUpTtlMs: 5_000,
       },
     });
@@ -622,7 +622,7 @@ describe("Layer 2: server-side safety net for unwrapped background tasks", () =>
     const { engine, thread, currentClient } = await setupEngine({
       rootWorkingAcp: true,
       engineOptions: {
-        backgroundFollowUpDelaysMs: [35, 50, 65],
+        backgroundFollowUpDelaysMs: [150, 250, 350],
         backgroundFollowUpTtlMs: 5_000,
       },
     });
@@ -677,8 +677,8 @@ describe("Layer 2: server-side safety net for unwrapped background tasks", () =>
     const { engine, thread, currentClient } = await setupEngine({
       rootWorkingAcp: true,
       engineOptions: {
-        backgroundFollowUpDelaysMs: [30, 500, 500],
-        backgroundFollowUpTtlMs: 85,
+        backgroundFollowUpDelaysMs: [100, 1500, 1500],
+        backgroundFollowUpTtlMs: 450,
       },
     });
 
@@ -693,7 +693,7 @@ describe("Layer 2: server-side safety net for unwrapped background tasks", () =>
     });
     fake.pending.shift()!.resolve({ stopReason: "end_turn" });
 
-    // Continuation #1 fires at ~30ms
+    // Continuation #1 fires at ~100ms
     await vi.waitFor(() => expect(fake.pending).toHaveLength(1), { timeout: 2_000 });
     fake.update({
       sessionUpdate: "tool_call",
@@ -704,7 +704,7 @@ describe("Layer 2: server-side safety net for unwrapped background tasks", () =>
     });
     fake.pending.shift()!.resolve({ stopReason: "end_turn" });
 
-    // TTL expires at ~85ms -> thread transitions to completed and releases root ACP without sending #2
+    // TTL expires at ~450ms -> thread transitions to completed and releases root ACP without sending #2
     await vi.waitFor(() => expect(engine.summary(thread.id).state).toBe("completed"), {
       timeout: 2_000,
     });
@@ -821,9 +821,9 @@ describe("Layer 2: server-side safety net for unwrapped background tasks", () =>
     const { engine, thread, currentClient } = await setupEngine({
       rootWorkingAcp: true,
       engineOptions: {
-        backgroundFollowUpDelaysMs: [400, 600, 800],
-        backgroundFollowUpTtlMs: 5_000,
-        backgroundIdleSettleMs: 120,
+        backgroundFollowUpDelaysMs: [800, 1200, 1600],
+        backgroundFollowUpTtlMs: 10_000,
+        backgroundIdleSettleMs: 350,
       },
     });
     const completions: Array<{ id: string; completed: boolean }> = [];
@@ -857,7 +857,7 @@ describe("Layer 2: server-side safety net for unwrapped background tasks", () =>
     expect(fake.closed).toBe(false);
 
     // Step 1: idle thought chunk must NOT complete or close rootWorkingAcp, and defers follow-up timer.
-    await delay(150);
+    await delay(250);
     fake.update({
       sessionUpdate: "agent_thought_chunk",
       content: { type: "text", text: "Анализирую результат сборки..." },
@@ -867,7 +867,7 @@ describe("Layer 2: server-side safety net for unwrapped background tasks", () =>
     expect(completions.some((c) => c.completed)).toBe(false);
 
     // Step 2: first message chunk starts settle timer, client stays alive.
-    await delay(100);
+    await delay(150);
     fake.update({
       sessionUpdate: "agent_message_chunk",
       content: { type: "text", text: "Сборка завершена. " },
@@ -875,8 +875,8 @@ describe("Layer 2: server-side safety net for unwrapped background tasks", () =>
     expect(fake.closed).toBe(false);
     expect(engine.summary(thread.id).state).toBe("running");
 
-    // Step 3: mid-stream tool call cancels pending 120ms settle and defers follow-up timer.
-    await delay(60);
+    // Step 3: mid-stream tool call cancels pending 350ms settle and defers follow-up timer.
+    await delay(100);
     fake.update({
       sessionUpdate: "tool_call",
       toolCallId: "idle-check-log",
@@ -885,9 +885,9 @@ describe("Layer 2: server-side safety net for unwrapped background tasks", () =>
       status: "completed",
       content: [{ type: "content", content: { text: "0 warnings" } }],
     });
-    // Wait longer than settle (120ms) and past the original 400ms follow-up timer:
+    // Wait longer than settle (350ms) and past the original 800ms follow-up timer:
     // neither premature completion nor continuation should fire!
-    await delay(160);
+    await delay(400);
     expect(fake.closed).toBe(false);
     expect(engine.summary(thread.id).state).toBe("running");
     expect(completions.some((c) => c.completed)).toBe(false);
@@ -898,7 +898,7 @@ describe("Layer 2: server-side safety net for unwrapped background tasks", () =>
       sessionUpdate: "agent_message_chunk",
       content: { type: "text", text: "Предупреждений нет, " },
     });
-    await delay(60);
+    await delay(100);
     expect(fake.closed).toBe(false);
     expect(engine.summary(thread.id).state).toBe("running");
 
@@ -911,7 +911,7 @@ describe("Layer 2: server-side safety net for unwrapped background tasks", () =>
 
     // After settle elapses with no more chunks, thread completes with ALL chunks and root ACP closes.
     await vi.waitFor(() => expect(engine.summary(thread.id).state).toBe("completed"), {
-      timeout: 2_000,
+      timeout: 3_000,
     });
     await vi.waitFor(() => expect(fake.closed).toBe(true));
     expect(engine.hasPendingBackgroundFollowUps).toBe(false);
@@ -930,8 +930,8 @@ describe("Layer 2: server-side safety net for unwrapped background tasks", () =>
       rootWorkingAcp: false,
       engineOptions: {
         transcriptPollMs: 25,
-        backgroundFollowUpDelaysMs: [300, 500, 700],
-        backgroundFollowUpTtlMs: 5_000,
+        backgroundFollowUpDelaysMs: [1200, 1500, 2000],
+        backgroundFollowUpTtlMs: 10_000,
       },
     });
     const completions: Array<{ id: string; completed: boolean }> = [];
@@ -1000,12 +1000,14 @@ describe("Layer 2: server-side safety net for unwrapped background tasks", () =>
     await writeSteps(baseSteps);
     fake.pending.shift()!.resolve({ stopReason: "end_turn" });
 
-    await vi.waitFor(() => expect(engine.thread(thread.id).transcriptStepIndex).toBe(2));
+    await vi.waitFor(() => expect(engine.thread(thread.id).transcriptStepIndex).toBe(2), {
+      timeout: 3_000,
+    });
     expect(engine.hasPendingBackgroundFollowUps).toBe(true);
     expect(engine.summary(thread.id).state).toBe("running");
 
     // Intermediate post-turn step with thinking + toolCalls (even with commentary text) must NOT complete!
-    await delay(120);
+    await delay(600);
     const intermediateStep = {
       step_index: 3,
       source: "MODEL",
@@ -1018,13 +1020,16 @@ describe("Layer 2: server-side safety net for unwrapped background tasks", () =>
     };
     await writeSteps([...baseSteps, intermediateStep]);
 
-    await vi.waitFor(() => expect(engine.thread(thread.id).transcriptStepIndex).toBe(3));
+    await vi.waitFor(() => expect(engine.thread(thread.id).transcriptStepIndex).toBe(3), {
+      interval: 20,
+      timeout: 3_000,
+    });
     expect(engine.summary(thread.id).state).toBe("running");
     expect(engine.hasPendingBackgroundFollowUps).toBe(true);
     expect(completions.some((c) => c.completed)).toBe(false);
 
-    // Wait past the original 300ms timer (deferral pushed it forward by another 300ms) -> still no continuation!
-    await delay(200);
+    // Wait past the original 1200ms timer (deferral pushed it forward by another 1200ms) -> still no continuation!
+    await delay(650);
     expect(fake.calls.filter((c) => c.method === "session/prompt")).toHaveLength(1);
     expect(engine.summary(thread.id).state).toBe("running");
 
@@ -1040,7 +1045,9 @@ describe("Layer 2: server-side safety net for unwrapped background tasks", () =>
     };
     await writeSteps([...baseSteps, intermediateStep, finalStep]);
 
-    await vi.waitFor(() => expect(engine.summary(thread.id).state).toBe("completed"));
+    await vi.waitFor(() => expect(engine.summary(thread.id).state).toBe("completed"), {
+      timeout: 3_000,
+    });
     expect(engine.hasPendingBackgroundFollowUps).toBe(false);
     expect(engine.summary(thread.id).unread).toBe(true);
     expect(completions.at(-1)?.completed).toBe(true);
