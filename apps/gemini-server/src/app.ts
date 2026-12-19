@@ -17,6 +17,7 @@ import type {
   ImportGeminiTokenRequest,
   QueueMessageRequest,
   ThreadDraft,
+  MergeTranscriptionVocabularyRequest,
   TranscriptionProvider,
   UpdateTranscriptionSettingsRequest,
   UpdateUserInputDraftRequest,
@@ -422,6 +423,9 @@ export async function buildApp(engine: Engine, options: BuildAppOptions = {}) {
   app.get("/api/v1/transcriptions/config", () => voice.configuration());
   app.put("/api/v1/settings/transcription", (req) =>
     voice.updateConfiguration(req.body as UpdateTranscriptionSettingsRequest),
+  );
+  app.post("/api/v1/settings/transcription/vocabulary", (req) =>
+    voice.mergeVocabulary(req.body as MergeTranscriptionVocabularyRequest),
   );
   registerVoiceStreamRoute(app, {
     token: config.token,

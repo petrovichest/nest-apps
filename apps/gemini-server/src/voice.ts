@@ -2,11 +2,14 @@ import { createHash, randomUUID } from "node:crypto";
 import { chmod, mkdir, open, readFile, rename, unlink } from "node:fs/promises";
 import { join } from "node:path";
 import {
+  extractTranscriptionVocabularyMergeText,
   formatAnnotatedMessage,
   MAX_TRANSCRIPTION_VOCABULARY_BYTES,
+  mergeTranscriptionVocabulary,
   pastedText,
   replacePasteRanges,
   trimPastedMessage,
+  type MergeTranscriptionVocabularyRequest,
   type QueueMessageRequest,
   type ThreadDraft,
   type TranscriptionConfigResponse,
@@ -187,6 +190,36 @@ export class GeminiVoiceService {
     }
     await this.updateSettings(patch);
     return this.configuration();
+  }
+
+  async mergeVocabulary(
+    input: MergeTranscriptionVocabularyRequest,
+  ): Promise<TranscriptionConfigResponse> {
+    const incoming = extractTranscriptionVocabularyMergeText(input);
+    if (!incoming) {
+      throw new VoiceServiceError(
+        "validation",
+        "Vocabulary update must provide non-empty text or entries",
+      );
+    }
+    if (Buffer.byteLength(incoming, "utf8") > MAX_TRANSCRIPTION_VOCABULARY_BYTES) {
+      throw new VoiceServiceError(
+        "validation",
+        `vocabulary must be at most ${MAX_TRANSCRIPTION_VOCABULARY_BYTES} bytes`,
+      );
+    }
+    const operation = this.updates
+      .catch(() => undefined)
+      .then(async () => {
+        await this.readSettings();
+        const merged = mergeTranscriptionVocabulary(this.settings.vocabulary, incoming);
+        const next = validateSettings({ vocabulary: merged.text }, this.settings);
+        await this.options.saveSettings?.({ ...next });
+        this.settings = next;
+        return this.configuration();
+      });
+    this.updates = operation;
+    return operation;
   }
 
   async transcribe(

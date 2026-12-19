@@ -556,13 +556,18 @@ curl --fail --silent http://127.0.0.1:8178/health
 Один процесс с одной копией модели обслуживает:
 
 - `GET /` и `GET /health` → `{"status": "ok", "model": "...", "streaming": true, "vocabulary_entries": N}`
+- `GET /vocabulary` → `{"text": "...", "entries": N, "writable": bool}` — чтение текущего серверного словаря из `--vocabulary-file`
+- `PUT /vocabulary` → `{"text": "..."}` — валидация `<= 16 KiB` и атомарная перезапись `--vocabulary-file` (`501`, если файл не настроен)
+- `POST /vocabulary` → `{"text": "..."}` или `{"entries": ["Term = alias1", ...]}` — дедуплицированный мердж терминов и алиасов в `--vocabulary-file` с сохранением комментариев и порядка строк (`{"text": "...", "entries": N, "added": M, "updated": U}`)
 - `POST /inference` → batch-распознавание (режим `record`, с декодированием через `ffmpeg`, поддержкой multipart-поля `vocabulary` и fallback без ложного `422` при фоновом шуме)
 - `GET /stream` → WebSocket-распознавание в реальном времени (режим `realtime`, бинарный PCM16LE 16 kHz mono, поддержка `vocabulary` в JSON-фрейме `config`)
 
 Для точного распознавания редких терминов, имён и англоязычных названий поддерживается
 контекстный словарь (RNN-T hotwords + пост-нормализация границ слов). Сервер может
 читать базовый словарь из файла `--vocabulary-file` (автоматически перечитывается при
-изменении) и объединять его со словарём, переданным из настроек Nest:
+изменении) и объединять его со словарём, переданным из настроек Nest. Для обновления
+словаря через `PUT`/`POST /vocabulary` при включённом `ProtectHome=read-only` в systemd
+unit добавляется `ReadWritePaths=%h/.local/share/local-stt`.
 
 ```text
 # Комментарии начинаются с #
@@ -573,9 +578,12 @@ Fastify : 2.0
 
 При сохранении словаря через UI/API `apps/server` кодирует многострочное значение в
 однострочный формат `CODEXNEST_STT_VOCABULARY='base64:...'` внутри `server.env`.
-При локальном `POST /inference` непустой словарь отправляется полем `vocabulary`, а в
-режиме `realtime` автоматически инжектируется в upstream `/stream` фреймом
-`{"type": "config", "vocabulary": "..."}` сразу после открытия соединения.
+Агенты могут безопасно дописывать термины без перезаписи существующего словаря через
+`POST /api/v1/settings/transcription/vocabulary` (Bearer-авторизация, JSON `{"text": "..."}`
+или `{"entries": [...]}`) во всех четырёх серверах Nest. При локальном `POST /inference`
+непустой словарь отправляется полем `vocabulary`, а в режиме `realtime` автоматически
+инжектируется в upstream `/stream` фреймом `{"type": "config", "vocabulary": "..."}`
+сразу после открытия соединения.
 
 Создайте отдельный virtual environment и установите зависимости (также нужен `ffmpeg` в `PATH`):
 

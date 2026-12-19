@@ -1,5 +1,6 @@
 import type { FastifyInstance } from "fastify";
 import type {
+  MergeTranscriptionVocabularyRequest,
   TranscriptionProvider,
   UpdateTranscriptionSettingsRequest,
 } from "@codexnest/protocol";
@@ -46,6 +47,9 @@ export async function registerVoiceRoutes(
   app.get("/api/v1/transcriptions/config", () => voice.configuration());
   app.put("/api/v1/settings/transcription", (req) =>
     voice.updateConfiguration(req.body as UpdateTranscriptionSettingsRequest),
+  );
+  app.post("/api/v1/settings/transcription/vocabulary", (req) =>
+    voice.mergeVocabulary(req.body as MergeTranscriptionVocabularyRequest),
   );
   registerVoiceStreamRoute(app, {
     token: engine.config.token,

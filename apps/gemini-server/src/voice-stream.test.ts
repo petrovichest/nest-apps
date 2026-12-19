@@ -382,5 +382,39 @@ describe("GeminiNest realtime transcription stream and inputMode", () => {
       JSON.stringify({ type: "config", update_ms: 450 }),
       JSON.stringify({ type: "stop" }),
     ]);
+
+    const unauth = await app.inject({
+      method: "POST",
+      url: "/api/v1/settings/transcription/vocabulary",
+      payload: { entries: ["Vitest"] },
+    });
+    expect(unauth.statusCode).toBe(401);
+
+    const bad = await app.inject({
+      method: "POST",
+      url: "/api/v1/settings/transcription/vocabulary",
+      headers,
+      payload: {},
+    });
+    expect(bad.statusCode).toBe(400);
+
+    const merged = await app.inject({
+      method: "POST",
+      url: "/api/v1/settings/transcription/vocabulary",
+      headers,
+      payload: { entries: ["gemininest = гемини нест", "Fastify = фастифай"] },
+    });
+    expect(merged.statusCode).toBe(200);
+    expect(merged.json().vocabulary).toBe(
+      "GeminiNest = джемини нест, гемини нест\nAntigravity : 2.3\nFastify = фастифай",
+    );
+
+    const overflow = await app.inject({
+      method: "POST",
+      url: "/api/v1/settings/transcription/vocabulary",
+      headers,
+      payload: { text: "Overflow = " + "я".repeat(8 * 1024) },
+    });
+    expect(overflow.statusCode).toBe(400);
   });
 });

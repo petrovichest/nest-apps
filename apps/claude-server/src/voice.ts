@@ -4,7 +4,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import {
+  extractTranscriptionVocabularyMergeText,
   MAX_TRANSCRIPTION_VOCABULARY_BYTES,
+  mergeTranscriptionVocabulary,
+  type MergeTranscriptionVocabularyRequest,
   type TranscriptionConfigResponse,
   type TranscriptionInputMode,
   type UpdateTranscriptionSettingsRequest,
@@ -156,6 +159,36 @@ export class ClaudeVoiceService {
       refinementModel: input.refinementModel,
     });
     return this.configuration();
+  }
+
+  async mergeVocabulary(
+    input: MergeTranscriptionVocabularyRequest,
+  ): Promise<TranscriptionConfigResponse> {
+    const incoming = extractTranscriptionVocabularyMergeText(input);
+    if (!incoming) {
+      throw new VoiceServiceError(
+        "validation",
+        "Vocabulary update must provide non-empty text or entries",
+      );
+    }
+    if (Buffer.byteLength(incoming, "utf8") > MAX_TRANSCRIPTION_VOCABULARY_BYTES) {
+      throw new VoiceServiceError(
+        "validation",
+        `vocabulary must be at most ${MAX_TRANSCRIPTION_VOCABULARY_BYTES} bytes`,
+      );
+    }
+    const operation = this.updates
+      .catch(() => undefined)
+      .then(async () => {
+        await this.readSettings();
+        const merged = mergeTranscriptionVocabulary(this.settings.vocabulary, incoming);
+        const next = validateSettings({ vocabulary: merged.text }, this.settings);
+        await this.options.saveSettings?.({ ...next });
+        this.settings = next;
+        return this.configuration();
+      });
+    this.updates = operation;
+    return operation;
   }
 
   async transcribe(

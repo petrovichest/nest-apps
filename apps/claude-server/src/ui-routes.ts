@@ -14,6 +14,7 @@ import type {
   ThreadSummary,
   UpdateThreadDraftRequest,
   UpdateQueuedMessageRequest,
+  MergeTranscriptionVocabularyRequest,
   UpdateTranscriptionSettingsRequest,
   UpdateUserInputDraftRequest,
 } from "@codexnest/protocol";
@@ -722,6 +723,9 @@ export async function registerUiRoutes(
   app.get("/api/v1/transcriptions/config", async () => voice.configuration());
   app.put("/api/v1/settings/transcription", async (request) =>
     voice.updateConfiguration(record(request.body) as UpdateTranscriptionSettingsRequest),
+  );
+  app.post("/api/v1/settings/transcription/vocabulary", async (request) =>
+    voice.mergeVocabulary(request.body as MergeTranscriptionVocabularyRequest),
   );
   const closeVoiceStreams = registerVoiceStreamRoute(app, {
     token: ui.manager.config.token,

@@ -173,6 +173,127 @@ def parse_vocabulary(text: str, default_boost: float = DEFAULT_HOTWORD_BOOST) ->
     return [entries_by_key[k] for k in order]
 
 
+def _parse_vocab_line(raw_line: str) -> tuple[str, list[str], str | None] | None:
+    line = raw_line.strip()
+    if not line or line.startswith("#"):
+        return None
+    boost_text: str | None = None
+    m_boost = re.search(r"\s+:\s*([0-9]+(?:\.[0-9]+)?)\s*$", line)
+    if m_boost:
+        raw_boost = m_boost.group(1)
+        try:
+            parsed = float(raw_boost)
+            clamped = max(0.0, min(5.0, parsed))
+            boost_text = raw_boost if clamped == parsed else str(clamped)
+        except ValueError:
+            boost_text = None
+        line = line[: m_boost.start()].strip()
+    if "=" in line:
+        left, right = line.split("=", 1)
+        canonical = left.strip()
+        raw_aliases = [a.strip() for a in right.split(",") if a.strip()]
+    else:
+        canonical = line.strip()
+        raw_aliases = []
+    if not canonical:
+        return None
+    aliases: list[str] = []
+    seen: set[str] = set()
+    for alias in raw_aliases:
+        lower = alias.lower()
+        if lower not in seen:
+            seen.add(lower)
+            aliases.append(alias)
+    return canonical, aliases, boost_text
+
+
+def _format_vocab_line(canonical: str, aliases: list[str], boost_text: str | None) -> str:
+    aliases_part = f" = {', '.join(aliases)}" if aliases else ""
+    boost_part = f" : {boost_text}" if boost_text is not None else ""
+    return f"{canonical}{aliases_part}{boost_part}"
+
+
+def merge_vocabulary_text(existing_text: str, incoming_text: str) -> tuple[str, int, int]:
+    """Merge incoming vocabulary lines into existing text without losing comments or order.
+
+    Returns (merged_text, added_count, updated_count).
+    """
+    normalized_existing = existing_text.replace("\r\n", "\n")
+    had_trailing_newline = normalized_existing.endswith("\n")
+    if normalized_existing.strip() == "":
+        output_lines: list[str] = []
+    else:
+        body = normalized_existing[:-1] if had_trailing_newline else normalized_existing
+        output_lines = body.split("\n")
+
+    by_key: dict[str, tuple[int, str, list[str], str | None]] = {}
+    for idx, raw_line in enumerate(output_lines):
+        parsed = _parse_vocab_line(raw_line)
+        if parsed is None:
+            continue
+        canonical, aliases, boost_text = parsed
+        key = canonical.lower()
+        if key not in by_key:
+            by_key[key] = (idx, canonical, aliases, boost_text)
+        else:
+            prev_idx, prev_canonical, prev_aliases, prev_boost = by_key[key]
+            seen = {a.lower() for a in prev_aliases}
+            for alias in aliases:
+                if alias.lower() not in seen:
+                    prev_aliases.append(alias)
+                    seen.add(alias.lower())
+            by_key[key] = (
+                prev_idx,
+                prev_canonical,
+                prev_aliases,
+                boost_text if boost_text is not None else prev_boost,
+            )
+
+    added_keys: set[str] = set()
+    updated_keys: set[str] = set()
+    trimmed_trailing_blank = False
+
+    for raw_line in incoming_text.replace("\r\n", "\n").splitlines():
+        parsed = _parse_vocab_line(raw_line)
+        if parsed is None:
+            continue
+        canonical, aliases, boost_text = parsed
+        key = canonical.lower()
+        if key not in by_key:
+            if not trimmed_trailing_blank:
+                while output_lines and output_lines[-1] == "":
+                    output_lines.pop()
+                trimmed_trailing_blank = True
+            idx = len(output_lines)
+            entry_aliases = list(aliases)
+            output_lines.append(_format_vocab_line(canonical, entry_aliases, boost_text))
+            by_key[key] = (idx, canonical, entry_aliases, boost_text)
+            added_keys.add(key)
+        else:
+            idx, prev_canonical, prev_aliases, prev_boost = by_key[key]
+            seen = {a.lower() for a in prev_aliases}
+            changed = False
+            for alias in aliases:
+                if alias.lower() not in seen:
+                    prev_aliases.append(alias)
+                    seen.add(alias.lower())
+                    changed = True
+            next_boost = prev_boost
+            if boost_text is not None and boost_text != prev_boost:
+                next_boost = boost_text
+                changed = True
+            if changed:
+                by_key[key] = (idx, prev_canonical, prev_aliases, next_boost)
+                output_lines[idx] = _format_vocab_line(prev_canonical, prev_aliases, next_boost)
+                if key not in added_keys:
+                    updated_keys.add(key)
+
+    merged = "\n".join(output_lines)
+    if had_trailing_newline and merged:
+        merged += "\n"
+    return merged, len(added_keys), len(updated_keys)
+
+
 class _TrieNode:
     __slots__ = ("children", "potential", "end_bonus", "depth")
 
@@ -565,6 +686,79 @@ class OnnxSttEngine:
     def server_vocabulary_count(self) -> int:
         return len(self.resolve_matcher("").entries)
 
+    def _write_vocabulary_file_atomic(self, text: str) -> None:
+        assert self.vocabulary_file is not None
+        self.vocabulary_file.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=f".{self.vocabulary_file.name}.",
+            suffix=".tmp",
+            dir=str(self.vocabulary_file.parent),
+        )
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(text)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp_name, self.vocabulary_file)
+        except Exception:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+        try:
+            st = self.vocabulary_file.stat()
+            self._file_vocab_sig = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            self._file_vocab_sig = None
+        self._file_vocab_text = text
+        self._matcher_cache.clear()
+
+    def get_vocabulary(self) -> dict[str, Any]:
+        with self._matcher_lock:
+            text = self._read_server_vocabulary()
+            entries = len(parse_vocabulary(text, default_boost=self.hotword_boost))
+            return {
+                "text": text,
+                "entries": entries,
+                "writable": self.vocabulary_file is not None,
+            }
+
+    def replace_vocabulary(self, text: str) -> dict[str, Any]:
+        if not isinstance(text, str):
+            raise RequestError(400, "text must be a string")
+        if len(text.encode("utf-8")) > MAX_VOCABULARY_BYTES:
+            raise RequestError(400, f"Vocabulary exceeds {MAX_VOCABULARY_BYTES} bytes")
+        if self.vocabulary_file is None:
+            raise RequestError(501, "Server vocabulary file is not configured")
+        with self._matcher_lock:
+            self._write_vocabulary_file_atomic(text)
+            entries = len(parse_vocabulary(text, default_boost=self.hotword_boost))
+            return {"text": text, "entries": entries}
+
+    def merge_vocabulary(self, incoming_text: str) -> dict[str, Any]:
+        if not isinstance(incoming_text, str) or not incoming_text.strip():
+            raise RequestError(400, "Vocabulary update must provide non-empty text or entries")
+        if len(incoming_text.encode("utf-8")) > MAX_VOCABULARY_BYTES:
+            raise RequestError(400, f"Vocabulary exceeds {MAX_VOCABULARY_BYTES} bytes")
+        if not parse_vocabulary(incoming_text, default_boost=self.hotword_boost):
+            raise RequestError(400, "Vocabulary update contains no valid entries")
+        if self.vocabulary_file is None:
+            raise RequestError(501, "Server vocabulary file is not configured")
+        with self._matcher_lock:
+            existing = self._read_server_vocabulary()
+            merged, added, updated = merge_vocabulary_text(existing, incoming_text)
+            if len(merged.encode("utf-8")) > MAX_VOCABULARY_BYTES:
+                raise RequestError(400, f"Merged vocabulary exceeds {MAX_VOCABULARY_BYTES} bytes")
+            self._write_vocabulary_file_atomic(merged)
+            entries = len(parse_vocabulary(merged, default_boost=self.hotword_boost))
+            return {
+                "text": merged,
+                "entries": entries,
+                "added": added,
+                "updated": updated,
+            }
+
     def _recognize_clip(self, clip: np.ndarray, matcher: VocabularyMatcher) -> str:
         if self._rnnt_hotwords_supported and matcher.trie.has_phrases:
             text = decode_rnnt_with_hotwords(
@@ -818,6 +1012,65 @@ async def handle_health(request: web.Request) -> web.Response:
     )
 
 
+async def handle_get_vocabulary(request: web.Request) -> web.Response:
+    engine = request.app[ENGINE_KEY]
+    payload = await asyncio.to_thread(engine.get_vocabulary)
+    return web.json_response(payload)
+
+
+async def handle_put_vocabulary(request: web.Request) -> web.Response:
+    engine = request.app[ENGINE_KEY]
+    try:
+        body = await request.json()
+    except Exception:
+        return web.json_response({"error": "Invalid JSON body"}, status=400)
+    if not isinstance(body, dict) or not isinstance(body.get("text"), str):
+        return web.json_response({"error": "Expected JSON object with string field 'text'"}, status=400)
+    try:
+        payload = await asyncio.to_thread(engine.replace_vocabulary, body["text"])
+    except RequestError as error:
+        return web.json_response({"error": error.message}, status=error.status)
+    except OSError:
+        LOG.exception("Failed to write vocabulary file")
+        return web.json_response({"error": "Failed to write vocabulary file"}, status=500)
+    return web.json_response(payload)
+
+
+async def handle_post_vocabulary(request: web.Request) -> web.Response:
+    engine = request.app[ENGINE_KEY]
+    try:
+        body = await request.json()
+    except Exception:
+        return web.json_response({"error": "Invalid JSON body"}, status=400)
+    if not isinstance(body, dict):
+        return web.json_response({"error": "Expected JSON object"}, status=400)
+    has_text = "text" in body and body["text"] is not None
+    has_entries = "entries" in body and body["entries"] is not None
+    if not has_text and not has_entries:
+        return web.json_response(
+            {"error": "Vocabulary update must provide 'text' or 'entries'"}, status=400
+        )
+    parts: list[str] = []
+    if has_text:
+        if not isinstance(body["text"], str):
+            return web.json_response({"error": "'text' must be a string"}, status=400)
+        parts.append(body["text"])
+    if has_entries:
+        entries = body["entries"]
+        if not isinstance(entries, list) or not all(isinstance(item, str) for item in entries):
+            return web.json_response({"error": "'entries' must be an array of strings"}, status=400)
+        parts.extend(entries)
+    incoming_text = "\n".join(parts)
+    try:
+        payload = await asyncio.to_thread(engine.merge_vocabulary, incoming_text)
+    except RequestError as error:
+        return web.json_response({"error": error.message}, status=error.status)
+    except OSError:
+        LOG.exception("Failed to write vocabulary file")
+        return web.json_response({"error": "Failed to write vocabulary file"}, status=500)
+    return web.json_response(payload)
+
+
 async def handle_inference(request: web.Request) -> web.Response:
     engine = request.app[ENGINE_KEY]
     try:
@@ -1017,6 +1270,9 @@ def create_app(engine: OnnxSttEngine) -> web.Application:
     app[ENGINE_KEY] = engine
     app.router.add_get("/", handle_health)
     app.router.add_get("/health", handle_health)
+    app.router.add_get("/vocabulary", handle_get_vocabulary)
+    app.router.add_put("/vocabulary", handle_put_vocabulary)
+    app.router.add_post("/vocabulary", handle_post_vocabulary)
     app.router.add_post("/inference", handle_inference)
     app.router.add_get("/stream", handle_stream)
     return app

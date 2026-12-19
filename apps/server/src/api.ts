@@ -100,6 +100,7 @@ import type {
   UpdateThreadGoalRequest,
   UpdateThreadSettingsRequest,
   UpdateThreadRequest,
+  MergeTranscriptionVocabularyRequest,
   UpdateTranscriptionSettingsRequest,
   UpdateUiLanguageRequest,
   UpdateUserInputDraftRequest,
@@ -565,7 +566,8 @@ export interface ApiServices {
   transcription?: Pick<
     TranscriptionService,
     "configuration" | "updateConfiguration" | "transcribe"
-  >;
+  > &
+    Partial<Pick<TranscriptionService, "mergeVocabulary">>;
   projectRoot?: string;
   browserExtension?: BrowserExtensionServer;
   sessionMessagingPort?: number;
@@ -3822,6 +3824,19 @@ export function registerApi(app: FastifyInstance, services: ApiServices): void {
       }
       return withTranscriptionTiming(
         await services.transcription.updateConfiguration(request.body),
+        store,
+      );
+    },
+  );
+
+  app.post<{ Body: MergeTranscriptionVocabularyRequest }>(
+    "/api/v1/settings/transcription/vocabulary",
+    async (request): Promise<TranscriptionConfigResponse> => {
+      if (!services.transcription?.mergeVocabulary) {
+        throw new TranscriptionError("unavailable", "Transcription is not configured");
+      }
+      return withTranscriptionTiming(
+        await services.transcription.mergeVocabulary(request.body),
         store,
       );
     },

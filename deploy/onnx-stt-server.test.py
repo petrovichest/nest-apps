@@ -160,6 +160,44 @@ class VocabularyUnitTest(unittest.TestCase):
             "агитация капитал цифровой digital GitHub",
         )
 
+    def test_merge_vocabulary_text_preserves_comments_merges_aliases_and_appends_new(self):
+        existing = (
+            "# Project terms\n"
+            "CodexNest = кодекс нест\n"
+            "# Runtime\n"
+            "Fastify = фастифай : 2.0\n"
+        )
+        incoming = (
+            "# ignored comment\n"
+            "codexnest = Кодекс Нест, кодекснест\n"
+            "Fastify = фасти фай\n"
+            "OpenNest = опен нест : 2.2\n"
+            "opennest = опеннест\n"
+        )
+        merged, added, updated = onnx_stt.merge_vocabulary_text(existing, incoming)
+        self.assertEqual(added, 1)
+        self.assertEqual(updated, 2)
+        self.assertEqual(
+            merged,
+            (
+                "# Project terms\n"
+                "CodexNest = кодекс нест, кодекснест\n"
+                "# Runtime\n"
+                "Fastify = фастифай, фасти фай : 2.0\n"
+                "OpenNest = опен нест, опеннест : 2.2\n"
+            ),
+        )
+
+        # Idempotent on repeated merge
+        merged_again, added2, updated2 = onnx_stt.merge_vocabulary_text(merged, incoming)
+        self.assertEqual((merged_again, added2, updated2), (merged, 0, 0))
+
+        # Explicit boost update on existing entry
+        merged_boost, added3, updated3 = onnx_stt.merge_vocabulary_text(
+            "CodexNest = кодекс нест : 1.8", "CodexNest : 2.5"
+        )
+        self.assertEqual((merged_boost, added3, updated3), ("CodexNest = кодекс нест : 2.5", 0, 1))
+
 
 class OnnxSttServerTest(AioHTTPTestCase):
     async def get_application(self):
@@ -287,6 +325,84 @@ class OnnxSttServerTest(AioHTTPTestCase):
             self.assertEqual(done["type"], "done")
             self.assertEqual(done["committed"], "открой CodexNest и Vite")
             self.assertEqual(done["interim"], "")
+
+    async def test_vocabulary_http_endpoints_get_put_post_and_readonly(self):
+        # GET /vocabulary reflects initial --vocabulary-file
+        resp = await self.client.get("/vocabulary")
+        self.assertEqual(resp.status, 200)
+        self.assertEqual(
+            await resp.json(),
+            {
+                "text": "# Default server vocabulary\nCodexNest = кодекс нест\n",
+                "entries": 1,
+                "writable": True,
+            },
+        )
+
+        # POST /vocabulary merges entries and preserves comments
+        post_resp = await self.client.post(
+            "/vocabulary",
+            json={"entries": ["codexnest = кодекснест", "Fastify = фастифай : 2.0"]},
+        )
+        self.assertEqual(post_resp.status, 200)
+        post_data = await post_resp.json()
+        self.assertEqual(
+            post_data,
+            {
+                "text": "# Default server vocabulary\nCodexNest = кодекс нест, кодекснест\nFastify = фастифай : 2.0\n",
+                "entries": 2,
+                "added": 1,
+                "updated": 1,
+            },
+        )
+        self.assertEqual(self.vocab_file.read_text(encoding="utf-8"), post_data["text"])
+
+        # POST /vocabulary with duplicate entries is idempotent
+        dup_resp = await self.client.post("/vocabulary", json={"text": "Fastify = фастифай"})
+        self.assertEqual(dup_resp.status, 200)
+        self.assertEqual((await dup_resp.json())["added"], 0)
+        self.assertEqual((await dup_resp.json())["updated"], 0)
+
+        # Newly merged term immediately applies to /inference
+        self.model.text = "запусти фастифай"
+        form = aiohttp.FormData()
+        form.add_field("file", b"fake-webm", filename="recording.webm")
+        form.add_field("language", "ru")
+        inf_resp = await self.client.post("/inference", data=form)
+        self.assertEqual(inf_resp.status, 200)
+        self.assertEqual(await inf_resp.json(), {"text": "запусти Fastify"})
+
+        # PUT /vocabulary replaces file atomically and resets cache
+        put_resp = await self.client.put("/vocabulary", json={"text": "OpenNest = опен нест\n"})
+        self.assertEqual(put_resp.status, 200)
+        self.assertEqual(
+            await put_resp.json(),
+            {"text": "OpenNest = опен нест\n", "entries": 1},
+        )
+        health = await (await self.client.get("/health")).json()
+        self.assertEqual(health["vocabulary_entries"], 1)
+
+        # Validation errors: oversized PUT/POST and empty POST -> 400
+        oversized = "a" * (onnx_stt.MAX_VOCABULARY_BYTES + 1)
+        self.assertEqual((await self.client.put("/vocabulary", json={"text": oversized})).status, 400)
+        self.assertEqual((await self.client.post("/vocabulary", json={"text": oversized})).status, 400)
+        self.assertEqual((await self.client.post("/vocabulary", json={"entries": []})).status, 400)
+        self.assertEqual((await self.client.post("/vocabulary", json={"text": "   "})).status, 400)
+        self.assertEqual(
+            (await self.client.post("/vocabulary", json={"entries": [123]})).status, 400
+        )
+
+        # Without --vocabulary-file: GET returns writable=False, PUT/POST return 501
+        self.engine.vocabulary_file = None
+        ro_get = await self.client.get("/vocabulary")
+        self.assertEqual(ro_get.status, 200)
+        self.assertEqual(await ro_get.json(), {"text": "", "entries": 0, "writable": False})
+        self.assertEqual(
+            (await self.client.put("/vocabulary", json={"text": "CodexNest"})).status, 501
+        )
+        self.assertEqual(
+            (await self.client.post("/vocabulary", json={"entries": ["CodexNest"]})).status, 501
+        )
 
 
 if __name__ == "__main__":

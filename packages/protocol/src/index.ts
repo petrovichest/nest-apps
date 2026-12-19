@@ -107,6 +107,183 @@ export type UpdateTranscriptionSettingsRequest = {
   refinementModel: string;
 };
 
+export type MergeTranscriptionVocabularyRequest = {
+  text?: string;
+  entries?: string[];
+};
+
+export type MergeTranscriptionVocabularyResult = {
+  text: string;
+  added: number;
+  updated: number;
+  entries: number;
+};
+
+type ParsedVocabularyLine = {
+  canonical: string;
+  aliases: string[];
+  boostText: string | null;
+};
+
+function parseVocabularyLine(rawLine: string): ParsedVocabularyLine | null {
+  const trimmed = rawLine.trim();
+  if (!trimmed || trimmed.startsWith("#")) return null;
+  let body = trimmed;
+  let boostText: string | null = null;
+  const boostMatch = /\s+:\s*([0-9]+(?:\.[0-9]+)?)\s*$/.exec(body);
+  if (boostMatch) {
+    const parsedBoost = Number(boostMatch[1]);
+    if (Number.isFinite(parsedBoost)) {
+      const clamped = Math.max(0, Math.min(5, parsedBoost));
+      boostText = clamped === parsedBoost ? boostMatch[1]! : String(clamped);
+    }
+    body = body.slice(0, boostMatch.index).trim();
+  }
+  const eqIndex = body.indexOf("=");
+  const canonical = (eqIndex >= 0 ? body.slice(0, eqIndex) : body).trim();
+  if (!canonical) return null;
+  const rawAliases =
+    eqIndex >= 0
+      ? body
+          .slice(eqIndex + 1)
+          .split(",")
+          .map((alias) => alias.trim())
+          .filter(Boolean)
+      : [];
+  const aliases: string[] = [];
+  const seen = new Set<string>();
+  for (const alias of rawAliases) {
+    const lower = alias.toLowerCase();
+    if (!seen.has(lower)) {
+      seen.add(lower);
+      aliases.push(alias);
+    }
+  }
+  return { canonical, aliases, boostText };
+}
+
+function formatVocabularyLine(entry: ParsedVocabularyLine): string {
+  const aliasesPart = entry.aliases.length > 0 ? ` = ${entry.aliases.join(", ")}` : "";
+  const boostPart = entry.boostText !== null ? ` : ${entry.boostText}` : "";
+  return `${entry.canonical}${aliasesPart}${boostPart}`;
+}
+
+export function extractTranscriptionVocabularyMergeText(input: unknown): string | null {
+  if (!input || typeof input !== "object" || Array.isArray(input)) return null;
+  const record = input as Record<string, unknown>;
+  const hasText = record.text !== undefined;
+  const hasEntries = record.entries !== undefined;
+  if (!hasText && !hasEntries) return null;
+  if (hasText && typeof record.text !== "string") return null;
+  if (
+    hasEntries &&
+    (!Array.isArray(record.entries) || record.entries.some((item) => typeof item !== "string"))
+  ) {
+    return null;
+  }
+  const parts: string[] = [];
+  if (hasText) parts.push(record.text as string);
+  if (hasEntries) parts.push(...(record.entries as string[]));
+  const combined = parts.join("\n");
+  if (!combined.trim()) return null;
+  const hasValidEntry = combined
+    .replace(/\r\n/g, "\n")
+    .split("\n")
+    .some((line) => parseVocabularyLine(line) !== null);
+  return hasValidEntry ? combined : null;
+}
+
+export function mergeTranscriptionVocabulary(
+  existingText: string,
+  incomingText: string,
+): MergeTranscriptionVocabularyResult {
+  const normalizedExisting = existingText.replace(/\r\n/g, "\n");
+  const hadTrailingNewline = normalizedExisting.endsWith("\n");
+  const outputLines: string[] =
+    normalizedExisting.trim().length === 0
+      ? []
+      : (hadTrailingNewline ? normalizedExisting.slice(0, -1) : normalizedExisting).split("\n");
+
+  const byKey = new Map<string, { index: number; entry: ParsedVocabularyLine }>();
+  for (let index = 0; index < outputLines.length; index += 1) {
+    const parsed = parseVocabularyLine(outputLines[index]!);
+    if (!parsed) continue;
+    const key = parsed.canonical.toLowerCase();
+    const prev = byKey.get(key);
+    if (!prev) {
+      byKey.set(key, { index, entry: parsed });
+    } else {
+      const seen = new Set(prev.entry.aliases.map((alias) => alias.toLowerCase()));
+      for (const alias of parsed.aliases) {
+        const lower = alias.toLowerCase();
+        if (!seen.has(lower)) {
+          prev.entry.aliases.push(alias);
+          seen.add(lower);
+        }
+      }
+      if (parsed.boostText !== null) prev.entry.boostText = parsed.boostText;
+    }
+  }
+
+  const addedKeys = new Set<string>();
+  const updatedKeys = new Set<string>();
+  let trimmedTrailingBlank = false;
+
+  for (const rawLine of incomingText.replace(/\r\n/g, "\n").split("\n")) {
+    const incoming = parseVocabularyLine(rawLine);
+    if (!incoming) continue;
+    const key = incoming.canonical.toLowerCase();
+    const existing = byKey.get(key);
+    if (!existing) {
+      if (!trimmedTrailingBlank) {
+        while (outputLines.length > 0 && outputLines.at(-1) === "") {
+          outputLines.pop();
+        }
+        trimmedTrailingBlank = true;
+      }
+      const index = outputLines.length;
+      const entry: ParsedVocabularyLine = {
+        canonical: incoming.canonical,
+        aliases: [...incoming.aliases],
+        boostText: incoming.boostText,
+      };
+      outputLines.push(formatVocabularyLine(entry));
+      byKey.set(key, { index, entry });
+      addedKeys.add(key);
+    } else {
+      const seen = new Set(existing.entry.aliases.map((alias) => alias.toLowerCase()));
+      let changed = false;
+      for (const alias of incoming.aliases) {
+        const lower = alias.toLowerCase();
+        if (!seen.has(lower)) {
+          existing.entry.aliases.push(alias);
+          seen.add(lower);
+          changed = true;
+        }
+      }
+      if (incoming.boostText !== null && incoming.boostText !== existing.entry.boostText) {
+        existing.entry.boostText = incoming.boostText;
+        changed = true;
+      }
+      if (changed) {
+        outputLines[existing.index] = formatVocabularyLine(existing.entry);
+        if (!addedKeys.has(key)) {
+          updatedKeys.add(key);
+        }
+      }
+    }
+  }
+
+  let text = outputLines.join("\n");
+  if (hadTrailingNewline && text.length > 0) text += "\n";
+  return {
+    text,
+    added: addedKeys.size,
+    updated: updatedKeys.size,
+    entries: byKey.size,
+  };
+}
+
 export type TranscriptionStreamClientFrame =
   | { type: "authenticate"; token: string; language?: string | null }
   | {

@@ -22,6 +22,8 @@ import {
   bearerHeader,
   canonicalServiceTier,
   deriveLocalTranscriptionStreamUrl,
+  extractTranscriptionVocabularyMergeText,
+  mergeTranscriptionVocabulary,
   modelServiceTier,
   fastServiceTier,
   isFastServiceTier,
@@ -666,5 +668,78 @@ describe("deriveLocalTranscriptionStreamUrl", () => {
     "file:///tmp",
   ])("returns null for invalid or unsupported input %j", (input) => {
     expect(deriveLocalTranscriptionStreamUrl(input)).toBeNull();
+  });
+});
+
+describe("mergeTranscriptionVocabulary", () => {
+  it("merges new aliases into existing entries in place, preserves comments/order, and appends new terms", () => {
+    const existing = [
+      "# Project terms",
+      "CodexNest = кодекс нест",
+      "# Runtime",
+      "Fastify = фастифай : 2.0",
+      "",
+    ].join("\n");
+    const incoming = [
+      "# ignored comment",
+      "codexnest = Кодекс Нест, кодекснест",
+      "Fastify = фасти фай",
+      "OpenNest = опен нест : 2.2",
+      "opennest = опеннест",
+    ].join("\n");
+
+    const merged = mergeTranscriptionVocabulary(existing, incoming);
+    expect(merged).toEqual({
+      text: [
+        "# Project terms",
+        "CodexNest = кодекс нест, кодекснест",
+        "# Runtime",
+        "Fastify = фастифай, фасти фай : 2.0",
+        "OpenNest = опен нест, опеннест : 2.2",
+        "",
+      ].join("\n"),
+      added: 1,
+      updated: 2,
+      entries: 3,
+    });
+  });
+
+  it("is idempotent on duplicate terms and updates boost when explicitly changed", () => {
+    const existing = "CodexNest = кодекс нест : 1.8";
+    expect(mergeTranscriptionVocabulary(existing, "codexnest = кодекс нест")).toEqual({
+      text: "CodexNest = кодекс нест : 1.8",
+      added: 0,
+      updated: 0,
+      entries: 1,
+    });
+    expect(mergeTranscriptionVocabulary(existing, "CodexNest : 2.5")).toEqual({
+      text: "CodexNest = кодекс нест : 2.5",
+      added: 0,
+      updated: 1,
+      entries: 1,
+    });
+  });
+
+  it("handles empty existing vocabulary cleanly", () => {
+    expect(mergeTranscriptionVocabulary("", "Vite = вайт\nVitest")).toEqual({
+      text: "Vite = вайт\nVitest",
+      added: 2,
+      updated: 0,
+      entries: 2,
+    });
+  });
+
+  it("validates merge request payloads", () => {
+    expect(extractTranscriptionVocabularyMergeText({ text: "CodexNest" })).toBe("CodexNest");
+    expect(
+      extractTranscriptionVocabularyMergeText({ entries: ["CodexNest = кодекс нест", "Vite"] }),
+    ).toBe("CodexNest = кодекс нест\nVite");
+    expect(extractTranscriptionVocabularyMergeText({ text: "A", entries: ["B"] })).toBe("A\nB");
+    expect(extractTranscriptionVocabularyMergeText(null)).toBeNull();
+    expect(extractTranscriptionVocabularyMergeText({})).toBeNull();
+    expect(extractTranscriptionVocabularyMergeText({ text: "   \n# comment" })).toBeNull();
+    expect(extractTranscriptionVocabularyMergeText({ entries: [] })).toBeNull();
+    expect(extractTranscriptionVocabularyMergeText({ entries: [123] })).toBeNull();
+    expect(extractTranscriptionVocabularyMergeText({ text: 42 })).toBeNull();
   });
 });

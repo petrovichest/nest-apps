@@ -10,7 +10,10 @@ import {
 } from "undici";
 
 import {
+  extractTranscriptionVocabularyMergeText,
   MAX_TRANSCRIPTION_VOCABULARY_BYTES,
+  mergeTranscriptionVocabulary,
+  type MergeTranscriptionVocabularyRequest,
   type TranscriptionConfigResponse,
   type TranscriptionInputMode,
   type TranscriptionProvider,
@@ -100,6 +103,7 @@ export class TranscriptionService {
   private readonly request: FetchLike;
   private readonly loadProxy: (path: string) => Promise<string | null>;
   private settings: TranscriptionSettings;
+  private updates: Promise<unknown> = Promise.resolve();
 
   constructor(private readonly options: TranscriptionServiceOptions) {
     this.request = options.fetch ?? defaultFetch;
@@ -131,10 +135,54 @@ export class TranscriptionService {
   async updateConfiguration(
     input: UpdateTranscriptionSettingsRequest,
   ): Promise<TranscriptionConfigResponse> {
-    const next = validateSettingsUpdate(input, this.settings);
-    await persistSettingsEnvironment(this.options.settingsEnvFile, next);
-    this.settings = next;
-    return this.configuration();
+    const operation = this.updates
+      .catch(() => undefined)
+      .then(async () => {
+        const next = validateSettingsUpdate(input, this.settings);
+        await persistSettingsEnvironment(this.options.settingsEnvFile, next);
+        this.settings = next;
+        return this.configuration();
+      });
+    this.updates = operation;
+    return operation;
+  }
+
+  async mergeVocabulary(
+    input: MergeTranscriptionVocabularyRequest,
+  ): Promise<TranscriptionConfigResponse> {
+    const incoming = extractTranscriptionVocabularyMergeText(input);
+    if (!incoming) {
+      throw new TranscriptionError(
+        "validation",
+        "Vocabulary update must provide non-empty text or entries",
+      );
+    }
+    if (Buffer.byteLength(incoming, "utf8") > MAX_TRANSCRIPTION_VOCABULARY_BYTES) {
+      throw new TranscriptionError(
+        "validation",
+        `vocabulary must be at most ${MAX_TRANSCRIPTION_VOCABULARY_BYTES} bytes`,
+      );
+    }
+    const operation = this.updates
+      .catch(() => undefined)
+      .then(async () => {
+        const merged = mergeTranscriptionVocabulary(this.settings.vocabulary, incoming);
+        if (Buffer.byteLength(merged.text, "utf8") > MAX_TRANSCRIPTION_VOCABULARY_BYTES) {
+          throw new TranscriptionError(
+            "validation",
+            `vocabulary must be at most ${MAX_TRANSCRIPTION_VOCABULARY_BYTES} bytes`,
+          );
+        }
+        const next: TranscriptionSettings = {
+          ...this.settings,
+          vocabulary: merged.text,
+        };
+        await persistSettingsEnvironment(this.options.settingsEnvFile, next);
+        this.settings = next;
+        return this.configuration();
+      });
+    this.updates = operation;
+    return operation;
   }
 
   async transcribe(audio: Buffer, contentType: string, signal?: AbortSignal): Promise<string> {

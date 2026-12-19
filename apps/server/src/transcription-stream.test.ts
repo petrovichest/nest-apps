@@ -435,4 +435,55 @@ describe("CodexNest realtime transcription stream and inputMode", () => {
     });
     expect(res.statusCode).toBe(400);
   });
+
+  it("merges vocabulary via POST /api/v1/settings/transcription/vocabulary with auth and size checks", async () => {
+    const { app, headers } = await createStreamApp({
+      vocabulary: "# Shared\nCodexNest = кодекс нест\n",
+    });
+
+    const unauth = await app.inject({
+      method: "POST",
+      url: "/api/v1/settings/transcription/vocabulary",
+      payload: { entries: ["Fastify = фастифай"] },
+    });
+    expect(unauth.statusCode).toBe(401);
+
+    const empty = await app.inject({
+      method: "POST",
+      url: "/api/v1/settings/transcription/vocabulary",
+      headers,
+      payload: { entries: [] },
+    });
+    expect(empty.statusCode).toBe(400);
+
+    const merged1 = await app.inject({
+      method: "POST",
+      url: "/api/v1/settings/transcription/vocabulary",
+      headers,
+      payload: { entries: ["codexnest = кодекснест", "Fastify = фастифай : 2.0"] },
+    });
+    expect(merged1.statusCode).toBe(200);
+    expect(merged1.json().vocabulary).toBe(
+      "# Shared\nCodexNest = кодекс нест, кодекснест\nFastify = фастифай : 2.0\n",
+    );
+
+    const merged2 = await app.inject({
+      method: "POST",
+      url: "/api/v1/settings/transcription/vocabulary",
+      headers,
+      payload: { text: "Fastify = фасти фай\nVite" },
+    });
+    expect(merged2.statusCode).toBe(200);
+    expect(merged2.json().vocabulary).toBe(
+      "# Shared\nCodexNest = кодекс нест, кодекснест\nFastify = фастифай, фасти фай : 2.0\nVite\n",
+    );
+
+    const tooLarge = await app.inject({
+      method: "POST",
+      url: "/api/v1/settings/transcription/vocabulary",
+      headers,
+      payload: { text: "Term = " + "я".repeat(8 * 1024) },
+    });
+    expect(tooLarge.statusCode).toBe(400);
+  });
 });

@@ -361,5 +361,40 @@ describe("ClaudeNest realtime transcription stream and inputMode", () => {
       JSON.stringify({ type: "config", vocabulary: "Override = оверрайд" }),
       JSON.stringify({ type: "stop" }),
     ]);
+
+    // Merge additional terms and aliases without overwriting existing vocabulary
+    const unauth = await app.inject({
+      method: "POST",
+      url: "/api/v1/settings/transcription/vocabulary",
+      payload: { entries: ["Vitest"] },
+    });
+    expect(unauth.statusCode).toBe(401);
+
+    const bad = await app.inject({
+      method: "POST",
+      url: "/api/v1/settings/transcription/vocabulary",
+      headers,
+      payload: { text: "   " },
+    });
+    expect(bad.statusCode).toBe(400);
+
+    const merged = await app.inject({
+      method: "POST",
+      url: "/api/v1/settings/transcription/vocabulary",
+      headers,
+      payload: { entries: ["claudenest = клауд нест", "Vitest = вайтест"] },
+    });
+    expect(merged.statusCode).toBe(200);
+    expect(merged.json().vocabulary).toBe(
+      "ClaudeNest = клод нест, клауд нест\nKanban : 2.1\nVitest = вайтест",
+    );
+
+    const overflow = await app.inject({
+      method: "POST",
+      url: "/api/v1/settings/transcription/vocabulary",
+      headers,
+      payload: { text: "Big = " + "a".repeat(16 * 1024) },
+    });
+    expect(overflow.statusCode).toBe(400);
   });
 });
