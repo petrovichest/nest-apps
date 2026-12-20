@@ -200,7 +200,7 @@ describe("CodexAccountsSettings", () => {
     ).toBeInTheDocument();
   });
 
-  it("toggles Codex reserve priority via the account menu and localizes reserve labels in English", async () => {
+  it("toggles Codex reserve priority via the account menu", async () => {
     const h = mock();
     render(<CodexAccountsSettings />);
     const card = await screen.findByRole("article", { name: "second@example.test" });
@@ -250,6 +250,11 @@ describe("CodexAccountsSettings", () => {
     const second = screen.getByRole("article", { name: "second@example.test" });
     expect(within(first).getByText("In use")).toBeInTheDocument();
     expect(within(first).getByText("Reserve")).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        "Use the account whose 5-hour quota resets first; reserve accounts are used last; switch to another available account when limited or signed out.",
+      ),
+    ).toBeInTheDocument();
     fireEvent.click(within(first).getByLabelText("Actions for first@example.test"));
     expect(within(first).getByRole("button", { name: "Remove from reserve" })).toBeInTheDocument();
     expect(within(second).queryByText("Reserve")).not.toBeInTheDocument();

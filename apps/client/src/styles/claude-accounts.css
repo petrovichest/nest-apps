@@ -287,8 +287,6 @@
 
 .claude-account-state.reserve {
   color: var(--color-muted-strong);
-  background: color-mix(in srgb, var(--color-ink) 4%, transparent);
-  box-shadow: inset 0 0 0 1px var(--color-line);
 }
 
 .claude-account-state.authenticated {

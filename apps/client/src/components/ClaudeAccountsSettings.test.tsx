@@ -542,6 +542,47 @@ describe("ClaudeAccountsSettings", () => {
     );
     expect(within(card).queryByText("Резервный")).not.toBeInTheDocument();
     expect(within(card).getByText("Используется")).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        "Сначала тратится аккаунт, у которого 5-часовой лимит сбросится раньше; резервные используются в последнюю очередь; при лимите или потере авторизации — другой доступный.",
+      ),
+    ).toBeInTheDocument();
+  });
+
+  it("shows an alert, keeps the previous reserve state, and re-enables the action when toggling reserve fails", async () => {
+    const api = mockApi(status({ autoSwitch: true }));
+    let rejectToggle!: (error: Error) => void;
+    api.updateClaudeAccountReserve.mockImplementationOnce(
+      () =>
+        new Promise<ClaudeAccountsStatus>((_resolve, reject) => {
+          rejectToggle = reject;
+        }),
+    );
+
+    render(<ClaudeAccountsSettings />);
+    const card = await screen.findByRole("article", { name: "person@example.com" });
+    const summary = card.querySelector<HTMLElement>(".claude-account-menu summary")!;
+
+    fireEvent.click(summary);
+    fireEvent.click(within(card).getByRole("button", { name: "Использовать в последнюю очередь" }));
+
+    expect(api.updateClaudeAccountReserve).toHaveBeenCalledExactlyOnceWith("account", true);
+    expect(
+      within(card).getByRole("button", { name: "Использовать в последнюю очередь" }),
+    ).toBeDisabled();
+
+    await act(async () => {
+      rejectToggle(new Error("Network failure"));
+    });
+
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "Не удалось изменить настройки аккаунтов Claude.",
+    );
+    expect(within(card).queryByText("Резервный")).not.toBeInTheDocument();
+    fireEvent.click(summary);
+    expect(
+      within(card).getByRole("button", { name: "Использовать в последнюю очередь" }),
+    ).toBeEnabled();
   });
 });
 
