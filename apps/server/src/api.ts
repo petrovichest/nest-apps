@@ -4290,12 +4290,22 @@ export function registerApi(app: FastifyInstance, services: ApiServices): void {
       if (typeof body.warmLimits === "boolean") await codexAccounts.setWarmLimits(body.warmLimits);
       return codexAccounts.status();
     });
-    app.patch<{ Params: { id: string } }>(`${prefix}/:id`, (request) => {
-      const body = requireRecord<{ proxy: unknown }>(request.body);
-      return codexAccounts.updateProxy(
-        request.params.id,
-        requireRecord<ClaudeProxyInput>(body.proxy),
-      );
+    app.patch<{ Params: { id: string } }>(`${prefix}/:id`, async (request) => {
+      const body = requireRecord<{ proxy?: unknown; reserve?: unknown }>(request.body);
+      if (
+        Object.keys(body).some((key) => key !== "proxy" && key !== "reserve") ||
+        (body.proxy === undefined && body.reserve === undefined) ||
+        (body.reserve !== undefined && typeof body.reserve !== "boolean")
+      )
+        throw new CodexAccountError("validation", "Expected proxy and/or reserve");
+      const proxy =
+        body.proxy !== undefined ? requireRecord<ClaudeProxyInput>(body.proxy) : undefined;
+      const reserve = body.reserve as boolean | undefined;
+      let status;
+      if (proxy !== undefined) status = await codexAccounts.updateProxy(request.params.id, proxy);
+      if (reserve !== undefined)
+        status = await codexAccounts.setReserve(request.params.id, reserve);
+      return status!;
     });
     app.post(`${prefix}/proxy/test`, (request) => {
       const body = requireRecord<{ proxy: unknown }>(request.body);

@@ -75,6 +75,7 @@ type SavedAccount = {
   proxyConfigured: boolean;
   credentialPath: string | null;
   legacy?: boolean;
+  reserve?: boolean;
   rateLimits: CodexRateLimitsState;
   modelLimits?: Record<string, CodexRateLimitsResponse>;
   connectionError: string | null;
@@ -349,6 +350,16 @@ function isWindowExhausted(window: CodexRateLimitWindow | null | undefined, now:
     Number.isFinite(window.usedPercent) &&
     window.usedPercent >= 100 &&
     (window.resetsAt === null || (Number.isFinite(window.resetsAt) && window.resetsAt > now)),
+  );
+}
+
+function fallbackAccount(accounts: SavedAccount[]): SavedAccount | null {
+  return (
+    accounts.find((account) => account.authenticated && !account.reserve) ??
+    accounts.find((account) => account.authenticated) ??
+    accounts.find((account) => !account.reserve) ??
+    accounts[0] ??
+    null
   );
 }
 
@@ -710,13 +721,10 @@ export class GeminiAccounts extends EventEmitter {
         }
       }
       if (
-        saved.currentAccountId !== null &&
+        saved.currentAccountId === null ||
         !saved.accounts.some((account) => account.id === saved.currentAccountId)
       ) {
-        saved.currentAccountId =
-          saved.accounts.find((account) => account.authenticated)?.id ??
-          saved.accounts[0]?.id ??
-          null;
+        saved.currentAccountId = fallbackAccount(saved.accounts)?.id ?? null;
       }
       this.registry = {
         version: 1,
@@ -821,6 +829,7 @@ export class GeminiAccounts extends EventEmitter {
         proxy: proxyStatus(account.proxy),
         rateLimits: structuredClone(account.rateLimits),
         connectionError: account.connectionError,
+        reserve: Boolean(account.reserve),
       })),
     };
   }
@@ -880,7 +889,7 @@ export class GeminiAccounts extends EventEmitter {
       const found = this.registry.accounts.find((a) => a.id === this.registry.currentAccountId);
       if (found) return found;
     }
-    return this.registry.accounts.find((a) => a.authenticated) ?? this.registry.accounts[0] ?? null;
+    return fallbackAccount(this.registry.accounts);
   }
 
   currentRateLimits(): CodexRateLimitsState {
@@ -896,7 +905,11 @@ export class GeminiAccounts extends EventEmitter {
   private cliTargetAccount(): SavedAccount | null {
     const current = this.currentAccount();
     if (current?.proxyConfigured) return current;
-    return this.registry.accounts.find((a) => a.proxyConfigured) ?? null;
+    return (
+      this.registry.accounts.find((a) => a.proxyConfigured && !a.reserve) ??
+      this.registry.accounts.find((a) => a.proxyConfigured) ??
+      null
+    );
   }
 
   async cliConnection(): Promise<AccountNativeConnection> {
@@ -1093,6 +1106,8 @@ export class GeminiAccounts extends EventEmitter {
   }
 
   private spendFirst(a: SavedAccount, b: SavedAccount): number {
+    const reserveDiff = Number(Boolean(a.reserve)) - Number(Boolean(b.reserve));
+    if (reserveDiff !== 0) return reserveDiff;
     const now = this.now();
     const aReset = effectiveFiveHourReset(
       a.rateLimits.limits?.primary,
@@ -1819,19 +1834,24 @@ export class GeminiAccounts extends EventEmitter {
       .sort((a, b) => this.spendFirst(a, b));
     const next = usable[0];
     if (!next) return;
-    const current = usable.find((account) => account.id === this.registry.currentAccountId);
+    const expectedCurrentId = this.registry.currentAccountId;
+    if (next.id === expectedCurrentId) return;
+    const current = usable.find((account) => account.id === expectedCurrentId);
     if (current) {
-      const currentReset = effectiveFiveHourReset(
-        current.rateLimits.limits?.primary,
-        now,
-        this.warmAttempts.get(current.id),
-      );
-      const nextReset = effectiveFiveHourReset(
-        next.rateLimits.limits?.primary,
-        now,
-        this.warmAttempts.get(next.id),
-      );
-      if (nextReset >= currentReset) return;
+      const leavingReserve = Boolean(current.reserve) && !next.reserve;
+      if (!leavingReserve) {
+        const currentReset = effectiveFiveHourReset(
+          current.rateLimits.limits?.primary,
+          now,
+          this.warmAttempts.get(current.id),
+        );
+        const nextReset = effectiveFiveHourReset(
+          next.rateLimits.limits?.primary,
+          now,
+          this.warmAttempts.get(next.id),
+        );
+        if (nextReset >= currentReset) return;
+      }
     }
     await this.edit(async () => {
       if (
@@ -2281,12 +2301,17 @@ export class GeminiAccounts extends EventEmitter {
         if (!this.registry.autoSwitch || this.closed) return null;
         const eligible = this.registry.accounts.filter((account) => this.eligible(account, model));
         const current = eligible.find((account) => account.id === this.registry.currentAccountId);
-        if (failedAccountId && this.registry.currentAccountId !== failedAccountId && current) {
-          return this.profileFor(current.id);
-        }
         const candidates = eligible
           .filter((account) => account.id !== failedAccountId)
           .sort((a, b) => this.spendFirst(a, b));
+        if (
+          failedAccountId &&
+          this.registry.currentAccountId !== failedAccountId &&
+          current &&
+          (!current.reserve || Boolean(candidates[0]?.reserve))
+        ) {
+          return this.profileFor(current.id);
+        }
         const next = candidates[0];
         if (!next) return null;
         await this.edit(async () => {
@@ -2336,6 +2361,21 @@ export class GeminiAccounts extends EventEmitter {
       void this.warmAccounts([...this.registry.accounts]).catch(() => undefined);
     }
     return status;
+  }
+
+  async setReserve(id: string, reserve: boolean): Promise<GeminiAccountsStatus> {
+    await this.initialize();
+    if (typeof reserve !== "boolean") {
+      throw new GeminiAccountError("invalid_request", "reserve должен быть логическим значением.");
+    }
+    await this.edit(async () => {
+      const account = this.findAccount(id);
+      account.reserve = reserve;
+      await this.save();
+      this.emitChanged();
+    });
+    if (this.registry.autoSwitch) await this.preferEarlierReset();
+    return this.status();
   }
 
   async select(id: string): Promise<GeminiAccountsStatus> {
@@ -2426,10 +2466,7 @@ export class GeminiAccounts extends EventEmitter {
       this.clearConfirmedQuota(account.id);
       this.readOnlyAttemptAt.delete(account.id);
       if (this.registry.currentAccountId === id) {
-        this.registry.currentAccountId =
-          this.registry.accounts.find((item) => item.authenticated)?.id ??
-          this.registry.accounts[0]?.id ??
-          null;
+        this.registry.currentAccountId = fallbackAccount(this.registry.accounts)?.id ?? null;
       }
       await this.save();
       this.emitChanged();
@@ -2507,6 +2544,7 @@ export class GeminiAccounts extends EventEmitter {
           proxyConfigured: true,
           credentialPath,
           legacy: false,
+          ...(existing?.reserve ? { reserve: true } : {}),
           rateLimits: unknownLimits(),
           connectionError: null,
         };

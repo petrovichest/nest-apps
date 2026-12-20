@@ -9,6 +9,7 @@ export type CodexAccount = {
   proxy: ClaudeProxyStatus;
   rateLimits: CodexRateLimitsState;
   connectionError: string | null;
+  reserve?: boolean;
 };
 
 export type CodexAccountsStatus = {

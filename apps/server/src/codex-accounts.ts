@@ -182,6 +182,12 @@ export class CodexAccounts extends EventEmitter {
       throw new Error("Codex account registry is invalid");
     this.registry = { ...this.registry, ...saved };
     if (this.registry.accounts.length) this.registry.accountsRequired = true;
+    if (this.registry.currentAccountId === null && this.registry.accounts.length) {
+      this.registry.currentAccountId =
+        this.registry.accounts.find((account) => account.authenticated && !account.reserve)?.id ??
+        this.registry.accounts.find((account) => account.authenticated)?.id ??
+        null;
+    }
     const inherited = await readProxyUrl(this.options.proxyEnvFile);
     for (const account of this.registry.accounts) {
       account.rateLimits = { ...(account.rateLimits ?? unknownLimits()), refreshing: false };
@@ -264,7 +270,7 @@ export class CodexAccounts extends EventEmitter {
       warmLimits: this.registry.warmLimits,
       currentAccountId: this.registry.currentAccountId,
       accounts: this.registry.accounts.map(
-        ({ id, email, plan, authenticated, rateLimits, connectionError, proxy }) => ({
+        ({ id, email, plan, authenticated, rateLimits, connectionError, proxy, reserve }) => ({
           id,
           email,
           plan,
@@ -272,6 +278,7 @@ export class CodexAccounts extends EventEmitter {
           proxy: accountProxyStatus(proxy),
           rateLimits: structuredClone(rateLimits),
           connectionError,
+          reserve: Boolean(reserve),
         }),
       ),
     };
@@ -397,6 +404,19 @@ export class CodexAccounts extends EventEmitter {
     });
   }
 
+  async setReserve(id: string, reserve: boolean): Promise<CodexAccountsStatus> {
+    if (typeof reserve !== "boolean")
+      throw new CodexAccountError("validation", "reserve must be a boolean");
+    return this.serial(async () => {
+      const account = this.find(id);
+      account.reserve = reserve;
+      this.preferEarlierReset();
+      await this.save();
+      this.changed();
+      return this.status();
+    });
+  }
+
   updateProxy(id: string, input: ClaudeProxyInput): Promise<CodexAccountsStatus> {
     const proxy = accountProxy(input);
     return this.serial(async () => {
@@ -447,7 +467,9 @@ export class CodexAccounts extends EventEmitter {
       const selected = this.registry.currentAccountId === id;
       if (selected)
         this.registry.currentAccountId =
-          this.registry.accounts.find((account) => account.authenticated)?.id ?? null;
+          this.registry.accounts.find((account) => account.authenticated && !account.reserve)?.id ??
+          this.registry.accounts.find((account) => account.authenticated)?.id ??
+          null;
       // Profiles, native history and existing owners survive removal, including active tasks.
       await this.save();
       this.changed();
@@ -908,7 +930,12 @@ export class CodexAccounts extends EventEmitter {
       .sort(spendFirst);
     const current = candidates.find((account) => account.id === this.registry.currentAccountId);
     const next = candidates[0];
-    if (next && (!current || fiveHourReset(next) < fiveHourReset(current))) {
+    const leavingReserve = Boolean(current?.reserve) && !next?.reserve;
+    if (
+      next &&
+      next.id !== this.registry.currentAccountId &&
+      (!current || leavingReserve || fiveHourReset(next) < fiveHourReset(current))
+    ) {
       this.registry.currentAccountId = next.id;
       this.emit("selected");
     }
@@ -1474,6 +1501,7 @@ function fiveHourReset(account: SavedAccount): number {
 }
 function spendFirst(a: SavedAccount, b: SavedAccount): number {
   return (
+    Number(Boolean(a.reserve)) - Number(Boolean(b.reserve)) ||
     fiveHourReset(a) - fiveHourReset(b) ||
     (a.rateLimits.limits?.primary?.usedPercent ?? 0) -
       (b.rateLimits.limits?.primary?.usedPercent ?? 0) ||

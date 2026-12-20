@@ -71,6 +71,7 @@ type SavedAccount = Omit<ClaudeLaunchAccount, "proxy"> & {
   authenticated: boolean;
   rateLimits: CodexRateLimitsState;
   connectionError: string | null;
+  reserve?: boolean;
   modelLimits?: Record<string, CodexRateLimitWindow | null>;
   previousConfigDirs?: string[];
 };
@@ -114,6 +115,8 @@ const fiveHourReset = (account: SavedAccount): number =>
   account.rateLimits.limits?.primary?.resetsAt ?? Infinity;
 /** Spend the 5-hour window that resets first; unknown resets go last. */
 function spendFirst(a: SavedAccount, b: SavedAccount): number {
+  const reserveDiff = Number(Boolean(a.reserve)) - Number(Boolean(b.reserve));
+  if (reserveDiff !== 0) return reserveDiff;
   const aLimits = a.rateLimits.limits!,
     bLimits = b.rateLimits.limits!;
   return (
@@ -223,6 +226,18 @@ export class ClaudeAccounts extends EventEmitter {
         .catch(() => undefined),
       ...this.registry.accounts.map((account) => this.checkAuth(account).catch(() => undefined)),
     ]);
+    if (
+      this.registry.currentAccountId === null ||
+      !this.registry.accounts.some(
+        (account) => account.accountId === this.registry.currentAccountId,
+      )
+    ) {
+      this.registry.currentAccountId =
+        this.registry.accounts.find((account) => account.authenticated && !account.reserve)
+          ?.accountId ??
+        this.registry.accounts.find((account) => account.authenticated)?.accountId ??
+        null;
+    }
     await this.save();
     if (this.options.poll !== false && !this.closed) {
       void this.pollAccounts().catch(() => undefined);
@@ -243,6 +258,7 @@ export class ClaudeAccounts extends EventEmitter {
         proxy: proxyStatus(account.proxy),
         rateLimits: structuredClone(account.rateLimits),
         connectionError: account.connectionError,
+        reserve: Boolean(account.reserve),
       })),
     };
   }
@@ -713,6 +729,19 @@ export class ClaudeAccounts extends EventEmitter {
       return this.status();
     });
   }
+  async setReserve(id: string, reserve: boolean): Promise<ClaudeAccountsStatus> {
+    await this.initialize();
+    if (typeof reserve !== "boolean")
+      throw new AppError("invalid_request", "reserve must be a boolean");
+    await this.edit(async () => {
+      const account = this.account(id);
+      account.reserve = reserve;
+      await this.save();
+      this.emitChanged();
+    });
+    if (this.registry.autoSwitch) await this.preferEarlierReset();
+    return this.status();
+  }
   async select(id: string): Promise<ClaudeAccountsStatus> {
     await this.initialize();
     return this.edit(async () => {
@@ -744,7 +773,9 @@ export class ClaudeAccounts extends EventEmitter {
       this.registry.accounts = this.registry.accounts.filter((item) => item !== account);
       if (this.registry.currentAccountId === id)
         this.registry.currentAccountId =
-          this.registry.accounts.find((item) => item.authenticated)?.accountId ?? null;
+          this.registry.accounts.find((item) => item.authenticated && !item.reserve)?.accountId ??
+          this.registry.accounts.find((item) => item.authenticated)?.accountId ??
+          null;
       // Removing an entry never logs out or deletes the user's original ~/.claude.
       await this.save();
       this.emitChanged();
@@ -801,11 +832,16 @@ export class ClaudeAccounts extends EventEmitter {
         const current = eligible.find(
           (account) => account.accountId === this.registry.currentAccountId,
         );
-        if (failedAccountId && this.registry.currentAccountId !== failedAccountId && current)
-          return this.launch(current);
         const candidates = eligible
           .filter((account) => account.accountId !== failedAccountId)
           .sort(spendFirst);
+        if (
+          failedAccountId &&
+          this.registry.currentAccountId !== failedAccountId &&
+          current &&
+          (!current.reserve || Boolean(candidates[0]?.reserve))
+        )
+          return this.launch(current);
         const next = candidates[0];
         if (!next) return null;
         await this.edit(async () => {
@@ -827,14 +863,24 @@ export class ClaudeAccounts extends EventEmitter {
     const usable = this.registry.accounts
       .filter((account) => this.eligible(account))
       .sort(spendFirst);
-    const current = usable.find((account) => account.accountId === this.registry.currentAccountId);
+    const expectedCurrentId = this.registry.currentAccountId;
+    const current = usable.find((account) => account.accountId === expectedCurrentId);
     const next = usable[0];
-    // Only a strictly earlier reset switches, so equal windows never make the account flap.
-    if (!current || !next || fiveHourReset(next) >= fiveHourReset(current)) return;
+    if (!next || next.accountId === expectedCurrentId) return;
+    if (current) {
+      const leavingReserve = Boolean(current.reserve) && !next.reserve;
+      // Only a strictly earlier reset switches within the same tier, so equal windows never flap.
+      if (!leavingReserve && fiveHourReset(next) >= fiveHourReset(current)) return;
+    } else {
+      const selected = this.registry.accounts.find(
+        (account) => account.accountId === expectedCurrentId,
+      );
+      if (!selected?.reserve || next.reserve) return;
+    }
     await this.edit(async () => {
       if (
         !this.registry.autoSwitch ||
-        this.registry.currentAccountId !== current.accountId ||
+        this.registry.currentAccountId !== expectedCurrentId ||
         !this.registry.accounts.includes(next)
       )
         return;
@@ -1045,6 +1091,7 @@ export class ClaudeAccounts extends EventEmitter {
         account.authenticated = true;
         if (existing) {
           account.accountId = existing.accountId;
+          if (existing.reserve) account.reserve = true;
           account.previousConfigDirs = [
             ...new Set([existing.configDir, ...(existing.previousConfigDirs ?? [])]),
           ];

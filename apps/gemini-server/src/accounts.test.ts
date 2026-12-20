@@ -2157,3 +2157,335 @@ process.stdout.write(mode + "\\n");
     expect(await listReadOnlyTempDirs(config.stateDir)).toEqual([]);
   });
 });
+
+describe("Gemini reserve accounts", () => {
+  it("prioritizes regular accounts over reserve accounts, falls back when regular accounts are exhausted, and returns automatically on reset", async () => {
+    const now = 1_800_000_000_000;
+    const { config } = await makeConfig("gemininest-reserve-priority-");
+    const usageByEmail = new Map<string, GeminiUsageDetails>();
+    const accounts = new GeminiAccounts(config, {
+      now: () => now,
+      poll: false,
+      readVersion: async () => "1.5.29",
+      verifyToken: async (token) => ({
+        auth_method: "consumer",
+        email: `${token.replace("1//", "")}@example.test`,
+        token: { access_token: `a-${token}`, refresh_token: token },
+      }),
+      readUsage: async (profile) =>
+        usageByEmail.get(profile.email!) ?? {
+          primary: { usedPercent: 0, windowDurationMins: 300, resetsAt: now + FIVE_HOURS_MS },
+          secondary: { usedPercent: 10, windowDurationMins: 10_080, resetsAt: now + 86_400_000 },
+        },
+    });
+    await accounts.initialize();
+    cleanups.push(() => accounts.close());
+
+    const direct = { enabled: false, protocol: "http" as const, value: "" };
+    await accounts.importRefreshToken({ refreshToken: "1//regular", proxy: direct });
+    await accounts.importRefreshToken({ refreshToken: "1//reserve", proxy: direct });
+    const [regular, reserve] = accounts.status().accounts;
+    expect(regular!.reserve).toBe(false);
+    expect(reserve!.reserve).toBe(false);
+
+    // Regular is idle (effective reset = Infinity), reserve is warmed with earlier 5h reset.
+    usageByEmail.set("regular@example.test", {
+      primary: { usedPercent: 0, windowDurationMins: 300, resetsAt: now + FIVE_HOURS_MS },
+      secondary: { usedPercent: 15, windowDurationMins: 10_080, resetsAt: now + 86_400_000 },
+    });
+    usageByEmail.set("reserve@example.test", {
+      primary: { usedPercent: 10, windowDurationMins: 300, resetsAt: now + 2 * 60 * 60_000 },
+      secondary: { usedPercent: 10, windowDurationMins: 10_080, resetsAt: now + 86_400_000 },
+    });
+
+    await accounts.setReserve(reserve!.id, true);
+    await accounts.refresh();
+    // Regular account stays selected even though reserve has an earlier 5h reset.
+    expect(accounts.status().currentAccountId).toBe(regular!.id);
+
+    // When all regular accounts are exhausted, rotation falls back to the reserve account.
+    usageByEmail.set("regular@example.test", {
+      primary: { usedPercent: 100, windowDurationMins: 300, resetsAt: now + 3 * 60 * 60_000 },
+      secondary: { usedPercent: 15, windowDurationMins: 10_080, resetsAt: now + 86_400_000 },
+    });
+    const rotated = await accounts.rotate(regular!.id);
+    expect(rotated?.id).toBe(reserve!.id);
+    expect(accounts.status().currentAccountId).toBe(reserve!.id);
+
+    // Once the regular account resets (even into an idle window), refresh switches back off reserve.
+    usageByEmail.set("regular@example.test", {
+      primary: { usedPercent: 0, windowDurationMins: 300, resetsAt: now + FIVE_HOURS_MS },
+      secondary: { usedPercent: 15, windowDurationMins: 10_080, resetsAt: now + 86_400_000 },
+    });
+    await accounts.refresh();
+    expect(accounts.status().currentAccountId).toBe(regular!.id);
+  });
+
+  it("keeps warming reserve accounts without switching away from an idle regular account", async () => {
+    const now = 1_800_000_000_000;
+    const { config } = await makeConfig("gemininest-reserve-warm-");
+    const warmed: string[] = [];
+    const usageByEmail = new Map<string, GeminiUsageDetails>();
+    const accounts = new GeminiAccounts(config, {
+      now: () => now,
+      poll: false,
+      warmArmed: true,
+      readVersion: async () => "1.5.29",
+      verifyToken: async (token) => ({
+        auth_method: "consumer",
+        email: `${token.replace("1//", "")}@example.test`,
+        token: { access_token: `a-${token}`, refresh_token: token },
+      }),
+      readUsage: async (profile) =>
+        usageByEmail.get(profile.email!) ?? {
+          primary: { usedPercent: 0, windowDurationMins: 300, resetsAt: now + FIVE_HOURS_MS },
+          secondary: { usedPercent: 20, windowDurationMins: 10_080, resetsAt: now + 86_400_000 },
+        },
+      warmAccount: async (profile) => {
+        warmed.push(profile.email!);
+        usageByEmail.set(profile.email!, {
+          primary: { usedPercent: 1, windowDurationMins: 300, resetsAt: now + 4 * 60 * 60_000 },
+          secondary: { usedPercent: 20, windowDurationMins: 10_080, resetsAt: now + 86_400_000 },
+        });
+      },
+    });
+    await accounts.initialize();
+    cleanups.push(() => accounts.close());
+    await accounts.setWarmLimits(true);
+
+    const direct = { enabled: false, protocol: "http" as const, value: "" };
+    await accounts.importRefreshToken({ refreshToken: "1//regular", proxy: direct });
+    await accounts.importRefreshToken({ refreshToken: "1//reserve", proxy: direct });
+    const [regular, reserve] = accounts.status().accounts;
+    // Give reserve higher weekly urgency so it takes the first warm-up slot.
+    usageByEmail.set("regular@example.test", {
+      primary: { usedPercent: 0, windowDurationMins: 300, resetsAt: now + FIVE_HOURS_MS },
+      secondary: { usedPercent: 80, windowDurationMins: 10_080, resetsAt: now + 86_400_000 },
+    });
+    usageByEmail.set("reserve@example.test", {
+      primary: { usedPercent: 0, windowDurationMins: 300, resetsAt: now + FIVE_HOURS_MS },
+      secondary: { usedPercent: 5, windowDurationMins: 10_080, resetsAt: now + 86_400_000 },
+    });
+    await accounts.setReserve(reserve!.id, true);
+    await accounts.refresh();
+
+    expect(warmed).toEqual(["reserve@example.test"]);
+    // Regular account stays selected even after reserve was warmed.
+    expect(accounts.status().currentAccountId).toBe(regular!.id);
+  });
+
+  it("handles setReserve immediate switching, persistence, re-login, proxy update, and fallback preference", async () => {
+    const now = 1_800_000_000_000;
+    const { config } = await makeConfig("gemininest-reserve-lifecycle-");
+    const usage = (): GeminiUsageDetails => ({
+      primary: { usedPercent: 10, windowDurationMins: 300, resetsAt: now + 4 * 60 * 60_000 },
+      secondary: { usedPercent: 20, windowDurationMins: 10_080, resetsAt: now + 86_400_000 },
+    });
+    const makeManager = () =>
+      new GeminiAccounts(config, {
+        now: () => now,
+        poll: false,
+        readVersion: async () => "1.5.29",
+        verifyToken: async (token) => ({
+          auth_method: "consumer",
+          email: `${token.replace("1//", "")}@example.test`,
+          token: { access_token: `a-${token}`, refresh_token: token },
+        }),
+        readUsage: async () => usage(),
+      });
+
+    const accounts = makeManager();
+    await accounts.initialize();
+    cleanups.push(() => accounts.close());
+
+    const direct = { enabled: false, protocol: "http" as const, value: "" };
+    await accounts.importRefreshToken({ refreshToken: "1//first", proxy: direct });
+    await accounts.importRefreshToken({ refreshToken: "1//second", proxy: direct });
+    await accounts.refresh();
+    const [first, second] = accounts.status().accounts;
+    expect(accounts.status().currentAccountId).toBe(first!.id);
+
+    // Invalid inputs
+    await expect(accounts.setReserve("missing-id", true)).rejects.toMatchObject({
+      statusCode: 404,
+    });
+    await expect(accounts.setReserve(first!.id, "yes" as unknown as boolean)).rejects.toMatchObject(
+      { statusCode: 400 },
+    );
+
+    // autoSwitch=true: marking current as reserve switches immediately to second.
+    const afterMark = await accounts.setReserve(first!.id, true);
+    expect(afterMark.currentAccountId).toBe(second!.id);
+    expect(afterMark.accounts.find((a) => a.id === first!.id)?.reserve).toBe(true);
+
+    // autoSwitch=false: marking current as reserve keeps current selection.
+    await accounts.setAutoSwitch(false);
+    const afterSecondMark = await accounts.setReserve(second!.id, true);
+    expect(afterSecondMark.currentAccountId).toBe(second!.id);
+
+    // Unmarking first while autoSwitch=true switches immediately from reserve second to regular first.
+    await accounts.setAutoSwitch(true);
+    const afterUnmark = await accounts.setReserve(first!.id, false);
+    expect(afterUnmark.currentAccountId).toBe(first!.id);
+
+    // Preserve reserve across proxy update and re-login (commitSignedInAccount).
+    await accounts.updateProxy(second!.id, {
+      enabled: true,
+      protocol: "http",
+      value: "http://127.0.0.1:8080",
+    });
+    expect(accounts.status().accounts.find((a) => a.id === second!.id)?.reserve).toBe(true);
+    await accounts.importRefreshToken({
+      accountId: second!.id,
+      refreshToken: "1//second",
+    });
+    expect(accounts.status().accounts.find((a) => a.id === second!.id)?.reserve).toBe(true);
+
+    // Preserve reserve across restart from accounts.json, and prefer non-reserve on invalid currentAccountId.
+    await accounts.close();
+    const registryPath = join(config.configDir, "accounts.json");
+    const saved = JSON.parse(await readFile(registryPath, "utf8"));
+    // Put reserve account first and break currentAccountId to test fallback preference.
+    saved.accounts = [saved.accounts[1], saved.accounts[0]];
+    saved.currentAccountId = "00000000-0000-4000-8000-000000000000";
+    await writeFile(registryPath, JSON.stringify(saved));
+
+    const restarted = makeManager();
+    await restarted.initialize();
+    cleanups.push(() => restarted.close());
+    expect(restarted.status().currentAccountId).toBe(first!.id);
+    expect(restarted.status().accounts.find((a) => a.id === second!.id)?.reserve).toBe(true);
+    expect(restarted.status().accounts.find((a) => a.id === first!.id)?.reserve).toBe(false);
+
+    // remove() prefers non-reserve authenticated account over earlier reserve account.
+    await restarted.importRefreshToken({ refreshToken: "1//third", proxy: direct });
+    const third = restarted.status().accounts.find((a) => a.email === "third@example.test")!;
+    const afterRemove = await restarted.remove(first!.id);
+    expect(afterRemove.currentAccountId).toBe(third.id);
+  });
+
+  it("handles PATCH /api/v1/settings/gemini/accounts/:id for reserve, proxy, both, validation, and active turns", async () => {
+    const { config } = await makeConfig("gemininest-reserve-route-");
+    const acps: MultiAccountFakeAcp[] = [];
+    const engine = new Engine(
+      config,
+      (connection) => {
+        const client = new MultiAccountFakeAcp(connection.accountId);
+        acps.push(client);
+        return client as unknown as AcpClient;
+      },
+      {
+        pollRateLimits: false,
+        pollModels: false,
+        accounts: {
+          poll: false,
+          readVersion: async () => "1.5.29",
+          verifyToken: async (token) => ({
+            auth_method: "consumer",
+            email: `${token.replace("1//", "")}@example.test`,
+            token: { access_token: `a-${token}`, refresh_token: token },
+          }),
+          readUsage: async () => ({
+            primary: { usedPercent: 10, windowDurationMins: 300, resetsAt: Date.now() + 3_600_000 },
+            secondary: {
+              usedPercent: 10,
+              windowDurationMins: 10_080,
+              resetsAt: Date.now() + 86_400_000,
+            },
+          }),
+        },
+      },
+    );
+    await engine.initialize();
+    cleanups.push(() => engine.close());
+    const app = await buildApp(engine, config);
+    cleanups.push(() => app.close());
+
+    const headers = { authorization: `Bearer ${config.token}` };
+    const direct = { enabled: false, protocol: "http", value: "" };
+    const added = await engine.accounts.importRefreshToken({
+      refreshToken: "1//first",
+      proxy: direct as any,
+    });
+    const accId = added.accounts[0]!.id;
+
+    // Validation errors -> 400
+    for (const payload of [
+      {},
+      { reserve: "true" },
+      { reserve: 1 },
+      { proxy: "invalid" },
+      { reserve: true, extra: 1 },
+      { proxy: direct, reserve: "bad" },
+    ]) {
+      const res = await app.inject({
+        method: "PATCH",
+        url: `/api/v1/settings/gemini/accounts/${accId}`,
+        headers,
+        payload,
+      });
+      expect(res.statusCode).toBe(400);
+    }
+
+    // Start an active turn on accId and verify reserve-only PATCH succeeds without resetting client!
+    const project = await engine.addProject(config.stateDir);
+    const { thread } = await engine.createThread(project.id, "busy-thread");
+    const sendPromise = engine.send(thread.id, { input: "hello", clientMessageId: "m1" });
+    await vi.waitFor(() => expect(acps[0]?.pending).toHaveLength(1));
+
+    const busyProxyRes = await app.inject({
+      method: "PATCH",
+      url: `/api/v1/settings/gemini/accounts/${accId}`,
+      headers,
+      payload: { proxy: { enabled: true, protocol: "http", value: "http://127.0.0.1:8080" } },
+    });
+    expect(busyProxyRes.statusCode).toBe(409);
+
+    const busyReserveRes = await app.inject({
+      method: "PATCH",
+      url: `/api/v1/settings/gemini/accounts/${accId}`,
+      headers,
+      payload: { reserve: true },
+    });
+    expect(busyReserveRes.statusCode).toBe(200);
+    expect(busyReserveRes.json().accounts[0].reserve).toBe(true);
+    // Finish active turn
+    acps[0]!.pending[0]!.resolve({ stopReason: "end_turn" });
+    await sendPromise;
+
+    // Proxy-only PATCH preserves reserve=true
+    const proxyOnlyRes = await app.inject({
+      method: "PATCH",
+      url: `/api/v1/settings/gemini/accounts/${accId}`,
+      headers,
+      payload: { proxy: { enabled: true, protocol: "http", value: "http://127.0.0.1:8081" } },
+    });
+    expect(proxyOnlyRes.statusCode).toBe(200);
+    expect(proxyOnlyRes.json().accounts[0]).toMatchObject({
+      reserve: true,
+      proxy: { enabled: true, protocol: "http", host: "127.0.0.1", port: 8081 },
+    });
+
+    // Both proxy and reserve together
+    const bothRes = await app.inject({
+      method: "PATCH",
+      url: `/api/v1/settings/gemini/accounts/${accId}`,
+      headers,
+      payload: { proxy: direct, reserve: false },
+    });
+    expect(bothRes.statusCode).toBe(200);
+    expect(bothRes.json().accounts[0]).toMatchObject({
+      reserve: false,
+      proxy: { enabled: false },
+    });
+
+    // Unknown account -> 404
+    const missingRes = await app.inject({
+      method: "PATCH",
+      url: "/api/v1/settings/gemini/accounts/00000000-0000-4000-8000-000000000000",
+      headers,
+      payload: { reserve: true },
+    });
+    expect(missingRes.statusCode).toBe(404);
+  });
+});

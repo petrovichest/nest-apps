@@ -76,6 +76,8 @@ describe("Codex account endpoints", () => {
       off: vi.fn(),
       observeLimits: vi.fn(),
       refresh: vi.fn(async () => status),
+      updateProxy: vi.fn(async () => status),
+      setReserve: vi.fn(async () => status),
       startLogin: vi.fn(async () => ({ id: "login", state: "waiting" })),
       select: vi.fn(async () => {
         throw new CodexAccountError(
@@ -121,6 +123,68 @@ describe("Codex account endpoints", () => {
       expect(response.statusCode).toBe(409);
       expect(response.json().error.code).toBe("conflict");
       expect(accounts.select).toHaveBeenCalledWith("account");
+
+      const proxy = { enabled: true, protocol: "socks5", value: "proxy.example:1080" };
+      expect(
+        (
+          await h.app.inject({
+            method: "PATCH",
+            url: `${prefix}/account`,
+            headers: h.headers,
+            payload: { reserve: true },
+          })
+        ).statusCode,
+      ).toBe(200);
+      expect(accounts.setReserve).toHaveBeenCalledExactlyOnceWith("account", true);
+      expect(accounts.updateProxy).not.toHaveBeenCalled();
+
+      expect(
+        (
+          await h.app.inject({
+            method: "PATCH",
+            url: `${prefix}/account`,
+            headers: h.headers,
+            payload: { proxy },
+          })
+        ).statusCode,
+      ).toBe(200);
+      expect(accounts.updateProxy).toHaveBeenCalledExactlyOnceWith("account", proxy);
+      expect(accounts.setReserve).toHaveBeenCalledTimes(1);
+
+      expect(
+        (
+          await h.app.inject({
+            method: "PATCH",
+            url: `${prefix}/account`,
+            headers: h.headers,
+            payload: { proxy, reserve: false },
+          })
+        ).statusCode,
+      ).toBe(200);
+      expect(accounts.updateProxy).toHaveBeenCalledTimes(2);
+      expect(accounts.setReserve).toHaveBeenLastCalledWith("account", false);
+
+      for (const payload of [
+        {},
+        { reserve: "true" },
+        { reserve: 1 },
+        { proxy: "bad" },
+        { reserve: true, extra: 1 },
+        { proxy, reserve: "bad" },
+      ]) {
+        expect(
+          (
+            await h.app.inject({
+              method: "PATCH",
+              url: `${prefix}/account`,
+              headers: h.headers,
+              payload,
+            })
+          ).statusCode,
+        ).toBe(400);
+      }
+      expect(accounts.updateProxy).toHaveBeenCalledTimes(2);
+      expect(accounts.setReserve).toHaveBeenCalledTimes(2);
     } finally {
       await h.app.close();
     }

@@ -24,6 +24,7 @@ export type GeminiAccount = {
   proxy: ClaudeProxyStatus;
   rateLimits: CodexRateLimitsState;
   connectionError: string | null;
+  reserve?: boolean;
 };
 
 export type GeminiAccountsStatus = {

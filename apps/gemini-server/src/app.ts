@@ -327,9 +327,27 @@ export async function buildApp(engine: Engine, options: BuildAppOptions = {}) {
       throw new AppError("invalid_request", "accountId must be text");
     return engine.accounts.refresh(body.accountId as string | undefined, { manual: true });
   });
-  app.patch<{ Params: { id: string } }>(`${accountsPrefix}/:id`, (req) => {
+  app.patch<{ Params: { id: string } }>(`${accountsPrefix}/:id`, async (req) => {
     const body = object(req.body);
-    return engine.updateAccountProxy(req.params.id, object(body.proxy) as ClaudeProxyInput);
+    if (
+      Object.keys(body).some((key) => key !== "proxy" && key !== "reserve") ||
+      (body.proxy === undefined && body.reserve === undefined)
+    ) {
+      throw new AppError("invalid_request", "Expected proxy and/or reserve");
+    }
+    if (body.reserve !== undefined && typeof body.reserve !== "boolean") {
+      throw new AppError("invalid_request", "reserve must be a boolean");
+    }
+    const proxy = body.proxy !== undefined ? (object(body.proxy) as ClaudeProxyInput) : undefined;
+    const reserve = body.reserve as boolean | undefined;
+    let status;
+    if (proxy !== undefined) {
+      status = await engine.updateAccountProxy(req.params.id, proxy);
+    }
+    if (reserve !== undefined) {
+      status = await engine.accounts.setReserve(req.params.id, reserve);
+    }
+    return status!;
   });
   app.delete<{ Params: { id: string } }>(`${accountsPrefix}/:id`, (req) =>
     engine.removeAccount(req.params.id),

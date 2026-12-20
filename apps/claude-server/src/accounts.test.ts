@@ -1298,4 +1298,126 @@ describe("Claude quota account selection", () => {
     await refreshing;
     expect(accounts.status().accounts[0]?.rateLimits.limits).toBeNull();
   });
+
+  it("prioritizes regular accounts over reserve accounts, falls back on exhaustion, and returns automatically on reset", async () => {
+    const { accounts, config, limits, add } = await fixture();
+    await accounts.setWarmLimits(false);
+    const regularId = accounts.status().currentAccountId!;
+    const reserve = await add("reserve@example.com");
+
+    // Regular is idle (primary=null => reset=Infinity), reserve is warmed with earlier 5h reset.
+    limits.set(config.configDir, { primary: null, secondary: usage(0, 20).secondary });
+    limits.set(reserve.configDir, usage(10, 20, NOW + 2 * 60 * 60_000));
+    await accounts.setReserve(reserve.id, true);
+    await accounts.refresh();
+    expect(accounts.status().currentAccountId).toBe(regularId);
+    expect(accounts.status().accounts.find((a) => a.id === reserve.id)?.reserve).toBe(true);
+    expect(accounts.status().accounts.find((a) => a.id === regularId)?.reserve).toBe(false);
+
+    // Exhaust regular -> rotate falls back to reserve.
+    limits.set(config.configDir, usage(100, 20, NOW + 3 * 60 * 60_000));
+    expect((await accounts.rotate(regularId))?.accountId).toBe(reserve.id);
+    expect(accounts.status().currentAccountId).toBe(reserve.id);
+
+    // Regular resets into idle window -> refresh automatically returns from reserve to regular.
+    limits.set(config.configDir, { primary: null, secondary: usage(0, 20).secondary });
+    await accounts.refresh();
+    expect(accounts.status().currentAccountId).toBe(regularId);
+  });
+
+  it("keeps warming reserve accounts without switching away from an idle regular account", async () => {
+    const idle = (weeklyUsed: number): NativeClaudeUsage => ({
+      primary: null,
+      secondary: {
+        usedPercent: weeklyUsed,
+        windowDurationMins: 10080,
+        resetsAt: NOW + 100_000_000,
+      },
+    });
+    const warmedDirs: string[] = [];
+    const { accounts, config, limits, add, options } = await fixture();
+    const regularId = accounts.status().currentAccountId!;
+    const reserve = await add("reserve-warm@example.com");
+    options.spawnProcess = vi.fn((_bin, args, opts) => {
+      const child = new LoginChild();
+      const env = opts.env as NodeJS.ProcessEnv;
+      if ((args as string[])[0] === "-p") {
+        warmedDirs.push(env.CLAUDE_CONFIG_DIR ?? config.configDir);
+        limits.set(env.CLAUDE_CONFIG_DIR ?? config.configDir, usage(1, 5, NOW + 4 * 60 * 60_000));
+        queueMicrotask(() => child.close(0));
+      }
+      return child;
+    }) as unknown as typeof spawn;
+    // Give reserve higher weekly urgency (more remaining weekly quota) so it warms first.
+    limits.set(config.configDir, idle(80));
+    limits.set(reserve.configDir, idle(5));
+    await accounts.setReserve(reserve.id, true);
+    await accounts.refresh();
+
+    expect(warmedDirs).toEqual([reserve.configDir]);
+    expect(accounts.status().currentAccountId).toBe(regularId);
+  });
+
+  it("handles setReserve switching, autoSwitch=false, persistence, re-login, proxy update, and fallback selection", async () => {
+    const { accounts, config, limits, add, children, options, setEmail } = await fixture();
+    await accounts.setWarmLimits(false);
+    const firstId = accounts.status().currentAccountId!;
+    const second = await add("second@example.com");
+    limits.set(config.configDir, usage(10, 20, NOW + 4 * 60 * 60_000));
+    limits.set(second.configDir, usage(20, 20, NOW + 4 * 60 * 60_000));
+    await accounts.refresh();
+
+    await expect(accounts.setReserve("missing", true)).rejects.toMatchObject({ status: 404 });
+    await expect(accounts.setReserve(firstId, "yes" as unknown as boolean)).rejects.toMatchObject({
+      status: 400,
+    });
+
+    // autoSwitch=true: marking current as reserve switches immediately to second.
+    expect((await accounts.setReserve(firstId, true)).currentAccountId).toBe(second.id);
+
+    // autoSwitch=false: marking current as reserve does not change selection.
+    await accounts.setAutoSwitch(false);
+    expect((await accounts.setReserve(second.id, true)).currentAccountId).toBe(second.id);
+
+    // Turning autoSwitch back on and unmarking first returns immediately to first.
+    await accounts.setAutoSwitch(true);
+    expect((await accounts.setReserve(firstId, false)).currentAccountId).toBe(firstId);
+
+    // Proxy update and re-login preserve reserve=true on second.
+    await accounts.updateProxy(second.id, {
+      enabled: true,
+      protocol: "http",
+      value: "proxy.example:8080",
+    });
+    expect(accounts.status().accounts.find((a) => a.id === second.id)?.reserve).toBe(true);
+
+    setEmail("second@example.com");
+    const relogin = await accounts.startLogin({ accountId: second.id });
+    children.at(-1)!.child.close(0);
+    await vi.waitFor(() => expect(accounts.login(relogin.id).state).toBe("completed"));
+    expect(accounts.status().accounts.find((a) => a.id === second.id)?.reserve).toBe(true);
+
+    // Restart from claude-accounts.json preserves reserve and prefers non-reserve when currentAccountId is invalid.
+    await accounts.close();
+    const registryPath = join(config.stateDir, "claude-accounts.json");
+    const saved = JSON.parse(await readFile(registryPath, "utf8"));
+    saved.accounts = [saved.accounts[1], saved.accounts[0]];
+    saved.currentAccountId = "00000000-0000-4000-8000-000000000000";
+    await writeFile(registryPath, JSON.stringify(saved));
+
+    const restarted = new ClaudeAccounts(config, options);
+    cleanup.push(() => restarted.close());
+    await restarted.initialize();
+    expect(restarted.status().currentAccountId).toBe(firstId);
+    expect(restarted.status().accounts.find((a) => a.id === second.id)?.reserve).toBe(true);
+    expect(restarted.status().accounts.find((a) => a.id === firstId)?.reserve).toBe(false);
+
+    // remove() prefers non-reserve over earlier reserve account.
+    setEmail("third@example.com");
+    const thirdLogin = await restarted.startLogin({ proxy: direct });
+    children.at(-1)!.child.close(0);
+    await vi.waitFor(() => expect(restarted.login(thirdLogin.id).state).toBe("completed"));
+    const thirdId = restarted.login(thirdLogin.id).accountId!;
+    expect((await restarted.remove(firstId)).currentAccountId).toBe(thirdId);
+  });
 });

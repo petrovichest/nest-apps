@@ -485,6 +485,166 @@ describe("CodexAccounts", () => {
     await h.accounts.refresh(second);
     expect(h.accounts.hasEligibleAccount(first)).toBe(true);
   });
+
+  it("prioritizes regular accounts over reserve accounts, falls back on recovery, and returns automatically on reset", async () => {
+    const h = await harness();
+    await h.accounts.restore();
+    const regular = h.accounts.status().currentAccountId!;
+    const reserve = await add(h, "second");
+    const nowSec = Math.floor(Date.now() / 1000);
+
+    // Regular is idle (resetsAt = null => Infinity), reserve is warmed with earlier 5h reset.
+    h.quota.set("first", {
+      primary: { usedPercent: 0, windowDurationMins: 300, resetsAt: null },
+      secondary: { usedPercent: 20, windowDurationMins: 10080, resetsAt: nowSec + 86400 },
+    });
+    h.quota.set("second", {
+      primary: { usedPercent: 10, windowDurationMins: 300, resetsAt: nowSec + 3600 },
+      secondary: { usedPercent: 10, windowDurationMins: 10080, resetsAt: nowSec + 86400 },
+    });
+    await h.accounts.setReserve(reserve, true);
+    await h.accounts.refresh();
+    expect(h.accounts.status().currentAccountId).toBe(regular);
+    expect(h.accounts.status().accounts.find((a) => a.id === reserve)?.reserve).toBe(true);
+    expect(h.accounts.status().accounts.find((a) => a.id === regular)?.reserve).toBe(false);
+
+    // Exhaust regular -> recover falls back to reserve.
+    const move = vi.spyOn((h.accounts as any).router, "move").mockResolvedValue(undefined);
+    h.quota.set("first", {
+      primary: { usedPercent: 100, windowDurationMins: 300, resetsAt: nowSec + 7200 },
+      secondary: { usedPercent: 20, windowDurationMins: 10080, resetsAt: nowSec + 86400 },
+    });
+    const failedTurn = {
+      id: "turn-exhausted",
+      status: "failed",
+      error: { codexErrorInfo: "usageLimitExceeded" },
+    } as any;
+    expect(await h.accounts.recover("chat", failedTurn)).toBe(true);
+    expect(move).toHaveBeenCalledWith("chat", expect.objectContaining({ id: reserve }));
+    expect(h.accounts.status().currentAccountId).toBe(reserve);
+
+    // Once regular resets (even into idle window), refresh switches back to regular and emits selected.
+    const selected = vi.fn();
+    h.accounts.on("selected", selected);
+    h.quota.set("first", {
+      primary: { usedPercent: 0, windowDurationMins: 300, resetsAt: null },
+      secondary: { usedPercent: 20, windowDurationMins: 10080, resetsAt: nowSec + 86400 },
+    });
+    await h.accounts.refresh();
+    expect(h.accounts.status().currentAccountId).toBe(regular);
+    expect(selected).toHaveBeenCalled();
+  });
+
+  it("keeps warming reserve accounts without switching away from an idle regular account", async () => {
+    const h = await harness();
+    await h.accounts.restore();
+    const regular = h.accounts.status().currentAccountId!;
+    const reserve = await add(h, "second");
+    const nowSec = Math.floor(Date.now() / 1000);
+    h.quota.set("first", {
+      primary: null,
+      secondary: { usedPercent: 80, windowDurationMins: 10080, resetsAt: nowSec + 86400 },
+    });
+    h.quota.set("second", {
+      primary: null,
+      secondary: { usedPercent: 5, windowDurationMins: 10080, resetsAt: nowSec + 86400 },
+    });
+    await h.accounts.setReserve(reserve, true);
+    await h.accounts.refresh();
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "setInterval"] });
+    try {
+      await h.accounts.setWarmLimits(true);
+      await vi.advanceTimersByTimeAsync(1);
+      await new Promise((resolve) => setImmediate(resolve));
+      await vi.waitFor(() =>
+        expect(h.runtimeRequests.filter((entry) => entry.method === "turn/start")).toHaveLength(1),
+      );
+      // Verify the warmed account was the reserve account (highest weekly urgency), while selection stayed on regular.
+      const warmedProfile = h.ensure.mock.calls.at(-1)?.[0];
+      expect(warmedProfile?.id).toBe(reserve);
+      // Even after the reserve account gets a ticking earlier 5h reset, regular stays selected.
+      h.quota.set("second", {
+        primary: { usedPercent: 1, windowDurationMins: 300, resetsAt: nowSec + 3600 },
+        secondary: { usedPercent: 5, windowDurationMins: 10080, resetsAt: nowSec + 86400 },
+      });
+      await h.accounts.refresh();
+      expect(h.accounts.status().currentAccountId).toBe(regular);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("handles setReserve immediate switching, autoSwitch=false, persistence, re-login, proxy update, and fallback selection", async () => {
+    const h = await harness();
+    await h.accounts.restore();
+    const first = h.accounts.status().currentAccountId!;
+    const second = await add(h, "second");
+    const nowSec = Math.floor(Date.now() / 1000);
+    h.quota.set("first", {
+      primary: { usedPercent: 10, windowDurationMins: 300, resetsAt: nowSec + 7200 },
+      secondary: { usedPercent: 10, windowDurationMins: 10080, resetsAt: nowSec + 86400 },
+    });
+    h.quota.set("second", {
+      primary: { usedPercent: 20, windowDurationMins: 300, resetsAt: nowSec + 7200 },
+      secondary: { usedPercent: 10, windowDurationMins: 10080, resetsAt: nowSec + 86400 },
+    });
+    await h.accounts.refresh();
+
+    await expect(h.accounts.setReserve("missing", true)).rejects.toMatchObject({
+      kind: "not_found",
+    });
+    await expect(h.accounts.setReserve(first, "yes" as unknown as boolean)).rejects.toMatchObject({
+      kind: "validation",
+    });
+
+    // autoSwitch=true: marking current as reserve switches immediately to second and emits selected/changed.
+    const selected = vi.fn();
+    const changed = vi.fn();
+    h.accounts.on("selected", selected);
+    h.accounts.on("changed", changed);
+    const marked = await h.accounts.setReserve(first, true);
+    expect(marked.currentAccountId).toBe(second);
+    expect(selected).toHaveBeenCalledTimes(1);
+    expect(changed).toHaveBeenLastCalledWith(expect.objectContaining({ currentAccountId: second }));
+
+    // autoSwitch=false: marking current as reserve keeps selection unchanged.
+    await h.accounts.setAutoSwitch(false);
+    const kept = await h.accounts.setReserve(second, true);
+    expect(kept.currentAccountId).toBe(second);
+
+    // Turning autoSwitch back on and unmarking first immediately switches back to first.
+    await h.accounts.setAutoSwitch(true);
+    expect((await h.accounts.setReserve(first, false)).currentAccountId).toBe(first);
+
+    // Re-login and proxy update preserve reserve=true on second.
+    vi.spyOn((h.accounts as any).router, "replaceAccountConnection").mockResolvedValue(undefined);
+    await h.accounts.updateProxy(second, proxy);
+    expect(h.accounts.status().accounts.find((a) => a.id === second)?.reserve).toBe(true);
+    expect(await add(h, "second")).toBe(second);
+    expect(h.accounts.status().accounts.find((a) => a.id === second)?.reserve).toBe(true);
+
+    // Restart from codex-accounts.json preserves reserve and prefers non-reserve when currentAccountId is null.
+    await h.accounts.close();
+    const path = join(h.root, "codex-accounts.json");
+    const saved = JSON.parse(await readFile(path, "utf8"));
+    saved.accounts = [saved.accounts[1], saved.accounts[0]];
+    saved.currentAccountId = null;
+    await writeFile(path, JSON.stringify(saved), { mode: 0o600 });
+
+    const restarted = new CodexAccounts(h.bridge as unknown as CodexBridge, h.options);
+    managers.push(restarted);
+    await restarted.initialize();
+    expect(restarted.status().currentAccountId).toBe(first);
+    expect(restarted.status().accounts.find((a) => a.id === second)?.reserve).toBe(true);
+    expect(restarted.status().accounts.find((a) => a.id === first)?.reserve).toBe(false);
+
+    // remove() prefers non-reserve authenticated account over earlier reserve account.
+    const thirdLogin = await restarted.startLogin({ proxy: direct });
+    await h.complete("third");
+    await vi.waitFor(() => expect(restarted.login(thirdLogin.id).state).toBe("completed"));
+    const third = restarted.login(thirdLogin.id).accountId!;
+    expect((await restarted.remove(first)).currentAccountId).toBe(third);
+  });
 });
 
 function token(name: string): string {

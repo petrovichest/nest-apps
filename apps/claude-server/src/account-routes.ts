@@ -28,9 +28,21 @@ export async function registerAccountRoutes(
       throw new AppError("invalid_request", "accountId must be text");
     return accounts.refresh(body.accountId as string | undefined);
   });
-  app.patch<{ Params: { id: string } }>(`${prefix}/accounts/:id`, (request) => {
+  app.patch<{ Params: { id: string } }>(`${prefix}/accounts/:id`, async (request) => {
     const body = record(request.body);
-    return accounts.updateProxy(request.params.id, record(body.proxy) as ClaudeProxyInput);
+    if (
+      Object.keys(body).some((key) => key !== "proxy" && key !== "reserve") ||
+      (body.proxy === undefined && body.reserve === undefined)
+    )
+      throw new AppError("invalid_request", "Expected proxy and/or reserve");
+    if (body.reserve !== undefined && typeof body.reserve !== "boolean")
+      throw new AppError("invalid_request", "reserve must be a boolean");
+    const proxy = body.proxy !== undefined ? (record(body.proxy) as ClaudeProxyInput) : undefined;
+    const reserve = body.reserve as boolean | undefined;
+    let status;
+    if (proxy !== undefined) status = await accounts.updateProxy(request.params.id, proxy);
+    if (reserve !== undefined) status = await accounts.setReserve(request.params.id, reserve);
+    return status!;
   });
   app.delete<{ Params: { id: string } }>(`${prefix}/accounts/:id`, (request) =>
     accounts.remove(request.params.id),

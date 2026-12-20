@@ -29,6 +29,7 @@ async function fixture() {
     setWarmLimits: vi.fn(async () => status),
     refresh: vi.fn(async () => status),
     updateProxy: vi.fn(async () => status),
+    setReserve: vi.fn(async () => status),
     select: vi.fn(async () => status),
     remove: vi.fn(async () => status),
     startLogin: vi.fn(async () => login),
@@ -79,6 +80,39 @@ describe("Claude account management API", () => {
     const proxy = { enabled: true, protocol: "socks5", value: "proxy.example:1080" };
     await app.inject({ method: "PATCH", url: `${prefix}/accounts/first`, payload: { proxy } });
     expect(accounts.updateProxy).toHaveBeenCalledWith("first", proxy);
+    expect(accounts.setReserve).not.toHaveBeenCalled();
+
+    await app.inject({
+      method: "PATCH",
+      url: `${prefix}/accounts/first`,
+      payload: { reserve: true },
+    });
+    expect(accounts.setReserve).toHaveBeenCalledExactlyOnceWith("first", true);
+    expect(accounts.updateProxy).toHaveBeenCalledTimes(1);
+
+    await app.inject({
+      method: "PATCH",
+      url: `${prefix}/accounts/first`,
+      payload: { proxy, reserve: false },
+    });
+    expect(accounts.updateProxy).toHaveBeenCalledTimes(2);
+    expect(accounts.setReserve).toHaveBeenLastCalledWith("first", false);
+
+    for (const payload of [
+      {},
+      { reserve: "true" },
+      { reserve: 1 },
+      { proxy: "bad" },
+      { reserve: true, extra: 1 },
+      { proxy, reserve: "bad" },
+    ]) {
+      expect(
+        (await app.inject({ method: "PATCH", url: `${prefix}/accounts/first`, payload }))
+          .statusCode,
+      ).toBe(400);
+    }
+    expect(accounts.updateProxy).toHaveBeenCalledTimes(2);
+    expect(accounts.setReserve).toHaveBeenCalledTimes(2);
   });
   it("supports reauthentication without overwriting the saved proxy and code flow", async () => {
     const { app, accounts } = await fixture();

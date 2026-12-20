@@ -24,6 +24,7 @@ export type ClaudeAccount = {
   proxy: ClaudeProxyStatus;
   rateLimits: CodexRateLimitsState;
   connectionError: string | null;
+  reserve?: boolean;
 };
 export type ClaudeAccountsStatus = {
   cliVersion: string | null;
@@ -40,7 +41,7 @@ export type ClaudeLoginStatus = {
   error: string | null;
 };
 export type CreateClaudeLoginRequest = { proxy?: ClaudeProxyInput; accountId?: string };
-export type UpdateClaudeAccountRequest = { proxy: ClaudeProxyInput };
+export type UpdateClaudeAccountRequest = { proxy?: ClaudeProxyInput; reserve?: boolean };
 export type ClaudeProxyTestResult = {
   ok: boolean;
   latencyMs: number | null;
