@@ -23,6 +23,146 @@ const LEGACY_INSTALLATION_KEYS = [
 ];
 
 const ENGLISH: Record<string, string> = {
+  Расписание: "Schedules",
+  "Задача по расписанию": "Scheduled task",
+  "Задача по расписанию: {{name}}": "Scheduled task: {{name}}",
+  "Список задач по расписанию": "Scheduled tasks list",
+  "Поиск задач по названию или проекту": "Search tasks by name or project",
+  "Поиск по названию или проекту": "Search by name or project",
+  "Проект: {{name}}": "Project: {{name}}",
+  "Сбросить фильтр по проекту": "Clear project filter",
+  "Загружаем задачи по расписанию…": "Loading scheduled tasks…",
+  "Задач по расписанию пока нет": "No scheduled tasks yet",
+  "Измените запрос или сбросьте фильтр проекта.": "Try another query or clear the project filter.",
+  "Создайте первую задачу, чтобы агент запускался автоматически по расписанию и хранил свою память между запусками.":
+    "Create your first task so an agent runs automatically on a schedule and keeps its memory across runs.",
+  "Выключить задачу «{{name}}»": "Disable task “{{name}}”",
+  "Включить задачу «{{name}}»": "Enable task “{{name}}”",
+  Выключена: "Disabled",
+  Включена: "Enabled",
+  "Следующий: {{date}}": "Next: {{date}}",
+  "Следующий: не запланирован": "Next: not scheduled",
+  "Перенести сюда": "Transfer here",
+  "Запустить сейчас": "Run now",
+  "Запускаем…": "Starting…",
+  "К списку": "Back to list",
+  "Возможно, она была удалена или ссылка устарела.":
+    "It may have been deleted or the link may be out of date.",
+  "Выберите задачу": "Select a task",
+  "Выберите задачу из списка слева, чтобы изменить расписание, память и историю запусков, или создайте новую.":
+    "Select a task from the list to edit its schedule, memory, and run history, or create a new one.",
+  "Однократно · {{date}}": "Once · {{date}}",
+  "Каждые {{count}} мин": "Every {{count}} min",
+  "Каждые {{count}} ч": "Every {{count}} h",
+  "Каждые {{count}} дн": "Every {{count}} d",
+  "Ежедневно в {{time}}": "Daily at {{time}}",
+  "По будням в {{time}}": "Weekdays at {{time}}",
+  "По дням ({{days}}) в {{time}}": "On {{days}} at {{time}}",
+  "Cron: {{expression}}": "Cron: {{expression}}",
+  Пн: "Mon",
+  Вт: "Tue",
+  Ср: "Wed",
+  Чт: "Thu",
+  Пт: "Fri",
+  Сб: "Sat",
+  Вс: "Sun",
+  "Укажите корректные дату и время запуска.": "Enter a valid launch date and time.",
+  "Интервал должен быть от 1 минуты до 30 дней (43 200 минут).":
+    "Interval must be between 1 minute and 30 days (43,200 minutes).",
+  "Cron-выражение должно содержать 5 полей (минута час день месяц день_недели).":
+    "Cron expression must have 5 fields (minute hour day month weekday).",
+  "Выберите работника проекта.": "Select a project worker.",
+  Завершён: "Completed",
+  Пропущен: "Skipped",
+  "По расписанию": "Scheduled",
+  Вручную: "Manual",
+  Догоняющий: "Catch-up",
+  "Выполнить один раз при возвращении": "Run once on catch-up",
+  "Пропускать пропущенные": "Skip missed runs",
+  Всегда: "Always",
+  "Только ошибки и внимание": "Errors & attention only",
+  "Не уведомлять": "Never notify",
+  "Обычная сессия": "Regular session",
+  "Например, утренняя проверка релизов": "For example, morning release check",
+  Промпт: "Prompt",
+  "Что агент должен сделать при каждом запуске…": "What the agent should do on each run…",
+  "Тип расписания": "Schedule type",
+  Однократно: "Once",
+  Периодически: "Interval",
+  "Дата и время запуска": "Launch date and time",
+  "Интервал запуска": "Run interval",
+  "Единицы интервала": "Interval units",
+  Минуты: "Minutes",
+  Часы: "Hours",
+  Дни: "Days",
+  "От 1 минуты до 30 дней (43 200 минут).": "From 1 minute to 30 days (43,200 minutes).",
+  "Шаблон расписания": "Schedule preset",
+  Ежедневно: "Daily",
+  "По будням": "Weekdays",
+  "По дням недели": "By weekdays",
+  "Время запуска": "Run time",
+  "Дни недели": "Days of week",
+  "Cron-выражение (5 полей)": "Cron expression (5 fields)",
+  "Часовой пояс": "Timezone",
+  "Пропущенные запуски": "Missed runs",
+  Уведомления: "Notifications",
+  Обновить: "Refresh",
+  "Работник проекта": "Project worker",
+  "Модель сессии настроена для {{app}}. Перенесите задачу в текущее приложение, чтобы выбрать локальную модель.":
+    "The session model is configured for {{app}}. Transfer this task to the current app to pick a local model.",
+  "Работники не найдены": "No workers found",
+  "Выберите работника": "Select a worker",
+  "В этом проекте пока нет работников. Создайте работника или выберите обычную сессию.":
+    "This project has no workers yet. Create a worker or choose a regular session.",
+  "Задача включена": "Task enabled",
+  "Выключенные задачи не запускаются по расписанию.": "Disabled tasks do not run on schedule.",
+  "Память задачи": "Task memory",
+  "{{used}} / {{max}} байт (64 КБ)": "{{used}} / {{max}} bytes (64 KB)",
+  "Markdown-память, доступная задаче между запусками…":
+    "Markdown memory persisted for this task across runs…",
+  "Сначала добавьте проект.": "Add a project first.",
+  "Укажите название задачи.": "Enter a task name.",
+  "Укажите промпт задачи.": "Enter a task prompt.",
+  "Память задачи превышает лимит 64 КБ (65 536 байт).":
+    "Task memory exceeds the 64 KB (65,536 bytes) limit.",
+  "Новая задача по расписанию": "New scheduled task",
+  "Добавьте проект в боковой панели, чтобы создать задачу по расписанию.":
+    "Add a project in the sidebar to create a scheduled task.",
+  "Создать задачу": "Create task",
+  "Изменения сохранены.": "Changes saved.",
+  "Задача перенесена в {{app}}.": "Task transferred to {{app}}.",
+  "Память сохранена.": "Memory saved.",
+  "Память очищена.": "Memory cleared.",
+  "Запуск начат.": "Run started.",
+  "Перенести в {{app}}": "Transfer to {{app}}",
+  "Сейчас задача выполняется в {{from}}. Перенесите её в {{to}} и выберите исполнителя этого приложения.":
+    "This task currently runs in {{from}}. Transfer it to {{to}} and choose an assignee in this app.",
+  "Новый исполнитель": "New assignee",
+  "В этом проекте пока нет работников.": "This project has no workers yet.",
+  "Подтвердить перенос": "Confirm transfer",
+  "Переносим…": "Transferring…",
+  "Markdown-память задачи…": "Task Markdown memory…",
+  "Сохранить память": "Save memory",
+  "История запусков": "Run history",
+  "Запусков пока не было.": "No runs yet.",
+  "Удалить задачу по расписанию?": "Delete scheduled task?",
+  "Задача «{{name}}» и её история запусков будут удалены без возможности восстановления.":
+    "The task “{{name}}” and its run history will be permanently deleted.",
+  "(пусто)": "(empty)",
+  "Предложение: новая задача": "Proposal: new scheduled task",
+  "Предложение: изменить задачу": "Proposal: update scheduled task",
+  "Предложение: удалить задачу": "Proposal: delete scheduled task",
+  "Предложение агента": "Agent proposal",
+  "Загружаем предложение…": "Loading proposal…",
+  "Причина от агента": "Reason from agent",
+  "Удаляемая задача": "Task to delete",
+  "Целевая задача больше не найдена.": "The target task could not be found.",
+  Отклонить: "Reject",
+  "Отклоняем…": "Rejecting…",
+  "Подтвердить удаление": "Confirm deletion",
+  "Предложенные изменения": "Proposed changes",
+  Подтвердить: "Approve",
+  "Применяем…": "Applying…",
   Работники: "Workers",
   Процессы: "Processes",
   "Раздел работников": "Workers section",
@@ -1822,6 +1962,15 @@ export function localizeKnownServerText(
       return "Прикреплённый файл больше недоступен";
     }
     if (value === "Upload is too large") return "Загружаемый файл слишком большой";
+    if (value === "Scheduled task not found") return "Задача по расписанию не найдена";
+    if (value === "Scheduled task is already running")
+      return "Задача по расписанию уже выполняется";
+    if (value === "Scheduled task proposal not found")
+      return "Предложение по задаче не найдено или уже обработано";
+    if (value === "Scheduled task changed; reload before saving")
+      return "Задача изменилась; обновите данные перед сохранением";
+    if (value === "Scheduled task changed since this proposal was created")
+      return "Задача изменилась после создания этого предложения";
     const board = BOARD_REASONS[value];
     if (board) return board;
     return value;

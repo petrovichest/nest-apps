@@ -159,6 +159,22 @@ describe("interface localization", () => {
       "Term dictionary is too large (maximum 16 KiB). Shorten the list and save again.",
     );
   });
+
+  it("localizes scheduled task UI strings and server errors", () => {
+    expect(translate("en", "Расписание")).toBe("Schedules");
+    expect(translate("en", "Задача по расписанию: {{name}}", { name: "Audit" })).toBe(
+      "Scheduled task: Audit",
+    );
+    expect(translate("en", "Перенести в {{app}}", { app: "CodexNest" })).toBe(
+      "Transfer to CodexNest",
+    );
+    expect(localizeKnownServerText("ru", "Scheduled task is already running")).toBe(
+      "Задача по расписанию уже выполняется",
+    );
+    expect(localizeKnownServerText("en", "Scheduled task is already running")).toBe(
+      "Scheduled task is already running",
+    );
+  });
 });
 
 function LanguageProbe() {

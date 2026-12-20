@@ -452,6 +452,7 @@ describe("App routing and navigation", () => {
       limits,
       status,
       within(controls as HTMLElement).getByRole("link", { name: "Работники" }),
+      within(controls as HTMLElement).getByRole("link", { name: "Расписание" }),
       within(controls as HTMLElement).getByRole("link", { name: "Доска задач" }),
       addProject,
       search,
@@ -1808,6 +1809,7 @@ describe("App routing and navigation", () => {
         limits,
         status,
         within(controls).getByRole("link", { name: "Работники" }),
+        within(controls).getByRole("link", { name: "Расписание" }),
         board,
         addProject,
         search,
@@ -1820,6 +1822,7 @@ describe("App routing and navigation", () => {
         settings,
         update,
         within(controls).getByRole("link", { name: "Работники" }),
+        within(controls).getByRole("link", { name: "Расписание" }),
         board,
       ]);
 
@@ -1865,6 +1868,7 @@ describe("App routing and navigation", () => {
       limits,
       status,
       within(controls as HTMLElement).getByRole("link", { name: "Работники" }),
+      within(controls as HTMLElement).getByRole("link", { name: "Расписание" }),
       within(controls).getByRole("link", { name: "Доска задач" }),
       addProject,
       search,
@@ -5870,6 +5874,56 @@ describe("App routing and navigation", () => {
     fireEvent.click(reopenedBackdrop);
     expect(sidebar).not.toHaveClass("open");
   });
+
+  it("marks scheduled run threads in the sidebar and opens the /schedules page", async () => {
+    const scheduledOnly: ThreadSummary = {
+      ...baseThread,
+      id: "sched-thread-1",
+      title: "Проверка релизов",
+      scheduledRun: {
+        scheduleId: "sched-1",
+        scheduleName: "Утренний аудит",
+        runId: "run-1",
+      },
+    };
+    const scheduledWorker: ThreadSummary = {
+      ...baseThread,
+      id: "sched-thread-2",
+      title: "Сводка QA",
+      scheduledRun: {
+        scheduleId: "sched-2",
+        scheduleName: "Ночной прогон",
+        runId: "run-2",
+      },
+      workerSession: { name: "Контролёр" },
+    };
+    mockConnection(snapshot([scheduledOnly, scheduledWorker]));
+
+    renderApp("/threads/sched-thread-1");
+
+    const scheduledLink = screen.getByRole("link", { name: "Проверка релизов" });
+    expect(scheduledLink).toHaveAttribute(
+      "aria-description",
+      "Задача по расписанию: Утренний аудит",
+    );
+    expect(
+      scheduledLink.querySelector(
+        '.thread-link-schedule-badge[title="Задача по расписанию: Утренний аудит"]',
+      ),
+    ).not.toBeNull();
+
+    const combinedLink = screen.getByRole("link", { name: "Сводка QA" });
+    expect(combinedLink).toHaveAttribute(
+      "aria-description",
+      "Задача по расписанию: Ночной прогон. Сессия работника",
+    );
+    expect(combinedLink.querySelectorAll(".thread-link-worker-title svg")).toHaveLength(2);
+
+    fireEvent.click(screen.getByRole("link", { name: "Расписание" }));
+    expect(
+      await screen.findByRole("heading", { level: 1, name: "Расписание" }),
+    ).toBeInTheDocument();
+  });
 });
 
 function ThemedApp(props: Omit<React.ComponentProps<typeof App>, "theme" | "onThemeChange">) {
@@ -6124,6 +6178,8 @@ function mockConnection(
     // A board without tasks: every session of the project is listed under Sessions.
     readKanban: vi.fn().mockResolvedValue({ ...taskBoard(), cards: [], runs: [] }),
     createKanbanCard: vi.fn().mockResolvedValue({ ...taskBoard(), cards: [], runs: [] }),
+    listSchedules: vi.fn().mockResolvedValue({ provider: "codex", projects: [], tasks: [] }),
+    workerCatalogue: vi.fn().mockResolvedValue({ common: [], projects: [] }),
     updateThreadDraft: vi.fn().mockImplementation(async (_id, draft) => ({
       ...draft,
       updatedAt: Date.now(),

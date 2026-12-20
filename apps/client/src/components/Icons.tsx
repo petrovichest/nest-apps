@@ -343,6 +343,14 @@ export const ClockIcon = (props: IconProps) => (
   </Icon>
 );
 
+export const ScheduleIcon = (props: IconProps) => (
+  <Icon strokeWidth="1.6" {...props}>
+    <path d="M8 3.5v2.5M16 3.5v2.5M4 9.5h16M20 11V8a3 3 0 0 0-3-3H7a3 3 0 0 0-3 3v9a3 3 0 0 0 3 3h4" />
+    <circle cx="16.5" cy="16.5" r="4" />
+    <path d="M16.5 14.7v1.9l1.3.8" />
+  </Icon>
+);
+
 export const TerminalIcon = (props: IconProps) => (
   <Icon {...props}>
     <rect x="3" y="4" width="18" height="16" rx="4" />

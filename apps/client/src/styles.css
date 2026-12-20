@@ -406,8 +406,15 @@
   min-width: 0;
 }
 
-.thread-link-worker-title > svg {
+.thread-link-worker-title > svg,
+.thread-link-schedule-badge {
   flex: none;
+}
+
+.thread-link-schedule-badge {
+  display: inline-flex;
+  align-items: center;
+  color: var(--color-muted-strong);
 }
 
 .thread-link-title {

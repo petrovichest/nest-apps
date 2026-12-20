@@ -152,6 +152,7 @@ import {
   PencilIcon,
   PinIcon,
   RefreshIcon,
+  ScheduleIcon,
   SendIcon,
   SearchIcon,
   StopIcon,
@@ -5053,6 +5054,7 @@ export function ThreadPage({
       : undefined);
   const architectSession = workerSession?.workerId === WORKER_ARCHITECT_ID;
   const workerName = architectSession ? t("Архитектор") : workerSession?.name;
+  const scheduledRun = workspaceSummary.scheduledRun;
   const waitingForUserInput = Boolean(
     workspaceSummary.currentTurnId &&
     attention.some(
@@ -5185,6 +5187,19 @@ export function ThreadPage({
                     {workerName}
                   </span>
                 </span>
+              )}
+              {scheduledRun && (
+                <Link
+                  className="workspace-schedule-link"
+                  to={`/schedules?task=${encodeURIComponent(scheduledRun.scheduleId)}`}
+                  title={t("Задача по расписанию: {{name}}", { name: scheduledRun.scheduleName })}
+                  aria-label={t("Задача по расписанию: {{name}}", {
+                    name: scheduledRun.scheduleName,
+                  })}
+                >
+                  <ScheduleIcon />
+                  <span className="workspace-schedule-name">{scheduledRun.scheduleName}</span>
+                </Link>
               )}
               <span className="workspace-context">
                 {project?.displayName ?? workspaceSummary.cwd}
@@ -6678,7 +6693,12 @@ function MarkdownLink({
       </FileLinkActions>
     );
   }
-  if (/^\/workers\?proposal=[a-f0-9-]{36}$/u.test(href)) return <Link to={href}>{children}</Link>;
+  if (
+    /^\/workers\?proposal=[a-f0-9-]{36}$/u.test(href) ||
+    /^\/schedules\?(?:proposal|task)=[A-Za-z0-9_-]+$/u.test(href)
+  ) {
+    return <Link to={href}>{children}</Link>;
+  }
   const opensSeparately = !Capacitor.isNativePlatform() && isExternalHttpLink(href);
   const file =
     cwd && !opensSeparately

@@ -8979,6 +8979,58 @@ describe("workerMemorySaved notice", () => {
       application.provider = originalProvider;
     }
   });
+
+  it("shows a clickable scheduled-task link in the thread header and routes /schedules markdown links internally", () => {
+    const api = threadApi();
+    const scheduledThread: ThreadSummary = {
+      ...summary,
+      scheduledRun: {
+        scheduleId: "sched-42",
+        scheduleName: "Ежедневный дайджест",
+        runId: "run-9",
+      },
+      workerSession: { name: "Фронтенд", workerId: "frontend", projectKey: "project-key" },
+    };
+    mockThreadConnection(api, scheduledThread, {
+      turns: [
+        {
+          id: "sched-turn",
+          status: "completed",
+          startedAt: 10,
+          completedAt: 20,
+          durationMs: 10,
+          progress: progress(),
+          items: [
+            {
+              type: "agentMessage",
+              id: "sched-msg",
+              status: "completed",
+              text: "Подтвердите [новую задачу](/schedules?proposal=abc-123) или откройте [расписание](/schedules?task=sched-42).",
+              images: [],
+              timestamp: 20,
+              phase: "final_answer",
+            },
+          ],
+        },
+      ],
+    });
+
+    renderThread();
+
+    const headerLink = screen.getByRole("link", {
+      name: "Задача по расписанию: Ежедневный дайджест",
+    });
+    expect(headerLink).toHaveAttribute("href", "/schedules?task=sched-42");
+    expect(headerLink).toHaveTextContent("Ежедневный дайджест");
+
+    const proposalLink = screen.getByRole("link", { name: "новую задачу" });
+    expect(proposalLink).toHaveAttribute("href", "/schedules?proposal=abc-123");
+    expect(proposalLink).not.toHaveAttribute("target");
+
+    const taskLink = screen.getByRole("link", { name: "расписание" });
+    expect(taskLink).toHaveAttribute("href", "/schedules?task=sched-42");
+    expect(taskLink).not.toHaveAttribute("target");
+  });
 });
 
 function pendingInputRequest(

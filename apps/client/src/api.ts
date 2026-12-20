@@ -89,6 +89,15 @@ import type {
   CreateKanbanStageRequest,
   UpdateKanbanStageRequest,
   KanbanActionRequest,
+  ApproveScheduledTaskProposalRequest,
+  ApproveScheduledTaskProposalResponse,
+  CreateScheduledTaskRequest,
+  ScheduledTask,
+  ScheduledTaskProposalResponse,
+  ScheduledTasksResponse,
+  TransferScheduledTaskRequest,
+  UpdateScheduledTaskMemoryRequest,
+  UpdateScheduledTaskRequest,
 } from "@codexnest/protocol";
 
 import type { ConnectionSettings } from "./storage";
@@ -713,6 +722,87 @@ export class ApiClient {
     return this.request(workerPath(id, projectId, `/memory/${encodeURIComponent(entry.id)}`), {
       method: text === null ? "DELETE" : "PATCH",
       body: { expectedText: entry.text, ...(text === null ? {} : { text }) },
+    });
+  }
+
+  listSchedules(filter?: {
+    projectId?: string;
+    projectPath?: string;
+  }): Promise<ScheduledTasksResponse> {
+    const params = new URLSearchParams();
+    if (filter?.projectId) params.set("projectId", filter.projectId);
+    if (filter?.projectPath) params.set("projectPath", filter.projectPath);
+    const query = params.toString();
+    return this.request(`/api/v1/schedules${query ? `?${query}` : ""}`, {
+      cache: "no-store",
+    });
+  }
+
+  readSchedule(id: string): Promise<ScheduledTask> {
+    return this.request(`/api/v1/schedules/${encodeURIComponent(id)}`, {
+      cache: "no-store",
+    });
+  }
+
+  createSchedule(body: CreateScheduledTaskRequest): Promise<ScheduledTask> {
+    return this.request("/api/v1/schedules", {
+      method: "POST",
+      body,
+    });
+  }
+
+  updateSchedule(id: string, body: UpdateScheduledTaskRequest): Promise<ScheduledTask> {
+    return this.request(`/api/v1/schedules/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      body,
+    });
+  }
+
+  transferSchedule(id: string, body?: TransferScheduledTaskRequest): Promise<ScheduledTask> {
+    return this.request(`/api/v1/schedules/${encodeURIComponent(id)}/transfer`, {
+      method: "POST",
+      body: body ?? {},
+    });
+  }
+
+  updateScheduleMemory(id: string, body: UpdateScheduledTaskMemoryRequest): Promise<ScheduledTask> {
+    return this.request(`/api/v1/schedules/${encodeURIComponent(id)}/memory`, {
+      method: "PATCH",
+      body,
+    });
+  }
+
+  runScheduleNow(id: string): Promise<ScheduledTask> {
+    return this.request(`/api/v1/schedules/${encodeURIComponent(id)}/run`, {
+      method: "POST",
+    });
+  }
+
+  deleteSchedule(id: string): Promise<{ deleted: true; id: string }> {
+    return this.request(`/api/v1/schedules/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    });
+  }
+
+  readScheduleProposal(proposalId: string): Promise<ScheduledTaskProposalResponse> {
+    return this.request(`/api/v1/schedules/proposals/${encodeURIComponent(proposalId)}`, {
+      cache: "no-store",
+    });
+  }
+
+  approveScheduleProposal(
+    proposalId: string,
+    body?: ApproveScheduledTaskProposalRequest,
+  ): Promise<ApproveScheduledTaskProposalResponse> {
+    return this.request(`/api/v1/schedules/proposals/${encodeURIComponent(proposalId)}/approve`, {
+      method: "POST",
+      body: body ?? {},
+    });
+  }
+
+  rejectScheduleProposal(proposalId: string): Promise<{ rejected: true; proposalId: string }> {
+    return this.request(`/api/v1/schedules/proposals/${encodeURIComponent(proposalId)}/reject`, {
+      method: "POST",
     });
   }
 

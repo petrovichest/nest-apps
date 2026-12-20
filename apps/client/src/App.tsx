@@ -63,6 +63,7 @@ import {
   NewTaskIcon,
   PinIcon,
   PlusIcon,
+  ScheduleIcon,
   SearchIcon,
   SlidersIcon,
   TeamIcon,
@@ -82,6 +83,7 @@ import {
 import { WorkspaceHeader } from "./components/WorkspaceHeader";
 import { WorkersPage } from "./components/WorkersPage";
 import { WorkerProcessesPage } from "./components/WorkerProcessesPage";
+import { SchedulesPage } from "./components/SchedulesPage";
 import { useConnection } from "./connection";
 import { localizeKnownServerText, useI18n, type Translate } from "./i18n";
 import { stopPushNotifications, usePushNotifications } from "./push";
@@ -562,6 +564,15 @@ export function App({
             <Route
               path="/workers/processes/:processId?"
               element={<WorkerProcessesPage onOpenNavigation={openNavigation} />}
+            />
+            <Route
+              path="/schedules"
+              element={
+                <SchedulesPage
+                  projects={snapshot?.projects ?? []}
+                  onOpenNavigation={openNavigation}
+                />
+              }
             />
             <Route
               path="/projects/:projectId/kanban"
@@ -1890,6 +1901,16 @@ function Sidebar({
           <TeamIcon /> {t("Работники")}
         </NavLink>
         {!supportsRateLimits && connectionStatus}
+        <NavLink
+          to="/schedules"
+          className="sidebar-control-action"
+          onClick={() => {
+            onManualNavigationIntent();
+            onClose();
+          }}
+        >
+          <ScheduleIcon /> {t("Расписание")}
+        </NavLink>
         {application.supportsKanban && boardProjectId && (
           <NavLink
             to={`/projects/${encodeURIComponent(boardProjectId)}/kanban`}
@@ -2566,7 +2587,16 @@ function ThreadLink({
   const target = `/threads/${encodeURIComponent(thread.id)}`;
   const runningTeamLabel =
     hasRunningTeamWork && thread.state !== "running" ? t("Команда выполняет поручения") : undefined;
-  const description = [thread.workerSession && t("Сессия работника"), runningTeamLabel]
+  const scheduledRunLabel = thread.scheduledRun
+    ? thread.scheduledRun.scheduleName
+      ? t("Задача по расписанию: {{name}}", { name: thread.scheduledRun.scheduleName })
+      : t("Задача по расписанию")
+    : undefined;
+  const description = [
+    scheduledRunLabel,
+    thread.workerSession && t("Сессия работника"),
+    runningTeamLabel,
+  ]
     .filter(Boolean)
     .join(". ");
   const agentName =
@@ -2579,14 +2609,20 @@ function ThreadLink({
       <span className="thread-link-title-text">{displayTitle}</span>
     </span>
   );
-  const titleWithWorkerIcon = thread.workerSession ? (
-    <span className="thread-link-worker-title">
-      <WorkerIcon width={14} height={14} />
-      {threadTitle}
-    </span>
-  ) : (
-    threadTitle
-  );
+  const titleWithWorkerIcon =
+    thread.scheduledRun || thread.workerSession ? (
+      <span className="thread-link-worker-title">
+        {thread.scheduledRun && (
+          <span className="thread-link-schedule-badge" title={scheduledRunLabel}>
+            <ScheduleIcon width={14} height={14} />
+          </span>
+        )}
+        {thread.workerSession && <WorkerIcon width={14} height={14} />}
+        {threadTitle}
+      </span>
+    ) : (
+      threadTitle
+    );
   const disclosureLabel = teamLead
     ? t(
         subagentsExpanded
