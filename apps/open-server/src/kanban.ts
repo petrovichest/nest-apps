@@ -41,7 +41,9 @@ export async function registerOpenKanban(
     classifies: () => engine.data.taskDefaults.classifyTasks !== false,
     transcribe: (audio, contentType, durationMs) =>
       voice.transcribe(audio, contentType, undefined, { audioDurationMs: durationMs }),
-    dataDir: join(engine.config.stateDir, "kanban"),
+    ...((process.env.NODE_ENV === "test" || process.env.VITEST) && !process.env.KANBAN_DATA_DIR
+      ? { dataDir: join(engine.config.stateDir, "kanban") }
+      : {}),
     adapter: {
       models: () => engine.models,
       chooseModel: (prompt) => engine.oneShot(prompt),
@@ -152,7 +154,7 @@ export async function registerOpenKanban(
   };
   engine.on("frame", observe);
   app.addHook("onReady", async () => {
-    await service.importOpenNestBoards(engine.data.projects.map((project) => project.path));
+    await service.migratePrivateBoards(join(engine.config.stateDir, "kanban"));
     await service.initialize();
   });
   app.addHook("onClose", async () => {

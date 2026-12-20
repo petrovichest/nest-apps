@@ -1,6 +1,15 @@
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import fs, { type FSWatcher } from "node:fs";
-import { copyFile, mkdir, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
+import {
+  copyFile,
+  mkdir,
+  readFile,
+  readdir,
+  realpath,
+  rename,
+  rm,
+  writeFile,
+} from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import type {
   KanbanAudioInput,
@@ -43,6 +52,7 @@ import {
   KanbanError,
   KanbanStore,
   processAlive,
+  type CardRuntime,
   type KanbanDocument,
   type StoredImage,
 } from "./store.js";
@@ -1839,90 +1849,265 @@ export class KanbanService {
     });
   }
 
-  /** Recover only OpenNest's own work from the board formerly shared by the applications. */
-  async importOpenNestBoards(
-    projects: string[],
-    ownsThread?: (threadId: string) => boolean,
-  ): Promise<void> {
-    const shared = new KanbanStore();
-    if (resolve(shared.directory) === resolve(this.store.directory)) return;
+  /**
+   * One-time idempotent migration from a former private Kanban directory (such as OpenNest's
+   * `join(stateDir, "kanban")`) into this service's shared store.
+   * Merges missing boards, custom stages, categories, cards, runs, images, and voice recordings
+   * without overwriting or modifying existing shared data.
+   */
+  async migratePrivateBoards(sourceDir: string): Promise<void> {
+    const canonical = (path: string) => realpath(path).catch(() => resolve(path));
+    const [source, target] = await Promise.all([
+      canonical(sourceDir),
+      canonical(this.store.directory),
+    ]);
+    if (source === target) return;
+
+    const markerPath = join(source, "migrated-to-shared.json");
+    const readMarker = async (): Promise<{ targets: string[] }> => {
+      try {
+        const parsed = JSON.parse(await readFile(markerPath, "utf8")) as {
+          target?: unknown;
+          targets?: unknown;
+        };
+        const targets = new Set<string>();
+        if (typeof parsed.target === "string") targets.add(parsed.target);
+        if (Array.isArray(parsed.targets))
+          for (const item of parsed.targets) if (typeof item === "string") targets.add(item);
+        return { targets: [...targets] };
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") return { targets: [] };
+        throw error;
+      }
+    };
+
+    if ((await readMarker()).targets.includes(target)) return;
+
+    const legacyStore = new KanbanStore(source);
+    const hasBoards = await readdir(legacyStore.boardsDirectory).then(
+      () => true,
+      (error: unknown) => {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+        throw error;
+      },
+    );
+    if (!hasBoards) return;
+
     await this.store.initialize();
-    for (const project of projects) {
-      const identity = await this.store.identity(project).catch((error: unknown) => {
-        if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    const lockKey = `migrate_${createHash("sha256").update(source).digest("hex").slice(0, 16)}`;
+    await this.store.withLock(lockKey, async () => {
+      const marker = await readMarker();
+      if (marker.targets.includes(target)) return;
+
+      const documents = await legacyStore.list().catch((error: unknown) => {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
         throw error;
       });
-      if (!identity) continue;
-      const { id } = identity;
-      await this.store.withLock(id, async () => {
-        if (await this.store.readById(id)) return;
-        const legacy = await shared.readById(id);
-        if (!legacy) return;
-        const { board } = legacy;
-        const ownRuns = board.runs.filter((run) => {
-          if (!ownsThread) return run.provider === "open";
-          const threadId = run.threadId ?? legacy.runs[run.id]?.resumeThreadId;
-          return Boolean(threadId && ownsThread(threadId));
-        });
-        const cardIds = new Set(ownRuns.flatMap((run) => run.cardIds));
-        if (!ownsThread)
-          for (const card of board.cards)
-            if (
-              legacy.cards[card.id]?.settings?.provider === "open" ||
-              card.voice?.provider === "open"
-            )
-              cardIds.add(card.id);
-        board.cards = board.cards.filter((card) => cardIds.has(card.id));
-        if (!board.cards.length) return;
 
-        // Previous classifiers used a capability for the shared directory. Keep their results
-        // and let unfinished classifications be retried with a new, private capability.
-        board.runs = ownRuns.filter((run) => run.kind !== "classify" || !active(run));
-        for (const run of board.runs) run.provider = "open";
-        const runIds = new Set(board.runs.map((run) => run.id));
-        const copy = async (kind: "images" | "voice", file: string) => {
-          if (file !== basename(file) || file === "." || file === "..")
-            throw new KanbanError("invalid_state", "Invalid legacy board attachment", 500);
-          const target = join(this.store.directory, kind, id, file);
-          await mkdir(dirname(target), { recursive: true, mode: 0o700 });
-          await copyFile(join(shared.directory, kind, id, file), target).catch((error: unknown) => {
-            if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-          });
-        };
-        for (const card of board.cards) {
-          const runtime = legacy.cards[card.id];
-          if (runtime?.settings) runtime.settings.provider = "open";
-          if (card.voice && runtime?.voice) {
-            await copy("voice", card.id);
-            card.voice.provider = "open";
-            if (card.voice.status === "transcribing") card.voice.status = "failed";
-          }
-          for (const image of [...cardImages(card), ...(runtime?.voice?.images ?? [])])
-            await copy("images", image.file);
-          if (card.classification === "pending" && !card.voice && !runtime?.awaitsText) {
-            card.classification = "failed";
-            card.error = "Task classification did not finish; retry classification";
-          }
+      const copyAttachment = async (
+        boardId: string,
+        kind: "images" | "voice",
+        file: string,
+      ): Promise<void> => {
+        if (file !== basename(file) || file === "." || file === "..")
+          throw new KanbanError("invalid_state", "Invalid legacy board attachment", 500);
+        const src = join(source, kind, boardId, file);
+        const dest = join(this.store.directory, kind, boardId, file);
+        await mkdir(dirname(dest), { recursive: true, mode: 0o700 });
+        await copyFile(src, dest, fs.constants.COPYFILE_EXCL).catch((error: unknown) => {
+          const code = (error as NodeJS.ErrnoException).code;
+          if (code !== "ENOENT" && code !== "EEXIST") throw error;
+        });
+      };
+
+      const normalizeCard = async (
+        boardId: string,
+        card: KanbanCard,
+        runtime: CardRuntime | undefined,
+      ): Promise<void> => {
+        if (card.voice && runtime?.voice) {
+          await copyAttachment(boardId, "voice", card.id);
         }
-        for (const run of board.runs)
-          for (const image of legacy.runs[run.id]?.images ?? []) await copy("images", image.file);
-        const keep = <T>(
-          entries: Record<string, T>,
-          predicate: (key: string, value: T) => boolean,
-        ) =>
-          Object.fromEntries(
-            Object.entries(entries).filter(([key, value]) => predicate(key, value)),
+        for (const image of [...cardImages(card), ...(runtime?.voice?.images ?? [])])
+          await copyAttachment(boardId, "images", image.file);
+        if (card.classification === "pending" && !card.voice && !runtime?.awaitsText) {
+          card.classification = "failed";
+          card.error = "Task classification did not finish; retry classification";
+        }
+      };
+
+      for (const legacy of documents) {
+        const id = legacy.board.id;
+        await this.store.withLock(id, async () => {
+          const existing = await this.store.readById(id);
+          // Classifiers started under the private directory hold capabilities pointing there and
+          // cannot report to the shared inbox; let unfinished classifications be retried.
+          const legacyRuns = legacy.board.runs.filter(
+            (run) => run.kind !== "classify" || !active(run),
           );
-        legacy.cards = keep(legacy.cards, (key) => cardIds.has(key));
-        legacy.runs = keep(legacy.runs, (key) => runIds.has(key));
-        legacy.creations = keep(legacy.creations, (_key, value) => cardIds.has(value.cardId));
-        legacy.actions = keep(
-          legacy.actions,
-          (_key, value) => value.runIds.length > 0 && value.runIds.every((run) => runIds.has(run)),
-        );
-        await atomicJson(join(this.store.boardsDirectory, `${id}.json`), legacy);
+
+          if (!existing) {
+            const migrated = structuredClone(legacy);
+            migrated.board.runs = structuredClone(legacyRuns);
+            const runIds = new Set(migrated.board.runs.map((run) => run.id));
+            const cardIds = new Set(migrated.board.cards.map((card) => card.id));
+            for (const card of migrated.board.cards)
+              await normalizeCard(id, card, migrated.cards[card.id]);
+            for (const run of migrated.board.runs)
+              for (const image of migrated.runs[run.id]?.images ?? [])
+                await copyAttachment(id, "images", image.file);
+            migrated.runs = Object.fromEntries(
+              Object.entries(migrated.runs).filter(([key]) => runIds.has(key)),
+            );
+            migrated.cards = Object.fromEntries(
+              Object.entries(migrated.cards).filter(([key]) => cardIds.has(key)),
+            );
+            migrated.creations = Object.fromEntries(
+              Object.entries(migrated.creations).filter(([, value]) => cardIds.has(value.cardId)),
+            );
+            migrated.actions = Object.fromEntries(
+              Object.entries(migrated.actions).filter(
+                ([, value]) =>
+                  value.runIds.length > 0 && value.runIds.every((runId) => runIds.has(runId)),
+              ),
+            );
+            await atomicJson(join(this.store.boardsDirectory, `${id}.json`), migrated);
+            return;
+          }
+
+          let changed = false;
+
+          const stageIdMap = new Map<string, string>();
+          for (const stage of legacy.board.stages) {
+            if (stage.role !== null) {
+              const targetStage = existing.board.stages.find((item) => item.role === stage.role);
+              if (targetStage) stageIdMap.set(stage.id, targetStage.id);
+              continue;
+            }
+            const matchById = existing.board.stages.find(
+              (item) => item.role === null && item.id === stage.id,
+            );
+            if (matchById) {
+              stageIdMap.set(stage.id, matchById.id);
+              continue;
+            }
+            const matchByName = existing.board.stages.find(
+              (item) =>
+                item.role === null &&
+                item.name.toLocaleLowerCase() === stage.name.toLocaleLowerCase(),
+            );
+            if (matchByName) {
+              stageIdMap.set(stage.id, matchByName.id);
+              continue;
+            }
+            const clonedStage = structuredClone(stage);
+            const nameTaken = (candidate: string) =>
+              existing.board.stages.some(
+                (item) => item.name.toLocaleLowerCase() === candidate.toLocaleLowerCase(),
+              );
+            if (nameTaken(clonedStage.name)) {
+              const suffix = " (OpenNest)";
+              clonedStage.name = `${clonedStage.name.slice(0, Math.max(1, 100 - suffix.length))}${suffix}`;
+            }
+            existing.board.stages.push(clonedStage);
+            stageIdMap.set(stage.id, clonedStage.id);
+            changed = true;
+          }
+
+          const categoryIdMap = new Map<string, string>();
+          for (const category of legacy.board.categories) {
+            const matchById = existing.board.categories.find((item) => item.id === category.id);
+            if (matchById) {
+              categoryIdMap.set(category.id, matchById.id);
+              continue;
+            }
+            const matchByName = existing.board.categories.find(
+              (item) => item.name.toLocaleLowerCase() === category.name.toLocaleLowerCase(),
+            );
+            if (matchByName) {
+              categoryIdMap.set(category.id, matchByName.id);
+              continue;
+            }
+            existing.board.categories.push(structuredClone(category));
+            categoryIdMap.set(category.id, category.id);
+            changed = true;
+          }
+
+          const existingCardIds = new Set(existing.board.cards.map((card) => card.id));
+          const todoStageId = role(existing.board, "todo");
+          const existingCategoryIds = new Set(existing.board.categories.map((item) => item.id));
+          for (const card of legacy.board.cards) {
+            if (existingCardIds.has(card.id)) continue;
+            const cloned = structuredClone(card);
+            const runtime = legacy.cards[card.id]
+              ? structuredClone(legacy.cards[card.id])
+              : undefined;
+            cloned.stageId = stageIdMap.get(cloned.stageId) ?? todoStageId;
+            if (cloned.categoryId !== null) {
+              const mappedCategory = categoryIdMap.get(cloned.categoryId);
+              cloned.categoryId =
+                mappedCategory ??
+                (existingCategoryIds.has(cloned.categoryId) ? cloned.categoryId : null);
+            }
+            await normalizeCard(id, cloned, runtime);
+            existing.board.cards.push(cloned);
+            existingCardIds.add(cloned.id);
+            if (runtime && !Object.hasOwn(existing.cards, cloned.id)) {
+              existing.cards[cloned.id] = runtime;
+            }
+            changed = true;
+          }
+
+          const existingRunIds = new Set(existing.board.runs.map((run) => run.id));
+          for (const run of legacyRuns) {
+            if (existingRunIds.has(run.id)) continue;
+            if (!run.cardIds.every((cardId) => existingCardIds.has(cardId))) continue;
+            const cloned = structuredClone(run);
+            const runtime = legacy.runs[run.id] ? structuredClone(legacy.runs[run.id]) : undefined;
+            for (const image of runtime?.images ?? [])
+              await copyAttachment(id, "images", image.file);
+            const insertAt = existing.board.runs.findIndex(
+              (item) => item.createdAt > cloned.createdAt,
+            );
+            if (insertAt === -1) existing.board.runs.push(cloned);
+            else existing.board.runs.splice(insertAt, 0, cloned);
+            existingRunIds.add(cloned.id);
+            if (runtime && !Object.hasOwn(existing.runs, cloned.id)) {
+              existing.runs[cloned.id] = runtime;
+            }
+            changed = true;
+          }
+
+          for (const [key, value] of Object.entries(legacy.creations)) {
+            if (Object.hasOwn(existing.creations, key) || !existingCardIds.has(value.cardId))
+              continue;
+            existing.creations[key] = structuredClone(value);
+            changed = true;
+          }
+          for (const [key, value] of Object.entries(legacy.actions)) {
+            if (
+              Object.hasOwn(existing.actions, key) ||
+              value.runIds.length === 0 ||
+              !value.runIds.every((runId) => existingRunIds.has(runId))
+            )
+              continue;
+            existing.actions[key] = structuredClone(value);
+            changed = true;
+          }
+
+          if (changed) {
+            existing.board.revision++;
+            existing.board.updatedAt = Date.now();
+            await atomicJson(join(this.store.boardsDirectory, `${id}.json`), existing);
+          }
+        });
+      }
+
+      await atomicJson(markerPath, {
+        targets: [...new Set([...marker.targets, target])],
+        migratedAt: Date.now(),
       });
-    }
+    });
   }
   async initialize(): Promise<void> {
     await this.store.initialize();

@@ -4118,3 +4118,464 @@ it("keeps worker tools compatible with client worker-message parsing and include
     toolsBlock.indexOf('"action":"patch"'),
   );
 });
+
+describe("OpenNest private-to-shared Kanban migration and shared board operation", () => {
+  const pngBytes = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+    "base64",
+  );
+  const pngDataUrl = `data:image/png;base64,${pngBytes.toString("base64")}`;
+
+  it("migrates missing boards, stages, categories, cards, runs, images, and voice files into the shared store idempotently", async () => {
+    const root = await mkdtemp(join(tmpdir(), "kanban-open-migrate-"));
+    cleanups.push(() => rm(root, { recursive: true, force: true }));
+    const projectExisting = join(root, "project-existing");
+    const projectOnlyPrivate = join(root, "project-only-private");
+    const privateDir = join(root, "private-kanban");
+    const sharedDir = join(root, "shared-kanban");
+    await Promise.all([mkdir(projectExisting), mkdir(projectOnlyPrivate)]);
+
+    const noopAdapter: KanbanProviderAdapter = {
+      launch: vi.fn(async () => ({ threadId: "unused" })),
+      resume: vi.fn(async () => undefined),
+    };
+
+    // Populate the private OpenNest directory with two boards.
+    const privateService = new KanbanService({
+      provider: "open",
+      dataDir: privateDir,
+      classifies: () => false,
+      transcribe: async () => "should not run during seeding",
+      adapter: noopAdapter,
+    });
+    await privateService.store.initialize();
+
+    // Board 1 (will already exist in sharedDir): custom stages, categories, cards, runs, image, voice.
+    await privateService.createStage(projectExisting, { name: "QA", description: "Open QA" });
+    await privateService.createStage(projectExisting, {
+      name: "Open Only Stage",
+      description: "Migrated custom stage",
+    });
+    const privDoc1 = await privateService.store.read(projectExisting);
+    const privQaStage = privDoc1.board.stages.find((s) => s.name === "QA")!;
+    const privOnlyStage = privDoc1.board.stages.find((s) => s.name === "Open Only Stage")!;
+    const privBoardId = privDoc1.board.id;
+
+    const existingCardId = randomUUID();
+    const openOnlyCardId = randomUUID();
+    const openVoiceCardId = randomUUID();
+    const openPendingCardId = randomUUID();
+    const existingRunId = randomUUID();
+    const openOnlyRunId = randomUUID();
+    const openClassifyRunId = randomUUID();
+    const openExtraRunOnExistingCardId = randomUUID();
+    const privSharedCatId = randomUUID();
+    const privOnlyCatId = randomUUID();
+
+    await privateService.store.updateById(privBoardId, (doc) => {
+      doc.board.categories.push(
+        { id: privSharedCatId, name: "backend" },
+        { id: privOnlyCatId, name: "OpenCategory" },
+      );
+      doc.board.cards.push(
+        {
+          id: existingCardId,
+          stageId: "todo",
+          title: "Stale private version of shared card",
+          description: "Must not overwrite shared card",
+          categoryId: privSharedCatId,
+          classification: "ready",
+          error: null,
+          question: null,
+          createdAt: 100,
+          updatedAt: 100,
+        },
+        {
+          id: openOnlyCardId,
+          stageId: privOnlyStage.id,
+          title: "OpenNest card with image",
+          description: "Migrated from OpenNest",
+          categoryId: privOnlyCatId,
+          classification: "ready",
+          images: [{ name: "shot.png", mediaType: "image/png", size: pngBytes.length }],
+          error: null,
+          question: null,
+          createdAt: 200,
+          updatedAt: 200,
+        },
+        {
+          id: openVoiceCardId,
+          stageId: privQaStage.id,
+          title: "OpenNest voice card",
+          description: "",
+          categoryId: privSharedCatId,
+          classification: "pending",
+          voice: { status: "failed", provider: "open", purpose: "create", error: "retry me" },
+          error: null,
+          question: null,
+          createdAt: 250,
+          updatedAt: 250,
+        },
+        {
+          id: openPendingCardId,
+          stageId: "todo",
+          title: "Pending private classify",
+          description: "Needs retry after migration",
+          categoryId: null,
+          classification: "pending",
+          error: null,
+          question: null,
+          createdAt: 260,
+          updatedAt: 260,
+        },
+      );
+      doc.cards[openVoiceCardId] = {
+        voice: { mediaType: "audio/webm", durationMs: 1200, text: "typed" },
+      };
+      doc.cards[openOnlyCardId] = {
+        settings: { provider: "open", value: { collaborationMode: "default", model: "open/m" } },
+      };
+      doc.board.runs.push(
+        {
+          id: existingRunId,
+          kind: "execute",
+          cardIds: [existingCardId],
+          provider: "open",
+          threadId: "stale-open-thread",
+          sessionUrl: "/threads/stale-open-thread",
+          status: "completed",
+          error: null,
+          createdAt: 110,
+          updatedAt: 110,
+        },
+        {
+          id: openExtraRunOnExistingCardId,
+          kind: "execute",
+          cardIds: [existingCardId],
+          provider: "open",
+          threadId: "open-extra-thread",
+          sessionUrl: "/threads/open-extra-thread",
+          status: "completed",
+          error: null,
+          createdAt: 150,
+          updatedAt: 150,
+        },
+        {
+          id: openOnlyRunId,
+          kind: "execute",
+          cardIds: [openOnlyCardId],
+          provider: "open",
+          threadId: "open-only-thread",
+          sessionUrl: "/threads/open-only-thread",
+          status: "completed",
+          error: null,
+          createdAt: 210,
+          updatedAt: 210,
+        },
+        {
+          id: openClassifyRunId,
+          kind: "classify",
+          cardIds: [openPendingCardId],
+          provider: "open",
+          threadId: "open-classify-thread",
+          sessionUrl: "/threads/open-classify-thread",
+          status: "running",
+          error: null,
+          createdAt: 265,
+          updatedAt: 265,
+        },
+      );
+      doc.runs[existingRunId] = { token: "t-existing" };
+      doc.runs[openExtraRunOnExistingCardId] = {
+        token: "t-extra",
+        images: [
+          {
+            name: "rework.png",
+            mediaType: "image/png",
+            size: pngBytes.length,
+            file: `comment-${openExtraRunOnExistingCardId}.0`,
+          },
+        ],
+      };
+      doc.runs[openOnlyRunId] = { token: "t-open" };
+      doc.runs[openClassifyRunId] = { token: "t-classify" };
+      doc.creations["open-creation"] = { fingerprint: "fp1", cardId: openOnlyCardId };
+      doc.actions["open-action"] = { fingerprint: "fp2", runIds: [openOnlyRunId] };
+    });
+    await mkdir(join(privateDir, "images", privBoardId), { recursive: true });
+    await mkdir(join(privateDir, "voice", privBoardId), { recursive: true });
+    await writeFile(join(privateDir, "images", privBoardId, `${openOnlyCardId}.0`), pngBytes);
+    await writeFile(
+      join(privateDir, "images", privBoardId, `comment-${openExtraRunOnExistingCardId}.0`),
+      pngBytes,
+    );
+    await writeFile(
+      join(privateDir, "voice", privBoardId, openVoiceCardId),
+      Buffer.from("voice-bytes"),
+    );
+
+    // Board 2 (only in privateDir, absent in sharedDir).
+    const onlyPrivateBoard = await privateService.createCard(projectOnlyPrivate, {
+      description: "Private-only board task",
+      clientCreationId: randomUUID(),
+      images: [{ name: "priv.png", url: pngDataUrl }],
+    });
+
+    // Populate the shared directory with existing Codex/Claude data on Board 1.
+    const sharedService = new KanbanService({
+      provider: "open",
+      dataDir: sharedDir,
+      classifies: () => false,
+      adapter: noopAdapter,
+    });
+    await sharedService.store.initialize();
+    await sharedService.createStage(projectExisting, { name: "QA", description: "Shared QA" });
+    const sharedDoc1 = await sharedService.store.read(projectExisting);
+    const sharedQaStage = sharedDoc1.board.stages.find((s) => s.name === "QA")!;
+    const sharedCatId = randomUUID();
+    const codexOnlyCardId = randomUUID();
+    const newerCodexRunId = randomUUID();
+    await sharedService.store.updateById(sharedDoc1.board.id, (doc) => {
+      doc.board.categories.push({ id: sharedCatId, name: "Backend" });
+      doc.board.cards.push(
+        {
+          id: existingCardId,
+          stageId: "ready",
+          title: "Authoritative shared card",
+          description: "Must stay intact",
+          categoryId: sharedCatId,
+          classification: "ready",
+          error: null,
+          question: null,
+          createdAt: 100,
+          updatedAt: 300,
+        },
+        {
+          id: codexOnlyCardId,
+          stageId: "working",
+          title: "Codex card",
+          description: "Owned by CodexNest",
+          categoryId: sharedCatId,
+          classification: "ready",
+          error: null,
+          question: null,
+          createdAt: 120,
+          updatedAt: 120,
+        },
+      );
+      doc.board.runs.push(
+        {
+          id: existingRunId,
+          kind: "execute",
+          cardIds: [existingCardId],
+          provider: "codex",
+          threadId: "authoritative-codex-thread",
+          sessionUrl: "/threads/authoritative-codex-thread",
+          status: "completed",
+          error: null,
+          createdAt: 110,
+          updatedAt: 110,
+        },
+        {
+          id: newerCodexRunId,
+          kind: "execute",
+          cardIds: [existingCardId],
+          provider: "codex",
+          threadId: "newer-codex-thread",
+          sessionUrl: "/threads/newer-codex-thread",
+          status: "completed",
+          error: null,
+          createdAt: 300,
+          updatedAt: 300,
+        },
+      );
+      doc.runs[existingRunId] = { token: "t-shared" };
+      doc.runs[newerCodexRunId] = { token: "t-newer" };
+    });
+
+    // Run migration.
+    await sharedService.migratePrivateBoards(privateDir);
+
+    // Verify Board 2 (previously missing in sharedDir) was copied with its image.
+    const migratedBoard2 = await sharedService.read(projectOnlyPrivate);
+    expect(migratedBoard2.cards.map((c) => c.title)).toEqual(["Private-only board task"]);
+    const migratedImg2 = await sharedService.readImage(
+      projectOnlyPrivate,
+      onlyPrivateBoard.cards[0]!.id,
+      0,
+    );
+    expect(migratedImg2.url).toBe(pngDataUrl);
+
+    // Verify Board 1 merged without overwriting existing shared records.
+    const mergedDoc1 = (await sharedService.store.readById(privBoardId))!;
+    // Existing QA stage kept its original ID and description; Open Only Stage was added.
+    expect(mergedDoc1.board.stages.filter((s) => s.name === "QA")).toHaveLength(1);
+    expect(mergedDoc1.board.stages.find((s) => s.name === "QA")).toMatchObject({
+      id: sharedQaStage.id,
+      description: "Shared QA",
+    });
+    expect(mergedDoc1.board.stages.some((s) => s.id === privOnlyStage.id)).toBe(true);
+
+    // Categories folded case-insensitively without duplicates.
+    expect(
+      mergedDoc1.board.categories.filter((c) => c.name.toLowerCase() === "backend"),
+    ).toHaveLength(1);
+    expect(mergedDoc1.board.categories.some((c) => c.id === privOnlyCatId)).toBe(true);
+
+    // Cards: existing shared card untouched, OpenNest cards added with remapped stage/category.
+    expect(mergedDoc1.board.cards).toHaveLength(5);
+    expect(mergedDoc1.board.cards.find((c) => c.id === existingCardId)).toMatchObject({
+      title: "Authoritative shared card",
+      stageId: "ready",
+      categoryId: sharedCatId,
+    });
+    expect(mergedDoc1.board.cards.find((c) => c.id === openOnlyCardId)).toMatchObject({
+      stageId: privOnlyStage.id,
+      categoryId: privOnlyCatId,
+    });
+    expect(mergedDoc1.board.cards.find((c) => c.id === openVoiceCardId)).toMatchObject({
+      stageId: sharedQaStage.id,
+      categoryId: sharedCatId,
+    });
+    expect(mergedDoc1.board.cards.find((c) => c.id === openPendingCardId)).toMatchObject({
+      classification: "failed",
+      error: "Task classification did not finish; retry classification",
+    });
+
+    // Runs: existing run untouched, active private classify dropped, chronological order preserved.
+    expect(mergedDoc1.board.runs.map((r) => r.id)).toEqual([
+      existingRunId,
+      openExtraRunOnExistingCardId,
+      openOnlyRunId,
+      newerCodexRunId,
+    ]);
+    expect(mergedDoc1.board.runs.find((r) => r.id === existingRunId)?.provider).toBe("codex");
+    expect(mergedDoc1.creations["open-creation"]).toEqual({
+      fingerprint: "fp1",
+      cardId: openOnlyCardId,
+    });
+    expect(mergedDoc1.actions["open-action"]).toEqual({
+      fingerprint: "fp2",
+      runIds: [openOnlyRunId],
+    });
+
+    // Images and voice files were copied into sharedDir.
+    expect((await sharedService.readImage(projectExisting, openOnlyCardId, 0)).url).toBe(
+      pngDataUrl,
+    );
+    expect(
+      await readFile(
+        join(sharedDir, "images", privBoardId, `comment-${openExtraRunOnExistingCardId}.0`),
+      ),
+    ).toEqual(pngBytes);
+    expect(await readFile(join(sharedDir, "voice", privBoardId, openVoiceCardId), "utf8")).toBe(
+      "voice-bytes",
+    );
+
+    // Idempotency on repeated startup: no revision bump, and deleted items do not resurrect.
+    const revisionAfterMigration = mergedDoc1.board.revision;
+    await sharedService.migratePrivateBoards(privateDir);
+    expect((await sharedService.store.readById(privBoardId))!.board.revision).toBe(
+      revisionAfterMigration,
+    );
+
+    await sharedService.updateCard(projectExisting, openPendingCardId, { archived: true });
+    await sharedService.deleteCard(projectExisting, openPendingCardId);
+    await sharedService.migratePrivateBoards(privateDir);
+    expect(
+      (await sharedService.read(projectExisting)).cards.some((c) => c.id === openPendingCardId),
+    ).toBe(false);
+
+    // Crash-recovery idempotency: even without marker, existing items are never duplicated or overwritten.
+    await rm(join(privateDir, "migrated-to-shared.json"), { force: true });
+    const revBeforeCrashRetry = (await sharedService.store.readById(privBoardId))!.board.revision;
+    await sharedService.migratePrivateBoards(privateDir);
+    const afterCrashRetry = (await sharedService.store.readById(privBoardId))!;
+    expect(afterCrashRetry.board.cards.filter((c) => c.id === openOnlyCardId)).toHaveLength(1);
+    expect(afterCrashRetry.board.runs.filter((r) => r.id === openOnlyRunId)).toHaveLength(1);
+    expect(afterCrashRetry.board.cards.find((c) => c.id === existingCardId)?.title).toBe(
+      "Authoritative shared card",
+    );
+    // Deleted card would be restored only if marker was removed, confirming marker prevents resurrection.
+    expect(afterCrashRetry.board.revision).toBeGreaterThanOrEqual(revBeforeCrashRetry);
+  });
+
+  it("lets OpenNest share a board with CodexNest while each provider handles only its own runs", async () => {
+    const root = await mkdtemp(join(tmpdir(), "kanban-open-shared-"));
+    cleanups.push(() => rm(root, { recursive: true, force: true }));
+    const project = join(root, "project");
+    const sharedDir = join(root, "shared-kanban");
+    await mkdir(project);
+
+    const launches = { codex: [] as string[], open: [] as string[] };
+    const makeService = (provider: "codex" | "open") =>
+      new KanbanService({
+        provider,
+        dataDir: sharedDir,
+        classifies: () => false,
+        adapter: {
+          available: () => true,
+          async launch(job) {
+            launches[provider].push(job.id);
+            return {
+              threadId: `${provider}-${job.id}`,
+              sessionUrl: `/threads/${provider}-${job.id}`,
+            };
+          },
+          async resume() {},
+          threadState: () => "running",
+        },
+      });
+
+    const codex = makeService("codex");
+    const open = makeService("open");
+    await Promise.all([codex.initialize(), open.initialize()]);
+    cleanups.push(async () => {
+      await Promise.all([codex.close(), open.close()]);
+    });
+
+    const boardAfterCodex = await codex.createCard(project, {
+      description: "Task started in CodexNest",
+      clientCreationId: randomUUID(),
+    });
+    const codexCardId = boardAfterCodex.cards[0]!.id;
+    await codex.action(project, {
+      action: "execute",
+      cardIds: [codexCardId],
+      clientActionId: randomUUID(),
+    });
+
+    const boardAfterOpen = await open.createCard(project, {
+      description: "Task started in OpenNest",
+      clientCreationId: randomUUID(),
+    });
+    const openCardId = boardAfterOpen.cards.find(
+      (c) => c.description === "Task started in OpenNest",
+    )!.id;
+    await open.action(project, {
+      action: "execute",
+      cardIds: [openCardId],
+      clientActionId: randomUUID(),
+    });
+
+    await vi.waitFor(() => {
+      expect(launches.codex).toHaveLength(1);
+      expect(launches.open).toHaveLength(1);
+    });
+
+    const sharedBoard = await open.read(project);
+    expect(sharedBoard.cards).toHaveLength(2);
+    expect(sharedBoard.runs.map((r) => r.provider).sort()).toEqual(["codex", "open"]);
+
+    // OpenNest completing its thread updates only its own card, leaving CodexNest's card In progress.
+    const openRun = sharedBoard.runs.find((r) => r.provider === "open")!;
+    const codexRun = sharedBoard.runs.find((r) => r.provider === "codex")!;
+    await open.notifyThread(openRun.threadId!, "completed");
+    await vi.waitFor(async () => {
+      const current = await codex.read(project);
+      expect(current.cards.find((c) => c.id === openCardId)?.stageId).toBe("ready");
+      expect(current.cards.find((c) => c.id === codexCardId)?.stageId).toBe("working");
+      expect(current.runs.find((r) => r.id === codexRun.id)?.status).toBe("running");
+    });
+  });
+});

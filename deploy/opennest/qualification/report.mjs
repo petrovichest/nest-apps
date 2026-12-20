@@ -171,7 +171,7 @@ export function validateClaudeLifecycle(lifecycle) {
     const upgrade = check("claude-published-upgrade");
     assert.equal(upgrade.sameOwner, true);
     assert.equal(upgrade.workResumed, true);
-    assert.equal(upgrade.privateBoard, true);
+    assert.equal(upgrade.sharedBoard, true);
     measured(upgrade.readyMs, 30000);
     measured(upgrade.totalRecoveryMs, 420000);
     assert.ok(upgrade.workload.nonArchivedSessions >= 2000);

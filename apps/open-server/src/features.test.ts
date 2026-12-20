@@ -1,10 +1,12 @@
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import { createServer } from "node:http";
-import { mkdir, readFile, stat, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { WebSocket } from "ws";
 import { describe, expect, it, vi } from "vitest";
+import { KanbanService } from "@nest-apps/kanban";
 import {
   BROWSER_EXTENSION_PROTOCOL,
   BROWSER_EXTENSION_PROTOCOL_VERSION,
@@ -580,5 +582,87 @@ describe("common OpenNest features", () => {
       watchSpy.mockRestore();
       stderrSpy.mockRestore();
     }
+  });
+
+  it("migrates legacy private OpenNest Kanban boards into KANBAN_DATA_DIR once and shares the board", async () => {
+    const sharedDir = await mkdtemp(join(tmpdir(), "open-shared-kanban-"));
+    cleanups.push(async () => {
+      vi.unstubAllEnvs();
+      await rm(sharedDir, { recursive: true, force: true });
+    });
+    vi.stubEnv("KANBAN_DATA_DIR", sharedDir);
+
+    const state = await setup();
+    const sharedPeer = new KanbanService({
+      provider: "codex",
+      dataDir: sharedDir,
+      classifies: () => false,
+      adapter: {
+        launch: async () => ({ threadId: "codex-thread" }),
+        resume: async () => undefined,
+      },
+    });
+    await sharedPeer.store.initialize();
+    await sharedPeer.createCard(state.project.path, {
+      description: "Existing CodexNest card",
+      clientCreationId: randomUUID(),
+    });
+
+    const privateLegacy = new KanbanService({
+      provider: "open",
+      dataDir: join(state.config.stateDir, "kanban"),
+      classifies: () => false,
+      adapter: {
+        launch: async () => ({ threadId: state.thread.id }),
+        resume: async () => undefined,
+      },
+    });
+    await privateLegacy.store.initialize();
+    await privateLegacy.createStage(state.project.path, { name: "Legacy Open Stage" });
+    await privateLegacy.createCard(state.project.path, {
+      description: "Legacy OpenNest card",
+      clientCreationId: randomUUID(),
+      images: [{ name: "pixel.gif", url: image }],
+    });
+
+    const app1 = await buildApp(state.engine);
+    cleanups.push(() => app1.close());
+    await app1.ready();
+    const headers = { authorization: `Bearer ${state.config.token}` };
+    const first = await app1.inject({
+      url: `/api/v1/projects/${state.project.id}/kanban`,
+      headers,
+    });
+    expect(first.statusCode).toBe(200);
+    const firstBoard = first.json();
+    expect(firstBoard.cards.map((card: { title: string }) => card.title).sort()).toEqual([
+      "Existing CodexNest card",
+      "Legacy OpenNest card",
+    ]);
+    expect(
+      firstBoard.stages.some((stage: { name: string }) => stage.name === "Legacy Open Stage"),
+    ).toBe(true);
+    const migratedCard = firstBoard.cards.find(
+      (card: { title: string }) => card.title === "Legacy OpenNest card",
+    );
+    const migratedImg = await app1.inject({
+      url: `/api/v1/projects/${state.project.id}/kanban/cards/${migratedCard.id}/image`,
+      headers,
+    });
+    expect(migratedImg.statusCode).toBe(200);
+    expect(migratedImg.json().url).toBe(image);
+
+    // Repeated startup is idempotent and does not duplicate cards or bump revision.
+    await app1.close();
+    const app2 = await buildApp(state.engine);
+    cleanups.push(() => app2.close());
+    await app2.ready();
+    const second = await app2.inject({
+      url: `/api/v1/projects/${state.project.id}/kanban`,
+      headers,
+    });
+    expect(second.statusCode).toBe(200);
+    expect(second.json().revision).toBe(firstBoard.revision);
+    expect(second.json().cards).toHaveLength(2);
   });
 });

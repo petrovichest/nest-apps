@@ -4,8 +4,9 @@ OpenNest is a separate Nest application that runs **Claude Code `2.1.289` over
 OpenRouter** by default (`OPENNEST_RUNTIME=claude`). Older installations can
 continue running the [legacy OpenCode `1.19.5` runtime](#legacy-opencode-runtime).
 Its configuration, API token, drafts, queues, receipts, PWA, Android package
-(`com.opennest.app`), Chrome extension (`opennest-browser-latest.zip`), and
-private Kanban board are independent of CodexNest, ClaudeNest, and GeminiNest.
+(`com.opennest.app`), and Chrome extension (`opennest-browser-latest.zip`) are
+independent of CodexNest, ClaudeNest, and GeminiNest, while its Kanban boards and
+Workers share `~/.local/share/nest-apps/kanban` and `~/.local/share/nest-apps/workers`.
 The API defaults to `127.0.0.1:4313`.
 
 The unified `rolling-latest` channel publishes after `verify`,
@@ -50,10 +51,11 @@ sockets, and session services isolated from ClaudeNest:
   and image attachments, Git changes, skills, and full-text history search.
 - **Plan, forks & artifacts:** Plan mode, exact and compressed forks with stable
   operation IDs, and explicitly published artifacts with scoped download tickets.
-- **Private Kanban, Workers & messaging:** OpenNest keeps its own private
-  [Kanban board, Workers, Architect, Processes, and worker memory](../../docs/kanban.md)
-  inside its state directory (separate from the shared board used by CodexNest,
-  ClaudeNest, and GeminiNest), plus cross-session `nest_sessions` MCP messaging.
+- **Shared Kanban, Workers & messaging:** OpenNest shares
+  [Kanban boards, Workers, Architect, Processes, and worker memory](../../docs/kanban.md)
+  with CodexNest, ClaudeNest, and GeminiNest (migrating any older private OpenNest
+  boards into the shared store once on upgrade), plus cross-session `nest_sessions`
+  MCP messaging.
 - **Browser extension & voice:** `opennest-browser-latest.zip` for Chrome tab
   control and network capture, durable Local STT voice transcription, and
   self-hosted Android/browser notifications.
@@ -78,8 +80,8 @@ Legacy OpenCode behavior includes:
   bubblewrap shell/network isolation (disabling native subagents for managed
   parents and children), and both **Local and OpenAI STT** transcription.
 - **Core features:** OpenCode OpenRouter model catalog, exact and compressed
-  forks, artifacts, browser extension tools, skills, private Kanban board
-  (migrating OpenNest-owned cards out of any older shared board on upgrade),
+  forks, artifacts, browser extension tools, skills, shared Kanban board
+  (migrating any older private OpenNest boards into the shared store once on upgrade),
   session-scoped `once` approval grants, and read-only worker-bounded full-text
   search directly against OpenCode's SQLite history.
 - **Relay & recovery:** OpenCode remains the conversation source of truth. API

@@ -42,14 +42,14 @@ Linux-хосте со своими портами, токенами, PWA, Androi
 - **Выберите [GeminiNest](./apps/gemini-server/README.md)**, если используете Google AI Ultra через
   Antigravity CLI (ACP v1) и нужны per-account прокси, маршрутизация `google-only`, артефакты и общая Kanban-доска.
 - **Выберите [OpenNest](./apps/open-server/README.md)**, если предпочитаете pay-as-you-go модели
-  OpenRouter через Claude Code с форками, артефактами и приватной Kanban-доской.
+  OpenRouter через Claude Code с форками, артефактами и общей Kanban-доской.
 
 | Приложение (порт)                                          | Нативный runtime                                                                         | Канал            | Аккаунты и сеть                                                                                                                                                                               | Режимы и доска                                                                           | Расширение, голос и APK                                                             |
 | ---------------------------------------------------------- | ---------------------------------------------------------------------------------------- | ---------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------- |
 | **[CodexNest](./deploy/DEPLOYMENT.md)** (`:4310`)          | Codex CLI `>=0.174.0` (свой Node `24.18.0`)                                              | `rolling-latest` | ChatGPT OAuth device-code; мультиаккаунтность, прокси, `autoSwitch`, `warmLimits`                                                                                                             | Plan, Team, Goal, форки, артефакты, **общая Kanban** и Работники, `nest_sessions`        | `codexnest-browser-*`, Local + OpenAI STT, `CodexNest-latest.apk`                   |
 | **[ClaudeNest](./apps/claude-server/README.md)** (`:4311`) | Claude Code `2.1.289` (свой Node `24.18.0`)                                              | `rolling-latest` | Штатный вход CLI; мультиаккаунтность, прокси, `autoSwitch`, `warmLimits`                                                                                                                      | Plan, **общая Kanban** и Работники, `nest_sessions` (без Team, Goal, форков, артефактов) | `claudenest-browser-*`, Local STT, `ClaudeNest-latest.apk`                          |
 | **[GeminiNest](./apps/gemini-server/README.md)** (`:4312`) | Antigravity CLI ACP v1 (`agy`/`antigravity`, Node 24 хоста)                              | `rolling-latest` | Google AI Ultra OAuth и refresh-токен (`bwrap`); мультиаккаунтность, прокси на аккаунт, `google-only`, `autoSwitch`, `warmLimits`, [opt-in root ACP](./deploy/gemininest/root-working-acp.md) | Артефакты, **общая Kanban** и Работники, `nest_sessions` (без Plan, Team, Goal, форков)  | `gemininest-browser-*`, Local + OpenAI STT, `GeminiNest-latest.apk`, обновление CLI |
-| **[OpenNest](./apps/open-server/README.md)** (`:4313`)     | По умолчанию: Claude Code `2.1.289` поверх OpenRouter (Linux `x86_64`, Node 24, `bwrap`) | `rolling-latest` | OpenRouter API key + опциональный прокси                                                                                                                                                      | Plan, форки, артефакты, **приватная Kanban** и Работники, `nest_sessions`                | `opennest-browser-*`, Local STT, `OpenNest-latest.apk`                              |
+| **[OpenNest](./apps/open-server/README.md)** (`:4313`)     | По умолчанию: Claude Code `2.1.289` поверх OpenRouter (Linux `x86_64`, Node 24, `bwrap`) | `rolling-latest` | OpenRouter API key + опциональный прокси                                                                                                                                                      | Plan, форки, артефакты, **общая Kanban** и Работники, `nest_sessions`                    | `opennest-browser-*`, Local STT, `OpenNest-latest.apk`                              |
 
 > **Legacy-режим OpenNest:** Старые установки на базе OpenCode `1.19.5` (с Team, Goal и OpenAI STT)
 > описаны отдельно в [apps/open-server/README.md](./apps/open-server/README.md#legacy-opencode-runtime).
@@ -98,11 +98,10 @@ curl -fsSL https://github.com/petrovichest/nest-apps/releases/download/rolling-l
 
 [![Один Linux-хост запускает CodexNest, ClaudeNest, GeminiNest и OpenNest с общей шиной Kanban и Работников для трёх подписочных приложений, обслуживая любое число компьютерных и мобильных клиентов через приватную VPN или доверенную LAN](./docs/assets/how-it-works-ru.png)](./docs/assets/how-it-works-ru.png)
 
-CodexNest (`:4310`), ClaudeNest (`:4311`) и GeminiNest (`:4312`) разделяют одну локальную шину
-[Kanban-доски, Работников, Архитектора и Процессов](./docs/kanban.md) в
+CodexNest (`:4310`), ClaudeNest (`:4311`), GeminiNest (`:4312`) и OpenNest (`:4313`) разделяют одну
+локальную шину [Kanban-доски, Работников, Архитектора и Процессов](./docs/kanban.md) в
 `~/.local/share/nest-apps/kanban`: один проект может сочетать сессии разных провайдеров и напрямую
-открывать нужное приложение. OpenNest (`:4313`) хранит изолированную приватную доску в своём
-каталоге состояния.
+открывать нужное приложение.
 
 ## Возможности экосистемы
 

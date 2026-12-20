@@ -441,4 +441,78 @@ describe("shared board HTTP routes", () => {
     expect(failure.json().error.message).toBe("Task already running");
     expect((await app.inject("/api/v1/projects/missing/kanban")).statusCode).toBe(404);
   });
+
+  it("links OpenNest sessions on port 4313 and respects KANBAN_OPEN_URL across shared boards", async () => {
+    const board: KanbanBoard = {
+      id: "board",
+      projectPath: "/shared/project",
+      revision: 1,
+      stages: [],
+      categories: [],
+      cards: [],
+      createdAt: 1,
+      updatedAt: 2,
+      runs: (["codex", "claude", "gemini", "open"] as const).map((provider) => ({
+        id: provider,
+        kind: "execute",
+        cardIds: [],
+        provider,
+        threadId: provider,
+        sessionUrl: `/threads/${provider}`,
+        status: "running",
+        error: null,
+        createdAt: 1,
+        updatedAt: 1,
+      })),
+    };
+    const makeApp = (provider: "codex" | "open") => {
+      const app = Fastify();
+      apps.push(app);
+      registerKanbanRoutes(
+        app,
+        {
+          workers: {},
+          processes: { list: vi.fn(async () => []) },
+          wake: vi.fn(),
+          read: vi.fn(async () => board),
+        } as unknown as KanbanService,
+        () => "/shared/project",
+        provider,
+      );
+      return app;
+    };
+
+    const codexApp = makeApp("codex");
+    const openApp = makeApp("open");
+    const fromCodex = await codexApp.inject({
+      url: "/api/v1/projects/p/kanban",
+      headers: { host: "nest.private:4310" },
+    });
+    expect(fromCodex.statusCode).toBe(200);
+    expect(fromCodex.json().runs.map((run: { sessionUrl: string }) => run.sessionUrl)).toEqual([
+      "/threads/codex",
+      "http://nest.private:4311/threads/claude",
+      "http://nest.private:4312/threads/gemini",
+      "http://nest.private:4313/threads/open",
+    ]);
+
+    const fromOpen = await openApp.inject({
+      url: "/api/v1/projects/p/kanban",
+      headers: { host: "nest.private:4313" },
+    });
+    expect(fromOpen.statusCode).toBe(200);
+    expect(fromOpen.json().runs.map((run: { sessionUrl: string }) => run.sessionUrl)).toEqual([
+      "http://nest.private:4310/threads/codex",
+      "http://nest.private:4311/threads/claude",
+      "http://nest.private:4312/threads/gemini",
+      "/threads/open",
+    ]);
+
+    vi.stubEnv("KANBAN_OPEN_URL", "https://open.private");
+    const overridden = await codexApp.inject({
+      url: "/api/v1/projects/p/kanban",
+      headers: { host: "nest.private:4310" },
+    });
+    expect(overridden.json().runs[3].sessionUrl).toBe("https://open.private/threads/open");
+  });
 });

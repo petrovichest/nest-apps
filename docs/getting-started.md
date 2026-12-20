@@ -140,8 +140,9 @@ Open **Task board** from a project's menu or header icon:
   cards in **To do**.
 - Drag a card into **In progress** (or tick several cards and press **Start together**) to launch
   sessions. Cards move automatically across **In progress → Waiting for answer → Ready → Published**.
-- CodexNest, ClaudeNest, and GeminiNest share one board per project directory; OpenNest keeps its
-  own private board. See [docs/kanban.md](./kanban.md) for all details.
+- CodexNest, ClaudeNest, GeminiNest, and OpenNest share one board per project directory (with
+  cross-app session links using ports `4310–4313`, or `KANBAN_CODEX_URL`, `KANBAN_CLAUDE_URL`,
+  `KANBAN_GEMINI_URL`, and `KANBAN_OPEN_URL`). See [docs/kanban.md](./kanban.md) for all details.
 
 ### 5. Create your first project Worker and check Processes
 

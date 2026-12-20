@@ -42,14 +42,14 @@ host with separate ports, tokens, PWAs, Android APKs, and Chrome extensions:
 - **Use [GeminiNest](./apps/gemini-server/README.md)** if you use Google AI Ultra via Antigravity
   CLI (ACP v1) and want per-account proxies, `google-only` routing, artifacts, and shared Kanban.
 - **Use [OpenNest](./apps/open-server/README.md)** if you prefer pay-as-you-go OpenRouter models
-  through Claude Code with forks, artifacts, and a private Kanban board.
+  through Claude Code with forks, artifacts, and shared Kanban.
 
 | App (port)                                                 | Native runtime                                                                   | Channel          | Accounts & network                                                                                                                                                                               | Workflows & board                                                                    | Extension, voice & APK                                                           |
 | ---------------------------------------------------------- | -------------------------------------------------------------------------------- | ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------- |
 | **[CodexNest](./deploy/DEPLOYMENT.md)** (`:4310`)          | Codex CLI `>=0.174.0` (bundled Node `24.18.0`)                                   | `rolling-latest` | ChatGPT OAuth device-code; multi-account, proxy, `autoSwitch`, `warmLimits`                                                                                                                      | Plan, Team, Goal, forks, artifacts, **shared Kanban** & Workers, `nest_sessions`     | `codexnest-browser-*`, Local + OpenAI STT, `CodexNest-latest.apk`                |
 | **[ClaudeNest](./apps/claude-server/README.md)** (`:4311`) | Claude Code `2.1.289` (bundled Node `24.18.0`)                                   | `rolling-latest` | Native CLI login; multi-account, proxy, `autoSwitch`, `warmLimits`                                                                                                                               | Plan, **shared Kanban** & Workers, `nest_sessions` (no Team, Goal, forks, artifacts) | `claudenest-browser-*`, Local STT, `ClaudeNest-latest.apk`                       |
 | **[GeminiNest](./apps/gemini-server/README.md)** (`:4312`) | Antigravity CLI ACP v1 (`agy`/`antigravity`, host Node 24)                       | `rolling-latest` | Google AI Ultra OAuth & refresh token (`bwrap`); multi-account, per-account proxy, `google-only` routing, `autoSwitch`, `warmLimits`, [opt-in root ACP](./deploy/gemininest/root-working-acp.md) | Artifacts, **shared Kanban** & Workers, `nest_sessions` (no Plan, Team, Goal, forks) | `gemininest-browser-*`, Local + OpenAI STT, `GeminiNest-latest.apk`, CLI updater |
-| **[OpenNest](./apps/open-server/README.md)** (`:4313`)     | Default: Claude Code `2.1.289` via OpenRouter (Linux `x86_64`, Node 24, `bwrap`) | `rolling-latest` | OpenRouter API key + optional proxy                                                                                                                                                              | Plan, forks, artifacts, **private Kanban** & Workers, `nest_sessions`                | `opennest-browser-*`, Local STT, `OpenNest-latest.apk`                           |
+| **[OpenNest](./apps/open-server/README.md)** (`:4313`)     | Default: Claude Code `2.1.289` via OpenRouter (Linux `x86_64`, Node 24, `bwrap`) | `rolling-latest` | OpenRouter API key + optional proxy                                                                                                                                                              | Plan, forks, artifacts, **shared Kanban** & Workers, `nest_sessions`                 | `opennest-browser-*`, Local STT, `OpenNest-latest.apk`                           |
 
 > **OpenNest legacy runtime:** Older installations using OpenCode `1.19.5` (with Team, Goal, and
 > OpenAI STT) remain documented in [apps/open-server/README.md](./apps/open-server/README.md#legacy-opencode-runtime).
@@ -98,10 +98,10 @@ repository checkout.
 
 [![One Linux host runs CodexNest, ClaudeNest, GeminiNest, and OpenNest with a shared Kanban and Workers bus for the three subscription apps, serving any number of desktop and mobile clients over a private VPN or trusted LAN](./docs/assets/how-it-works.png)](./docs/assets/how-it-works.png)
 
-CodexNest (`:4310`), ClaudeNest (`:4311`), and GeminiNest (`:4312`) share one local
-[Kanban board, Workers, Architect, and Processes bus](./docs/kanban.md) under
+CodexNest (`:4310`), ClaudeNest (`:4311`), GeminiNest (`:4312`), and OpenNest (`:4313`) share one
+local [Kanban board, Workers, Architect, and Processes bus](./docs/kanban.md) under
 `~/.local/share/nest-apps/kanban`, so a project can mix sessions across providers and jump straight
-to the owning app. OpenNest (`:4313`) keeps an isolated private board in its own state directory.
+to the owning app.
 
 ## Ecosystem capabilities
 

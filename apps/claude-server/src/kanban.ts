@@ -56,11 +56,9 @@ export async function registerClaudeKanban(
             voice.transcribe(audio, contentType, undefined, { audioDurationMs: durationMs }),
         }
       : {}),
-    ...(openRouter
-      ? { dataDir: join(stateDir, "kanban") }
-      : (process.env.NODE_ENV === "test" || process.env.VITEST) && !process.env.KANBAN_DATA_DIR
-        ? { dataDir: join(dirname(ui.store.path), "kanban") }
-        : {}),
+    ...((process.env.NODE_ENV === "test" || process.env.VITEST) && !process.env.KANBAN_DATA_DIR
+      ? { dataDir: join(dirname(ui.store.path), "kanban") }
+      : {}),
     adapter: {
       models: () => ui.modelOptions(),
       chooseModel: (prompt) =>
@@ -170,11 +168,7 @@ export async function registerClaudeKanban(
   };
   ui.on("frame", observe);
   app.addHook("onReady", async () => {
-    if (openRouter)
-      await service.importOpenNestBoards(
-        ui.store.data.projects.map((project) => project.path),
-        (threadId) => Object.hasOwn(ui.store.data.threads, threadId),
-      );
+    if (openRouter) await service.migratePrivateBoards(join(stateDir, "kanban"));
     await service.initialize();
   });
   app.addHook("onClose", async () => {

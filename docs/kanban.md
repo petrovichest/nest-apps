@@ -1,7 +1,7 @@
 # Project boards
 
-Each project has a board shared by the local CodexNest, ClaudeNest, and
-GeminiNest instances. Open **Task board** from the project's menu, a session's
+Each project has a board shared by the local CodexNest, ClaudeNest, GeminiNest,
+and OpenNest instances. Open **Task board** from the project's menu, a session's
 actions, or the board icon in the session header. From a task's session the
 board opens with that task. The applications sharing a board must run as the
 same operating-system user and resolve the project to the same directory.
@@ -184,23 +184,22 @@ The application itself checks neither Git nor GitHub.
 
 ## Shared storage and links
 
-Boards, queued work and agent receipts for CodexNest, ClaudeNest, and GeminiNest
-live in `~/.local/share/nest-apps/kanban`, outside project repositories. Set
-`KANBAN_DATA_DIR` to use another shared directory; all participating
+Boards, queued work and agent receipts for CodexNest, ClaudeNest, GeminiNest, and
+OpenNest live in `~/.local/share/nest-apps/kanban`, outside project repositories.
+Set `KANBAN_DATA_DIR` to use another shared directory; all participating
 applications must use the same value. State is written atomically under
 interprocess locks. Restarting an application preserves cards and queued
-continuations.
-
-OpenNest keeps boards in its own state directory, including when it runs Claude
-Code. On upgrade it copies cards associated with its own sessions into its private
-board. Card and session history already on the shared board stays there. A pending
-classification that used the shared board can be retried in OpenNest.
+continuations. On upgrade from an older OpenNest installation that stored a
+private board in its state directory, OpenNest performs a one-time idempotent
+migration of missing boards, custom stages, categories, cards, runs, images, and
+voice recordings into the shared directory without overwriting existing shared
+data.
 
 Session links use the current hostname with the default application ports
-(`4310` for CodexNest, `4311` for ClaudeNest, and `4312` for GeminiNest). Reverse
-proxies and custom ports can override sibling application addresses with
-`KANBAN_CODEX_URL`, `KANBAN_CLAUDE_URL`, and `KANBAN_GEMINI_URL` on the
-participating servers.
+(`4310` for CodexNest, `4311` for ClaudeNest, `4312` for GeminiNest, and `4313`
+for OpenNest). Reverse proxies and custom ports can override sibling application
+addresses with `KANBAN_CODEX_URL`, `KANBAN_CLAUDE_URL`, `KANBAN_GEMINI_URL`, and
+`KANBAN_OPEN_URL` on the participating servers.
 
 Only task classification talks to the board, through a file-based helper limited to
 reporting one card's title and category, or the parts of a split task.

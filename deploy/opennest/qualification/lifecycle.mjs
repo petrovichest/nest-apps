@@ -1244,9 +1244,24 @@ async function qualifyPublishedClaudeUpgrade() {
       const privateFile = join(state, "claude/kanban/boards", `${board.id}.json`);
       if (await exists(privateFile)) {
         const sibling = JSON.parse(await readFile(privateFile, "utf8"));
+        const siblingCardId = randomUUID();
+        const siblingRunId = randomUUID();
+        const originalCardId = sibling.board.cards[0].id;
+        const originalRunId = sibling.board.runs[0].id;
+        sibling.board.cards[0].id = siblingCardId;
         sibling.board.cards[0].title = "Shared card without an OpenNest session";
+        sibling.board.runs[0].id = siblingRunId;
+        sibling.board.runs[0].cardIds = [siblingCardId];
         sibling.board.runs[0].provider = "claude";
         sibling.board.runs[0].threadId = randomUUID();
+        sibling.cards = sibling.cards?.[originalCardId]
+          ? { [siblingCardId]: sibling.cards[originalCardId] }
+          : {};
+        sibling.runs = sibling.runs?.[originalRunId]
+          ? { [siblingRunId]: sibling.runs[originalRunId] }
+          : {};
+        sibling.creations = {};
+        sibling.actions = {};
         await mkdir(dirname(boardFile), { recursive: true });
         await writeFile(boardFile, JSON.stringify(sibling), { mode: 0o600 });
       } else {
@@ -1314,21 +1329,22 @@ async function qualifyPublishedClaudeUpgrade() {
       await sameIdentity(oldNative);
       await verifyOpenNestHistory();
       const sharedBefore = sha(await readFile(boardFile));
-      assert.deepEqual(
-        (await api(boardPath)).cards.map(({ title }) => title),
-        ["OpenNest session card"],
-      );
-      assert.ok((await api(boardPath)).runs.every((entry) => entry.provider === "open"));
+      const migratedBoard = await api(boardPath);
+      const migratedTitles = migratedBoard.cards.map(({ title }) => title);
+      assert.ok(migratedTitles.includes("OpenNest session card"));
+      assert.ok(migratedTitles.includes("Shared card without an OpenNest session"));
+      assert.ok(migratedBoard.runs.some((entry) => entry.provider === "open"));
+      assert.ok(migratedBoard.runs.some((entry) => entry.provider === "claude"));
       await claudeTurn(id, `after-claude-upgrade-${randomUUID()}`);
       assert.ok(textOf(await api(`/threads/${id}`)).includes(marker));
       await api("/settings/task-defaults", { classifyTasks: true }, "PUT");
-      const classifierMarker = `isolated-board-${randomUUID()}`;
+      const classifierMarker = `shared-board-${randomUUID()}`;
       await api(`${boardPath}/cards`, {
         description: `QUALIFICATION_CLAUDE:${classifierMarker}`,
         clientCreationId: randomUUID(),
       });
       const classifier = await until(
-        "Classifier used the private OpenNest OpenRouter runtime",
+        "Classifier used the OpenNest OpenRouter runtime on the shared board",
         async () => {
           if (!(await control()).requests[classifierMarker]) return false;
           return (await api(boardPath)).runs.find(
@@ -1340,17 +1356,17 @@ async function qualifyPublishedClaudeUpgrade() {
       await finish(classifier.threadId, classifierMarker);
       assert.equal((await control()).requests[classifierMarker], 1);
       await stopClaudeFixtureOwner(classifier.threadId);
-      assert.equal(
+      assert.notEqual(
         sha(await readFile(boardFile)),
         sharedBefore,
-        "OpenNest wrote into the shared board",
+        "OpenNest did not persist updates to the shared board",
       );
       return {
         readyMs,
         totalRecoveryMs,
         sameOwner: true,
         workResumed: true,
-        privateBoard: true,
+        sharedBoard: true,
         workload,
       };
     });

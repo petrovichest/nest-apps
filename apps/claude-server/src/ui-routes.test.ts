@@ -351,7 +351,7 @@ describe("project boards", () => {
     );
   });
 
-  it("separates the OpenNest board and classifies with its OpenRouter model", async () => {
+  it("shares the Kanban board in OpenNest mode, migrates private OpenNest boards idempotently, and classifies with its OpenRouter model", async () => {
     const shared = await mkdtemp("/tmp/shared-kanban-");
     cleanup.push(() => rm(shared, { recursive: true, force: true }));
     vi.stubEnv("KANBAN_DATA_DIR", shared);
@@ -371,8 +371,9 @@ describe("project boards", () => {
     ).toBe(200);
     const model = "deepseek/flash";
     let openProject!: Project;
-    let initialSharedBoard: unknown;
+    let openStateDir = "";
     const open = await fixture(async (manager, ui) => {
+      openStateDir = manager.config.stateDir;
       manager.config.openRouter = {
         keyFile: join(manager.config.stateDir, "openrouter-key.json"),
         runtimeVersion: "2.1.289",
@@ -391,33 +392,50 @@ describe("project boards", () => {
       };
       openProject = await ui.createProject(project.path);
       const { thread } = await ui.createThread(openProject.id, randomUUID());
-      const previous = await newCard(claude, sharedUrl, {
-        description: "Previous OpenNest task",
-        threadId: thread.id,
+      // Seed a legacy private OpenNest board in join(stateDir, "kanban") before OpenNest starts.
+      const { KanbanService } = await import("@nest-apps/kanban");
+      const legacy = new KanbanService({
+        provider: "open",
+        dataDir: join(manager.config.stateDir, "kanban"),
+        classifies: () => false,
+        adapter: {
+          launch: async () => ({ threadId: thread.id }),
+          resume: async () => undefined,
+        },
       });
-      expect(previous.statusCode).toBe(200);
-      await vi.waitFor(async () => {
-        const board = (await claude.app.inject({ url: sharedUrl, headers: claude.headers })).json();
-        expect(
-          board.runs.find((run: { threadId: string }) => run.threadId === thread.id)?.status,
-        ).toBe("waiting");
-        initialSharedBoard = board;
+      await legacy.store.initialize();
+      await legacy.createStage(project.path, { name: "Open Stage", description: "From private" });
+      await legacy.createCard(project.path, {
+        description: "Migrated OpenNest task",
+        threadId: thread.id,
+        clientCreationId: randomUUID(),
       });
       await ui.store.update((data) => {
         data.taskDefaults.classificationModel = "haiku";
       });
       (manager as { accepting: boolean }).accepting = true;
     });
-    const privateUrl = `/api/v1/projects/${openProject.id}/kanban`;
-    const own = await open.app.inject({ url: privateUrl, headers: open.headers });
-    expect(own.statusCode).toBe(200);
-    expect(own.json().cards.map((card: { title: string }) => card.title)).toEqual([
-      "Previous OpenNest task",
-    ]);
-    expect(own.json().runs).toEqual([
-      expect.objectContaining({ provider: "open", kind: "execute" }),
-    ]);
-    const added = await newCard(open, privateUrl, { description: "Classify in OpenNest" });
+
+    const openUrl = `/api/v1/projects/${openProject.id}/kanban`;
+    const boardFromOpen = await open.app.inject({ url: openUrl, headers: open.headers });
+    expect(boardFromOpen.statusCode).toBe(200);
+    expect(
+      boardFromOpen
+        .json()
+        .cards.map((card: { title: string }) => card.title)
+        .sort(),
+    ).toEqual(["ClaudeNest task", "Migrated OpenNest task"]);
+    expect(
+      boardFromOpen.json().stages.some((stage: { name: string }) => stage.name === "Open Stage"),
+    ).toBe(true);
+    expect(boardFromOpen.json().runs).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ provider: "claude", threadId: claudeThread }),
+        expect.objectContaining({ provider: "open", kind: "execute" }),
+      ]),
+    );
+
+    const added = await newCard(open, openUrl, { description: "Classify in OpenNest" });
     expect(added.statusCode).toBe(200);
     expect(added.json().runs).toContainEqual(
       expect.objectContaining({ provider: "open", kind: "classify" }),
@@ -429,10 +447,19 @@ describe("project boards", () => {
         )?.settings.model,
       ).toBe(model),
     );
-    expect((await claude.app.inject({ url: sharedUrl, headers: claude.headers })).json()).toEqual(
-      initialSharedBoard,
+    // ClaudeNest sees the shared board including OpenNest's cards and never launches OpenNest runs.
+    const boardFromClaude = (
+      await claude.app.inject({ url: sharedUrl, headers: claude.headers })
+    ).json();
+    expect(boardFromClaude.cards.map((card: { title: string }) => card.title)).toEqual(
+      expect.arrayContaining(["ClaudeNest task", "Migrated OpenNest task", "Classify in OpenNest"]),
     );
     expect(claude.operations).toEqual([]);
+    // Migration wrote its one-time marker inside the legacy private directory.
+    const marker = JSON.parse(
+      await readFile(join(openStateDir, "kanban", "migrated-to-shared.json"), "utf8"),
+    ) as { targets: string[] };
+    expect(marker.targets).toHaveLength(1);
   });
 
   it("leaves a new board task ready, without a classifier, when classification is off", async () => {
