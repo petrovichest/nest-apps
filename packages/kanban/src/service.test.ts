@@ -544,6 +544,10 @@ it("delegates from an existing project worker session without a board", async ()
   const launch = f.inputs.codex.find(({ id }) => id === source);
   expect(launch?.workerContext).toContain("Требуй карточку Kanban перед началом работы.");
   expect(launch?.workerContext).toContain("начинай работу без карточки");
+  expect(launch?.workerContext).toContain("кликабельной Markdown-ссылкой [текст](url)");
+  expect(launch?.workerContext).toContain("без обратных кавычек");
+  expect(launch?.workerContext).toContain("/workers?proposal=...");
+  expect(launch?.workerContext).toContain("/workers/processes/...");
   expect(launch?.workerContext).not.toContain("worker_delegate");
   expect(launch?.prompt).toBe("");
   expect(launch?.title).toBeUndefined();
@@ -1330,8 +1334,19 @@ it("creates a worker with explicit approval, groups its tasks and shares its pro
   expect(f.inputs.codex).toEqual([]);
   const { threadId } = await f.services.codex.startWorker("architect", f.project, architect);
   expect(f.inputs.codex[0]?.cwd).toBe(f.project);
-  expect(f.inputs.codex[0]?.workerContext).toContain(
-    JSON.stringify({ id: "project", path: f.project }),
+  const architectContext = f.inputs.codex[0]?.workerContext;
+  expect(architectContext).toContain(JSON.stringify({ id: "project", path: f.project }));
+  expect(architectContext).toContain(
+    "предложи профиль через инструмент propose и покажи возвращённую ссылку для утверждения кликабельной Markdown-ссылкой [текст](url), без обратных кавычек",
+  );
+  expect(architectContext).toContain(
+    "затем покажи возвращённую ссылку для утверждения кликабельной Markdown-ссылкой [текст](url), без обратных кавычек",
+  );
+  expect(architectContext).toContain(
+    "Покажи возвращённую ссылку из результата кликабельной Markdown-ссылкой [текст](url), без обратных кавычек",
+  );
+  expect(architectContext).toContain(
+    "Любую ссылку для пользователя (включая /workers?proposal=..., /workers/processes/... и внешние URL) ВСЕГДА оформляй кликабельной Markdown-ссылкой [текст](url), без обратных кавычек",
   );
   expect(f.inputs.codex[0]?.settings).toBeUndefined();
   const draft = await workerTool("codex", architect, "propose", {
