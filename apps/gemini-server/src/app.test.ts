@@ -683,3 +683,116 @@ it("starts cleanly and serves health and Kanban routes when fs.watch fails with 
     ),
   ).toBe(true);
 });
+
+it("supports scheduled tasks REST API, scheduledRun ThreadSummary, and Gemini MCP alwaysLoad tools", async () => {
+  const root = await mkdtemp(join(tmpdir(), "gemininest-schedules-"));
+  cleanups.push(() => rm(root, { recursive: true, force: true }));
+  const config = {
+    ...paths({
+      GEMININEST_CONFIG_DIR: root,
+      GEMININEST_STATE_DIR: join(root, "state"),
+      GEMININEST_RUNTIME_DIR: root,
+      GEMININEST_AGY_BIN: "/bin/true",
+    }),
+    token: "t".repeat(48),
+  };
+  const engine = new Engine(config);
+  await engine.initialize();
+  cleanups.push(() => engine.close());
+  vi.spyOn(engine, "canAcceptWork").mockReturnValue(true);
+  let capturedMcp:
+    | ((threadId: string) => { url: string; headers: Array<{ name: string; value: string }> })
+    | undefined;
+  const origSetMcp = engine.setSessionMessagingMcpProvider.bind(engine);
+  engine.setSessionMessagingMcpProvider = (provider) => {
+    capturedMcp = provider as unknown as typeof capturedMcp;
+    origSetMcp(provider);
+  };
+  vi.spyOn(engine, "send").mockImplementation(async (threadId) => engine.detail(threadId));
+
+  const app = await buildApp(engine);
+  await app.ready();
+  cleanups.push(() => app.close());
+
+  const headers = { authorization: `Bearer ${config.token}` };
+  const project = (
+    await app.inject({
+      method: "POST",
+      url: "/api/v1/projects",
+      headers,
+      payload: { path: root },
+    })
+  ).json<{ id: string }>();
+
+  const created = await app.inject({
+    method: "POST",
+    url: "/api/v1/schedules",
+    headers,
+    payload: {
+      projectId: project.id,
+      name: "Gemini check",
+      prompt: "Check docs",
+      schedule: { kind: "interval", everyMinutes: 45 },
+    },
+  });
+  expect(created.statusCode, created.body).toBe(201);
+  const task = created.json<{ id: string }>();
+
+  const ran = await app.inject({
+    method: "POST",
+    url: `/api/v1/schedules/${task.id}/run`,
+    headers,
+  });
+  expect(ran.statusCode, ran.body).toBe(200);
+  const run = ran.json<{ runs: Array<{ id: string; threadId: string }> }>().runs[0]!;
+  expect(engine.summary(run.threadId).scheduledRun).toEqual({
+    scheduleId: task.id,
+    scheduleName: "Gemini check",
+    runId: run.id,
+  });
+
+  // Kanban board remains empty
+  const board = await app.inject({
+    url: `/api/v1/projects/${project.id}/kanban`,
+    headers,
+  });
+  expect(board.json().cards).toEqual([]);
+
+  // Gemini MCP exposes all schedule tools with antigravity/alwaysLoad: true
+  expect(capturedMcp).toBeDefined();
+  const mcp = capturedMcp!(run.threadId);
+  const mcpHeaders = Object.fromEntries(mcp.headers.map((h) => [h.name, h.value]));
+  const listed = await app.inject({
+    method: "POST",
+    url: new URL(mcp.url).pathname,
+    headers: mcpHeaders,
+    payload: { jsonrpc: "2.0", id: 1, method: "tools/list" },
+  });
+  expect(listed.statusCode).toBe(200);
+  const tools = listed.json().result.tools as Array<{ name: string; _meta?: unknown }>;
+  expect(tools[0]!.name).toBe("send_message");
+  const memTool = tools.find((t) => t.name === "schedule_memory_update");
+  expect(memTool?._meta).toEqual({ "antigravity/alwaysLoad": true });
+
+  const memCall = await app.inject({
+    method: "POST",
+    url: new URL(mcp.url).pathname,
+    headers: mcpHeaders,
+    payload: {
+      jsonrpc: "2.0",
+      id: 2,
+      method: "tools/call",
+      params: {
+        name: "schedule_memory_update",
+        arguments: { mode: "replace", content: "Saved from Gemini MCP" },
+      },
+    },
+  });
+  expect(memCall.statusCode).toBe(200);
+  expect(JSON.parse(memCall.json().result.content[0].text)).toMatchObject({
+    ok: true,
+    scheduleId: task.id,
+  });
+  const fetched = await app.inject({ url: `/api/v1/schedules/${task.id}`, headers });
+  expect(fetched.json().memory).toBe("Saved from Gemini MCP");
+});

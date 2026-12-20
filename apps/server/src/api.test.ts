@@ -2878,6 +2878,7 @@ describe("HTTP authentication", () => {
       parentPath: null,
       directories: [
         { name: "kanban", path: join(directory, "kanban") },
+        { name: "schedules", path: join(directory, "schedules") },
         { name: "workspace", path: workspace },
       ],
     });
@@ -9784,6 +9785,113 @@ describe("session messaging", () => {
           ([method, params]) => method === "thread/resume" && params.threadId === current,
         ),
       ).toBe(false);
+    } finally {
+      await app.close();
+    }
+  });
+});
+
+describe("scheduled tasks", () => {
+  it("exposes schedule dynamic tools, approves proposals, runs with scheduledRun summary, and updates memory directly", async () => {
+    const repository = await createApiTestRepository();
+    const { app, bridge, headers, projection } = await createTeamHarness({
+      projectPath: repository,
+    });
+    try {
+      // Propose a scheduled task via Codex dynamic tool call from the existing root thread
+      const proposed = dynamicToolJson(
+        await callTeamTool(
+          bridge,
+          "thread",
+          "schedule_propose_create",
+          {
+            name: "Codex nightly check",
+            prompt: "Verify build health",
+            schedule: { kind: "interval", everyMinutes: 60 },
+          },
+          "call-propose-1",
+          "turn-1",
+        ),
+      ) as { proposalId: string; approvalUrl: string };
+      expect(proposed.approvalUrl).toBe(`/schedules?proposal=${proposed.proposalId}`);
+
+      // Approve proposal via REST
+      const approved = await app.inject({
+        method: "POST",
+        url: `/api/v1/schedules/proposals/${proposed.proposalId}/approve`,
+        headers,
+        payload: {},
+      });
+      expect(approved.statusCode, approved.body).toBe(200);
+      const task = approved.json<{ action: string; task: { id: string; name: string } }>().task;
+      expect(task.name).toBe("Codex nightly check");
+
+      // Run immediately via REST — SettingsBridge creates the new session thread ("created")
+      const ran = await app.inject({
+        method: "POST",
+        url: `/api/v1/schedules/${task.id}/run`,
+        headers,
+      });
+      expect(ran.statusCode, ran.body).toBe(200);
+      const run = ran.json<{ runs: Array<{ id: string; threadId: string; status: string }> }>()
+        .runs[0]!;
+      expect(run).toMatchObject({
+        threadId: "created",
+        status: "running",
+        trigger: "manual",
+      });
+
+      // Verify ROOT_DYNAMIC_TOOLS attached to thread/start includes all 6 schedule tools
+      const startParams = bridge.request.mock.calls
+        .filter(([method]) => method === "thread/start")
+        .at(-1)?.[1] as { dynamicTools?: Array<{ name: string; tools: Array<{ name: string }> }> };
+      const toolNames =
+        startParams.dynamicTools?.find((ns) => ns.name === "codexnest")?.tools.map((t) => t.name) ??
+        [];
+      expect(toolNames).toEqual(
+        expect.arrayContaining([
+          "schedule_list",
+          "schedule_get",
+          "schedule_propose_create",
+          "schedule_propose_update",
+          "schedule_propose_delete",
+          "schedule_memory_update",
+        ]),
+      );
+
+      // ThreadSummary carries scheduledRun and Kanban board remains empty
+      expect(projection.summary(run.threadId)?.scheduledRun).toEqual({
+        scheduleId: task.id,
+        scheduleName: "Codex nightly check",
+        runId: run.id,
+      });
+      const board = await app.inject({
+        method: "GET",
+        url: "/api/v1/projects/project/kanban",
+        headers,
+      });
+      expect(board.statusCode).toBe(200);
+      expect(board.json().cards).toEqual([]);
+
+      // Update task memory directly from the scheduled run thread without scheduleId
+      const memResult = dynamicToolJson(
+        await callTeamTool(
+          bridge,
+          run.threadId,
+          "schedule_memory_update",
+          { mode: "replace", content: "Build green on Codex" },
+          "call-mem-1",
+          "turn-run-1",
+        ),
+      ) as { ok: boolean; scheduleId: string };
+      expect(memResult).toMatchObject({ ok: true, scheduleId: task.id });
+
+      const fetched = await app.inject({
+        method: "GET",
+        url: `/api/v1/schedules/${task.id}`,
+        headers,
+      });
+      expect(fetched.json().memory).toBe("Build green on Codex");
     } finally {
       await app.close();
     }

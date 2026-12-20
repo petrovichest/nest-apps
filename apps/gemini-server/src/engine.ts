@@ -969,12 +969,14 @@ export class Engine extends EventEmitter {
   private onWorkerCompletion?: WorkerCompletionObserver;
   private workerSummaryProvider?: (
     id: string,
-  ) => Pick<ThreadSummary, "workerSession" | "workerCompletionNotification">;
+  ) => Pick<ThreadSummary, "workerSession" | "workerCompletionNotification" | "scheduledRun">;
   private workerTurnMemoryProvider?: (id: string, cwd: string) => Promise<string | undefined>;
   private readonly pendingWorkerMemoryHashes = new Map<string, string>();
 
   setWorkerSummaryProvider(
-    provider: (id: string) => Pick<ThreadSummary, "workerSession" | "workerCompletionNotification">,
+    provider: (
+      id: string,
+    ) => Pick<ThreadSummary, "workerSession" | "workerCompletionNotification" | "scheduledRun">,
     onCompletion?: WorkerCompletionObserver,
     turnMemory?: (id: string, cwd: string) => Promise<string | undefined>,
   ): void {
@@ -1096,7 +1098,7 @@ export class Engine extends EventEmitter {
         currentTurnId: pendingTurnId,
         ...worker,
       };
-    return worker?.workerSession ? { ...summary, ...worker } : summary;
+    return worker?.workerSession || worker?.scheduledRun ? { ...summary, ...worker } : summary;
   }
 
   project(id: string) {

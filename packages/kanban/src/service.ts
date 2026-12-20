@@ -517,6 +517,14 @@ export class KanbanService {
     this.processes = new WorkerProcessStore(this.workers.directory);
   }
 
+  get provider(): KanbanProvider {
+    return this.options.provider;
+  }
+
+  get adapter(): KanbanProviderAdapter {
+    return this.options.adapter;
+  }
+
   private async prepareWorker(
     id: string,
     projectPath: string,
@@ -811,6 +819,66 @@ export class KanbanService {
         return { threadId };
       } catch (error) {
         await this.failWorker(creationId, message(error));
+        throw error;
+      }
+    });
+  }
+
+  /**
+   * Launch a standalone worker session for a scheduled task run without creating a Kanban card.
+   */
+  async launchScheduledWorker(
+    input: {
+      runId: string;
+      workerId: string;
+      projectPath: string;
+      title: string;
+      prompt: string;
+    },
+    beforePublish?: (threadId: string) => void,
+  ): Promise<{ threadId: string; sessionUrl?: string; model?: string }> {
+    const projectPath = requireWorkerProject(input.projectPath);
+    if (this.options.adapter.available?.() === false)
+      throw new KanbanError("app_server_unavailable", "The session engine is not ready", 503);
+    this.workerCapabilityPath(input.runId);
+    return this.processes.exclusive(input.runId, async () => {
+      const { profile, settings, context, projectKey } = await this.prepareWorker(
+        input.workerId,
+        projectPath,
+        input.runId,
+        false,
+        false,
+      );
+      const { session } = await this.registerWorkerSession({
+        id: input.runId,
+        profile,
+        projectKey,
+        projectPath,
+        title: input.title,
+      });
+      const workerBeforePublish = this.beforeWorkerThreadPublish(session);
+      try {
+        const launched = await this.launchWorker(
+          {
+            id: input.runId,
+            kind: "execute",
+            projectPath,
+            cwd: projectPath,
+            title: input.title,
+            prompt: `${context}\n\n${input.prompt}`,
+            ...(settings ? { settings } : {}),
+          },
+          (threadId) => {
+            workerBeforePublish?.(threadId);
+            beforePublish?.(threadId);
+          },
+        );
+        return {
+          ...launched,
+          ...(settings?.model ? { model: settings.model } : {}),
+        };
+      } catch (error) {
+        await this.failWorker(input.runId, message(error));
         throw error;
       }
     });

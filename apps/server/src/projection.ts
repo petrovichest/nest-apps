@@ -133,7 +133,7 @@ export class AppProjection extends EventEmitter {
   private onWorkerCompletion?: WorkerCompletionObserver;
   private workerSummaryProvider?: (
     threadId: string,
-  ) => Pick<ThreadSummary, "workerSession" | "workerCompletionNotification">;
+  ) => Pick<ThreadSummary, "workerSession" | "workerCompletionNotification" | "scheduledRun">;
   /** Latest context fill per thread; Codex reports it only while a thread is loaded. */
   private readonly contextUsage = new Map<string, NonNullable<ThreadSummary["contextUsage"]>>();
   private readonly unmaterializedThreads = new Set<string>();
@@ -603,7 +603,7 @@ export class AppProjection extends EventEmitter {
   setWorkerSummaryProvider(
     provider: (
       threadId: string,
-    ) => Pick<ThreadSummary, "workerSession" | "workerCompletionNotification">,
+    ) => Pick<ThreadSummary, "workerSession" | "workerCompletionNotification" | "scheduledRun">,
     onCompletion: WorkerCompletionObserver,
   ): void {
     this.workerSummaryProvider = provider;

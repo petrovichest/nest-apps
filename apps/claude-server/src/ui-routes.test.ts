@@ -1692,4 +1692,117 @@ process.stdin.on("end", () => {
       ),
     ).toBe(true);
   });
+
+  it("supports scheduled tasks REST API, scheduledRun ThreadSummary, and MCP tools", async () => {
+    let mcpProvider:
+      ((threadId: string) => { url: string; headers: Record<string, string> }) | undefined;
+    const { app, headers, directory, ui } = await fixture(async (manager) => {
+      (manager as unknown as { accepting: boolean }).accepting = true;
+      const origSetMcp = manager.setSessionMessagingMcp.bind(manager);
+      manager.setSessionMessagingMcp = (provider) => {
+        mcpProvider = provider;
+        origSetMcp(provider);
+      };
+      manager.create = async ({ id, cwd }) =>
+        ({
+          id,
+          cwd,
+          state: "idle",
+          pid: 1,
+          socketPath: join(directory, `${id}.sock`),
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+        }) as unknown as RunnerDescriptor;
+      manager.send = async (_id, _input, commandId) =>
+        ({
+          commandId: commandId ?? randomUUID(),
+          accepted: true,
+          state: "running",
+        }) as unknown as CommandReceipt;
+    });
+
+    const project = (
+      await app.inject({
+        method: "POST",
+        url: "/api/v1/projects",
+        headers,
+        payload: { path: directory },
+      })
+    ).json<Project>();
+
+    const createdRes = await app.inject({
+      method: "POST",
+      url: "/api/v1/schedules",
+      headers,
+      payload: {
+        projectId: project.id,
+        name: "Claude digest",
+        prompt: "Summarize changes",
+        schedule: { kind: "interval", everyMinutes: 30 },
+      },
+    });
+    expect(createdRes.statusCode, createdRes.body).toBe(201);
+    const task = createdRes.json<{ id: string; name: string }>();
+
+    const runRes = await app.inject({
+      method: "POST",
+      url: `/api/v1/schedules/${task.id}/run`,
+      headers,
+    });
+    expect(runRes.statusCode, runRes.body).toBe(200);
+    const run = runRes.json<{ runs: Array<{ id: string; threadId: string }> }>().runs[0]!;
+    expect(ui.summary(run.threadId).scheduledRun).toEqual({
+      scheduleId: task.id,
+      scheduleName: "Claude digest",
+      runId: run.id,
+    });
+
+    // Kanban board remains empty
+    const board = await app.inject({
+      url: `/api/v1/projects/${project.id}/kanban`,
+      headers,
+    });
+    expect(board.json().cards).toEqual([]);
+
+    // MCP tools/list & tools/call work on the scheduled run session
+    expect(mcpProvider).toBeDefined();
+    const mcp = mcpProvider!(run.threadId);
+    const listed = await app.inject({
+      method: "POST",
+      url: new URL(mcp.url).pathname,
+      headers: mcp.headers,
+      payload: { jsonrpc: "2.0", id: 1, method: "tools/list" },
+    });
+    expect(listed.statusCode).toBe(200);
+    const toolNames = (listed.json().result.tools as Array<{ name: string }>).map((t) => t.name);
+    expect(toolNames[0]).toBe("send_message");
+    expect(toolNames).toContain("schedule_memory_update");
+    expect(toolNames).toContain("schedule_propose_create");
+
+    const updatedMem = await app.inject({
+      method: "POST",
+      url: new URL(mcp.url).pathname,
+      headers: mcp.headers,
+      payload: {
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: {
+          name: "schedule_memory_update",
+          arguments: { mode: "replace", content: "Saved from Claude MCP" },
+        },
+      },
+    });
+    expect(updatedMem.statusCode).toBe(200);
+    expect(JSON.parse(updatedMem.json().result.content[0].text)).toMatchObject({
+      ok: true,
+      scheduleId: task.id,
+    });
+
+    const fetched = await app.inject({
+      url: `/api/v1/schedules/${task.id}`,
+      headers,
+    });
+    expect(fetched.json().memory).toBe("Saved from Claude MCP");
+  });
 });

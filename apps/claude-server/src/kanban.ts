@@ -7,6 +7,8 @@ import {
   lastReply,
   readArchitectSkill,
   registerKanbanRoutes,
+  registerScheduleRoutes,
+  ScheduledTaskService,
   kanbanResumeMessageId,
 } from "@nest-apps/kanban";
 import { listClaudeSkills } from "./skills";
@@ -27,6 +29,7 @@ export async function registerClaudeKanban(
   app: FastifyInstance,
   ui: UiService,
   voice?: Pick<ClaudeVoiceService, "transcribe">,
+  onSchedules?: (schedules: ScheduledTaskService) => void,
 ) {
   const { openRouter, stateDir, configDir } = ui.manager.config;
   const provider = openRouter ? "open" : "claude";
@@ -154,25 +157,43 @@ export async function registerClaudeKanban(
       },
     },
   });
+  const schedules = new ScheduledTaskService({
+    provider,
+    kanban: service,
+    ...((process.env.NODE_ENV === "test" || process.env.VITEST) &&
+    !process.env.NEST_SCHEDULES_DATA_DIR
+      ? { dataDir: join(dirname(ui.store.path), "schedules") }
+      : {}),
+  });
+  onSchedules?.(schedules);
   ui.setWorkerSummaryProvider(
-    (id) => service.workerSummary(id),
+    (id) => ({ ...service.workerSummary(id), ...schedules.scheduledRunSummary(id) }),
     (id, turn) => service.notifyWorkerCompletion(id, turn),
     openRouter ? (id, cwd) => service.workerTurnMemory(id, cwd) : undefined,
   );
   registerKanbanRoutes(app, service, (id) => ui.project(id).path, provider);
+  registerScheduleRoutes(app, schedules, {
+    provider,
+    projectPath: (id) => ui.project(id).path,
+    projects: () => ui.store.data.projects,
+  });
   const observe = (frame: ServerFrame) => {
     if (frame.type === "event" && frame.event.type === "thread.upserted") {
       const { thread } = frame.event;
-      void service.notifyThread(thread.id, boardThreadState(thread), thread).catch(() => undefined);
+      const state = boardThreadState(thread);
+      void service.notifyThread(thread.id, state, thread).catch(() => undefined);
+      void schedules.notifyThread(thread.id, state, thread).catch(() => undefined);
     }
   };
   ui.on("frame", observe);
   app.addHook("onReady", async () => {
     if (openRouter) await service.migratePrivateBoards(join(stateDir, "kanban"));
     await service.initialize();
+    await schedules.initialize();
   });
   app.addHook("onClose", async () => {
     ui.off("frame", observe);
+    await schedules.close();
     await service.close();
   });
   return service;

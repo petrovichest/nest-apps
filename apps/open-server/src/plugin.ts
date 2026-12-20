@@ -1,4 +1,15 @@
-import { SESSION_SEND_TOOL } from "@codexnest/protocol";
+import {
+  SCHEDULE_GET_TOOL,
+  SCHEDULE_LIST_TOOL,
+  SCHEDULE_MEMORY_UPDATE_TOOL,
+  SCHEDULE_PROPOSE_CREATE_TOOL,
+  SCHEDULE_PROPOSE_DELETE_TOOL,
+  SCHEDULE_PROPOSE_UPDATE_TOOL,
+  SCHEDULED_TASK_MAX_INTERVAL_MINUTES,
+  SCHEDULED_TASK_MEMORY_MAX_BYTES,
+  SCHEDULED_TASK_MIN_INTERVAL_MINUTES,
+  SESSION_SEND_TOOL,
+} from "@codexnest/protocol";
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -51,6 +62,33 @@ export const OpenNestPlugin: Plugin = async () => {
       return name.startsWith("browser:") ? browserResult(result) : JSON.stringify(result);
     };
   const taskId = { taskId: tool.schema.string() };
+  const scheduleSpec = tool.schema.object({
+    kind: tool.schema.enum(["once", "interval", "cron"]),
+    runAt: tool.schema.number().optional(),
+    everyMinutes: tool.schema
+      .number()
+      .int()
+      .min(SCHEDULED_TASK_MIN_INTERVAL_MINUTES)
+      .max(SCHEDULED_TASK_MAX_INTERVAL_MINUTES)
+      .optional(),
+    expression: tool.schema.string().max(200).optional(),
+    timezone: tool.schema.string().max(100).optional(),
+  });
+  const scheduleSettings = tool.schema.object({
+    collaborationMode: tool.schema.enum(["default", "plan", "team"]),
+    model: tool.schema.string().max(300).optional(),
+    openRouterEndpoint: tool.schema.string().max(300).nullable().optional(),
+    reasoningEffort: tool.schema.string().max(100).optional(),
+    serviceTier: tool.schema.enum(["fast", "ultrafast"]).optional(),
+    personality: tool.schema.string().max(100).optional(),
+  });
+  const scheduleAssignee = tool.schema.object({
+    kind: tool.schema.enum(["session", "worker"]),
+    workerId: tool.schema.string().max(200).optional(),
+    settings: scheduleSettings.optional(),
+  });
+  const missedPolicy = tool.schema.enum(["skip", "catch_up_once"]);
+  const notificationPolicy = tool.schema.enum(["always", "attention", "never"]);
   return {
     event: async ({ event }) => {
       relay?.capture(
@@ -71,6 +109,69 @@ export const OpenNestPlugin: Plugin = async () => {
           requestReply: tool.schema.boolean().optional(),
         },
         execute: call(SESSION_SEND_TOOL.name),
+      }),
+      schedule_list: tool({
+        description: SCHEDULE_LIST_TOOL.description,
+        args: {
+          includeDisabled: tool.schema.boolean().optional(),
+        },
+        execute: call(SCHEDULE_LIST_TOOL.name),
+      }),
+      schedule_get: tool({
+        description: SCHEDULE_GET_TOOL.description,
+        args: {
+          scheduleId: tool.schema.string().max(200),
+        },
+        execute: call(SCHEDULE_GET_TOOL.name),
+      }),
+      schedule_propose_create: tool({
+        description: SCHEDULE_PROPOSE_CREATE_TOOL.description,
+        args: {
+          name: tool.schema.string().max(200),
+          prompt: tool.schema.string().max(40_000),
+          schedule: scheduleSpec,
+          missedPolicy: missedPolicy.optional(),
+          notificationPolicy: notificationPolicy.optional(),
+          assignee: scheduleAssignee.optional(),
+          enabled: tool.schema.boolean().optional(),
+          memory: tool.schema.string().max(SCHEDULED_TASK_MEMORY_MAX_BYTES).optional(),
+          reason: tool.schema.string().max(2_000).optional(),
+        },
+        execute: call(SCHEDULE_PROPOSE_CREATE_TOOL.name),
+      }),
+      schedule_propose_update: tool({
+        description: SCHEDULE_PROPOSE_UPDATE_TOOL.description,
+        args: {
+          scheduleId: tool.schema.string().max(200),
+          name: tool.schema.string().max(200).optional(),
+          prompt: tool.schema.string().max(40_000).optional(),
+          schedule: scheduleSpec.optional(),
+          missedPolicy: missedPolicy.optional(),
+          notificationPolicy: notificationPolicy.optional(),
+          assignee: scheduleAssignee.optional(),
+          enabled: tool.schema.boolean().optional(),
+          memory: tool.schema.string().max(SCHEDULED_TASK_MEMORY_MAX_BYTES).optional(),
+          reason: tool.schema.string().max(2_000).optional(),
+        },
+        execute: call(SCHEDULE_PROPOSE_UPDATE_TOOL.name),
+      }),
+      schedule_propose_delete: tool({
+        description: SCHEDULE_PROPOSE_DELETE_TOOL.description,
+        args: {
+          scheduleId: tool.schema.string().max(200),
+          reason: tool.schema.string().max(2_000).optional(),
+        },
+        execute: call(SCHEDULE_PROPOSE_DELETE_TOOL.name),
+      }),
+      schedule_memory_update: tool({
+        description: SCHEDULE_MEMORY_UPDATE_TOOL.description,
+        args: {
+          scheduleId: tool.schema.string().max(200).optional(),
+          mode: tool.schema.enum(["replace", "append", "patch"]),
+          content: tool.schema.string().max(SCHEDULED_TASK_MEMORY_MAX_BYTES),
+          oldText: tool.schema.string().max(SCHEDULED_TASK_MEMORY_MAX_BYTES).optional(),
+        },
+        execute: call(SCHEDULE_MEMORY_UPDATE_TOOL.name),
       }),
       codexnest_publish_artifact: tool({
         description:

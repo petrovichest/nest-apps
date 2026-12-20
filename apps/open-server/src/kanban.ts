@@ -8,6 +8,8 @@ import {
   KanbanService,
   lastReply,
   registerKanbanRoutes,
+  registerScheduleRoutes,
+  ScheduledTaskService,
   kanbanResumeMessageId,
 } from "@nest-apps/kanban";
 import { parseReplyOutcome } from "../../gemini-server/src/title";
@@ -19,6 +21,7 @@ export async function registerOpenKanban(
   app: FastifyInstance,
   engine: Engine,
   voice: Pick<OpenVoiceService, "transcribe">,
+  onSchedules?: (schedules: ScheduledTaskService) => void,
 ) {
   const service = new KanbanService({
     onWorkerSessionChanged: (id) => {
@@ -138,27 +141,46 @@ export async function registerOpenKanban(
       },
     },
   });
+  const schedules = new ScheduledTaskService({
+    provider: "open",
+    kanban: service,
+    ...((process.env.NODE_ENV === "test" || process.env.VITEST) &&
+    !process.env.NEST_SCHEDULES_DATA_DIR
+      ? { dataDir: join(engine.config.stateDir, "schedules") }
+      : {}),
+  });
+  onSchedules?.(schedules);
   engine.setWorkerSummaryProvider(
-    (id) => service.workerSummary(id),
+    (id) => ({ ...service.workerSummary(id), ...schedules.scheduledRunSummary(id) }),
     (id, turn) => service.notifyWorkerCompletion(id, turn),
   );
   registerKanbanRoutes(app, service, (id) => engine.project(id).path, "open");
+  registerScheduleRoutes(app, schedules, {
+    provider: "open",
+    projectPath: (id) => engine.project(id).path,
+    projects: () => engine.data.projects,
+  });
   const observe = (frame: ServerFrame) => {
     if (frame.type !== "event") return;
     if (frame.event.type === "thread.upserted") {
       const { thread } = frame.event;
       void service.notifyThread(thread.id, thread.state, thread).catch(() => undefined);
+      void schedules.notifyThread(thread.id, thread.state, thread).catch(() => undefined);
     } else if (frame.event.type === "resync.required") {
       void service.refreshWorkerSignals().catch(() => undefined);
+    } else if (frame.event.type === "connection.changed") {
+      schedules.wake();
     }
   };
   engine.on("frame", observe);
   app.addHook("onReady", async () => {
     await service.migratePrivateBoards(join(engine.config.stateDir, "kanban"));
     await service.initialize();
+    await schedules.initialize();
   });
   app.addHook("onClose", async () => {
     engine.off("frame", observe);
+    await schedules.close();
     await service.close();
   });
   return service;

@@ -6,6 +6,8 @@ import {
   trimPastedMessage,
   rebasePastedText,
   serializePastedMessage,
+  isScheduleToolName,
+  SCHEDULE_TOOLS,
   SESSION_MCP_NAME,
   SESSION_SEND_TOOL,
   sessionTitleSource,
@@ -23,7 +25,9 @@ import {
   KanbanService,
   lastReply,
   registerKanbanRoutes,
+  registerScheduleRoutes,
   registerSessionMessaging,
+  ScheduledTaskService,
   SESSION_MCP_PATH,
   SESSION_MESSAGE_ID_PREFIX,
   WORKER_MEMORY_GUIDANCE,
@@ -418,13 +422,14 @@ const ROOT_DYNAMIC_TOOLS = [
     type: "namespace",
     name: "codexnest",
     description:
-      "Message other Nest sessions, publish deliverables, and manage isolated CodexNest child tasks.",
+      "Message other Nest sessions, manage scheduled tasks, publish deliverables, and manage isolated CodexNest child tasks.",
     tools: [
       dynamicTool(
         SESSION_SEND_TOOL.name,
         SESSION_SEND_TOOL.description,
         SESSION_SEND_TOOL.inputSchema,
       ),
+      ...SCHEDULE_TOOLS.map((tool) => dynamicTool(tool.name, tool.description, tool.inputSchema)),
       dynamicTool("publish_artifact", "Publish one standalone final file to the user.", {
         type: "object",
         properties: {
@@ -3246,6 +3251,16 @@ export function registerApi(app: FastifyInstance, services: ApiServices): void {
           .catch(() => undefined);
         return;
       }
+      if (isScheduleToolName(request.params.tool)) {
+        const { threadId, arguments: args, tool } = request.params;
+        const pending = Promise.resolve()
+          .then(() => sessionMessaging.callScheduleTool(threadId, tool, args))
+          .then(dynamicToolSuccess, (error: unknown) => dynamicToolError(safeError(error).message));
+        void (lifecycle?.track(pending, "Scheduled task tool") ?? pending)
+          .then((response) => transport.respond(request.id, response))
+          .catch(() => undefined);
+        return;
+      }
       if (request.params.tool === "publish_artifact") {
         const pending = withKeyLock(teamParentLocks, request.params.threadId, () =>
           handlePublishArtifact(request, store, projection),
@@ -4727,22 +4742,38 @@ export function registerApi(app: FastifyInstance, services: ApiServices): void {
       },
     },
   });
+  const schedules = new ScheduledTaskService({
+    provider: "codex",
+    kanban,
+    ...((process.env.NODE_ENV === "test" || process.env.VITEST) &&
+    !process.env.NEST_SCHEDULES_DATA_DIR
+      ? { dataDir: join(dirname(store.path), "schedules") }
+      : {}),
+    onError: (error) => {
+      app.log.warn({ err: safeError(error) }, "Scheduled task operation failed");
+    },
+  });
+  sessionMessaging.setScheduleTools(schedules);
   projection.setWorkerSummaryProvider(
-    (id) => kanban.workerSummary(id),
+    (id) => ({ ...kanban.workerSummary(id), ...schedules.scheduledRunSummary(id) }),
     (id, turn) => kanban.notifyWorkerCompletion(id, turn),
   );
-  wakeKanban = () => kanban.wake();
+  wakeKanban = () => {
+    kanban.wake();
+    schedules.wake();
+  };
   bridge.on("state", wakeKanban);
-  registerKanbanRoutes(
-    app,
-    kanban,
-    (id) => {
-      const project = store.view().projects.find((item) => item.id === id);
-      if (!project) throw new ProjectNotFoundError("Project not found");
-      return project.path;
-    },
-    "codex",
-  );
+  const resolveProjectPath = (id: string) => {
+    const project = store.view().projects.find((item) => item.id === id);
+    if (!project) throw new ProjectNotFoundError("Project not found");
+    return project.path;
+  };
+  registerKanbanRoutes(app, kanban, resolveProjectPath, "codex");
+  registerScheduleRoutes(app, schedules, {
+    provider: "codex",
+    projectPath: resolveProjectPath,
+    projects: () => store.view().projects,
+  });
   const kanbanThreadEvent = (_sequence: number, event: ServerEvent) => {
     if (event.type === "thread.upserted") {
       if (pendingKanbanArchives.has(event.thread.id) && !event.thread.currentTurnId) {
@@ -4754,6 +4785,11 @@ export function registerApi(app: FastifyInstance, services: ApiServices): void {
         .notifyThread(event.thread.id, event.thread.state, event.thread)
         .catch((error: unknown) => {
           app.log.warn({ err: safeError(error) }, "Kanban session state could not be saved");
+        });
+      void schedules
+        .notifyThread(event.thread.id, event.thread.state, event.thread)
+        .catch((error: unknown) => {
+          app.log.warn({ err: safeError(error) }, "Scheduled run state could not be saved");
         });
     } else if (event.type === "resync.required") {
       void kanban.refreshWorkerSignals().catch((error: unknown) => {
@@ -4776,11 +4812,15 @@ export function registerApi(app: FastifyInstance, services: ApiServices): void {
   };
   bridge.on("notification", kanbanClassifierEvent);
   projection.on("event", kanbanThreadEvent);
-  app.addHook("onReady", () => kanban.initialize());
+  app.addHook("onReady", async () => {
+    await kanban.initialize();
+    await schedules.initialize();
+  });
   app.addHook("onClose", async () => {
     projection.off("event", kanbanThreadEvent);
     bridge.off("notification", kanbanClassifierEvent);
     bridge.off("state", wakeKanban);
+    await schedules.close();
     await kanban.close();
     kanbanClassifiers.clear();
   });

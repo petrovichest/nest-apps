@@ -8,6 +8,7 @@ import type {
   WorkerMemorySaveTarget,
   WorkerSessionSummary,
 } from "./workers.js";
+import type { ScheduledRunSummary } from "./schedules.js";
 export * from "./pasted-text.js";
 
 export type AppProvider = "codex" | "claude" | "gemini" | "open";
@@ -575,6 +576,8 @@ export type ThreadSummary = {
   settings: SessionSettings;
   relation: ThreadRelation;
   workerSession?: WorkerSessionSummary;
+  /** Present on sessions launched by a scheduled task. */
+  scheduledRun?: ScheduledRunSummary;
   /** Latest user-task completion for a Kanban worker root. Null opts in before the first one. */
   workerCompletionNotification?: { id: string; completedAt: number } | null;
   /** The session leads a CodexNest managed team. */
@@ -2326,3 +2329,4 @@ export * from "./codex-accounts.js";
 export * from "./claude-proxy.js";
 export * from "./kanban.js";
 export * from "./workers.js";
+export * from "./schedules.js";

@@ -19,6 +19,7 @@ import type {
   UpdateUserInputDraftRequest,
 } from "@codexnest/protocol";
 import type { UiService } from "./ui-service";
+import type { ScheduledTaskService } from "@nest-apps/kanban";
 import { registerClaudeKanban } from "./kanban";
 import { BrowserExtensionError, type BrowserExtensionServer } from "./browser-extension";
 import { mergeProjectDraft } from "@codexnest/protocol";
@@ -222,6 +223,7 @@ export async function registerUiRoutes(
   app: FastifyInstance,
   ui: UiService,
   browser?: BrowserExtensionServer,
+  onSchedules?: (schedules: ScheduledTaskService) => void,
 ): Promise<() => Promise<void>> {
   const accounts = ui.manager.accounts;
   const voice = new ClaudeVoiceService({
@@ -245,7 +247,7 @@ export async function registerUiRoutes(
     },
   });
   await voice.readSettings();
-  const kanban = await registerClaudeKanban(app, ui, voice);
+  const kanban = await registerClaudeKanban(app, ui, voice, onSchedules);
   const jobs = new UiVoiceJobs(ui, voice);
   await jobs.initialize();
   const syncTranscriptions = new AbortController();

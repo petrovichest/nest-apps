@@ -462,11 +462,13 @@ export class UiService extends EventEmitter {
   private onWorkerCompletion?: WorkerCompletionObserver;
   private workerSummaryProvider?: (
     id: string,
-  ) => Pick<ThreadSummary, "workerSession" | "workerCompletionNotification">;
+  ) => Pick<ThreadSummary, "workerSession" | "workerCompletionNotification" | "scheduledRun">;
   private workerTurnMemory?: (id: string, cwd: string) => Promise<string | undefined>;
 
   setWorkerSummaryProvider(
-    provider: (id: string) => Pick<ThreadSummary, "workerSession" | "workerCompletionNotification">,
+    provider: (
+      id: string,
+    ) => Pick<ThreadSummary, "workerSession" | "workerCompletionNotification" | "scheduledRun">,
     onCompletion: WorkerCompletionObserver,
     turnMemory?: NonNullable<UiService["workerTurnMemory"]>,
   ): void {

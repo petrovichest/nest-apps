@@ -7,6 +7,8 @@ import {
   lastReply,
   readArchitectSkill,
   registerKanbanRoutes,
+  registerScheduleRoutes,
+  ScheduledTaskService,
   kanbanResumeMessageId,
 } from "@nest-apps/kanban";
 import type { Engine } from "./engine";
@@ -23,6 +25,7 @@ export async function registerGeminiKanban(
   app: FastifyInstance,
   engine: Engine,
   voice?: Pick<GeminiVoiceService, "transcribe">,
+  onSchedules?: (schedules: ScheduledTaskService) => void,
 ) {
   const service = new KanbanService({
     onWorkerSessionChanged: (id) => {
@@ -143,25 +146,46 @@ export async function registerGeminiKanban(
       },
     },
   });
+  const schedules = new ScheduledTaskService({
+    provider: "gemini",
+    kanban: service,
+    ...((process.env.NODE_ENV === "test" || process.env.VITEST) &&
+    !process.env.NEST_SCHEDULES_DATA_DIR
+      ? { dataDir: join(engine.config.stateDir, "schedules") }
+      : {}),
+  });
+  onSchedules?.(schedules);
   engine.setWorkerSummaryProvider(
-    (id) => service.workerSummary(id),
+    (id) => ({ ...service.workerSummary(id), ...schedules.scheduledRunSummary(id) }),
     (id, turn) => service.notifyWorkerCompletion(id, turn),
     (id, cwd) => service.workerTurnMemory(id, cwd),
   );
   registerKanbanRoutes(app, service, (id) => engine.project(id).path, "gemini");
+  registerScheduleRoutes(app, schedules, {
+    provider: "gemini",
+    projectPath: (id) => engine.project(id).path,
+    projects: () => engine.data.projects,
+  });
   const observe = (frame: ServerFrame) => {
     if (frame.type !== "event") return;
     if (frame.event.type === "thread.upserted") {
       const { thread } = frame.event;
-      void service.notifyThread(thread.id, boardThreadState(thread), thread).catch(() => undefined);
+      const state = boardThreadState(thread);
+      void service.notifyThread(thread.id, state, thread).catch(() => undefined);
+      void schedules.notifyThread(thread.id, state, thread).catch(() => undefined);
     } else if (frame.event.type === "connection.changed") {
       service.wake();
+      schedules.wake();
     }
   };
   engine.on("frame", observe);
-  app.addHook("onReady", () => service.initialize());
+  app.addHook("onReady", async () => {
+    await service.initialize();
+    await schedules.initialize();
+  });
   app.addHook("onClose", async () => {
     engine.off("frame", observe);
+    await schedules.close();
     await service.close();
   });
   return service;

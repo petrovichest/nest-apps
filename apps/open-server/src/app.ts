@@ -196,9 +196,11 @@ export async function buildApp(engine: Engine) {
     },
     enqueue: (id, input, clientMessageId) => engine.send(id, { input, clientMessageId }, true),
   });
-  await registerWorkflows(app, engine, messaging.send);
+  await registerWorkflows(app, engine, messaging.send, messaging.callScheduleTool);
   const { voice } = await registerVoiceRoutes(app, engine);
-  const kanban = await registerOpenKanban(app, engine, voice);
+  const kanban = await registerOpenKanban(app, engine, voice, (schedules) => {
+    messaging.setScheduleTools(schedules);
+  });
   engine.enableCapabilities({
     browserIntegration: true,
     artifacts: true,

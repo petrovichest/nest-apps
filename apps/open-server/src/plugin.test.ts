@@ -129,4 +129,29 @@ describe("native browser tools", () => {
       args: { action: "screenshot" },
     });
   });
+
+  it("registers all six scheduled task tools and forwards them with native identity", async () => {
+    const f = await fixture();
+    await f.plugin.tool!.schedule_list!.execute({}, f.context("call_sched_list"));
+    await f.plugin.tool!.schedule_memory_update!.execute(
+      { mode: "append", content: "Check passed" },
+      f.context("call_sched_mem"),
+    );
+    await f.plugin.tool!.schedule_propose_create!.execute(
+      {
+        name: "Hourly ping",
+        prompt: "Ping service",
+        schedule: { kind: "interval", everyMinutes: 60 },
+      },
+      f.context("call_sched_create"),
+    );
+    expect(f.requests.map((req) => req.tool)).toEqual([
+      "schedule_list",
+      "schedule_memory_update",
+      "schedule_propose_create",
+    ]);
+    expect(f.plugin.tool!.schedule_get).toBeDefined();
+    expect(f.plugin.tool!.schedule_propose_update).toBeDefined();
+    expect(f.plugin.tool!.schedule_propose_delete).toBeDefined();
+  });
 });

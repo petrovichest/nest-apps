@@ -315,10 +315,12 @@ export class Engine extends EventEmitter {
   private onWorkerCompletion?: WorkerCompletionObserver;
   private workerSummaryProvider?: (
     id: string,
-  ) => Pick<ThreadSummary, "workerSession" | "workerCompletionNotification">;
+  ) => Pick<ThreadSummary, "workerSession" | "workerCompletionNotification" | "scheduledRun">;
 
   setWorkerSummaryProvider(
-    provider: (id: string) => Pick<ThreadSummary, "workerSession" | "workerCompletionNotification">,
+    provider: (
+      id: string,
+    ) => Pick<ThreadSummary, "workerSession" | "workerCompletionNotification" | "scheduledRun">,
     onCompletion: WorkerCompletionObserver,
   ): void {
     this.workerSummaryProvider = provider;

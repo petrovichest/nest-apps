@@ -665,4 +665,83 @@ describe("common OpenNest features", () => {
     expect(second.json().revision).toBe(firstBoard.revision);
     expect(second.json().cards).toHaveLength(2);
   });
+
+  it("supports scheduled tasks REST API, internal plugin tools, and scheduledRun ThreadSummary", async () => {
+    const { app, engine, thread, project, headers } = await api();
+    await app.ready();
+
+    // Propose a task through OpenCode internal tool bridge
+    const proposeRes = await app.inject({
+      method: "POST",
+      url: "/api/v1/internal/tools",
+      headers,
+      payload: {
+        sessionID: thread.id,
+        messageID: "msg_sched_1",
+        callID: "call_sched_1",
+        tool: "schedule_propose_create",
+        args: {
+          name: "OpenNest daily scan",
+          prompt: "Inspect repo status",
+          schedule: { kind: "interval", everyMinutes: 60 },
+        },
+      },
+    });
+    expect(proposeRes.statusCode, proposeRes.body).toBe(200);
+    const { proposalId, approvalUrl } = proposeRes.json<{
+      proposalId: string;
+      approvalUrl: string;
+    }>();
+    expect(approvalUrl).toBe(`/schedules?proposal=${proposalId}`);
+
+    // Approve via REST
+    const approveRes = await app.inject({
+      method: "POST",
+      url: `/api/v1/schedules/proposals/${proposalId}/approve`,
+      headers,
+      payload: {},
+    });
+    expect(approveRes.statusCode, approveRes.body).toBe(200);
+    const task = approveRes.json<{ task: { id: string; name: string } }>().task;
+
+    // Run manually via REST
+    const runRes = await app.inject({
+      method: "POST",
+      url: `/api/v1/schedules/${task.id}/run`,
+      headers,
+    });
+    expect(runRes.statusCode, runRes.body).toBe(200);
+    const run = runRes.json<{ runs: Array<{ id: string; threadId: string }> }>().runs[0]!;
+    expect(engine.summary(run.threadId).scheduledRun).toEqual({
+      scheduleId: task.id,
+      scheduleName: "OpenNest daily scan",
+      runId: run.id,
+    });
+
+    // Kanban board remains empty
+    const board = await app.inject({
+      url: `/api/v1/projects/${project.id}/kanban`,
+      headers,
+    });
+    expect(board.json().cards).toEqual([]);
+
+    // Update memory directly via internal tool from the scheduled run session
+    const memRes = await app.inject({
+      method: "POST",
+      url: "/api/v1/internal/tools",
+      headers,
+      payload: {
+        sessionID: run.threadId,
+        messageID: "msg_sched_2",
+        callID: "call_sched_2",
+        tool: "schedule_memory_update",
+        args: { mode: "replace", content: "Saved from OpenNest tool" },
+      },
+    });
+    expect(memRes.statusCode, memRes.body).toBe(200);
+    expect(memRes.json()).toMatchObject({ ok: true, scheduleId: task.id });
+
+    const fetched = await app.inject({ url: `/api/v1/schedules/${task.id}`, headers });
+    expect(fetched.json().memory).toBe("Saved from OpenNest tool");
+  });
 });

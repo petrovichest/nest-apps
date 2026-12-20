@@ -6,9 +6,12 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import type { FastifyInstance } from "fastify";
 import {
+  isScheduleToolName,
+  SCHEDULE_TOOLS,
   SESSION_MCP_NAME,
   SESSION_SEND_TOOL,
   type KanbanProvider,
+  type ScheduleToolName,
   type ThreadSummary,
 } from "@codexnest/protocol";
 
@@ -37,7 +40,16 @@ type Delivery = {
   messageId: string;
 };
 type Admission = { status: "queued"; messageId: string; session: string };
-type SessionLookup = Pick<ThreadSummary, "archived" | "currentTurnId" | "relation">;
+type SessionLookup = Pick<ThreadSummary, "archived" | "currentTurnId" | "relation"> &
+  Partial<Pick<ThreadSummary, "cwd" | "projectId">>;
+export type ScheduleToolCaller = {
+  callTool(
+    threadId: string,
+    toolName: ScheduleToolName,
+    args: unknown,
+    projectPathOverride?: string,
+  ): Promise<unknown>;
+};
 type Options = {
   provider: KanbanProvider;
   port: number;
@@ -50,6 +62,7 @@ type Options = {
     available(id: string): Promise<boolean>;
     publish(id: string, args: unknown, metadata: unknown): Promise<unknown>;
   };
+  scheduleTools?: ScheduleToolCaller;
 };
 
 function object(value: unknown): Record<string, unknown> {
@@ -225,6 +238,7 @@ async function sendToPeer(directory: string | undefined, delivery: Delivery): Pr
 export function registerSessionMessaging(app: FastifyInstance, options: Options) {
   const directory = socketDirectory();
   let connectedDirectory: string | undefined;
+  let scheduleTools: ScheduleToolCaller | undefined = options.scheduleTools;
   const key = options.credential || randomBytes(32);
   const sessionKey = (id: string) =>
     createHmac("sha256", key)
@@ -383,6 +397,7 @@ export function registerSessionMessaging(app: FastifyInstance, options: Options)
               ...(artifact && (await artifact.available(id))
                 ? [withMeta(artifact.definition)]
                 : []),
+              ...(scheduleTools ? SCHEDULE_TOOLS.map((tool) => withMeta(tool)) : []),
             ],
           });
         }
@@ -396,6 +411,9 @@ export function registerSessionMessaging(app: FastifyInstance, options: Options)
             else if (artifact && params.name === artifact.definition.name) {
               requireSession(options, id);
               receipt = await artifact.publish(id, params.arguments, params._meta);
+            } else if (scheduleTools && isScheduleToolName(params.name)) {
+              requireSession(options, id);
+              receipt = await scheduleTools.callTool(id, params.name, params.arguments);
             } else return error(-32602, "Unknown tool");
             return result({ content: [{ type: "text", text: JSON.stringify(receipt) }] });
           } catch (error) {
@@ -410,6 +428,14 @@ export function registerSessionMessaging(app: FastifyInstance, options: Options)
 
   return {
     send,
+    setScheduleTools(caller: ScheduleToolCaller | undefined) {
+      scheduleTools = caller;
+    },
+    callScheduleTool(threadId: string, toolName: ScheduleToolName, args: unknown) {
+      if (!scheduleTools) throw new Error("Scheduled task tools are unavailable");
+      requireSession(options, threadId);
+      return scheduleTools.callTool(threadId, toolName, args);
+    },
     mcp(threadId: string) {
       const address = app.addresses().find((address) => typeof address === "object");
       return {

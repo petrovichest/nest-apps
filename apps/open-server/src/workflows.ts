@@ -1,4 +1,4 @@
-import { SESSION_SEND_TOOL } from "@codexnest/protocol";
+import { isScheduleToolName, SESSION_SEND_TOOL } from "@codexnest/protocol";
 import type { registerSessionMessaging } from "@nest-apps/kanban";
 import { createHash } from "node:crypto";
 import { access, realpath } from "node:fs/promises";
@@ -1070,6 +1070,7 @@ export function registerWorkflows(
   app: FastifyInstance,
   engine: Engine,
   sendSessionMessage: ReturnType<typeof registerSessionMessaging>["send"],
+  callScheduleTool?: ReturnType<typeof registerSessionMessaging>["callScheduleTool"],
 ) {
   const workflows = new Workflows(engine);
   engine.setWorkflowHooks({
@@ -1117,6 +1118,14 @@ export function registerWorkflows(
           error instanceof Error ? error.message : "Message could not be queued",
           409,
         );
+      }
+    }
+    if (callScheduleTool && isScheduleToolName(tool)) {
+      try {
+        return await callScheduleTool(id, tool, body.args);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : "Scheduled task tool call failed";
+        throw new AppError("conflict", message, 409);
       }
     }
     return workflows.tool(id, tool, body.args, messageId, callId);

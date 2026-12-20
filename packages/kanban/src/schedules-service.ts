@@ -1,0 +1,1560 @@
+import { randomUUID } from "node:crypto";
+import { watch, type FSWatcher } from "node:fs";
+import {
+  SCHEDULED_TASK_MAX_RUNS,
+  SCHEDULED_TASK_MEMORY_MAX_BYTES,
+  WORKER_ARCHITECT_ID,
+  type ApproveScheduledTaskProposalRequest,
+  type ApproveScheduledTaskProposalResponse,
+  type KanbanProvider,
+  type ScheduledRunSummary,
+  type ScheduledTask,
+  type ScheduledTaskAssignee,
+  type ScheduledTaskDraft,
+  type ScheduledTaskMissedPolicy,
+  type ScheduledTaskNotificationPolicy,
+  type ScheduledTaskProposal,
+  type ScheduledTaskProposalResponse,
+  type ScheduledTaskRun,
+  type ScheduledTaskRunTrigger,
+  type ScheduledTaskSpec,
+  type ScheduleToolName,
+  type SessionSettings,
+  type ThreadSummary,
+} from "@codexnest/protocol";
+import { computeNextRunAt, validateScheduleSpec } from "./schedules-cron.js";
+import { ScheduledTaskStore } from "./schedules-store.js";
+import type { KanbanProviderAdapter, KanbanService } from "./service.js";
+import { KanbanError } from "./store.js";
+
+const PROVIDER_NAMES: Record<KanbanProvider, string> = {
+  codex: "CodexNest",
+  claude: "ClaudeNest",
+  gemini: "GeminiNest",
+  open: "OpenNest",
+};
+
+const DEFAULT_TICK_INTERVAL_MS = 15_000;
+const DEFAULT_MISSED_GRACE_MS = 60_000;
+const MAX_NAME_LENGTH = 200;
+const MAX_PROMPT_LENGTH = 40_000;
+const MAX_REASON_LENGTH = 2_000;
+const MAX_RUN_SUMMARY_LENGTH = 2_000;
+const RECENT_RUNS_IN_PROMPT = 5;
+
+export type ScheduledTaskServiceOptions = {
+  provider: KanbanProvider;
+  kanban: KanbanService;
+  adapter?: KanbanProviderAdapter;
+  dataDir?: string;
+  tickIntervalMs?: number;
+  missedGraceMs?: number;
+  watch?: boolean;
+  now?: () => number;
+  resolveThreadProjectPath?: (threadId: string) => string | undefined;
+  onTaskChanged?: (task: ScheduledTask) => void;
+  onError?: (error: unknown) => void;
+};
+
+type ThreadRunEntry = {
+  scheduleId: string;
+  scheduleName: string;
+  runId: string;
+  projectKey: string;
+  running: boolean;
+};
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function requireText(value: unknown, field: string, maxLength: number): string {
+  if (typeof value !== "string" || !value.trim() || value.length > maxLength) {
+    throw new KanbanError(
+      "validation_failed",
+      `${field} must be non-empty text (maximum ${maxLength} characters)`,
+      400,
+    );
+  }
+  return value.trim();
+}
+
+function optionalReason(value: unknown): string | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "string" || value.length > MAX_REASON_LENGTH) {
+    throw new KanbanError(
+      "validation_failed",
+      `reason must be text (maximum ${MAX_REASON_LENGTH} characters)`,
+      400,
+    );
+  }
+  const trimmed = value.trim();
+  return trimmed || undefined;
+}
+
+function validateMemoryText(value: unknown): string {
+  if (typeof value !== "string") {
+    throw new KanbanError("validation_failed", "memory must be a string", 400);
+  }
+  const bytes = Buffer.byteLength(value, "utf8");
+  if (bytes > SCHEDULED_TASK_MEMORY_MAX_BYTES) {
+    throw new KanbanError(
+      "memory_too_large",
+      `Scheduled task memory is ${bytes} bytes, exceeding the ${SCHEDULED_TASK_MEMORY_MAX_BYTES}-byte limit`,
+      400,
+    );
+  }
+  return value;
+}
+
+function defaultMissedPolicy(spec: ScheduledTaskSpec): ScheduledTaskMissedPolicy {
+  return spec.kind === "once" ? "catch_up_once" : "skip";
+}
+
+function validateMissedPolicy(value: unknown, spec: ScheduledTaskSpec): ScheduledTaskMissedPolicy {
+  if (value === undefined) return defaultMissedPolicy(spec);
+  if (value !== "skip" && value !== "catch_up_once") {
+    throw new KanbanError(
+      "validation_failed",
+      'missedPolicy must be "skip" or "catch_up_once"',
+      400,
+    );
+  }
+  return value;
+}
+
+function validateNotificationPolicy(value: unknown): ScheduledTaskNotificationPolicy {
+  if (value === undefined) return "attention";
+  if (value !== "always" && value !== "attention" && value !== "never") {
+    throw new KanbanError(
+      "validation_failed",
+      'notificationPolicy must be "always", "attention", or "never"',
+      400,
+    );
+  }
+  return value;
+}
+
+function validateSessionSettings(value: unknown): SessionSettings {
+  if (!isRecord(value)) {
+    throw new KanbanError("validation_failed", "settings must be an object", 400);
+  }
+  const mode = value.collaborationMode;
+  if (mode !== "default" && mode !== "plan" && mode !== "team") {
+    throw new KanbanError(
+      "validation_failed",
+      'settings.collaborationMode must be "default", "plan", or "team"',
+      400,
+    );
+  }
+  const result: SessionSettings = { collaborationMode: mode };
+  if (value.model !== undefined) {
+    if (typeof value.model !== "string" || !value.model.trim() || value.model.length > 300) {
+      throw new KanbanError("validation_failed", "settings.model must be a non-empty string", 400);
+    }
+    result.model = value.model.trim();
+  }
+  if (value.openRouterEndpoint !== undefined) {
+    if (
+      value.openRouterEndpoint !== null &&
+      (typeof value.openRouterEndpoint !== "string" || value.openRouterEndpoint.length > 300)
+    ) {
+      throw new KanbanError(
+        "validation_failed",
+        "settings.openRouterEndpoint must be a string or null",
+        400,
+      );
+    }
+    result.openRouterEndpoint = value.openRouterEndpoint;
+  }
+  if (value.reasoningEffort !== undefined) {
+    if (
+      typeof value.reasoningEffort !== "string" ||
+      !value.reasoningEffort.trim() ||
+      value.reasoningEffort.length > 100
+    ) {
+      throw new KanbanError(
+        "validation_failed",
+        "settings.reasoningEffort must be a non-empty string",
+        400,
+      );
+    }
+    result.reasoningEffort = value.reasoningEffort.trim();
+  }
+  if (value.serviceTier !== undefined) {
+    if (value.serviceTier !== "fast" && value.serviceTier !== "ultrafast") {
+      throw new KanbanError(
+        "validation_failed",
+        'settings.serviceTier must be "fast" or "ultrafast"',
+        400,
+      );
+    }
+    result.serviceTier = value.serviceTier;
+  }
+  if (value.personality !== undefined) {
+    if (
+      typeof value.personality !== "string" ||
+      !value.personality.trim() ||
+      value.personality.length > 100
+    ) {
+      throw new KanbanError(
+        "validation_failed",
+        "settings.personality must be a non-empty string",
+        400,
+      );
+    }
+    result.personality = value.personality.trim();
+  }
+  return result;
+}
+
+function truncateSummary(text: string | null | undefined): string | null {
+  if (!text) return null;
+  const trimmed = text.trim();
+  if (!trimmed) return null;
+  return trimmed.length > MAX_RUN_SUMMARY_LENGTH
+    ? `${trimmed.slice(0, MAX_RUN_SUMMARY_LENGTH - 3)}...`
+    : trimmed;
+}
+
+export function buildScheduledRunPrompt(
+  task: ScheduledTask,
+  run: ScheduledTaskRun,
+  priorRuns: readonly ScheduledTaskRun[],
+): string {
+  const headerLines = [
+    "[Запуск задачи по расписанию]",
+    `Задача: ${task.name}`,
+    `ID задачи: ${task.id}`,
+    `ID запуска: ${run.id}`,
+    `Триггер: ${run.trigger}`,
+    `Время запуска (UTC): ${new Date(run.startedAt).toISOString()}`,
+    ...(task.schedule.kind === "cron" && task.schedule.timezone
+      ? [`Часовой пояс расписания: ${task.schedule.timezone}`]
+      : []),
+    "",
+    "У этой задачи есть собственная постоянная Markdown-память (до 64 КБ). Используй инструмент `schedule_memory_update` (работает напрямую без подтверждения пользователя; режимы `replace`, `append`, `patch`), чтобы сохранять итоги запуска, курсоры, наблюдения и состояние для будущих запусков.",
+  ];
+
+  const sections: string[] = [headerLines.join("\n")];
+
+  if (task.memory.trim()) {
+    sections.push(`## Память задачи\n\n${task.memory.trim()}`);
+  }
+
+  const recent = priorRuns.slice(0, RECENT_RUNS_IN_PROMPT);
+  if (recent.length > 0) {
+    const runLines = recent.map((entry) => {
+      const when = new Date(entry.startedAt).toISOString();
+      const detail = entry.error
+        ? `Ошибка: ${entry.error}`
+        : entry.summary
+          ? entry.summary.replace(/\s+/g, " ").slice(0, 300)
+          : "(нет сводки)";
+      return `- ${when} | ${entry.status} | ${detail}`;
+    });
+    sections.push(`## Последние запуски\n\n${runLines.join("\n")}`);
+  }
+
+  sections.push(`## Задание\n\n${task.prompt}`);
+  return sections.join("\n\n");
+}
+
+function extractDraftOverrides(body: unknown): ScheduledTaskDraft {
+  if (!isRecord(body)) return {};
+  const source = isRecord(body.draft) ? { ...body, ...body.draft } : body;
+  const draft: ScheduledTaskDraft = {};
+  if (source.name !== undefined) draft.name = source.name as string;
+  if (source.prompt !== undefined) draft.prompt = source.prompt as string;
+  if (source.schedule !== undefined) draft.schedule = source.schedule as ScheduledTaskSpec;
+  if (source.missedPolicy !== undefined)
+    draft.missedPolicy = source.missedPolicy as ScheduledTaskMissedPolicy;
+  if (source.notificationPolicy !== undefined)
+    draft.notificationPolicy = source.notificationPolicy as ScheduledTaskNotificationPolicy;
+  if (source.assignee !== undefined) draft.assignee = source.assignee as ScheduledTaskAssignee;
+  if (source.enabled !== undefined) draft.enabled = source.enabled as boolean;
+  if (source.memory !== undefined) draft.memory = source.memory as string;
+  return draft;
+}
+
+export class ScheduledTaskService {
+  readonly store: ScheduledTaskStore;
+  readonly provider: KanbanProvider;
+  private readonly kanban: KanbanService;
+  private readonly adapter: KanbanProviderAdapter;
+  private readonly tickIntervalMs: number;
+  private readonly missedGraceMs: number;
+  private readonly watchEnabled: boolean;
+  private readonly now: () => number;
+  private readonly resolveThreadProjectPath?: (threadId: string) => string | undefined;
+  private readonly onTaskChanged?: (task: ScheduledTask) => void;
+  private readonly onError?: (error: unknown) => void;
+
+  private watcher: FSWatcher | null = null;
+  private timer: ReturnType<typeof setInterval> | null = null;
+  private closed = true;
+  private ticking = false;
+  private tickAgain = false;
+  private activeTick: Promise<void> | null = null;
+  private readonly pending = new Set<Promise<unknown>>();
+  private readonly launchingTasks = new Set<string>();
+  private readonly finalizingRuns = new Set<string>();
+  private readonly threadRuns = new Map<string, ThreadRunEntry>();
+
+  constructor(options: ScheduledTaskServiceOptions) {
+    this.provider = options.provider;
+    this.kanban = options.kanban;
+    this.adapter = options.adapter ?? options.kanban.adapter;
+    this.store = new ScheduledTaskStore(options.dataDir);
+    this.tickIntervalMs = options.tickIntervalMs ?? DEFAULT_TICK_INTERVAL_MS;
+    this.missedGraceMs = options.missedGraceMs ?? DEFAULT_MISSED_GRACE_MS;
+    this.watchEnabled = options.watch ?? this.tickIntervalMs > 0;
+    this.now = options.now ?? (() => Date.now());
+    this.resolveThreadProjectPath = options.resolveThreadProjectPath;
+    this.onTaskChanged = options.onTaskChanged;
+    this.onError = options.onError;
+  }
+
+  async initialize(): Promise<void> {
+    this.closed = false;
+    await this.store.initialize();
+    await this.refreshIndex();
+    if (this.watchEnabled) this.startWatcher();
+    if (this.tickIntervalMs > 0) {
+      this.timer = setInterval(() => {
+        this.wake();
+      }, this.tickIntervalMs);
+      this.timer.unref?.();
+      this.wake();
+    }
+  }
+
+  async close(): Promise<void> {
+    this.closed = true;
+    if (this.timer) {
+      clearInterval(this.timer);
+      this.timer = null;
+    }
+    if (this.watcher) {
+      this.watcher.close();
+      this.watcher = null;
+    }
+    await Promise.allSettled([...this.pending]);
+  }
+
+  wake(): void {
+    if (this.closed || (this.tickIntervalMs <= 0 && !this.watchEnabled)) return;
+    if (this.ticking) {
+      this.tickAgain = true;
+      return;
+    }
+    const work = this.runTickLoop();
+    this.track(work);
+  }
+
+  /** Run a single serialized tick (waits for any active tick loop before executing). */
+  async tick(): Promise<void> {
+    while (this.activeTick) {
+      await this.activeTick;
+    }
+    const run = this.tickOnce();
+    this.activeTick = run;
+    try {
+      await run;
+    } finally {
+      if (this.activeTick === run) this.activeTick = null;
+    }
+  }
+
+  private async tickOnce(): Promise<void> {
+    const tasks = await this.store.readAll();
+    this.syncIndex(tasks);
+    const currentNow = this.now();
+
+    for (const task of tasks) {
+      if (task.provider !== this.provider) continue;
+      if (this.launchingTasks.has(task.id)) continue;
+
+      let activeTask = task;
+      if (activeTask.runningRunId) {
+        activeTask = await this.reconcileRunningRun(activeTask);
+      }
+
+      if (
+        !activeTask.enabled ||
+        activeTask.nextRunAt === null ||
+        activeTask.nextRunAt > currentNow
+      ) {
+        continue;
+      }
+
+      if (activeTask.runningRunId) {
+        await this.recordSkippedOverlap(activeTask.id, currentNow);
+        continue;
+      }
+
+      const lateBy = currentNow - activeTask.nextRunAt;
+      if (lateBy > this.missedGraceMs && activeTask.missedPolicy === "skip") {
+        await this.recordSkippedMissed(activeTask.id, currentNow);
+        continue;
+      }
+
+      if (this.adapter.available?.() === false) continue;
+
+      const trigger: ScheduledTaskRunTrigger =
+        lateBy > this.missedGraceMs ? "catch_up" : "schedule";
+      try {
+        await this.launchRun(activeTask.id, trigger);
+      } catch (error) {
+        this.onError?.(error);
+      }
+    }
+  }
+
+  scheduledRunSummary(threadId: string): { scheduledRun?: ScheduledRunSummary } {
+    const entry = this.threadRuns.get(threadId);
+    if (!entry) return {};
+    return {
+      scheduledRun: {
+        scheduleId: entry.scheduleId,
+        scheduleName: entry.scheduleName,
+        runId: entry.runId,
+      },
+    };
+  }
+
+  scheduleIdByThread(threadId: string): string | undefined {
+    return this.threadRuns.get(threadId)?.scheduleId;
+  }
+
+  async notifyThread(
+    threadId: string,
+    state: string,
+    thread?: Pick<ThreadSummary, "id" | "state" | "currentTurnId">,
+  ): Promise<void> {
+    if (this.closed) return;
+    const entry = this.threadRuns.get(threadId);
+    if (!entry || !entry.running) return;
+    const effectiveState =
+      thread?.currentTurnId && (state === "completed" || state === "idle") ? "running" : state;
+    if (
+      effectiveState === "completed" ||
+      effectiveState === "failed" ||
+      effectiveState === "interrupted"
+    ) {
+      await this.finalizeRun(entry.scheduleId, entry.runId, threadId, effectiveState);
+    }
+  }
+
+  async listTasks(filter?: { projectPath?: string }): Promise<ScheduledTask[]> {
+    const tasks = await this.store.readAll();
+    this.syncIndex(tasks);
+    if (!filter?.projectPath) return tasks;
+    const key = await this.resolveProjectKey(filter.projectPath);
+    return tasks.filter(
+      (task) => task.projectKey === key || task.projectPath === filter.projectPath,
+    );
+  }
+
+  async getTask(id: string): Promise<ScheduledTask> {
+    const task = await this.store.get(id);
+    if (!task) throw new KanbanError("not_found", "Scheduled task not found", 404);
+    this.indexTask(task);
+    return task;
+  }
+
+  async createTask(input: {
+    projectPath: string;
+    name: string;
+    prompt: string;
+    schedule: ScheduledTaskSpec;
+    missedPolicy?: ScheduledTaskMissedPolicy;
+    notificationPolicy?: ScheduledTaskNotificationPolicy;
+    assignee?: ScheduledTaskAssignee;
+    enabled?: boolean;
+    memory?: string;
+    provider?: KanbanProvider;
+  }): Promise<ScheduledTask> {
+    const identity = await this.store.projectIdentity(input.projectPath);
+    const now = this.now();
+    const name = requireText(input.name, "name", MAX_NAME_LENGTH);
+    const prompt = requireText(input.prompt, "prompt", MAX_PROMPT_LENGTH);
+    const schedule = validateScheduleSpec(input.schedule, now);
+    const missedPolicy = validateMissedPolicy(input.missedPolicy, schedule);
+    const notificationPolicy = validateNotificationPolicy(input.notificationPolicy);
+    const assignee = await this.validateAssignee(input.assignee, identity.id);
+    const enabled = input.enabled === undefined ? true : Boolean(input.enabled);
+    const memory = input.memory === undefined ? "" : validateMemoryText(input.memory);
+    const provider = input.provider ?? this.provider;
+
+    const task: ScheduledTask = {
+      id: randomUUID(),
+      projectKey: identity.id,
+      projectPath: identity.path,
+      name,
+      prompt,
+      schedule,
+      missedPolicy,
+      notificationPolicy,
+      provider,
+      assignee,
+      enabled,
+      completedAt: null,
+      nextRunAt: enabled ? computeNextRunAt(schedule, now) : null,
+      lastRunAt: null,
+      lastRunStatus: null,
+      runningRunId: null,
+      memory,
+      memoryUpdatedAt: memory ? now : null,
+      runs: [],
+      revision: 1,
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    await this.store.update((tasks) => {
+      tasks[task.id] = task;
+    });
+    this.indexTask(task);
+    this.onTaskChanged?.(task);
+    if (task.enabled && task.provider === this.provider) this.wake();
+    return task;
+  }
+
+  async updateTask(
+    id: string,
+    patch: {
+      revision?: number;
+      name?: string;
+      prompt?: string;
+      schedule?: ScheduledTaskSpec;
+      missedPolicy?: ScheduledTaskMissedPolicy;
+      notificationPolicy?: ScheduledTaskNotificationPolicy;
+      assignee?: ScheduledTaskAssignee;
+      enabled?: boolean;
+      memory?: string;
+    },
+  ): Promise<ScheduledTask> {
+    const existing = await this.getTask(id);
+    const now = this.now();
+    const nextName =
+      patch.name !== undefined ? requireText(patch.name, "name", MAX_NAME_LENGTH) : undefined;
+    const nextPrompt =
+      patch.prompt !== undefined
+        ? requireText(patch.prompt, "prompt", MAX_PROMPT_LENGTH)
+        : undefined;
+    const nextSchedule =
+      patch.schedule !== undefined ? validateScheduleSpec(patch.schedule, now) : undefined;
+    const effectiveSchedule = nextSchedule ?? existing.schedule;
+    const nextMissedPolicy =
+      patch.missedPolicy !== undefined
+        ? validateMissedPolicy(patch.missedPolicy, effectiveSchedule)
+        : undefined;
+    const nextNotificationPolicy =
+      patch.notificationPolicy !== undefined
+        ? validateNotificationPolicy(patch.notificationPolicy)
+        : undefined;
+    const nextAssignee =
+      patch.assignee !== undefined
+        ? await this.validateAssignee(patch.assignee, existing.projectKey)
+        : undefined;
+    const nextMemory = patch.memory !== undefined ? validateMemoryText(patch.memory) : undefined;
+    if (patch.enabled !== undefined && typeof patch.enabled !== "boolean") {
+      throw new KanbanError("validation_failed", "enabled must be a boolean", 400);
+    }
+
+    const updated = await this.store.update((tasks) => {
+      const task = tasks[id];
+      if (!task) throw new KanbanError("not_found", "Scheduled task not found", 404);
+      if (patch.revision !== undefined && task.revision !== patch.revision) {
+        throw new KanbanError(
+          "schedule_changed",
+          "Scheduled task changed; reload before saving",
+          409,
+        );
+      }
+
+      const wasEnabled = task.enabled;
+      if (nextName !== undefined) task.name = nextName;
+      if (nextPrompt !== undefined) task.prompt = nextPrompt;
+      if (nextSchedule !== undefined) {
+        task.schedule = nextSchedule;
+        if (nextSchedule.kind === "once") task.completedAt = null;
+      }
+      if (nextMissedPolicy !== undefined) task.missedPolicy = nextMissedPolicy;
+      if (nextNotificationPolicy !== undefined) task.notificationPolicy = nextNotificationPolicy;
+      if (nextAssignee !== undefined) task.assignee = nextAssignee;
+      if (patch.enabled !== undefined) task.enabled = patch.enabled;
+      if (nextMemory !== undefined) {
+        task.memory = nextMemory;
+        task.memoryUpdatedAt = now;
+      }
+
+      if (!task.enabled) {
+        task.nextRunAt = null;
+      } else if (nextSchedule !== undefined || !wasEnabled || task.nextRunAt === null) {
+        if (task.schedule.kind === "once") task.completedAt = null;
+        task.nextRunAt = computeNextRunAt(task.schedule, now);
+      }
+
+      task.revision++;
+      task.updatedAt = now;
+      return structuredClone(task);
+    });
+
+    this.indexTask(updated);
+    this.onTaskChanged?.(updated);
+    if (updated.enabled && updated.provider === this.provider) this.wake();
+    return updated;
+  }
+
+  async transferTask(
+    id: string,
+    input?: { assignee?: ScheduledTaskAssignee },
+  ): Promise<ScheduledTask> {
+    const existing = await this.getTask(id);
+    const now = this.now();
+    let nextAssignee: ScheduledTaskAssignee;
+    if (input?.assignee !== undefined) {
+      nextAssignee = await this.validateAssignee(input.assignee, existing.projectKey);
+    } else if (existing.assignee.kind === "worker") {
+      // Workers are shared across Nest apps; verify it is still valid for this project.
+      nextAssignee = await this.validateAssignee(existing.assignee, existing.projectKey);
+    } else {
+      // Previous app's session settings (model IDs, etc.) do not apply to the new app.
+      nextAssignee = { kind: "session" };
+    }
+
+    const updated = await this.store.update((tasks) => {
+      const task = tasks[id];
+      if (!task) throw new KanbanError("not_found", "Scheduled task not found", 404);
+      task.provider = this.provider;
+      task.assignee = nextAssignee;
+      if (task.enabled && task.nextRunAt === null && task.schedule.kind !== "once") {
+        task.nextRunAt = computeNextRunAt(task.schedule, now);
+      }
+      task.revision++;
+      task.updatedAt = now;
+      return structuredClone(task);
+    });
+
+    this.indexTask(updated);
+    this.onTaskChanged?.(updated);
+    if (updated.enabled) this.wake();
+    return updated;
+  }
+
+  async updateMemory(id: string, memory: string): Promise<ScheduledTask> {
+    const validated = validateMemoryText(memory);
+    const now = this.now();
+    const updated = await this.store.update((tasks) => {
+      const task = tasks[id];
+      if (!task) throw new KanbanError("not_found", "Scheduled task not found", 404);
+      task.memory = validated;
+      task.memoryUpdatedAt = now;
+      task.revision++;
+      task.updatedAt = now;
+      return structuredClone(task);
+    });
+    this.onTaskChanged?.(updated);
+    return updated;
+  }
+
+  async mutateMemory(
+    id: string,
+    input: { mode: "replace" | "append" | "patch"; content: string; oldText?: string },
+  ): Promise<{
+    scheduleId: string;
+    bytes: number;
+    maxBytes: number;
+    memoryUpdatedAt: number;
+  }> {
+    if (input.mode !== "replace" && input.mode !== "append" && input.mode !== "patch") {
+      throw new KanbanError(
+        "validation_failed",
+        'mode must be "replace", "append", or "patch"',
+        400,
+      );
+    }
+    if (typeof input.content !== "string") {
+      throw new KanbanError("validation_failed", "content must be a string", 400);
+    }
+    const now = this.now();
+    const result = await this.store.update((tasks) => {
+      const task = tasks[id];
+      if (!task) throw new KanbanError("not_found", "Scheduled task not found", 404);
+      let nextMemory: string;
+      if (input.mode === "replace") {
+        nextMemory = input.content;
+      } else if (input.mode === "append") {
+        if (!task.memory) {
+          nextMemory = input.content;
+        } else if (!input.content) {
+          nextMemory = task.memory;
+        } else {
+          const separator = task.memory.endsWith("\n") ? "\n" : "\n\n";
+          nextMemory = `${task.memory}${separator}${input.content}`;
+        }
+      } else {
+        if (typeof input.oldText !== "string" || !input.oldText) {
+          throw new KanbanError(
+            "validation_failed",
+            'oldText must be a non-empty string when mode="patch"',
+            400,
+          );
+        }
+        const first = task.memory.indexOf(input.oldText);
+        if (first < 0) {
+          throw new KanbanError(
+            "memory_not_found",
+            "oldText was not found in scheduled task memory",
+            409,
+          );
+        }
+        const second = task.memory.indexOf(input.oldText, first + 1);
+        if (second >= 0) {
+          throw new KanbanError(
+            "memory_ambiguous",
+            "oldText matched multiple locations in scheduled task memory; pass a more unique fragment",
+            409,
+          );
+        }
+        nextMemory =
+          task.memory.slice(0, first) +
+          input.content +
+          task.memory.slice(first + input.oldText.length);
+      }
+
+      validateMemoryText(nextMemory);
+      task.memory = nextMemory;
+      task.memoryUpdatedAt = now;
+      task.revision++;
+      task.updatedAt = now;
+      return {
+        task: structuredClone(task),
+        bytes: Buffer.byteLength(nextMemory, "utf8"),
+      };
+    });
+
+    this.onTaskChanged?.(result.task);
+    return {
+      scheduleId: id,
+      bytes: result.bytes,
+      maxBytes: SCHEDULED_TASK_MEMORY_MAX_BYTES,
+      memoryUpdatedAt: now,
+    };
+  }
+
+  async deleteTask(id: string): Promise<{ deleted: true; id: string }> {
+    await this.store.update((tasks) => {
+      if (!Object.hasOwn(tasks, id)) {
+        throw new KanbanError("not_found", "Scheduled task not found", 404);
+      }
+      delete tasks[id];
+    });
+    for (const [threadId, entry] of this.threadRuns.entries()) {
+      if (entry.scheduleId === id) this.threadRuns.delete(threadId);
+    }
+    return { deleted: true, id };
+  }
+
+  async runNow(id: string): Promise<ScheduledTask> {
+    let task = await this.getTask(id);
+    if (task.provider !== this.provider) {
+      throw new KanbanError(
+        "provider_mismatch",
+        `This scheduled task belongs to ${PROVIDER_NAMES[task.provider]}. Transfer it to ${PROVIDER_NAMES[this.provider]} before running it here.`,
+        409,
+      );
+    }
+    if (task.runningRunId) {
+      task = await this.reconcileRunningRun(task);
+    }
+    if (task.runningRunId || this.launchingTasks.has(id)) {
+      throw new KanbanError("already_running", "Scheduled task is already running", 409);
+    }
+    if (this.adapter.available?.() === false) {
+      throw new KanbanError("app_server_unavailable", "The session engine is not ready", 503);
+    }
+    return this.launchRun(id, "manual");
+  }
+
+  async createProposal(input: {
+    action: "create" | "update" | "delete";
+    projectPath: string;
+    createdByThreadId?: string;
+    targetId?: string;
+    reason?: string;
+    draft?: ScheduledTaskDraft;
+  }): Promise<{ proposal: ScheduledTaskProposal; approvalUrl: string }> {
+    const identity = await this.store.projectIdentity(input.projectPath);
+    const now = this.now();
+    const reason = optionalReason(input.reason);
+    let target: { id: string; revision: number } | undefined;
+    let validatedDraft: ScheduledTaskDraft | undefined;
+
+    if (input.action === "create") {
+      const raw = input.draft;
+      if (!raw) throw new KanbanError("validation_failed", "draft is required for create", 400);
+      const schedule = validateScheduleSpec(raw.schedule, now);
+      const assignee =
+        raw.assignee !== undefined
+          ? await this.validateAssignee(raw.assignee, identity.id)
+          : { kind: "session" as const };
+      validatedDraft = {
+        name: requireText(raw.name, "name", MAX_NAME_LENGTH),
+        prompt: requireText(raw.prompt, "prompt", MAX_PROMPT_LENGTH),
+        schedule,
+        missedPolicy: validateMissedPolicy(raw.missedPolicy, schedule),
+        notificationPolicy: validateNotificationPolicy(raw.notificationPolicy),
+        assignee,
+        enabled: raw.enabled === undefined ? true : Boolean(raw.enabled),
+        ...(raw.memory !== undefined ? { memory: validateMemoryText(raw.memory) } : {}),
+      };
+    } else {
+      if (!input.targetId) {
+        throw new KanbanError("validation_failed", "scheduleId is required", 400);
+      }
+      const existing = await this.getTask(input.targetId);
+      if (existing.projectKey !== identity.id) {
+        throw new KanbanError("not_found", "Scheduled task not found in the current project", 404);
+      }
+      target = { id: existing.id, revision: existing.revision };
+      if (input.action === "update") {
+        const raw = input.draft ?? {};
+        validatedDraft = {};
+        if (raw.name !== undefined) {
+          validatedDraft.name = requireText(raw.name, "name", MAX_NAME_LENGTH);
+        }
+        if (raw.prompt !== undefined) {
+          validatedDraft.prompt = requireText(raw.prompt, "prompt", MAX_PROMPT_LENGTH);
+        }
+        const effectiveSchedule =
+          raw.schedule !== undefined ? validateScheduleSpec(raw.schedule, now) : existing.schedule;
+        if (raw.schedule !== undefined) validatedDraft.schedule = effectiveSchedule;
+        if (raw.missedPolicy !== undefined) {
+          validatedDraft.missedPolicy = validateMissedPolicy(raw.missedPolicy, effectiveSchedule);
+        }
+        if (raw.notificationPolicy !== undefined) {
+          validatedDraft.notificationPolicy = validateNotificationPolicy(raw.notificationPolicy);
+        }
+        if (raw.assignee !== undefined) {
+          validatedDraft.assignee = await this.validateAssignee(raw.assignee, existing.projectKey);
+        }
+        if (raw.enabled !== undefined) {
+          if (typeof raw.enabled !== "boolean") {
+            throw new KanbanError("validation_failed", "enabled must be a boolean", 400);
+          }
+          validatedDraft.enabled = raw.enabled;
+        }
+        if (raw.memory !== undefined) {
+          validatedDraft.memory = validateMemoryText(raw.memory);
+        }
+        if (Object.keys(validatedDraft).length === 0) {
+          throw new KanbanError(
+            "validation_failed",
+            "Provide at least one field to update in the proposal",
+            400,
+          );
+        }
+      }
+    }
+
+    const proposal: ScheduledTaskProposal = {
+      id: randomUUID(),
+      action: input.action,
+      projectKey: identity.id,
+      projectPath: identity.path,
+      provider: this.provider,
+      ...(input.createdByThreadId ? { createdByThreadId: input.createdByThreadId } : {}),
+      createdAt: now,
+      ...(target ? { target } : {}),
+      ...(reason ? { reason } : {}),
+      ...(validatedDraft ? { draft: validatedDraft } : {}),
+    };
+    await this.store.saveProposal(proposal);
+    return {
+      proposal,
+      approvalUrl: `/schedules?proposal=${proposal.id}`,
+    };
+  }
+
+  async getProposal(proposalId: string): Promise<ScheduledTaskProposalResponse> {
+    const proposal = await this.store.getProposal(proposalId);
+    if (!proposal) {
+      throw new KanbanError(
+        "schedule_proposal_not_found",
+        "Scheduled task proposal not found",
+        404,
+      );
+    }
+    const targetTask = proposal.target
+      ? ((await this.store.get(proposal.target.id)) ?? undefined)
+      : undefined;
+    return targetTask ? { proposal, targetTask } : { proposal };
+  }
+
+  async approveProposal(
+    proposalId: string,
+    body?: ApproveScheduledTaskProposalRequest,
+  ): Promise<ApproveScheduledTaskProposalResponse> {
+    const proposal = await this.store.getProposal(proposalId);
+    if (!proposal) {
+      throw new KanbanError(
+        "schedule_proposal_not_found",
+        "Scheduled task proposal not found",
+        404,
+      );
+    }
+    const overrides = extractDraftOverrides(body);
+
+    if (proposal.action === "create") {
+      const merged: ScheduledTaskDraft = { ...proposal.draft, ...overrides };
+      const provider = overrides.assignee !== undefined ? this.provider : proposal.provider;
+      const task = await this.createTask({
+        projectPath: proposal.projectPath,
+        name: merged.name as string,
+        prompt: merged.prompt as string,
+        schedule: merged.schedule as ScheduledTaskSpec,
+        missedPolicy: merged.missedPolicy,
+        notificationPolicy: merged.notificationPolicy,
+        assignee: merged.assignee,
+        enabled: merged.enabled,
+        memory: merged.memory,
+        provider,
+      });
+      await this.store.deleteProposal(proposalId);
+      return { action: "create", task };
+    }
+
+    if (!proposal.target) {
+      throw new KanbanError("invalid_state", "Proposal is missing target task reference", 500);
+    }
+
+    if (proposal.action === "update") {
+      const merged: ScheduledTaskDraft = { ...proposal.draft, ...overrides };
+      const task = await this.updateTask(proposal.target.id, {
+        revision: proposal.target.revision,
+        ...merged,
+      });
+      await this.store.deleteProposal(proposalId);
+      return { action: "update", task };
+    }
+
+    // action === "delete"
+    const existing = await this.getTask(proposal.target.id);
+    if (existing.revision !== proposal.target.revision) {
+      throw new KanbanError(
+        "schedule_changed",
+        "Scheduled task changed since this proposal was created",
+        409,
+      );
+    }
+    await this.deleteTask(proposal.target.id);
+    await this.store.deleteProposal(proposalId);
+    return { action: "delete", deletedId: proposal.target.id };
+  }
+
+  async rejectProposal(proposalId: string): Promise<{ rejected: true; proposalId: string }> {
+    const removed = await this.store.deleteProposal(proposalId);
+    if (!removed) {
+      throw new KanbanError(
+        "schedule_proposal_not_found",
+        "Scheduled task proposal not found",
+        404,
+      );
+    }
+    return { rejected: true, proposalId };
+  }
+
+  async callTool(
+    threadId: string,
+    toolName: ScheduleToolName,
+    rawArgs: unknown,
+    projectPathOverride?: string,
+  ): Promise<unknown> {
+    const args = isRecord(rawArgs) ? rawArgs : {};
+
+    if (toolName === "schedule_memory_update") {
+      const explicitId = typeof args.scheduleId === "string" ? args.scheduleId.trim() : "";
+      const ownScheduleId = this.scheduleIdByThread(threadId);
+      const targetId = explicitId || ownScheduleId;
+      if (!targetId) {
+        throw new KanbanError(
+          "schedule_not_found",
+          "This session is not a scheduled task run; pass scheduleId explicitly",
+          400,
+        );
+      }
+      const task = await this.getTask(targetId);
+      if (targetId !== ownScheduleId) {
+        const projectPath = projectPathOverride ?? this.projectPathForThread(threadId);
+        if (!projectPath) {
+          throw new KanbanError("invalid_project", "Unable to determine session project", 400);
+        }
+        const projectKey = await this.resolveProjectKey(projectPath);
+        if (task.projectKey !== projectKey) {
+          throw new KanbanError(
+            "not_found",
+            "Scheduled task not found in the current project",
+            404,
+          );
+        }
+      }
+      const updated = await this.mutateMemory(targetId, {
+        mode: args.mode as "replace" | "append" | "patch",
+        content: args.content as string,
+        oldText: typeof args.oldText === "string" ? args.oldText : undefined,
+      });
+      return { ok: true, ...updated };
+    }
+
+    const projectPath = projectPathOverride ?? this.projectPathForThread(threadId);
+    if (!projectPath) {
+      throw new KanbanError(
+        "invalid_project",
+        "Scheduled task tools require a session attached to a project directory",
+        400,
+      );
+    }
+    const identity = await this.store.projectIdentity(projectPath);
+
+    switch (toolName) {
+      case "schedule_list": {
+        const includeDisabled = args.includeDisabled !== false;
+        const tasks = (await this.listTasks({ projectPath: identity.path })).filter(
+          (task) => includeDisabled || task.enabled,
+        );
+        const workers = (await this.kanban.workers.list(identity.id))
+          .filter((worker) => worker.id !== WORKER_ARCHITECT_ID)
+          .map(({ id, name, role }) => ({ id, name, role }));
+        const models = (this.adapter.models?.() ?? []).map(
+          ({ id, displayName, reasoningEfforts }) => ({
+            id,
+            displayName,
+            reasoningEfforts: reasoningEfforts.map(({ value }) => value),
+          }),
+        );
+        return {
+          provider: this.provider,
+          projectPath: identity.path,
+          projectKey: identity.id,
+          tasks: tasks.map((task) => ({
+            id: task.id,
+            name: task.name,
+            schedule: task.schedule,
+            provider: task.provider,
+            assignee: task.assignee,
+            enabled: task.enabled,
+            nextRunAt: task.nextRunAt,
+            lastRunAt: task.lastRunAt,
+            lastRunStatus: task.lastRunStatus,
+            runningRunId: task.runningRunId,
+            memoryBytes: Buffer.byteLength(task.memory, "utf8"),
+            runCount: task.runs.length,
+            revision: task.revision,
+          })),
+          workers,
+          models,
+        };
+      }
+      case "schedule_get": {
+        const scheduleId = requireText(args.scheduleId, "scheduleId", 200);
+        const task = await this.getTask(scheduleId);
+        if (task.projectKey !== identity.id && this.scheduleIdByThread(threadId) !== scheduleId) {
+          throw new KanbanError(
+            "not_found",
+            "Scheduled task not found in the current project",
+            404,
+          );
+        }
+        return task;
+      }
+      case "schedule_propose_create": {
+        const { proposal, approvalUrl } = await this.createProposal({
+          action: "create",
+          projectPath: identity.path,
+          createdByThreadId: threadId,
+          reason: typeof args.reason === "string" ? args.reason : undefined,
+          draft: extractDraftOverrides(args),
+        });
+        return {
+          proposalId: proposal.id,
+          approvalUrl,
+          message: `Предложение создано. Покажи пользователю кликабельную Markdown-ссылку без обратных кавычек: [Подтвердить задачу по расписанию](${approvalUrl})`,
+        };
+      }
+      case "schedule_propose_update": {
+        const scheduleId = requireText(args.scheduleId, "scheduleId", 200);
+        const { proposal, approvalUrl } = await this.createProposal({
+          action: "update",
+          projectPath: identity.path,
+          createdByThreadId: threadId,
+          targetId: scheduleId,
+          reason: typeof args.reason === "string" ? args.reason : undefined,
+          draft: extractDraftOverrides(args),
+        });
+        return {
+          proposalId: proposal.id,
+          approvalUrl,
+          message: `Предложение на изменение создано. Покажи пользователю кликабельную Markdown-ссылку без обратных кавычек: [Подтвердить изменение задачи](${approvalUrl})`,
+        };
+      }
+      case "schedule_propose_delete": {
+        const scheduleId = requireText(args.scheduleId, "scheduleId", 200);
+        const { proposal, approvalUrl } = await this.createProposal({
+          action: "delete",
+          projectPath: identity.path,
+          createdByThreadId: threadId,
+          targetId: scheduleId,
+          reason: typeof args.reason === "string" ? args.reason : undefined,
+        });
+        return {
+          proposalId: proposal.id,
+          approvalUrl,
+          message: `Предложение на удаление создано. Покажи пользователю кликабельную Markdown-ссылку без обратных кавычек: [Подтвердить удаление задачи](${approvalUrl})`,
+        };
+      }
+    }
+  }
+
+  private projectPathForThread(threadId: string): string | undefined {
+    const custom = this.resolveThreadProjectPath?.(threadId);
+    if (custom) return custom;
+    const summary = this.adapter.threadSummary?.(threadId) as
+      (Partial<Pick<ThreadSummary, "projectId" | "cwd">> & { id: string }) | undefined;
+    if (!summary) return undefined;
+    if (summary.projectId) {
+      const project = this.adapter.projects?.().find((item) => item.id === summary.projectId);
+      if (project?.path) return project.path;
+    }
+    return summary.cwd || undefined;
+  }
+
+  private async resolveProjectKey(projectPath: string): Promise<string> {
+    try {
+      return (await this.store.projectIdentity(projectPath)).id;
+    } catch {
+      // Fallback if directory was removed after task creation.
+      const tasks = await this.store.readAll();
+      const matched = tasks.find((task) => task.projectPath === projectPath);
+      if (matched) return matched.projectKey;
+      throw new KanbanError("invalid_project", "Project directory not found", 400);
+    }
+  }
+
+  private async validateAssignee(
+    value: unknown,
+    projectKey: string,
+  ): Promise<ScheduledTaskAssignee> {
+    if (value === undefined) return { kind: "session" };
+    if (!isRecord(value)) {
+      throw new KanbanError("validation_failed", "assignee must be an object", 400);
+    }
+    if (value.kind === "session") {
+      if (value.settings === undefined) return { kind: "session" };
+      return { kind: "session", settings: validateSessionSettings(value.settings) };
+    }
+    if (value.kind === "worker") {
+      const workerId = requireText(value.workerId, "assignee.workerId", 200);
+      if (workerId === WORKER_ARCHITECT_ID) {
+        throw new KanbanError(
+          "invalid_worker",
+          "Architect cannot be assigned to a scheduled task",
+          400,
+        );
+      }
+      await this.kanban.workers.availableSnapshot(workerId, projectKey);
+      return { kind: "worker", workerId };
+    }
+    throw new KanbanError("validation_failed", 'assignee.kind must be "session" or "worker"', 400);
+  }
+
+  private async launchRun(
+    taskId: string,
+    trigger: ScheduledTaskRunTrigger,
+  ): Promise<ScheduledTask> {
+    this.launchingTasks.add(taskId);
+    try {
+      const now = this.now();
+      const prepared = await this.store.update((tasks) => {
+        const task = tasks[taskId];
+        if (!task) throw new KanbanError("not_found", "Scheduled task not found", 404);
+        if (task.provider !== this.provider) {
+          throw new KanbanError(
+            "provider_mismatch",
+            `This scheduled task belongs to ${PROVIDER_NAMES[task.provider]}`,
+            409,
+          );
+        }
+        if (task.runningRunId) {
+          throw new KanbanError("already_running", "Scheduled task is already running", 409);
+        }
+        if (trigger !== "manual") {
+          if (!task.enabled || task.nextRunAt === null || task.nextRunAt > now) {
+            return null;
+          }
+        }
+
+        const priorRuns = structuredClone(task.runs);
+        const run: ScheduledTaskRun = {
+          id: randomUUID(),
+          scheduleId: task.id,
+          provider: this.provider,
+          threadId: null,
+          sessionUrl: null,
+          status: "running",
+          trigger,
+          ...(task.assignee.kind === "worker" ? { workerId: task.assignee.workerId } : {}),
+          ...(task.assignee.kind === "session" && task.assignee.settings?.model
+            ? { model: task.assignee.settings.model }
+            : {}),
+          startedAt: now,
+          finishedAt: null,
+          summary: null,
+          error: null,
+        };
+
+        task.runs = [run, ...task.runs].slice(0, SCHEDULED_TASK_MAX_RUNS);
+        task.runningRunId = run.id;
+        task.lastRunAt = now;
+        task.lastRunStatus = "running";
+        if (trigger !== "manual") {
+          if (task.schedule.kind === "once") {
+            task.enabled = false;
+            task.completedAt = now;
+            task.nextRunAt = null;
+          } else {
+            task.nextRunAt = computeNextRunAt(task.schedule, now);
+          }
+        }
+        task.revision++;
+        task.updatedAt = now;
+
+        return {
+          task: structuredClone(task),
+          run: structuredClone(run),
+          priorRuns,
+        };
+      });
+
+      if (!prepared) {
+        return this.getTask(taskId);
+      }
+
+      const { task, run, priorRuns } = prepared;
+      const prompt = buildScheduledRunPrompt(task, run, priorRuns);
+      const beforePublish = (threadId: string) => {
+        this.threadRuns.set(threadId, {
+          scheduleId: task.id,
+          scheduleName: task.name,
+          runId: run.id,
+          projectKey: task.projectKey,
+          running: true,
+        });
+      };
+
+      try {
+        let launched: { threadId: string; sessionUrl?: string; model?: string };
+        if (task.assignee.kind === "worker") {
+          launched = await this.kanban.launchScheduledWorker(
+            {
+              runId: run.id,
+              workerId: task.assignee.workerId,
+              projectPath: task.projectPath,
+              title: task.name,
+              prompt,
+            },
+            beforePublish,
+          );
+        } else {
+          launched = await this.adapter.launch(
+            {
+              id: run.id,
+              kind: "execute",
+              projectPath: task.projectPath,
+              cwd: task.projectPath,
+              title: task.name,
+              prompt,
+              ...(task.assignee.settings ? { settings: task.assignee.settings } : {}),
+            },
+            beforePublish,
+          );
+        }
+
+        // Ensure index is populated even if an adapter ignored beforePublish.
+        beforePublish(launched.threadId);
+
+        const attached = await this.store.update((tasks) => {
+          const current = tasks[task.id];
+          if (!current) return null;
+          const entry = current.runs.find((item) => item.id === run.id);
+          if (entry) {
+            entry.threadId = launched.threadId;
+            entry.sessionUrl =
+              launched.sessionUrl ?? `/threads/${encodeURIComponent(launched.threadId)}`;
+            if (launched.model) entry.model = launched.model;
+          }
+          current.updatedAt = this.now();
+          return structuredClone(current);
+        });
+
+        // In case the session completed before attach finished, check immediately.
+        const currentState = await this.adapter.threadState?.(launched.threadId);
+        if (
+          currentState === "completed" ||
+          currentState === "failed" ||
+          currentState === "interrupted"
+        ) {
+          await this.finalizeRun(task.id, run.id, launched.threadId, currentState);
+          return this.getTask(task.id);
+        }
+
+        const result = attached ?? (await this.getTask(task.id));
+        this.onTaskChanged?.(result);
+        return result;
+      } catch (error) {
+        const reason = errorMessage(error);
+        const failedAt = this.now();
+        const failed = await this.store.update((tasks) => {
+          const current = tasks[task.id];
+          if (!current) return null;
+          const entry = current.runs.find((item) => item.id === run.id);
+          if (entry && entry.status === "running") {
+            entry.status = "failed";
+            entry.finishedAt = failedAt;
+            entry.error = reason;
+          }
+          if (current.runningRunId === run.id) {
+            current.runningRunId = null;
+            current.lastRunStatus = "failed";
+          }
+          current.revision++;
+          current.updatedAt = failedAt;
+          return structuredClone(current);
+        });
+        if (failed) this.onTaskChanged?.(failed);
+        if (trigger === "manual") throw error;
+        this.onError?.(error);
+        return failed ?? task;
+      }
+    } finally {
+      this.launchingTasks.delete(taskId);
+    }
+  }
+
+  private async reconcileRunningRun(task: ScheduledTask): Promise<ScheduledTask> {
+    if (!task.runningRunId) return task;
+    const run = task.runs.find((item) => item.id === task.runningRunId);
+    if (!run || run.status !== "running") {
+      return this.store.update((tasks) => {
+        const current = tasks[task.id];
+        if (!current) return task;
+        current.runningRunId = null;
+        current.updatedAt = this.now();
+        return structuredClone(current);
+      });
+    }
+    if (!run.threadId) {
+      // Crashed mid-launch before a thread was attached.
+      await this.finalizeRun(task.id, run.id, null, "failed", "Run interrupted during startup");
+      return (await this.store.get(task.id)) ?? task;
+    }
+    const state = await this.adapter.threadState?.(run.threadId);
+    if (state === "completed" || state === "failed" || state === "interrupted") {
+      await this.finalizeRun(task.id, run.id, run.threadId, state);
+      return (await this.store.get(task.id)) ?? task;
+    }
+    if (state === null) {
+      await this.finalizeRun(task.id, run.id, run.threadId, "failed", "Session no longer exists");
+      return (await this.store.get(task.id)) ?? task;
+    }
+    return task;
+  }
+
+  private async finalizeRun(
+    scheduleId: string,
+    runId: string,
+    threadId: string | null,
+    state: "completed" | "failed" | "interrupted",
+    explicitError?: string,
+  ): Promise<void> {
+    if (this.finalizingRuns.has(runId)) return;
+    this.finalizingRuns.add(runId);
+    try {
+      const answer = threadId ? await this.adapter.readAnswer?.(threadId).catch(() => null) : null;
+      const summary = truncateSummary(answer);
+      const finishedAt = this.now();
+      const status = state === "completed" ? "completed" : "failed";
+      const error =
+        state === "completed"
+          ? null
+          : (explicitError ??
+            (state === "interrupted" ? "Session was interrupted" : "Session failed"));
+
+      const updated = await this.store.update((tasks) => {
+        const task = tasks[scheduleId];
+        if (!task) return null;
+        const run = task.runs.find((item) => item.id === runId);
+        if (!run || run.status !== "running") return null;
+        run.status = status;
+        run.finishedAt = finishedAt;
+        run.summary = summary;
+        run.error = error;
+        if (task.runningRunId === runId) {
+          task.runningRunId = null;
+          task.lastRunStatus = status;
+        }
+        task.revision++;
+        task.updatedAt = finishedAt;
+        return structuredClone(task);
+      });
+
+      if (threadId) {
+        const entry = this.threadRuns.get(threadId);
+        if (entry && entry.runId === runId) entry.running = false;
+      }
+      if (updated) this.onTaskChanged?.(updated);
+    } finally {
+      this.finalizingRuns.delete(runId);
+    }
+  }
+
+  private async recordSkippedOverlap(taskId: string, now: number): Promise<void> {
+    const updated = await this.store.update((tasks) => {
+      const task = tasks[taskId];
+      if (!task || !task.enabled || task.nextRunAt === null || task.nextRunAt > now) return null;
+      const run: ScheduledTaskRun = {
+        id: randomUUID(),
+        scheduleId: task.id,
+        provider: this.provider,
+        threadId: null,
+        sessionUrl: null,
+        status: "skipped",
+        trigger: "schedule",
+        startedAt: now,
+        finishedAt: now,
+        summary: null,
+        error: "Skipped: previous run is still active",
+      };
+      task.runs = [run, ...task.runs].slice(0, SCHEDULED_TASK_MAX_RUNS);
+      if (task.schedule.kind === "once") {
+        task.enabled = false;
+        task.completedAt = now;
+        task.nextRunAt = null;
+      } else {
+        task.nextRunAt = computeNextRunAt(task.schedule, now);
+      }
+      task.revision++;
+      task.updatedAt = now;
+      return structuredClone(task);
+    });
+    if (updated) this.onTaskChanged?.(updated);
+  }
+
+  private async recordSkippedMissed(taskId: string, now: number): Promise<void> {
+    const updated = await this.store.update((tasks) => {
+      const task = tasks[taskId];
+      if (!task || !task.enabled || task.nextRunAt === null || task.nextRunAt > now) return null;
+      const run: ScheduledTaskRun = {
+        id: randomUUID(),
+        scheduleId: task.id,
+        provider: this.provider,
+        threadId: null,
+        sessionUrl: null,
+        status: "skipped",
+        trigger: "schedule",
+        startedAt: now,
+        finishedAt: now,
+        summary: null,
+        error: "Skipped missed scheduled run",
+      };
+      task.runs = [run, ...task.runs].slice(0, SCHEDULED_TASK_MAX_RUNS);
+      task.lastRunAt = now;
+      task.lastRunStatus = "skipped";
+      if (task.schedule.kind === "once") {
+        task.enabled = false;
+        task.completedAt = now;
+        task.nextRunAt = null;
+      } else {
+        task.nextRunAt = computeNextRunAt(task.schedule, now);
+      }
+      task.revision++;
+      task.updatedAt = now;
+      return structuredClone(task);
+    });
+    if (updated) this.onTaskChanged?.(updated);
+  }
+
+  private async refreshIndex(): Promise<void> {
+    const tasks = await this.store.readAll();
+    this.syncIndex(tasks);
+  }
+
+  private syncIndex(tasks: readonly ScheduledTask[]): void {
+    const validIds = new Set(tasks.map((task) => task.id));
+    for (const [threadId, entry] of this.threadRuns.entries()) {
+      if (!validIds.has(entry.scheduleId)) this.threadRuns.delete(threadId);
+    }
+    for (const task of tasks) {
+      this.indexTask(task);
+    }
+  }
+
+  private indexTask(task: ScheduledTask): void {
+    for (const run of task.runs) {
+      if (run.provider !== this.provider || !run.threadId) continue;
+      this.threadRuns.set(run.threadId, {
+        scheduleId: task.id,
+        scheduleName: task.name,
+        runId: run.id,
+        projectKey: task.projectKey,
+        running: run.status === "running",
+      });
+    }
+  }
+
+  private startWatcher(): void {
+    if (this.watcher || this.closed) return;
+    try {
+      this.watcher = watch(this.store.directory, (_event, filename) => {
+        if (this.closed) return;
+        if (!filename || filename === "tasks.json") this.wake();
+      });
+      this.watcher.on("error", () => {
+        this.watcher?.close();
+        this.watcher = null;
+      });
+      this.watcher.unref?.();
+    } catch {
+      // Degrade gracefully to timer-based polling.
+      this.watcher = null;
+    }
+  }
+
+  private async runTickLoop(): Promise<void> {
+    if (this.ticking) return;
+    this.ticking = true;
+    try {
+      do {
+        this.tickAgain = false;
+        await this.tick();
+      } while (this.tickAgain && !this.closed);
+    } catch (error) {
+      this.onError?.(error);
+    } finally {
+      this.ticking = false;
+    }
+  }
+
+  private track(promise: Promise<unknown>): void {
+    this.pending.add(promise);
+    void promise.finally(() => {
+      this.pending.delete(promise);
+    });
+  }
+}
