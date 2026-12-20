@@ -109,6 +109,36 @@ describe("ApiClient", () => {
     expect(JSON.parse(fetchMock.mock.calls[10][1].body)).toEqual({ code: "complete-code#state" });
   });
 
+  it("updates the reserve flag for Claude, Codex, and Gemini accounts with encoded identifiers", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockImplementation(
+        async () => new Response("{}", { headers: { "Content-Type": "application/json" } }),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+    const api = new ApiClient({ baseUrl: "https://nest.example", token: "token" });
+
+    await api.updateClaudeAccountReserve("account/id", true);
+    await api.updateCodexAccountReserve("account/id", false);
+    await api.updateGeminiAccountReserve("account/id", true);
+
+    expect(
+      fetchMock.mock.calls.map(([url, init]) => [
+        url.pathname,
+        init.method,
+        JSON.parse(String(init.body)),
+      ]),
+    ).toEqual([
+      ["/api/v1/settings/claude/accounts/account%2Fid", "PATCH", { reserve: true }],
+      ["/api/v1/settings/codex/accounts/account%2Fid", "PATCH", { reserve: false }],
+      ["/api/v1/settings/gemini/accounts/account%2Fid", "PATCH", { reserve: true }],
+    ]);
+    for (const [url, init] of fetchMock.mock.calls) {
+      expect(init.headers.get("Authorization")).toBe("Bearer token");
+      expect(url.search).toBe("");
+    }
+  });
+
   it("lists and updates skills for an encoded workspace", async () => {
     const catalog = { cwd: "/work/one two", skills: [], errors: [] };
     const fetchMock = vi

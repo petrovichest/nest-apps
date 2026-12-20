@@ -193,6 +193,20 @@ describe("interface localization", () => {
       /Память задачи занимает 70[\s\u00a0]000 байт и превышает лимит 65[\s\u00a0]536 байт\./,
     );
   });
+
+  it("localizes reserve account labels and auto-switch description", () => {
+    expect(translate("en", "Резервный")).toBe("Reserve");
+    expect(translate("en", "Использовать в последнюю очередь")).toBe("Use as reserve");
+    expect(translate("en", "Убрать из резерва")).toBe("Remove from reserve");
+    expect(
+      translate(
+        "en",
+        "Сначала тратится аккаунт, у которого 5-часовой лимит сбросится раньше; резервные используются в последнюю очередь; при лимите или потере авторизации — другой доступный.",
+      ),
+    ).toBe(
+      "Use the account whose 5-hour quota resets first; reserve accounts are used last; switch to another available account when limited or signed out.",
+    );
+  });
 });
 
 function LanguageProbe() {

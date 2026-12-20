@@ -328,6 +328,12 @@ export class ApiClient {
       timeoutMs: null,
     });
   }
+  updateCodexAccountReserve(accountId: string, reserve: boolean): Promise<CodexAccountsStatus> {
+    return this.request(`/api/v1/settings/codex/accounts/${encodeURIComponent(accountId)}`, {
+      method: "PATCH",
+      body: { reserve },
+    });
+  }
   testCodexProxy(proxy: ClaudeProxyInput): Promise<ClaudeProxyTestResult> {
     return this.request("/api/v1/settings/codex/accounts/proxy/test", {
       method: "POST",
@@ -468,6 +474,13 @@ export class ApiClient {
     });
   }
 
+  updateGeminiAccountReserve(accountId: string, reserve: boolean): Promise<GeminiAccountsStatus> {
+    return this.request(`/api/v1/settings/gemini/accounts/${encodeURIComponent(accountId)}`, {
+      method: "PATCH",
+      body: { reserve },
+    });
+  }
+
   testGeminiAccountProxy(proxy: ClaudeProxyInput): Promise<ClaudeProxyTestResult> {
     return this.request("/api/v1/settings/gemini/accounts/proxy/test", {
       method: "POST",
@@ -550,6 +563,13 @@ export class ApiClient {
     return this.request(`/api/v1/settings/claude/accounts/${encodeURIComponent(accountId)}`, {
       method: "PATCH",
       body: { proxy },
+    });
+  }
+
+  updateClaudeAccountReserve(accountId: string, reserve: boolean): Promise<ClaudeAccountsStatus> {
+    return this.request(`/api/v1/settings/claude/accounts/${encodeURIComponent(accountId)}`, {
+      method: "PATCH",
+      body: { reserve },
     });
   }
 

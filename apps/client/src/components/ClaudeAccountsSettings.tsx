@@ -344,7 +344,7 @@ export function ClaudeAccountsSettings({ provider = "Claude" }: { provider?: Acc
             <label htmlFor={`${headingId}-auto`}>{t("Автопереключение")}</label>
             <p>
               {t(
-                "Сначала тратится аккаунт, у которого 5-часовой лимит сбросится раньше; при лимите или потере авторизации — другой доступный.",
+                "Сначала тратится аккаунт, у которого 5-часовой лимит сбросится раньше; резервные используются в последнюю очередь; при лимите или потере авторизации — другой доступный.",
               )}
             </p>
           </div>
@@ -453,6 +453,15 @@ export function ClaudeAccountsSettings({ provider = "Claude" }: { provider?: Acc
                   : api.selectClaudeAccount(account.id),
             )
           }
+          onToggleReserve={() =>
+            void perform(() =>
+              provider === "Gemini"
+                ? api.updateGeminiAccountReserve(account.id, !account.reserve)
+                : provider === "Codex"
+                  ? api.updateCodexAccountReserve(account.id, !account.reserve)
+                  : api.updateClaudeAccountReserve(account.id, !account.reserve),
+            )
+          }
           onRemove={() => {
             if (
               window.confirm(
@@ -510,6 +519,7 @@ export function AccountCard({
   onLogin,
   onRefresh,
   onSelect,
+  onToggleReserve,
   onRemove,
   provider = "Claude",
   selectionDisabled = false,
@@ -522,6 +532,7 @@ export function AccountCard({
   onLogin(): void;
   onRefresh(): void;
   onSelect(): void;
+  onToggleReserve?(): void;
   onRemove(): void;
   provider?: AccountsProvider;
   selectionDisabled?: boolean;
@@ -583,6 +594,9 @@ export function AccountCard({
                 {label}
               </span>
             )}
+            {account.reserve && (
+              <span className="claude-account-state reserve">{t("Резервный")}</span>
+            )}
           </p>
         </div>
         <details className="claude-account-menu">
@@ -604,6 +618,18 @@ export function AccountCard({
                 }}
               >
                 {t("Использовать аккаунт")}
+              </button>
+            )}
+            {onToggleReserve && (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={(event) => {
+                  closeMenuFromAction(event);
+                  onToggleReserve();
+                }}
+              >
+                {t(account.reserve ? "Убрать из резерва" : "Использовать в последнюю очередь")}
               </button>
             )}
             <button

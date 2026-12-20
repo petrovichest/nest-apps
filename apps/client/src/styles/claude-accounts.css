@@ -274,7 +274,8 @@
 }
 
 .claude-account-state.current,
-.claude-account-state.warning {
+.claude-account-state.warning,
+.claude-account-state.reserve {
   border-radius: 999px;
   padding: var(--space-1) var(--space-2-5);
   background: color-mix(in srgb, var(--color-ink) 6%, transparent);
@@ -282,6 +283,12 @@
 
 .claude-account-state.current {
   color: var(--color-ink-strong);
+}
+
+.claude-account-state.reserve {
+  color: var(--color-muted-strong);
+  background: color-mix(in srgb, var(--color-ink) 4%, transparent);
+  box-shadow: inset 0 0 0 1px var(--color-line);
 }
 
 .claude-account-state.authenticated {

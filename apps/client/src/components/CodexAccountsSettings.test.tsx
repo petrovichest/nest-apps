@@ -199,6 +199,63 @@ describe("CodexAccountsSettings", () => {
       within(screen.getByRole("article", { name: "first@example.test" })).getByText("In use"),
     ).toBeInTheDocument();
   });
+
+  it("toggles Codex reserve priority via the account menu and localizes reserve labels in English", async () => {
+    const h = mock();
+    render(<CodexAccountsSettings />);
+    const card = await screen.findByRole("article", { name: "second@example.test" });
+    const menu = card.querySelector<HTMLDetailsElement>(".claude-account-menu")!;
+    const summary = menu.querySelector("summary")!;
+
+    expect(within(card).queryByText("Резервный")).not.toBeInTheDocument();
+    fireEvent.click(summary);
+    expect(menu.open).toBe(true);
+    fireEvent.click(within(card).getByRole("button", { name: "Использовать в последнюю очередь" }));
+    expect(menu.open).toBe(false);
+    expect(summary).toHaveFocus();
+    await waitFor(() =>
+      expect(h.api.updateCodexAccountReserve).toHaveBeenCalledWith("second", true),
+    );
+    expect(within(card).getByText("Резервный")).toHaveClass("claude-account-state", "reserve");
+
+    fireEvent.click(summary);
+    fireEvent.click(within(card).getByRole("button", { name: "Убрать из резерва" }));
+    expect(menu.open).toBe(false);
+    expect(summary).toHaveFocus();
+    await waitFor(() =>
+      expect(h.api.updateCodexAccountReserve).toHaveBeenLastCalledWith("second", false),
+    );
+    expect(within(card).queryByText("Резервный")).not.toBeInTheDocument();
+  });
+
+  it("renders English reserve badge and menu actions", async () => {
+    const h = mock();
+    const withReserve: CodexAccountsStatus = {
+      ...h.initial,
+      accounts: [
+        { ...h.initial.accounts[0]!, reserve: true },
+        { ...h.initial.accounts[1]!, reserve: false },
+      ],
+    };
+    h.state.snapshot.codexAccounts = withReserve;
+    h.api.readCodexAccounts.mockResolvedValue(withReserve);
+    localStorage.setItem("codexnest.uiLanguage", "en");
+
+    render(
+      <I18nProvider>
+        <CodexAccountsSettings />
+      </I18nProvider>,
+    );
+    const first = await screen.findByRole("article", { name: "first@example.test" });
+    const second = screen.getByRole("article", { name: "second@example.test" });
+    expect(within(first).getByText("In use")).toBeInTheDocument();
+    expect(within(first).getByText("Reserve")).toBeInTheDocument();
+    fireEvent.click(within(first).getByLabelText("Actions for first@example.test"));
+    expect(within(first).getByRole("button", { name: "Remove from reserve" })).toBeInTheDocument();
+    expect(within(second).queryByText("Reserve")).not.toBeInTheDocument();
+    fireEvent.click(within(second).getByLabelText("Actions for second@example.test"));
+    expect(within(second).getByRole("button", { name: "Use as reserve" })).toBeInTheDocument();
+  });
 });
 
 function account(id: string): CodexAccount {
@@ -255,6 +312,10 @@ function mock(active = false) {
     readCodexAccounts: vi.fn(async () => initial),
     testCodexProxy: vi.fn(async () => ({ ok: true, latencyMs: 12, error: null })),
     updateCodexAccountProxy: vi.fn(async () => initial),
+    updateCodexAccountReserve: vi.fn(async (id: string, reserve: boolean) => ({
+      ...initial,
+      accounts: initial.accounts.map((item) => (item.id === id ? { ...item, reserve } : item)),
+    })),
     updateCodexAutoSwitch: vi.fn(async (enabled) => ({ ...initial, autoSwitch: enabled })),
     updateCodexWarmLimits: vi.fn(async (enabled) => ({ ...initial, warmLimits: enabled })),
     refreshCodexAccounts: vi.fn(async () => initial),

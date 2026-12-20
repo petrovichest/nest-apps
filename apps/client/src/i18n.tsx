@@ -513,8 +513,8 @@ const ENGLISH: Record<string, string> = {
   "Не удалось войти в Codex. Проверьте разрешение входа по коду устройства в ChatGPT и начните заново.":
     "Could not sign in to Codex. Check that device code authorization is enabled in ChatGPT, then start again.",
   Автопереключение: "Auto-switch accounts",
-  "Сначала тратится аккаунт, у которого 5-часовой лимит сбросится раньше; при лимите или потере авторизации — другой доступный.":
-    "Use the account whose 5-hour quota resets first; switch to another available account when limited or signed out.",
+  "Сначала тратится аккаунт, у которого 5-часовой лимит сбросится раньше; резервные используются в последнюю очередь; при лимите или потере авторизации — другой доступный.":
+    "Use the account whose 5-hour quota resets first; reserve accounts are used last; switch to another available account when limited or signed out.",
   "Прогрев лимитов": "Warm up limits",
   "Равномерно распределять сбросы 5-часовых лимитов, прогревая свободные аккаунты.":
     "Space out 5-hour quota resets by warming up idle accounts.",
@@ -546,6 +546,7 @@ const ENGLISH: Record<string, string> = {
   "Аккаунт без авторизации": "Account not signed in",
   Авторизован: "Signed in",
   Используется: "In use",
+  Резервный: "Reserve",
   "Нужен вход": "Sign-in required",
   "Нужен вход в аккаунт Claude": "A Claude account needs sign-in",
   "Войдите заново, чтобы вернуть аккаунт в работу.": "Sign in again to use this account.",
@@ -554,6 +555,8 @@ const ENGLISH: Record<string, string> = {
   "Ошибка подключения": "Connection error",
   "Действия аккаунта {{email}}": "Actions for {{email}}",
   "Использовать аккаунт": "Use account",
+  "Использовать в последнюю очередь": "Use as reserve",
+  "Убрать из резерва": "Remove from reserve",
   "Войти заново": "Sign in again",
   "Войти в Claude": "Sign in to Claude",
   "Удалить аккаунт": "Remove account",

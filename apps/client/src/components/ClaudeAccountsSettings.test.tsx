@@ -486,6 +486,63 @@ describe("ClaudeAccountsSettings", () => {
     expect(unknownCard.getByText("Получаем лимиты…")).toBeInTheDocument();
     expect(unknownCard.queryByText("Обновляем…")).not.toBeInTheDocument();
   });
+
+  it("toggles reserve priority from the account menu, closes the menu, restores focus, and shows Reserve next to In use", async () => {
+    const initial = status({ autoSwitch: true });
+    const api = mockApi(initial);
+    let resolveToggle!: (value: ClaudeAccountsStatus) => void;
+    api.updateClaudeAccountReserve.mockImplementationOnce(
+      () =>
+        new Promise<ClaudeAccountsStatus>((resolve) => {
+          resolveToggle = resolve;
+        }),
+    );
+
+    render(<ClaudeAccountsSettings />);
+    const card = await screen.findByRole("article", { name: "person@example.com" });
+    const menu = card.querySelector<HTMLDetailsElement>(".claude-account-menu")!;
+    const summary = menu.querySelector("summary")!;
+    const meta = card.querySelector(".claude-account-identity-meta")!;
+
+    expect(within(card).getByText("Используется")).toBeInTheDocument();
+    expect(within(card).queryByText("Резервный")).not.toBeInTheDocument();
+
+    fireEvent.click(summary);
+    expect(menu.open).toBe(true);
+    fireEvent.click(within(card).getByRole("button", { name: "Использовать в последнюю очередь" }));
+
+    expect(menu.open).toBe(false);
+    expect(summary).toHaveFocus();
+    expect(api.updateClaudeAccountReserve).toHaveBeenCalledWith("account", true);
+    expect(
+      within(card).getByRole("button", { name: "Использовать в последнюю очередь" }),
+    ).toBeDisabled();
+
+    await act(async () =>
+      resolveToggle(status({ autoSwitch: true, accounts: [account({ reserve: true })] })),
+    );
+
+    expect(within(meta as HTMLElement).getByText("Используется")).toHaveClass(
+      "claude-account-state",
+      "current",
+    );
+    expect(within(meta as HTMLElement).getByText("Резервный")).toHaveClass(
+      "claude-account-state",
+      "reserve",
+    );
+
+    fireEvent.click(summary);
+    expect(menu.open).toBe(true);
+    fireEvent.click(within(card).getByRole("button", { name: "Убрать из резерва" }));
+
+    expect(menu.open).toBe(false);
+    expect(summary).toHaveFocus();
+    await waitFor(() =>
+      expect(api.updateClaudeAccountReserve).toHaveBeenLastCalledWith("account", false),
+    );
+    expect(within(card).queryByText("Резервный")).not.toBeInTheDocument();
+    expect(within(card).getByText("Используется")).toBeInTheDocument();
+  });
 });
 
 async function openAccountDialog() {
@@ -512,6 +569,10 @@ function mockApi(initial = status()) {
     selectClaudeAccount: vi.fn(async () => initial),
     removeClaudeAccount: vi.fn(async () => initial),
     updateClaudeAccountProxy: vi.fn(async () => initial),
+    updateClaudeAccountReserve: vi.fn(async (id: string, reserve: boolean) => ({
+      ...initial,
+      accounts: initial.accounts.map((item) => (item.id === id ? { ...item, reserve } : item)),
+    })),
     testClaudeProxy: vi.fn(async () => ({
       ok: true,
       latencyMs: 148,

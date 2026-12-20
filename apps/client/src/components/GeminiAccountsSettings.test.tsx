@@ -346,6 +346,40 @@ describe("GeminiAccountsSettings", () => {
     expect(headerRefresh.querySelector(".spinner.small")).toBeNull();
     expect(firstCard.queryByText("Обновляем…")).not.toBeInTheDocument();
   });
+
+  it("toggles Gemini reserve priority from the account menu and renders Reserve alongside In use", async () => {
+    const h = mock();
+    render(<GeminiAccountsSettings />);
+    const firstCard = await screen.findByRole("article", { name: "main@gmail.com" });
+    const menu = firstCard.querySelector<HTMLDetailsElement>(".claude-account-menu")!;
+    const summary = menu.querySelector("summary")!;
+
+    expect(within(firstCard).getByText("Используется")).toBeInTheDocument();
+    expect(within(firstCard).queryByText("Резервный")).not.toBeInTheDocument();
+
+    fireEvent.click(summary);
+    expect(menu.open).toBe(true);
+    fireEvent.click(
+      within(firstCard).getByRole("button", { name: "Использовать в последнюю очередь" }),
+    );
+    expect(menu.open).toBe(false);
+    expect(summary).toHaveFocus();
+    await waitFor(() =>
+      expect(h.api.updateGeminiAccountReserve).toHaveBeenCalledWith("first", true),
+    );
+    expect(within(firstCard).getByText("Используется")).toBeInTheDocument();
+    expect(within(firstCard).getByText("Резервный")).toHaveClass("claude-account-state", "reserve");
+
+    fireEvent.click(summary);
+    fireEvent.click(within(firstCard).getByRole("button", { name: "Убрать из резерва" }));
+    expect(menu.open).toBe(false);
+    expect(summary).toHaveFocus();
+    await waitFor(() =>
+      expect(h.api.updateGeminiAccountReserve).toHaveBeenLastCalledWith("first", false),
+    );
+    expect(within(firstCard).queryByText("Резервный")).not.toBeInTheDocument();
+    expect(within(firstCard).getByText("Используется")).toBeInTheDocument();
+  });
 });
 
 function account(id: string, email: string): GeminiAccount {
@@ -409,6 +443,12 @@ function mock() {
       .mockImplementation(async (id: string) => ({ ...initial, currentAccountId: id })),
     removeGeminiAccount: vi.fn().mockResolvedValue(initial),
     updateGeminiAccountProxy: vi.fn().mockResolvedValue(initial),
+    updateGeminiAccountReserve: vi
+      .fn()
+      .mockImplementation(async (id: string, reserve: boolean) => ({
+        ...initial,
+        accounts: initial.accounts.map((item) => (item.id === id ? { ...item, reserve } : item)),
+      })),
     testGeminiAccountProxy: vi.fn().mockResolvedValue({
       ok: true,
       latencyMs: 95,
