@@ -150,7 +150,7 @@ function SearchablePickerDropdown({
     const dropdown = dropdownRef.current;
     if (!trigger || !dropdown) return;
     const scrollArea = trigger.closest(
-      ".schedules-scroll, .schedules-detail-pane, .dialog-surface",
+      ".schedules-detail-pane, .schedules-list-pane, .dialog-surface",
     );
     const viewport = window.visualViewport;
 
@@ -177,10 +177,11 @@ function SearchablePickerDropdown({
         ? "auto"
         : `${window.innerHeight - anchor.top + DROPDOWN_GAP}px`;
       const available = opensBelow ? below : above;
-      dropdown.style.maxHeight = `${Math.max(
-        120,
-        Math.min(DROPDOWN_MAX_HEIGHT, available > 0 ? available : DROPDOWN_MAX_HEIGHT),
-      )}px`;
+      const maxHeight =
+        anchor.width > 0
+          ? Math.max(0, Math.min(DROPDOWN_MAX_HEIGHT, available))
+          : DROPDOWN_MAX_HEIGHT;
+      dropdown.style.maxHeight = `${maxHeight}px`;
     }
 
     function dismissOutside(event: PointerEvent) {
@@ -235,7 +236,7 @@ function SearchablePickerDropdown({
     setActiveValue(matches[next]!.value);
     event.currentTarget.ownerDocument
       .getElementById(`${listId}-${next}`)
-      ?.scrollIntoView({ block: "nearest" });
+      ?.scrollIntoView?.({ block: "nearest" });
   }
 
   return (

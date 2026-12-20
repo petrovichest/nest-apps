@@ -596,13 +596,9 @@ describe("SchedulesPage", () => {
     fireEvent.click(screen.getByRole("button", { name: "Подтвердить" }));
 
     await waitFor(() => {
-      expect(api.approveScheduleProposal).toHaveBeenCalledWith(
-        "prop-update-1",
-        expect.objectContaining({
-          name: "Моё уточнённое имя",
-          schedule: { kind: "interval", everyMinutes: 180 },
-        }),
-      );
+      expect(api.approveScheduleProposal).toHaveBeenCalledWith("prop-update-1", {
+        name: "Моё уточнённое имя",
+      });
       expect(screen.getByTestId("location")).toHaveTextContent("/schedules?task=sched-1");
     });
   });
@@ -637,5 +633,310 @@ describe("SchedulesPage", () => {
       expect(api.rejectScheduleProposal).toHaveBeenCalledWith("prop-del-1");
       expect(screen.getByTestId("location")).toHaveTextContent("/schedules");
     });
+  });
+
+  it("keeps status banners and unsaved sibling edits across save, memory, transfer, and manual run without remounting", async () => {
+    const task = makeTask({
+      assignee: {
+        kind: "session",
+        settings: {
+          collaborationMode: "plan",
+          model: "gpt-5.4",
+          openRouterEndpoint: "anthropic/direct",
+          serviceTier: "fast",
+          personality: "concise",
+        },
+      },
+    });
+    const api = mockApi([task]);
+    api.updateSchedule.mockImplementation(async (_id, patch) => ({
+      ...task,
+      name: patch.name ?? task.name,
+      revision: 4,
+    }));
+    api.updateScheduleMemory
+      .mockImplementationOnce(async (_id, body) => ({
+        ...task,
+        name: "Переименовано",
+        memory: body.memory,
+        revision: 5,
+      }))
+      .mockImplementationOnce(async () => ({
+        ...task,
+        name: "Переименовано",
+        memory: "",
+        revision: 6,
+      }));
+    api.runScheduleNow.mockResolvedValue({
+      ...task,
+      name: "Переименовано",
+      memory: "",
+      runningRunId: "run-live",
+      revision: 7,
+    });
+
+    renderSchedules("/schedules?task=sched-1");
+    await screen.findByRole("heading", { level: 2, name: "Утренняя проверка" });
+
+    // Edit memory first (unsaved) and edit name, then save form -> memory draft must survive & banner stay visible
+    const memoryBox = screen.getByRole("textbox", { name: "Память задачи" });
+    fireEvent.change(memoryBox, { target: { value: "Черновик памяти" } });
+    fireEvent.change(screen.getByLabelText("Название"), { target: { value: "Переименовано" } });
+    fireEvent.click(screen.getByRole("button", { name: "Сохранить" }));
+
+    expect(await screen.findByText("Изменения сохранены.")).toBeInTheDocument();
+    // Schedule was untouched so PATCH must NOT include schedule; extra SessionSettings preserved (assignee untouched)
+    const patchCall = api.updateSchedule.mock.calls[0]![1];
+    expect(patchCall).not.toHaveProperty("schedule");
+    expect(patchCall).not.toHaveProperty("assignee");
+    expect(memoryBox).toHaveValue("Черновик памяти");
+
+    // Edit form name (unsaved), then save memory -> form edit survives & memory banner visible
+    fireEvent.change(screen.getByLabelText("Название"), {
+      target: { value: "Несохранённое имя" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Сохранить память" }));
+    expect(await screen.findByText("Память сохранена.")).toBeInTheDocument();
+    expect(screen.getByLabelText("Название")).toHaveValue("Несохранённое имя");
+
+    // Clear memory -> cleared banner visible and form edit still preserved
+    fireEvent.click(screen.getByRole("button", { name: "Очистить" }));
+    expect(await screen.findByText("Память очищена.")).toBeInTheDocument();
+    expect(screen.getByLabelText("Название")).toHaveValue("Несохранённое имя");
+
+    // Manual run -> started banner visible and unsaved form edit preserved
+    fireEvent.click(screen.getAllByRole("button", { name: "Запустить сейчас" })[1]!);
+    expect(await screen.findByText("Запуск начат.")).toBeInTheDocument();
+    expect(screen.getByLabelText("Название")).toHaveValue("Несохранённое имя");
+  });
+
+  it("preserves extra SessionSettings on model change, shows transfer banner, and handles 409 manual run errors", async () => {
+    const task = makeTask({
+      assignee: {
+        kind: "session",
+        settings: {
+          collaborationMode: "plan",
+          model: "gpt-5.4",
+          openRouterEndpoint: "anthropic/direct",
+          serviceTier: "fast",
+          personality: "concise",
+        },
+      },
+    });
+    const foreignTask = makeTask({
+      id: "sched-foreign",
+      provider: "claude",
+      assignee: {
+        kind: "session",
+        settings: { collaborationMode: "default", model: "claude-sonnet-4-6" },
+      },
+    });
+    const api = mockApi([task, foreignTask]);
+    api.updateSchedule.mockResolvedValue({
+      ...task,
+      assignee: {
+        kind: "session",
+        settings: {
+          collaborationMode: "plan",
+          model: "gpt-5.4-mini",
+          openRouterEndpoint: "anthropic/direct",
+          serviceTier: "fast",
+          personality: "concise",
+        },
+      },
+      revision: 4,
+    });
+    api.runScheduleNow.mockRejectedValue(new Error("Scheduled task is already running"));
+    api.transferSchedule.mockResolvedValue({
+      ...foreignTask,
+      provider: "codex",
+      assignee: { kind: "session" },
+      revision: 4,
+    });
+
+    renderSchedules("/schedules?task=sched-1");
+    await screen.findByRole("heading", { level: 2, name: "Утренняя проверка" });
+
+    // Switch model -> extra SessionSettings fields must be preserved
+    fireEvent.click(screen.getByLabelText("Модель"));
+    fireEvent.click(screen.getByRole("option", { name: "GPT 5.4 Mini" }));
+    fireEvent.click(screen.getByRole("button", { name: "Сохранить" }));
+
+    await waitFor(() => {
+      expect(api.updateSchedule).toHaveBeenCalledWith(
+        "sched-1",
+        expect.objectContaining({
+          assignee: {
+            kind: "session",
+            settings: {
+              collaborationMode: "plan",
+              model: "gpt-5.4-mini",
+              openRouterEndpoint: "anthropic/direct",
+              serviceTier: "fast",
+              personality: "concise",
+            },
+          },
+        }),
+      );
+    });
+
+    // 409 error on manual run
+    fireEvent.click(screen.getAllByRole("button", { name: "Запустить сейчас" })[1]!);
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Задача по расписанию уже выполняется",
+    );
+
+    // Switch to foreign task -> can toggle to worker and back to original foreign session, and transfer shows banner
+    fireEvent.click(screen.getByRole("button", { name: "Перенести сюда" }));
+    expect(await screen.findByText("Подтвердить перенос")).toBeInTheDocument();
+    const sessionButtons = screen.getAllByRole("button", { name: "Обычная сессия" });
+    const workerButtons = screen.getAllByRole("button", { name: "Работник проекта" });
+    // Toggle main form assignee to worker and back to foreign session safely
+    fireEvent.click(workerButtons[1]!);
+    expect(sessionButtons[1]).not.toBeDisabled();
+    fireEvent.click(sessionButtons[1]!);
+
+    fireEvent.click(screen.getByRole("button", { name: "Подтвердить перенос" }));
+    expect(await screen.findByText("Задача перенесена в CodexNest.")).toBeInTheDocument();
+  });
+
+  it("enforces the 64 KB UTF-8 byte limit on multi-byte Cyrillic memory", async () => {
+    const task = makeTask({ memory: "" });
+    mockApi([task]);
+
+    renderSchedules("/schedules?task=sched-1");
+    await screen.findByRole("heading", { level: 2, name: "Утренняя проверка" });
+
+    // 33,000 Cyrillic chars = 66,000 UTF-8 bytes (> 65,536)
+    const oversized = "я".repeat(33_000);
+    fireEvent.change(screen.getByRole("textbox", { name: "Память задачи" }), {
+      target: { value: oversized },
+    });
+
+    const meter = screen.getByText(/66[\s\u00a0,]000 \/ 65[\s\u00a0,]536/);
+    expect(meter).toHaveAttribute("data-over", "true");
+    expect(screen.getByRole("button", { name: "Сохранить память" })).toBeDisabled();
+  });
+
+  it("handles missing proposal (404), update proposal with deleted target, and sends empty overrides when approving without edits", async () => {
+    const api = mockApi([]);
+
+    // 1. Missing proposal (404)
+    api.readScheduleProposal.mockRejectedValueOnce(new Error("Scheduled task proposal not found"));
+    const first = renderSchedules("/schedules?proposal=missing-id");
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Предложение по задаче не найдено или уже обработано",
+    );
+    first.unmount();
+
+    // 2. Update proposal with deleted targetTask
+    api.readScheduleProposal.mockResolvedValueOnce({
+      proposal: {
+        id: "prop-orphan",
+        action: "update",
+        projectKey: "key-alpha",
+        projectPath: "/work/alpha",
+        provider: "codex",
+        createdAt: 1,
+        target: { id: "gone", revision: 1 },
+        draft: { name: "Обновление" },
+      },
+    });
+    const second = renderSchedules("/schedules?proposal=prop-orphan");
+    expect(await screen.findByRole("alert")).toHaveTextContent("Целевая задача больше не найдена.");
+    expect(screen.getByRole("button", { name: "Подтвердить" })).toBeDisabled();
+    second.unmount();
+
+    // 3. Create proposal from foreign provider approved WITHOUT edits -> sends {} so provider isn't overwritten
+    const createdTask = makeTask({ id: "sched-new", provider: "claude" });
+    api.readScheduleProposal.mockResolvedValueOnce({
+      proposal: {
+        id: "prop-create-claude",
+        action: "create",
+        projectKey: "key-alpha",
+        projectPath: "/work/alpha",
+        provider: "claude",
+        createdAt: 1,
+        draft: {
+          name: "Claude задача",
+          prompt: "Сделай отчёт",
+          schedule: { kind: "interval", everyMinutes: 30 },
+          missedPolicy: "skip",
+          notificationPolicy: "attention",
+          assignee: {
+            kind: "session",
+            settings: { collaborationMode: "default", model: "claude-sonnet-4-6" },
+          },
+          enabled: true,
+        },
+      },
+    });
+    api.approveScheduleProposal.mockResolvedValueOnce({ action: "create", task: createdTask });
+    const third = renderSchedules("/schedules?proposal=prop-create-claude");
+    await screen.findByRole("heading", { level: 2, name: "Предложение: новая задача" });
+    fireEvent.click(screen.getByRole("button", { name: "Подтвердить" }));
+    await waitFor(() => {
+      expect(api.approveScheduleProposal).toHaveBeenCalledWith("prop-create-claude", {});
+    });
+    third.unmount();
+
+    // 4. Delete proposal approved -> sends undefined/no body and returns to /schedules
+    const target = makeTask({ id: "sched-del" });
+    api.readScheduleProposal.mockResolvedValueOnce({
+      proposal: {
+        id: "prop-del-ok",
+        action: "delete",
+        projectKey: "key-alpha",
+        projectPath: "/work/alpha",
+        provider: "codex",
+        createdAt: 1,
+        target: { id: "sched-del", revision: 3 },
+      },
+      targetTask: target,
+    });
+    api.approveScheduleProposal.mockResolvedValueOnce({ action: "delete", deletedId: "sched-del" });
+    renderSchedules("/schedules?proposal=prop-del-ok");
+    await screen.findByRole("heading", { level: 2, name: "Предложение: удалить задачу" });
+    fireEvent.click(screen.getByRole("button", { name: "Подтвердить удаление" }));
+    await waitFor(() => {
+      expect(api.approveScheduleProposal).toHaveBeenCalledWith("prop-del-ok", undefined);
+      expect(screen.getByTestId("location")).toHaveTextContent("/schedules");
+    });
+  });
+
+  it("supports keyboard navigation and Escape focus restoration in SearchablePicker, and keeps custom cron mode stable while typing", async () => {
+    mockApi([]);
+    renderSchedules("/schedules");
+    await screen.findByText("Задач по расписанию пока нет");
+
+    fireEvent.click(screen.getAllByRole("button", { name: "Новая задача" })[0]!);
+
+    // SearchablePicker keyboard navigation: ArrowDown opens, ArrowDown moves highlight, Enter selects, Escape closes & restores focus
+    const modelTrigger = screen.getByLabelText("Модель");
+    modelTrigger.focus();
+    fireEvent.keyDown(modelTrigger, { key: "ArrowDown" });
+    const searchInput = screen.getByRole("combobox", { name: "Поиск моделей" });
+    expect(searchInput).toHaveFocus();
+
+    fireEvent.keyDown(searchInput, { key: "Escape" });
+    expect(screen.queryByRole("combobox", { name: "Поиск моделей" })).not.toBeInTheDocument();
+    expect(modelTrigger).toHaveFocus();
+
+    fireEvent.keyDown(modelTrigger, { key: "ArrowDown" });
+    const reopenedSearch = screen.getByRole("combobox", { name: "Поиск моделей" });
+    fireEvent.keyDown(reopenedSearch, { key: "ArrowDown" });
+    fireEvent.keyDown(reopenedSearch, { key: "ArrowDown" });
+    fireEvent.keyDown(reopenedSearch, { key: "Enter" });
+    expect(modelTrigger).toHaveTextContent("GPT 5.4");
+    expect(modelTrigger).toHaveFocus();
+
+    // Custom cron mode stays in custom when typing an expression that matches daily preset
+    const customBtn = screen.getByRole("button", { name: "Вручную" });
+    fireEvent.click(customBtn);
+    expect(customBtn).toHaveAttribute("aria-pressed", "true");
+    fireEvent.change(screen.getByLabelText("Cron-выражение (5 полей)"), {
+      target: { value: "0 9 * * *" },
+    });
+    expect(customBtn).toHaveAttribute("aria-pressed", "true");
   });
 });

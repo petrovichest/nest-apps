@@ -142,14 +142,14 @@
   .workspace-schedule-link:hover {
     color: var(--color-ink-strong);
     background: var(--color-floating);
-    box-shadow: var(--chat-inner-shadow);
+    box-shadow: var(--sidebar-surface-shadow);
   }
 }
 
 .workspace-schedule-link:focus-visible {
   color: var(--color-ink-strong);
   background: var(--color-floating);
-  box-shadow: var(--chat-inner-shadow);
+  box-shadow: var(--sidebar-surface-shadow);
 }
 
 .workspace-schedule-link:active {

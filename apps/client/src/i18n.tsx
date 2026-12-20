@@ -107,6 +107,7 @@ const ENGLISH: Record<string, string> = {
   "Пропущенные запуски": "Missed runs",
   Уведомления: "Notifications",
   Обновить: "Refresh",
+  "Исполнитель задачи": "Assignee",
   "Работник проекта": "Project worker",
   "Модель сессии настроена для {{app}}. Перенесите задачу в текущее приложение, чтобы выбрать локальную модель.":
     "The session model is configured for {{app}}. Transfer this task to the current app to pick a local model.",
@@ -1971,6 +1972,19 @@ export function localizeKnownServerText(
       return "Задача изменилась; обновите данные перед сохранением";
     if (value === "Scheduled task changed since this proposal was created")
       return "Задача изменилась после создания этого предложения";
+    if (value === "The session engine is not ready") return "Движок сессий ещё не готов";
+    const providerMismatch =
+      /^This scheduled task belongs to (.+?)\. Transfer it to (.+?) before running it here\.$/u.exec(
+        value,
+      );
+    if (providerMismatch) {
+      return `Эта задача принадлежит ${providerMismatch[1]}. Перенесите её в ${providerMismatch[2]}, чтобы запускать здесь.`;
+    }
+    const memoryTooLarge =
+      /^Scheduled task memory is (\d+) bytes, exceeding the (\d+)-byte limit$/u.exec(value);
+    if (memoryTooLarge) {
+      return `Память задачи занимает ${Number(memoryTooLarge[1]).toLocaleString("ru-RU")} байт и превышает лимит ${Number(memoryTooLarge[2]).toLocaleString("ru-RU")} байт.`;
+    }
     const board = BOARD_REASONS[value];
     if (board) return board;
     return value;

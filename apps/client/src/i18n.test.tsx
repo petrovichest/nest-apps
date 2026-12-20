@@ -168,11 +168,29 @@ describe("interface localization", () => {
     expect(translate("en", "Перенести в {{app}}", { app: "CodexNest" })).toBe(
       "Transfer to CodexNest",
     );
+    expect(translate("en", "Исполнитель задачи")).toBe("Assignee");
     expect(localizeKnownServerText("ru", "Scheduled task is already running")).toBe(
       "Задача по расписанию уже выполняется",
     );
     expect(localizeKnownServerText("en", "Scheduled task is already running")).toBe(
       "Scheduled task is already running",
+    );
+    expect(localizeKnownServerText("ru", "The session engine is not ready")).toBe(
+      "Движок сессий ещё не готов",
+    );
+    expect(
+      localizeKnownServerText(
+        "ru",
+        "This scheduled task belongs to ClaudeNest. Transfer it to CodexNest before running it here.",
+      ),
+    ).toBe("Эта задача принадлежит ClaudeNest. Перенесите её в CodexNest, чтобы запускать здесь.");
+    expect(
+      localizeKnownServerText(
+        "ru",
+        "Scheduled task memory is 70000 bytes, exceeding the 65536-byte limit",
+      ),
+    ).toMatch(
+      /Память задачи занимает 70[\s\u00a0]000 байт и превышает лимит 65[\s\u00a0]536 байт\./,
     );
   });
 });

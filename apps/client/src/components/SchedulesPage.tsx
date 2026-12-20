@@ -351,6 +351,7 @@ function buildScheduleSpec(
 function buildAssignee(
   form: ScheduleFormState,
   t: Translate,
+  baseSettings?: SessionSettings,
 ): { assignee: ScheduledTaskAssignee } | { error: string } {
   if (form.assigneeKind === "worker") {
     if (!form.workerId.trim()) {
@@ -358,15 +359,100 @@ function buildAssignee(
     }
     return { assignee: { kind: "worker", workerId: form.workerId.trim() } };
   }
-  const settings: SessionSettings | undefined =
-    form.model || form.reasoningEffort
-      ? {
-          collaborationMode: "default",
-          ...(form.model ? { model: form.model } : {}),
-          ...(form.reasoningEffort ? { reasoningEffort: form.reasoningEffort } : {}),
-        }
-      : undefined;
-  return { assignee: settings ? { kind: "session", settings } : { kind: "session" } };
+  const hasBaseSettings = Boolean(baseSettings);
+  if (!hasBaseSettings && !form.model && !form.reasoningEffort) {
+    return { assignee: { kind: "session" } };
+  }
+  const settings: SessionSettings = {
+    ...(baseSettings ?? {}),
+    collaborationMode: baseSettings?.collaborationMode ?? "default",
+  };
+  if (form.model) settings.model = form.model;
+  else delete settings.model;
+  if (form.reasoningEffort) settings.reasoningEffort = form.reasoningEffort;
+  else delete settings.reasoningEffort;
+  return { assignee: { kind: "session", settings } };
+}
+
+function formatNumber(value: number, language: UiLanguage): string {
+  return value.toLocaleString(language === "en" ? "en-US" : "ru-RU");
+}
+
+function specsEqual(a: ScheduledTaskSpec, b: ScheduledTaskSpec): boolean {
+  if (a.kind !== b.kind) return false;
+  if (a.kind === "once" && b.kind === "once") return a.runAt === b.runAt;
+  if (a.kind === "interval" && b.kind === "interval") return a.everyMinutes === b.everyMinutes;
+  if (a.kind === "cron" && b.kind === "cron") {
+    return a.expression === b.expression && (a.timezone ?? "") === (b.timezone ?? "");
+  }
+  return false;
+}
+
+function sessionSettingsEqual(a?: SessionSettings, b?: SessionSettings): boolean {
+  if (!a && !b) return true;
+  if (!a || !b) {
+    const defined = a ?? b;
+    return (
+      defined?.collaborationMode === "default" &&
+      !defined.model &&
+      !defined.reasoningEffort &&
+      defined.openRouterEndpoint === undefined &&
+      defined.serviceTier === undefined &&
+      defined.personality === undefined
+    );
+  }
+  return (
+    a.collaborationMode === b.collaborationMode &&
+    (a.model ?? "") === (b.model ?? "") &&
+    (a.reasoningEffort ?? "") === (b.reasoningEffort ?? "") &&
+    (a.openRouterEndpoint ?? null) === (b.openRouterEndpoint ?? null) &&
+    (a.serviceTier ?? "") === (b.serviceTier ?? "") &&
+    (a.personality ?? "") === (b.personality ?? "")
+  );
+}
+
+function assigneesEqual(a: ScheduledTaskAssignee, b: ScheduledTaskAssignee): boolean {
+  if (a.kind !== b.kind) return false;
+  if (a.kind === "worker" && b.kind === "worker") return a.workerId === b.workerId;
+  if (a.kind === "session" && b.kind === "session") {
+    return sessionSettingsEqual(a.settings, b.settings);
+  }
+  return false;
+}
+
+function scheduleFormFieldsEqual(a: ScheduleFormState, b: ScheduleFormState): boolean {
+  return (
+    a.kind === b.kind &&
+    a.onceLocal === b.onceLocal &&
+    a.intervalAmount === b.intervalAmount &&
+    a.intervalUnit === b.intervalUnit &&
+    a.cronExpression.trim().replace(/\s+/g, " ") === b.cronExpression.trim().replace(/\s+/g, " ") &&
+    a.cronTimezone.trim() === b.cronTimezone.trim()
+  );
+}
+
+function formsEqual(a: ScheduleFormState, b: ScheduleFormState): boolean {
+  return (
+    a.name === b.name &&
+    a.prompt === b.prompt &&
+    a.kind === b.kind &&
+    a.onceLocal === b.onceLocal &&
+    a.intervalAmount === b.intervalAmount &&
+    a.intervalUnit === b.intervalUnit &&
+    a.cronPreset === b.cronPreset &&
+    a.cronTime === b.cronTime &&
+    a.cronDays.length === b.cronDays.length &&
+    a.cronDays.every((day, index) => day === b.cronDays[index]) &&
+    a.cronExpression === b.cronExpression &&
+    a.cronTimezone === b.cronTimezone &&
+    a.missedPolicy === b.missedPolicy &&
+    a.notificationPolicy === b.notificationPolicy &&
+    a.enabled === b.enabled &&
+    a.assigneeKind === b.assigneeKind &&
+    a.model === b.model &&
+    a.reasoningEffort === b.reasoningEffort &&
+    a.workerId === b.workerId
+  );
 }
 
 function resolveInternalPath(url: string): string | null {
@@ -1000,7 +1086,7 @@ export function SchedulesPage({
               />
             ) : selectedTask ? (
               <ScheduleDetailPanel
-                key={`${selectedTask.id}:${selectedTask.revision}`}
+                key={selectedTask.id}
                 task={selectedTask}
                 projectName={
                   projectRefByKey.get(selectedTask.projectKey)?.displayName ??
@@ -1057,6 +1143,7 @@ function ScheduleFields({
   workers,
   disabled = false,
   lockSessionModel = false,
+  allowForeignSessionReturn = false,
   foreignProviderName,
   includeMemory = false,
 }: {
@@ -1067,10 +1154,11 @@ function ScheduleFields({
   workers: WorkerProfile[];
   disabled?: boolean;
   lockSessionModel?: boolean;
+  allowForeignSessionReturn?: boolean;
   foreignProviderName?: string;
   includeMemory?: boolean;
 }) {
-  const { t } = useI18n();
+  const { language, t } = useI18n();
   const selectedModel = models.find((option) => option.id === form.model);
 
   const modelOptions: SearchablePickerOption[] = useMemo(() => {
@@ -1322,14 +1410,19 @@ function ScheduleFields({
                 placeholder="0 9 * * 1-5"
                 onChange={(event) => {
                   const value = event.currentTarget.value;
-                  const parsed = parseCronPreset(value);
-                  onChange((current) => ({
-                    ...current,
-                    cronExpression: value,
-                    cronPreset: parsed.preset,
-                    cronTime: parsed.preset === "custom" ? current.cronTime : parsed.time,
-                    cronDays: parsed.preset === "weekly" ? parsed.days : current.cronDays,
-                  }));
+                  onChange((current) => {
+                    if (current.cronPreset === "custom") {
+                      return { ...current, cronExpression: value };
+                    }
+                    const parsed = parseCronPreset(value);
+                    return {
+                      ...current,
+                      cronExpression: value,
+                      cronPreset: parsed.preset,
+                      cronTime: parsed.preset === "custom" ? current.cronTime : parsed.time,
+                      cronDays: parsed.preset === "weekly" ? parsed.days : current.cronDays,
+                    };
+                  });
                 }}
               />
             </div>
@@ -1387,11 +1480,11 @@ function ScheduleFields({
       </div>
 
       <div className="schedules-field">
-        <span className="schedules-field-label">{t("Исполнитель")}</span>
-        <div className="schedules-segmented" role="group" aria-label={t("Исполнитель")}>
+        <span className="schedules-field-label">{t("Исполнитель задачи")}</span>
+        <div className="schedules-segmented" role="group" aria-label={t("Исполнитель задачи")}>
           <button
             type="button"
-            disabled={disabled || lockSessionModel}
+            disabled={disabled || (lockSessionModel && !allowForeignSessionReturn)}
             aria-pressed={form.assigneeKind === "session"}
             onClick={() => onChange((current) => ({ ...current, assigneeKind: "session" }))}
           >
@@ -1520,8 +1613,8 @@ function ScheduleFields({
               data-over={memoryBytes > SCHEDULED_TASK_MEMORY_MAX_BYTES || undefined}
             >
               {t("{{used}} / {{max}} байт (64 КБ)", {
-                used: memoryBytes.toLocaleString(),
-                max: SCHEDULED_TASK_MEMORY_MAX_BYTES.toLocaleString(),
+                used: formatNumber(memoryBytes, language),
+                max: formatNumber(SCHEDULED_TASK_MEMORY_MAX_BYTES, language),
               })}
             </span>
           </div>
@@ -1748,8 +1841,28 @@ function ScheduleDetailPanel({
   const deleteTitleId = useId();
   const transferRef = useRef<HTMLDivElement>(null);
 
-  const [form, setForm] = useState<ScheduleFormState>(() => formStateFromSpecAndFields(task));
-  const [memoryDraft, setMemoryDraft] = useState(task.memory);
+  const [form, setFormState] = useState<ScheduleFormState>(() => formStateFromSpecAndFields(task));
+  const [memoryDraft, setMemoryDraftState] = useState(task.memory);
+  const baseFormRef = useRef<ScheduleFormState>(form);
+  const baseMemoryRef = useRef<string>(task.memory);
+  const formRef = useRef(form);
+  const memoryDraftRef = useRef(memoryDraft);
+
+  const setForm = useCallback(
+    (updater: ScheduleFormState | ((current: ScheduleFormState) => ScheduleFormState)) => {
+      setFormState((current) => {
+        const next = typeof updater === "function" ? updater(current) : updater;
+        formRef.current = next;
+        return next;
+      });
+    },
+    [],
+  );
+
+  const setMemoryDraft = useCallback((next: string) => {
+    memoryDraftRef.current = next;
+    setMemoryDraftState(next);
+  }, []);
   const [saving, setSaving] = useState(false);
   const [savingMemory, setSavingMemory] = useState(false);
   const [running, setRunning] = useState(false);
@@ -1773,6 +1886,20 @@ function ScheduleDetailPanel({
   const memoryBytes = utf8ByteLength(memoryDraft);
   const memoryOverLimit = memoryBytes > SCHEDULED_TASK_MEMORY_MAX_BYTES;
   const memoryDirty = memoryDraft !== task.memory;
+
+  useEffect(() => {
+    const nextForm = formStateFromSpecAndFields(task);
+    if (!formsEqual(nextForm, baseFormRef.current)) {
+      const wasClean = formsEqual(formRef.current, baseFormRef.current);
+      baseFormRef.current = nextForm;
+      if (wasClean) setForm(nextForm);
+    }
+    if (task.memory !== baseMemoryRef.current) {
+      const wasClean = memoryDraftRef.current === baseMemoryRef.current;
+      baseMemoryRef.current = task.memory;
+      if (wasClean) setMemoryDraft(task.memory);
+    }
+  }, [setForm, setMemoryDraft, task]);
 
   useEffect(() => {
     if (initialTransferOpen && isForeign) {
@@ -1816,13 +1943,20 @@ function ScheduleDetailPanel({
 
     let assigneePayload: ScheduledTaskAssignee | undefined;
     if (!isForeign || form.assigneeKind === "worker") {
-      const assigneeResult = buildAssignee(form, t);
+      const baseSettings = task.assignee.kind === "session" ? task.assignee.settings : undefined;
+      const assigneeResult = buildAssignee(form, t, baseSettings);
       if ("error" in assigneeResult) {
         setError(assigneeResult.error);
         return;
       }
-      assigneePayload = assigneeResult.assignee;
+      if (!assigneesEqual(assigneeResult.assignee, task.assignee)) {
+        assigneePayload = assigneeResult.assignee;
+      }
     }
+
+    const scheduleChanged =
+      !scheduleFormFieldsEqual(form, baseFormRef.current) &&
+      !specsEqual(specResult.spec, task.schedule);
 
     setSaving(true);
     setError(undefined);
@@ -1832,12 +1966,15 @@ function ScheduleDetailPanel({
         revision: task.revision,
         name: form.name.trim(),
         prompt: form.prompt.trim(),
-        schedule: specResult.spec,
+        ...(scheduleChanged ? { schedule: specResult.spec } : {}),
         missedPolicy: form.missedPolicy,
         notificationPolicy: form.notificationPolicy,
         enabled: form.enabled,
         ...(assigneePayload ? { assignee: assigneePayload } : {}),
       });
+      const nextForm = formStateFromSpecAndFields(updated);
+      baseFormRef.current = nextForm;
+      setForm(nextForm);
       onUpdated(updated);
       setStatusMessage(t("Изменения сохранены."));
     } catch (cause) {
@@ -1872,6 +2009,9 @@ function ScheduleDetailPanel({
     setStatusMessage(undefined);
     try {
       const updated = await api.transferSchedule(task.id, { assignee });
+      const nextForm = formStateFromSpecAndFields(updated);
+      baseFormRef.current = nextForm;
+      setForm(nextForm);
       onUpdated(updated);
       setTransferOpen(false);
       setStatusMessage(t("Задача перенесена в {{app}}.", { app: PROVIDER_NAMES[currentProvider] }));
@@ -1892,6 +2032,7 @@ function ScheduleDetailPanel({
     setMemoryMessage(undefined);
     try {
       const updated = await api.updateScheduleMemory(task.id, { memory: nextMemory });
+      baseMemoryRef.current = updated.memory;
       setMemoryDraft(updated.memory);
       onUpdated(updated);
       setMemoryMessage(nextMemory ? t("Память сохранена.") : t("Память очищена."));
@@ -2143,6 +2284,7 @@ function ScheduleDetailPanel({
           workers={workers}
           disabled={saving}
           lockSessionModel={isForeign}
+          allowForeignSessionReturn={task.assignee.kind === "session"}
           foreignProviderName={PROVIDER_NAMES[task.provider]}
         />
         <div className="schedules-actions-row">
@@ -2162,8 +2304,8 @@ function ScheduleDetailPanel({
           <h3 id={`${idPrefix}-memory-heading`}>{t("Память задачи")}</h3>
           <span className="schedules-byte-meter" data-over={memoryOverLimit || undefined}>
             {t("{{used}} / {{max}} байт (64 КБ)", {
-              used: memoryBytes.toLocaleString(),
-              max: SCHEDULED_TASK_MEMORY_MAX_BYTES.toLocaleString(),
+              used: formatNumber(memoryBytes, language),
+              max: formatNumber(SCHEDULED_TASK_MEMORY_MAX_BYTES, language),
             })}
           </span>
         </div>
@@ -2272,7 +2414,7 @@ function ScheduleDetailPanel({
       {confirmDelete && (
         <Dialog
           titleId={deleteTitleId}
-          className="compact"
+          className="chat-dialog compact"
           closeOnBackdrop={!deleting}
           closeOnEscape={!deleting}
           onClose={() => setConfirmDelete(false)}
@@ -2346,9 +2488,12 @@ function ProposalReviewPanel({
 }) {
   const { api } = useConnection();
   const { language, t } = useI18n();
+  const languageRef = useRef(language);
+  languageRef.current = language;
   const idPrefix = useId();
   const [loaded, setLoaded] = useState<ScheduledTaskProposalResponse>();
   const [form, setForm] = useState<ScheduleFormState>(createEmptyFormState);
+  const initialFormRef = useRef<ScheduleFormState | null>(null);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState<"approve" | "reject" | null>(null);
   const [error, setError] = useState<string>();
@@ -2363,30 +2508,30 @@ function ProposalReviewPanel({
         setLoaded(response);
         const target = response.targetTask;
         const draft = response.proposal.draft;
-        setForm(
-          formStateFromSpecAndFields({
-            name: draft?.name ?? target?.name,
-            prompt: draft?.prompt ?? target?.prompt,
-            schedule: draft?.schedule ?? target?.schedule,
-            missedPolicy: draft?.missedPolicy ?? target?.missedPolicy,
-            notificationPolicy: draft?.notificationPolicy ?? target?.notificationPolicy,
-            enabled: draft?.enabled ?? target?.enabled,
-            assignee: draft?.assignee ?? target?.assignee,
-            memory: draft?.memory ?? target?.memory,
-          }),
-        );
+        const initial = formStateFromSpecAndFields({
+          name: draft?.name ?? target?.name,
+          prompt: draft?.prompt ?? target?.prompt,
+          schedule: draft?.schedule ?? target?.schedule,
+          missedPolicy: draft?.missedPolicy ?? target?.missedPolicy,
+          notificationPolicy: draft?.notificationPolicy ?? target?.notificationPolicy,
+          enabled: draft?.enabled ?? target?.enabled,
+          assignee: draft?.assignee ?? target?.assignee,
+          memory: draft?.memory ?? target?.memory,
+        });
+        initialFormRef.current = initial;
+        setForm(initial);
         setLoading(false);
       },
       (cause: unknown) => {
         if (!active) return;
-        setError(localizedError(language, cause));
+        setError(localizedError(languageRef.current, cause));
         setLoading(false);
       },
     );
     return () => {
       active = false;
     };
-  }, [api, language, proposalId]);
+  }, [api, proposalId]);
 
   const proposal = loaded?.proposal;
   const targetTask = loaded?.targetTask;
@@ -2451,7 +2596,7 @@ function ProposalReviewPanel({
       const before = formatAssignee(targetTask.assignee);
       const after = formatAssignee(draft.assignee);
       if (before !== after) {
-        rows.push({ field: t("Исполнитель"), before, after });
+        rows.push({ field: t("Исполнитель задачи"), before, after });
       }
     }
     if (draft.memory !== undefined && draft.memory !== targetTask.memory) {
@@ -2464,8 +2609,13 @@ function ProposalReviewPanel({
     return rows;
   }, [language, proposal, t, targetTask, workerNameFor]);
 
+  const isForeignProposal = Boolean(proposal && proposal.provider !== currentProvider);
+  const initialAssignee = proposal?.draft?.assignee ?? targetTask?.assignee;
+  const updateMissingTarget = proposal?.action === "update" && !targetTask;
+
   async function approve() {
     if (!proposal) return;
+    if (updateMissingTarget) return;
     let body: ApproveScheduledTaskProposalRequest | undefined;
     if (proposal.action !== "delete") {
       if (!form.name.trim()) {
@@ -2481,25 +2631,55 @@ function ProposalReviewPanel({
         setError(specResult.error);
         return;
       }
-      const assigneeResult = buildAssignee(form, t);
-      if ("error" in assigneeResult) {
-        setError(assigneeResult.error);
-        return;
-      }
       if (utf8ByteLength(form.memory) > SCHEDULED_TASK_MEMORY_MAX_BYTES) {
         setError(t("Память задачи превышает лимит 64 КБ (65 536 байт)."));
         return;
       }
-      body = {
-        name: form.name.trim(),
-        prompt: form.prompt.trim(),
-        schedule: specResult.spec,
-        missedPolicy: form.missedPolicy,
-        notificationPolicy: form.notificationPolicy,
-        assignee: assigneeResult.assignee,
-        enabled: form.enabled,
-        memory: form.memory,
-      };
+
+      const initial = initialFormRef.current;
+      const initialSpec = proposal.draft?.schedule ?? targetTask?.schedule;
+      const overrides: ApproveScheduledTaskProposalRequest = {};
+      if (!initial || form.name.trim() !== initial.name.trim()) {
+        overrides.name = form.name.trim();
+      }
+      if (!initial || form.prompt.trim() !== initial.prompt.trim()) {
+        overrides.prompt = form.prompt.trim();
+      }
+      if (
+        !initial ||
+        (!scheduleFormFieldsEqual(form, initial) &&
+          (!initialSpec || !specsEqual(specResult.spec, initialSpec)))
+      ) {
+        overrides.schedule = specResult.spec;
+      }
+      if (!initial || form.missedPolicy !== initial.missedPolicy) {
+        overrides.missedPolicy = form.missedPolicy;
+      }
+      if (!initial || form.notificationPolicy !== initial.notificationPolicy) {
+        overrides.notificationPolicy = form.notificationPolicy;
+      }
+      if (!initial || form.enabled !== initial.enabled) {
+        overrides.enabled = form.enabled;
+      }
+      if (!initial || form.memory !== initial.memory) {
+        overrides.memory = form.memory;
+      }
+      if (!isForeignProposal || form.assigneeKind === "worker") {
+        const baseSettings =
+          initialAssignee?.kind === "session" ? initialAssignee.settings : undefined;
+        const assigneeResult = buildAssignee(form, t, baseSettings);
+        if ("error" in assigneeResult) {
+          setError(assigneeResult.error);
+          return;
+        }
+        const effectiveInitialAssignee: ScheduledTaskAssignee = initialAssignee ?? {
+          kind: "session",
+        };
+        if (!assigneesEqual(assigneeResult.assignee, effectiveInitialAssignee)) {
+          overrides.assignee = assigneeResult.assignee;
+        }
+      }
+      body = overrides;
     }
 
     setBusy("approve");
@@ -2629,6 +2809,12 @@ function ProposalReviewPanel({
                 void approve();
               }}
             >
+              {updateMissingTarget && (
+                <p className="schedules-notice danger" role="alert">
+                  {t("Целевая задача больше не найдена.")}
+                </p>
+              )}
+
               {proposal.action === "update" && diffRows.length > 0 && (
                 <div className="schedules-field">
                   <span className="schedules-field-label">{t("Предложенные изменения")}</span>
@@ -2650,7 +2836,10 @@ function ProposalReviewPanel({
                 onChange={setForm}
                 models={models}
                 workers={projectWorkers}
-                disabled={busy !== null}
+                disabled={busy !== null || updateMissingTarget}
+                lockSessionModel={isForeignProposal}
+                allowForeignSessionReturn={!initialAssignee || initialAssignee.kind === "session"}
+                foreignProviderName={PROVIDER_NAMES[proposal.provider]}
                 includeMemory
               />
 
@@ -2670,7 +2859,7 @@ function ProposalReviewPanel({
                 <button
                   type="submit"
                   className="primary"
-                  disabled={busy !== null}
+                  disabled={busy !== null || updateMissingTarget}
                   aria-busy={busy === "approve" || undefined}
                 >
                   <ActionLabel
