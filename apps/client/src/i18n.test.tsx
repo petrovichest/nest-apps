@@ -65,6 +65,36 @@ describe("interface localization", () => {
     );
   });
 
+  it("localizes voice upload conflicts and saved recording discard labels", () => {
+    expect(
+      localizeKnownServerText("ru", "Voice upload ID was reused for a different recording"),
+    ).toBe(
+      "Идентификатор голосовой записи уже использован для другой записи. Удалите сохранённую запись и запишите новую.",
+    );
+    expect(
+      localizeKnownServerText("en", "Voice upload ID was reused for a different recording"),
+    ).toBe(
+      "This voice upload ID was already used for a different recording. Discard the saved recording and record a new one.",
+    );
+    expect(localizeKnownServerText("ru", "Voice upload id belongs to another thread")).toBe(
+      "Сохранённая голосовая запись относится к другой сессии. Удалите её и запишите новую.",
+    );
+    expect(localizeKnownServerText("en", "Voice upload id belongs to another thread")).toBe(
+      "This saved voice recording belongs to another session. Discard it and record a new one.",
+    );
+    expect(localizeKnownServerText("ru", "Draft changed before the recording upload")).toBe(
+      "Черновик изменился; сохранённая запись не была потеряна. Повторите восстановление.",
+    );
+    expect(localizeKnownServerText("en", "Draft changed before the recording upload")).toBe(
+      "The draft changed before voice upload; your saved recording was not lost. Retry recovery.",
+    );
+    expect(translate("en", "Удалить запись")).toBe("Discard recording");
+    expect(translate("en", "Удалить сохранённую запись")).toBe("Discard saved recording");
+    expect(translate("en", "Не удалось удалить сохранённую запись")).toBe(
+      "Failed to discard the saved recording",
+    );
+  });
+
   it("localizes Fast mode availability and usage", () => {
     expect(translate("en", "Fast mode по умолчанию")).toBe("Fast mode by default");
     expect(translate("en", "Ускоряет ответы Codex и увеличивает расход лимитов.")).toBe(

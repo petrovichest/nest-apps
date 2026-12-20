@@ -348,6 +348,64 @@ describe("ApiClient", () => {
     },
   );
 
+  it("normalizes direct, empty, and legacy wrapped voice transcription responses", async () => {
+    const job = {
+      id: "job-1",
+      threadId: "thread/id",
+      mode: "send" as const,
+      status: "queued" as const,
+      createdAt: 1,
+      startedAt: null,
+      audioDurationMs: 1_200,
+      estimatedTotalSeconds: null,
+      error: null,
+    };
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify(job), {
+          status: 202,
+          headers: { "Content-Type": "application/json" },
+        }),
+      )
+      .mockResolvedValueOnce(new Response(null, { status: 204 }))
+      .mockResolvedValueOnce(
+        new Response("null", {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ job }), {
+          status: 202,
+          headers: { "Content-Type": "application/json" },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ job: null }), {
+          status: 202,
+          headers: { "Content-Type": "application/json" },
+        }),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+    const api = new ApiClient({ baseUrl: "https://codexnest.example", token: "token" });
+    const audio = new Blob(["audio"], { type: "audio/webm" });
+    const options = {
+      recordingDurationMs: 1_200,
+      mode: "send" as const,
+      selectionStart: 0,
+      selectionEnd: 0,
+      draftUpdatedAt: null,
+      clientUploadId: "upload-1",
+    };
+
+    await expect(api.createVoiceTranscription("thread/id", audio, options)).resolves.toEqual(job);
+    await expect(api.createVoiceTranscription("thread/id", audio, options)).resolves.toBeNull();
+    await expect(api.createVoiceTranscription("thread/id", audio, options)).resolves.toBeNull();
+    await expect(api.createVoiceTranscription("thread/id", audio, options)).resolves.toEqual(job);
+    await expect(api.createVoiceTranscription("thread/id", audio, options)).resolves.toBeNull();
+  });
+
   it("cancels a voice transcription without deleting its thread", async () => {
     const fetchMock = vi.fn().mockResolvedValue(new Response(null, { status: 204 }));
     vi.stubGlobal("fetch", fetchMock);

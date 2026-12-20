@@ -197,7 +197,7 @@ export class ApiClient {
     });
   }
 
-  createVoiceTranscription(
+  async createVoiceTranscription(
     threadId: string,
     audio: Blob,
     options: {
@@ -222,20 +222,20 @@ export class ApiClient {
       query.set("dismissUserInput", JSON.stringify(options.dismissUserInput));
     }
     if (options.userInput) query.set("userInput", JSON.stringify(options.userInput));
-    return this.request(
-      `/api/v1/threads/${encodeURIComponent(threadId)}/voice-transcriptions?${query}`,
-      {
-        method: "POST",
-        rawBody: audio,
-        contentType: audio.type,
-        headers: {
-          "X-CodexNest-Audio-Duration-Ms": String(
-            Math.max(1, Math.round(options.recordingDurationMs)),
-          ),
-        },
-        timeoutMs: 60_000,
+    const response = await this.request<
+      VoiceTranscriptionJob | { job?: VoiceTranscriptionJob | null } | null | undefined
+    >(`/api/v1/threads/${encodeURIComponent(threadId)}/voice-transcriptions?${query}`, {
+      method: "POST",
+      rawBody: audio,
+      contentType: audio.type,
+      headers: {
+        "X-CodexNest-Audio-Duration-Ms": String(
+          Math.max(1, Math.round(options.recordingDurationMs)),
+        ),
       },
-    );
+      timeoutMs: 60_000,
+    });
+    return normalizeVoiceTranscriptionResponse(response);
   }
 
   cancelVoiceTranscription(threadId: string): Promise<void> {
@@ -1440,6 +1440,15 @@ export function isRetryableApiError(error: unknown): boolean {
     error.status === 429 ||
     (typeof error.status === "number" && error.status >= 500)
   );
+}
+
+function normalizeVoiceTranscriptionResponse(
+  response: VoiceTranscriptionJob | { job?: VoiceTranscriptionJob | null } | null | undefined,
+): VoiceTranscriptionJob | null {
+  if (!response || typeof response !== "object") return null;
+  if ("id" in response && typeof response.id === "string") return response;
+  if ("job" in response) return response.job ?? null;
+  return null;
 }
 
 function delay(milliseconds: number): Promise<void> {

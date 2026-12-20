@@ -130,11 +130,14 @@ interface ConnectionContextValue {
   pendingUserInputSubmissions: readonly OutboxMessage[];
   retryQuestionUpload(id: string): Promise<void>;
   pendingVoiceRecordingThreadIds: readonly string[];
+  pendingVoiceRecordingIds: readonly string[];
+  isVoiceRecordingPersisted(id: string): boolean;
   pendingVoiceRecordingErrors: Readonly<Record<string, string>>;
   pendingVoiceInputDismissals: Readonly<
     Record<string, NonNullable<QueueMessageRequest["dismissUserInput"]>>
   >;
   retryPendingVoiceRecording(recording: VoiceRecordingRecovery): Promise<void>;
+  discardPendingVoiceRecording(threadId: string): Promise<void>;
   updateUserInputDraft(
     attentionId: string,
     draft: UpdateUserInputDraftRequest,
@@ -174,6 +177,7 @@ export function ConnectionProvider({
   const [pendingVoiceRecordingThreadIds, setPendingVoiceRecordingThreadIds] = useState<string[]>(
     [],
   );
+  const [pendingVoiceRecordingIds, setPendingVoiceRecordingIds] = useState<string[]>([]);
   const [pendingVoiceRecordingErrors, setPendingVoiceRecordingErrors] = useState<
     Record<string, string>
   >({});
@@ -208,6 +212,7 @@ export function ConnectionProvider({
   const outboxRetryTimers = useRef(new Map<string, number>());
   const lastMessageTime = useRef(0);
   const recoveredVoiceRecordingIds = useRef(new Set<string>());
+  const discardedVoiceRecordingIds = useRef(new Set<string>());
   const pendingVoiceRecordings = useRef(new Map<string, PendingQuestionRecording>());
   const voiceRecoveryDrain = useRef<Promise<void> | null>(null);
   const voiceRecoveryRetryTimer = useRef<number | undefined>(undefined);
@@ -970,6 +975,7 @@ export function ConnectionProvider({
 
   const publishPendingVoiceRecordingThreads = useCallback(() => {
     const threadIds = new Set<string>();
+    const ids: string[] = [];
     const errors: Record<string, string> = {};
     const dismissals: Record<string, NonNullable<QueueMessageRequest["dismissUserInput"]>> = {};
     setPendingQuestionRecordings(
@@ -978,6 +984,7 @@ export function ConnectionProvider({
     for (const recording of pendingVoiceRecordings.current.values()) {
       if (recording.userInput) continue;
       threadIds.add(recording.threadId);
+      ids.push(recording.id);
       if (recording.lastError && errors[recording.threadId] === undefined) {
         errors[recording.threadId] = recording.lastError;
       }
@@ -986,8 +993,14 @@ export function ConnectionProvider({
       }
     }
     setPendingVoiceRecordingThreadIds([...threadIds]);
+    setPendingVoiceRecordingIds(ids);
     setPendingVoiceRecordingErrors(errors);
     setPendingVoiceInputDismissals(dismissals);
+  }, []);
+
+  const isVoiceRecordingPersisted = useCallback((id: string): boolean => {
+    const recording = pendingVoiceRecordings.current.get(id);
+    return Boolean(recording && !recording.userInput);
   }, []);
 
   const trackPendingVoiceRecording = useCallback(
@@ -1082,6 +1095,12 @@ export function ConnectionProvider({
           recoveredVoiceRecordingIds.current.delete(prepared.id);
           untrackPendingVoiceRecording(prepared.id);
         } catch (error) {
+          if (discardedVoiceRecordingIds.current.has(prepared.id)) {
+            await deletePendingVoiceRecording(prepared.id);
+            recoveredVoiceRecordingIds.current.delete(prepared.id);
+            untrackPendingVoiceRecording(prepared.id);
+            throw error;
+          }
           const current = (await loadPendingVoiceRecording(prepared.id)) ?? prepared;
           const failed = {
             ...current,
@@ -1179,7 +1198,23 @@ export function ConnectionProvider({
       const recording = recordings
         .filter((candidate) => candidate.threadId === input.threadId && !candidate.userInput)
         .sort((left, right) => left.createdAt - right.createdAt)[0];
-      if (!recording) return;
+      if (!recording) {
+        let removed = false;
+        for (const candidate of [...pendingVoiceRecordings.current.values()]) {
+          if (
+            candidate.threadId !== input.threadId ||
+            candidate.userInput ||
+            voiceUploadLocks.current.has(candidate.id)
+          ) {
+            continue;
+          }
+          recoveredVoiceRecordingIds.current.delete(candidate.id);
+          pendingVoiceRecordings.current.delete(candidate.id);
+          removed = true;
+        }
+        if (removed) publishPendingVoiceRecordingThreads();
+        return;
+      }
       try {
         await uploadVoiceRecording(recording);
         return;
@@ -1208,7 +1243,53 @@ export function ConnectionProvider({
       trackPendingVoiceRecording(rebased);
       await uploadVoiceRecording(rebased);
     },
-    [settings, trackPendingVoiceRecording, uploadVoiceRecording],
+    [
+      publishPendingVoiceRecordingThreads,
+      settings,
+      trackPendingVoiceRecording,
+      uploadVoiceRecording,
+    ],
+  );
+
+  const discardPendingVoiceRecording = useCallback(
+    async (threadId: string): Promise<void> => {
+      const ids = new Set<string>();
+      for (const recording of pendingVoiceRecordings.current.values()) {
+        if (
+          recording.threadId === threadId &&
+          !recording.userInput &&
+          !voiceUploadLocks.current.has(recording.id)
+        ) {
+          ids.add(recording.id);
+        }
+      }
+      const stored = await listPendingVoiceRecordings(settings);
+      for (const recording of stored) {
+        if (
+          recording.threadId === threadId &&
+          !recording.userInput &&
+          !voiceUploadLocks.current.has(recording.id)
+        ) {
+          ids.add(recording.id);
+        }
+      }
+      const toDelete = [...ids].filter((id) => !voiceUploadLocks.current.has(id));
+      for (const id of toDelete) {
+        discardedVoiceRecordingIds.current.add(id);
+        recoveredVoiceRecordingIds.current.delete(id);
+        pendingVoiceRecordings.current.delete(id);
+      }
+      await Promise.all(toDelete.map((id) => deletePendingVoiceRecording(id)));
+      if (toDelete.length > 0) publishPendingVoiceRecordingThreads();
+      if (
+        recoveredVoiceRecordingIds.current.size === 0 &&
+        voiceRecoveryRetryTimer.current !== undefined
+      ) {
+        window.clearTimeout(voiceRecoveryRetryTimer.current);
+        voiceRecoveryRetryTimer.current = undefined;
+      }
+    },
+    [publishPendingVoiceRecordingThreads, settings],
   );
 
   const scheduleVoiceRecoveryRetry = useCallback((attempt: number, drain: () => void) => {
@@ -1235,10 +1316,8 @@ export function ConnectionProvider({
           await uploadVoiceRecording(recording);
         } catch (error) {
           if (
-            isRetryableApiError(error) ||
-            (error instanceof ApiClientError &&
-              error.status === 409 &&
-              error.code !== "draft_conflict")
+            !discardedVoiceRecordingIds.current.has(recording.id) &&
+            isRetryableVoiceRecoveryError(error)
           ) {
             retryAttempt = Math.max(retryAttempt ?? 0, recording.attempts + 1);
           }
@@ -1463,6 +1542,7 @@ export function ConnectionProvider({
     return () => {
       active = false;
       recoveredVoiceRecordingIds.current.clear();
+      discardedVoiceRecordingIds.current.clear();
       pendingVoiceRecordings.current.clear();
       publishPendingVoiceRecordingThreads();
     };
@@ -1674,9 +1754,12 @@ export function ConnectionProvider({
       pendingUserInputSubmissions,
       retryQuestionUpload,
       pendingVoiceRecordingThreadIds,
+      pendingVoiceRecordingIds,
+      isVoiceRecordingPersisted,
       pendingVoiceRecordingErrors,
       pendingVoiceInputDismissals,
       retryPendingVoiceRecording,
+      discardPendingVoiceRecording,
       updateUserInputDraft,
       flushUserInputDraft,
       clearUserInputDraft,
@@ -1701,9 +1784,12 @@ export function ConnectionProvider({
       pendingUserInputSubmissions,
       retryQuestionUpload,
       pendingVoiceRecordingThreadIds,
+      pendingVoiceRecordingIds,
+      isVoiceRecordingPersisted,
       pendingVoiceRecordingErrors,
       pendingVoiceInputDismissals,
       retryPendingVoiceRecording,
+      discardPendingVoiceRecording,
       updateUserInputDraft,
       flushUserInputDraft,
       clearUserInputDraft,
@@ -1777,6 +1863,25 @@ function acceptSnapshotVersion(
 
 function isLegacyInstanceId(instanceId: string): boolean {
   return instanceId === LEGACY_CACHE_INSTANCE_ID || instanceId.startsWith("legacy:");
+}
+
+function isPermanentVoiceUploadConflict(error: ApiClientError): boolean {
+  if (error.status !== 409) return false;
+  if (error.code === "draft_conflict") return true;
+  const message = error.message.trim().toLowerCase();
+  return (
+    message === "voice upload id was reused for a different recording" ||
+    message === "voice upload id belongs to another thread"
+  );
+}
+
+function isRetryableVoiceRecoveryError(error: unknown): boolean {
+  if (isRetryableApiError(error)) return true;
+  return (
+    error instanceof ApiClientError &&
+    error.status === 409 &&
+    !isPermanentVoiceUploadConflict(error)
+  );
 }
 
 function serverEventThreadId(event: ServerEvent): string | null {

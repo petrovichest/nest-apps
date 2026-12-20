@@ -183,7 +183,8 @@
   :is(button, summary):not(
     :where(.paste-card-toggle, .kanban-card-open, .worker-handoff-card > summary)
   ),
-.thread-workspace :is(.new-session-retry, .team-session-upgrade, .scroll-to-bottom),
+.thread-workspace
+  :is(.new-session-retry, .voice-recovery-actions button, .team-session-upgrade, .scroll-to-bottom),
 .chat-dialog button:not(:where(.composer-attachment-preview)),
 .chat-image-viewer .image-viewer-control {
   --chat-button-rest: transparent;
@@ -290,7 +291,7 @@
   box-shadow: inset 0 2px 5px rgb(0 0 0 / 32%);
 }
 
-.thread-workspace .timeline button.danger,
+.thread-workspace :is(.timeline, .voice-recovery-actions) button.danger,
 .chat-dialog button.danger {
   --chat-button-hover: var(--danger-soft);
   --chat-button-pressed: color-mix(in srgb, var(--danger-soft) 90%, var(--danger));
@@ -2736,6 +2737,7 @@ a.native-subagent-row:hover strong {
     .input-availability-notice,
     .new-session-storage-warning,
     .new-session-retry,
+    .voice-recovery-actions,
     .team-session-upgrade,
     .subagent-activity-bar
   ) {

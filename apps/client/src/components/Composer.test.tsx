@@ -1737,6 +1737,183 @@ describe("Composer", () => {
     await screen.findByRole("button", { name: "Начать запись" });
   });
 
+  it("clears in-memory retry and keeps the microphone free when the specific recording id is persisted", async () => {
+    installMediaRecorder(
+      async () => ({ getTracks: () => [{ stop: vi.fn() }] }) as unknown as MediaStream,
+    );
+    const onRecordingReady = vi
+      .fn<NonNullable<Parameters<typeof Composer>[0]["onRecordingReady"]>>()
+      .mockRejectedValueOnce(new Error("offline"))
+      .mockResolvedValueOnce(undefined);
+    const view = render(
+      <Harness
+        sessionIdentity="thread-1"
+        transcriptionConfig={transcriptionConfig}
+        onRecordingReady={onRecordingReady}
+        pendingVoiceRecordingIds={[]}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Начать запись" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Остановить запись" }));
+
+    await screen.findByRole("button", { name: "Повторить" });
+    expect(screen.getByText("offline")).toBeInTheDocument();
+    const first = onRecordingReady.mock.calls[0]?.[0];
+    expect(first?.id).toBeTruthy();
+
+    view.rerender(
+      <Harness
+        sessionIdentity="thread-1"
+        transcriptionConfig={transcriptionConfig}
+        onRecordingReady={onRecordingReady}
+        pendingVoiceRecordingIds={[first!.id]}
+        pendingVoiceRecordingError="Voice upload ID was reused for a different recording"
+      />,
+    );
+
+    expect(screen.queryByRole("button", { name: "Повторить" })).not.toBeInTheDocument();
+    expect(screen.queryByText("offline")).not.toBeInTheDocument();
+    expect(
+      screen.getByText(
+        "Идентификатор голосовой записи уже использован для другой записи. Удалите сохранённую запись и запишите новую.",
+      ),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Начать запись" })).toBeEnabled();
+
+    view.rerender(
+      <Harness
+        sessionIdentity="thread-1"
+        transcriptionConfig={transcriptionConfig}
+        onRecordingReady={onRecordingReady}
+        pendingVoiceRecordingIds={[]}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Начать запись" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Остановить запись" }));
+
+    await waitFor(() => expect(onRecordingReady).toHaveBeenCalledTimes(2));
+    expect(onRecordingReady.mock.calls[1]?.[0]?.id).not.toBe(first?.id);
+  });
+
+  it("keeps in-memory retry and speechError when IndexedDB save fails for a new recording despite an older persisted recording", async () => {
+    installMediaRecorder(
+      async () => ({ getTracks: () => [{ stop: vi.fn() }] }) as unknown as MediaStream,
+    );
+    const persistedIds = new Set(["older-persisted-id"]);
+    const onRecordingReady = vi
+      .fn<NonNullable<Parameters<typeof Composer>[0]["onRecordingReady"]>>()
+      .mockRejectedValueOnce(new Error("Не удалось надежно сохранить запись на устройстве"))
+      .mockResolvedValueOnce(undefined);
+    render(
+      <Harness
+        sessionIdentity="thread-1"
+        transcriptionConfig={transcriptionConfig}
+        onRecordingReady={onRecordingReady}
+        pendingVoiceRecordingIds={["older-persisted-id"]}
+        isVoiceRecordingPersisted={(id) => persistedIds.has(id)}
+        pendingVoiceRecordingError="Voice upload ID was reused for a different recording"
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Начать запись" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Остановить запись" }));
+
+    const retry = await screen.findByRole("button", { name: "Повторить" });
+    expect(
+      screen.getByText("Не удалось надежно сохранить запись на устройстве"),
+    ).toBeInTheDocument();
+    const failed = onRecordingReady.mock.calls[0]?.[0];
+    expect(failed?.id).toBeTruthy();
+
+    fireEvent.click(retry);
+    await waitFor(() => expect(onRecordingReady).toHaveBeenCalledTimes(2));
+    expect(onRecordingReady.mock.calls[1]?.[0]).toBe(failed);
+    await screen.findByRole("button", { name: "Начать запись" });
+  });
+
+  it("clears beforeunload warning when a persisted background recording fails after switching threads", async () => {
+    installMediaRecorder(
+      async () => ({ getTracks: () => [{ stop: vi.fn() }] }) as unknown as MediaStream,
+    );
+    const persistedIds = new Set<string>();
+    let rejectUpload!: (error: Error) => void;
+    const onRecordingReady = vi
+      .fn<NonNullable<Parameters<typeof Composer>[0]["onRecordingReady"]>>()
+      .mockImplementation((recording) => {
+        persistedIds.add(recording.id);
+        return new Promise<void>((_resolve, reject) => {
+          rejectUpload = reject;
+        });
+      });
+    const view = render(
+      <Harness
+        sessionIdentity="thread-1"
+        transcriptionConfig={transcriptionConfig}
+        onRecordingReady={onRecordingReady}
+        preserveRecordingOnSessionChange={true}
+        isVoiceRecordingPersisted={(id) => persistedIds.has(id)}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Начать запись" }));
+    await screen.findByRole("button", { name: "Остановить запись" });
+
+    // Switch threads while recording is preserved; it stops and starts uploading for thread-1.
+    view.rerender(
+      <Harness
+        sessionIdentity="thread-2"
+        transcriptionConfig={transcriptionConfig}
+        onRecordingReady={onRecordingReady}
+        preserveRecordingOnSessionChange={true}
+        isVoiceRecordingPersisted={(id) => persistedIds.has(id)}
+      />,
+    );
+    await waitFor(() => expect(onRecordingReady).toHaveBeenCalledOnce());
+
+    await act(async () => {
+      rejectUpload(new Error("offline"));
+      await Promise.resolve();
+    });
+
+    const beforeUnload = new Event("beforeunload", { cancelable: true });
+    window.dispatchEvent(beforeUnload);
+    expect(beforeUnload.defaultPrevented).toBe(false);
+  });
+
+  it("renders pending voice error banner without a dismiss button and prioritizes parent errors", () => {
+    const view = render(
+      <Harness
+        sessionIdentity="thread-1"
+        transcriptionConfig={transcriptionConfig}
+        pendingVoiceRecordingError="Voice upload ID was reused for a different recording"
+      />,
+    );
+
+    expect(
+      screen.getByText(
+        "Идентификатор голосовой записи уже использован для другой записи. Удалите сохранённую запись и запишите новую.",
+      ),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Закрыть" })).not.toBeInTheDocument();
+
+    view.rerender(
+      <Harness
+        sessionIdentity="thread-1"
+        transcriptionConfig={transcriptionConfig}
+        pendingVoiceRecordingError="Voice upload ID was reused for a different recording"
+        error="Не удалось остановить задачу"
+      />,
+    );
+    expect(screen.getByText("Не удалось остановить задачу")).toBeInTheDocument();
+    expect(
+      screen.queryByText(
+        "Идентификатор голосовой записи уже использован для другой записи. Удалите сохранённую запись и запишите новую.",
+      ),
+    ).not.toBeInTheDocument();
+  });
+
   it("keeps the existing text when microphone permission is denied", async () => {
     installMediaRecorder(async () => {
       throw new DOMException("denied", "NotAllowedError");
@@ -2166,6 +2343,10 @@ function Harness({
   preserveRecordingOnSessionChange = false,
   transcriptionStatus = null,
   voiceInputLocked = false,
+  pendingVoiceRecordingIds = [],
+  isVoiceRecordingPersisted,
+  pendingVoiceRecordingError = null,
+  error = null,
 }: {
   autoFocus?: boolean;
   initialSelection?: { start: number; end: number };
@@ -2197,6 +2378,10 @@ function Harness({
   preserveRecordingOnSessionChange?: boolean;
   transcriptionStatus?: ComposerTranscriptionStatus | null;
   voiceInputLocked?: boolean;
+  pendingVoiceRecordingIds?: readonly string[];
+  isVoiceRecordingPersisted?(id: string): boolean;
+  pendingVoiceRecordingError?: string | null;
+  error?: string | null;
 }) {
   const [input, setInput] = useState(initialInput);
   const [images, setImages] = useState<ComposerImage[]>(initialImages);
@@ -2246,9 +2431,12 @@ function Harness({
       preserveRecordingOnSessionChange={preserveRecordingOnSessionChange}
       voiceInputLocked={voiceInputLocked}
       transcriptionStatus={transcriptionStatus}
+      pendingVoiceRecordingIds={pendingVoiceRecordingIds}
+      isVoiceRecordingPersisted={isVoiceRecordingPersisted}
+      pendingVoiceRecordingError={pendingVoiceRecordingError}
       costUsage={costUsage}
       sessionIdentity={sessionIdentity}
-      error={null}
+      error={error}
       hasSupplementalContent={hasSupplementalContent}
     >
       {children}

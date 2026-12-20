@@ -97,15 +97,14 @@ export async function registerVoiceRoutes(
       if (!Buffer.isBuffer(req.body))
         throw new AppError("invalid_request", "Audio recording is required");
       const audioDurationMs = Number(req.headers["x-codexnest-audio-duration-ms"]);
-      return reply.code(202).send({
-        job: await voiceJobs.create(
-          req.params.id,
-          req.body,
-          req.headers["content-type"] ?? "",
-          req.query,
-          audioDurationMs,
-        ),
-      });
+      const job = await voiceJobs.create(
+        req.params.id,
+        req.body,
+        req.headers["content-type"] ?? "",
+        req.query,
+        audioDurationMs,
+      );
+      return job ? reply.code(202).send(job) : reply.code(204).send();
     },
   );
   app.delete<{ Params: { id: string } }>(

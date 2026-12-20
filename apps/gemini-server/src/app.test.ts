@@ -378,6 +378,13 @@ it("supports full-text search, skills, brain artifacts, voice transcriptions, ka
     payload: Buffer.from("fake-webm-audio-2"),
   });
   expect(asyncVoice.statusCode).toBe(202);
+  expect(asyncVoice.json()).toMatchObject({
+    id: expect.any(String),
+    threadId: thread.id,
+    status: expect.stringMatching(/^(queued|transcribing)$/),
+    mode: "draft",
+  });
+  expect(asyncVoice.json()).not.toHaveProperty("job");
   await vi.waitFor(() =>
     expect(engine.detail(thread.id).draft?.input).toBe("голос распознан успешно"),
   );
@@ -795,4 +802,139 @@ it("supports scheduled tasks REST API, scheduledRun ThreadSummary, and Gemini MC
   });
   const fetched = await app.inject({ url: `/api/v1/schedules/${task.id}`, headers });
   expect(fetched.json().memory).toBe("Saved from Gemini MCP");
+});
+
+it("deduplicates repeated voice uploads by audio across mode/draft/selection changes and legacy records", async () => {
+  const root = await mkdtemp(join(tmpdir(), "gemininest-voice-dedup-"));
+  cleanups.push(() => rm(root, { recursive: true, force: true }));
+  const config = {
+    ...paths({
+      GEMININEST_CONFIG_DIR: root,
+      GEMININEST_STATE_DIR: join(root, "state"),
+      GEMININEST_RUNTIME_DIR: root,
+      GEMININEST_AGY_BIN: "/bin/true",
+    }),
+    token: "t".repeat(48),
+  };
+  const engine = new Engine(config);
+  await engine.initialize();
+  cleanups.push(() => engine.close());
+  const transcribe = vi.fn(async () => "голос распознан");
+  const voice = new GeminiVoiceService({
+    settings: {
+      provider: "local",
+      localUrl: "http://127.0.0.1:8178/inference",
+      refineLocal: false,
+    },
+    fetch: async () => Response.json({ text: await transcribe() }),
+  });
+  const app = await buildApp(engine, { voice });
+  cleanups.push(() => app.close());
+
+  const headers = { authorization: `Bearer ${config.token}`, "content-type": "application/json" };
+  const project = (
+    await app.inject({
+      method: "POST",
+      url: "/api/v1/projects",
+      headers,
+      payload: { path: root },
+    })
+  ).json() as { id: string };
+  const thread = (
+    await app.inject({
+      method: "POST",
+      url: `/api/v1/projects/${project.id}/threads`,
+      headers,
+      payload: { clientCreationId: "voice-dedup-thread" },
+    })
+  ).json().thread as { id: string };
+
+  const savedDraft = await app.inject({
+    method: "PUT",
+    url: `/api/v1/threads/${thread.id}/draft?expectedUpdatedAt=none`,
+    headers,
+    payload: { input: "hello world", images: [], annotations: [], goalMode: false },
+  });
+  expect(savedDraft.statusCode).toBe(200);
+  const revision = savedDraft.json().updatedAt as number;
+
+  const sendSpy = vi.spyOn(engine, "send").mockResolvedValue({
+    id: randomUUID(),
+    threadId: thread.id,
+    text: "голос распознан world",
+    status: "queued",
+    createdAt: Date.now(),
+    deliveryMode: "steer",
+  });
+
+  const uploadId = `gemini-voice-${randomUUID()}`;
+  const audio = Buffer.from("gemini-recorded-audio");
+  const created = await app.inject({
+    method: "POST",
+    url: `/api/v1/threads/${thread.id}/voice-transcriptions?mode=steer&selectionStart=0&selectionEnd=5&draftUpdatedAt=${revision}&clientUploadId=${uploadId}`,
+    headers: {
+      authorization: `Bearer ${config.token}`,
+      "content-type": "audio/webm",
+      "x-codexnest-audio-duration-ms": "2000",
+    },
+    payload: audio,
+  });
+  expect(created.statusCode).toBe(202);
+  const createdBody = created.json();
+  expect(createdBody).toMatchObject({
+    id: expect.any(String),
+    threadId: thread.id,
+    status: expect.stringMatching(/^(queued|transcribing)$/),
+    mode: "steer",
+  });
+  expect(createdBody).not.toHaveProperty("job");
+
+  await vi.waitFor(() => expect(engine.data.voice?.[createdBody.id]?.applied).toBe(true));
+  expect(transcribe).toHaveBeenCalledTimes(1);
+  expect(sendSpy).toHaveBeenCalledTimes(1);
+
+  const retryUrl = `/api/v1/threads/${thread.id}/voice-transcriptions?mode=send&selectionStart=2&selectionEnd=4&draftUpdatedAt=999999&clientUploadId=${uploadId}`;
+  const repeated = await app.inject({
+    method: "POST",
+    url: retryUrl,
+    headers: {
+      authorization: `Bearer ${config.token}`,
+      "content-type": "audio/webm",
+      "x-codexnest-audio-duration-ms": "2000",
+    },
+    payload: audio,
+  });
+  expect(repeated.statusCode).toBe(204);
+  expect(repeated.body).toBe("");
+  expect(transcribe).toHaveBeenCalledTimes(1);
+
+  await engine.mutateVoice((voiceMap) => {
+    delete voiceMap[createdBody.id]!.audioFingerprint;
+  });
+  const legacyRepeated = await app.inject({
+    method: "POST",
+    url: retryUrl,
+    headers: {
+      authorization: `Bearer ${config.token}`,
+      "content-type": "audio/webm",
+      "x-codexnest-audio-duration-ms": "2000",
+    },
+    payload: audio,
+  });
+  expect(legacyRepeated.statusCode).toBe(204);
+  expect(legacyRepeated.body).toBe("");
+  expect(transcribe).toHaveBeenCalledTimes(1);
+
+  const differentAudio = await app.inject({
+    method: "POST",
+    url: retryUrl,
+    headers: {
+      authorization: `Bearer ${config.token}`,
+      "content-type": "audio/webm",
+      "x-codexnest-audio-duration-ms": "2000",
+    },
+    payload: Buffer.from("different-gemini-audio"),
+  });
+  expect(differentAudio.statusCode).toBe(409);
+  expect(differentAudio.body).toContain("Voice upload ID was reused for a different recording");
 });

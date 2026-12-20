@@ -1020,6 +1020,361 @@ describe("ConnectionProvider", () => {
     view.unmount();
   });
 
+  it("discards pending composer recordings for a thread while keeping question recordings and other threads", async () => {
+    const composerRecording: PendingVoiceRecording = {
+      id: "composer-stuck",
+      connectionKey: "saved-connection",
+      threadId: "thread",
+      audio: new Blob(["audio"], { type: "audio/webm" }),
+      durationMs: 1_000,
+      mode: "send",
+      selectionStart: 0,
+      selectionEnd: 0,
+      draftUpdatedAt: null,
+      draft: { input: "", images: [], goalMode: false, annotations: [] },
+      localDraftUpdatedAt: 1,
+      serverDraftUpdatedAt: null,
+      createdAt: 1,
+      attempts: 1,
+      lastError: "Voice upload ID was reused for a different recording",
+    };
+    const questionRecording: PendingVoiceRecording = {
+      ...composerRecording,
+      id: "question-pending",
+      mode: "draft",
+      userInput: { draftKey: "a".repeat(64), questionId: "q1", order: 1 },
+      lastError: "offline",
+    };
+    const otherThreadRecording: PendingVoiceRecording = {
+      ...composerRecording,
+      id: "other-thread-recording",
+      threadId: "other-thread",
+      lastError: "offline",
+    };
+    let stored: PendingVoiceRecording[] = [
+      composerRecording,
+      questionRecording,
+      otherThreadRecording,
+    ];
+    listPendingVoiceRecordings.mockImplementation(async () => stored);
+    deletePendingVoiceRecording.mockImplementation(async (id: string) => {
+      stored = stored.filter((item) => item.id !== id);
+    });
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          error: {
+            code: "conflict",
+            message: "Voice upload ID was reused for a different recording",
+          },
+        }),
+        { status: 409 },
+      ),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    vi.stubGlobal("WebSocket", FakeWebSocket);
+    let controls: ReturnType<typeof useConnection> | undefined;
+    const view = render(
+      <ConnectionProvider settings={{ baseUrl: "https://codexnest.example", token: "token" }}>
+        <ConnectionProbe
+          onConnection={(value) => {
+            controls = value;
+          }}
+        />
+      </ConnectionProvider>,
+    );
+
+    await waitFor(() =>
+      expect(controls!.pendingVoiceRecordingThreadIds).toEqual(["thread", "other-thread"]),
+    );
+    expect(controls!.pendingQuestionRecordings).toHaveLength(1);
+
+    await act(async () => {
+      await controls!.discardPendingVoiceRecording("thread");
+    });
+
+    expect(deletePendingVoiceRecording).toHaveBeenCalledWith("composer-stuck");
+    expect(deletePendingVoiceRecording).not.toHaveBeenCalledWith("question-pending");
+    expect(deletePendingVoiceRecording).not.toHaveBeenCalledWith("other-thread-recording");
+    expect(controls!.pendingVoiceRecordingThreadIds).toEqual(["other-thread"]);
+    expect(controls!.pendingVoiceRecordingIds).toEqual(["other-thread-recording"]);
+    expect(controls!.isVoiceRecordingPersisted("composer-stuck")).toBe(false);
+    expect(controls!.isVoiceRecordingPersisted("other-thread-recording")).toBe(true);
+    expect(controls!.pendingVoiceRecordingErrors).not.toHaveProperty("thread");
+    expect(controls!.pendingQuestionRecordings).toHaveLength(1);
+    view.unmount();
+  });
+
+  it("skips recordings with an active upload lock when discarding pending voice recordings", async () => {
+    const stuckRecording: PendingVoiceRecording = {
+      id: "stuck-old",
+      connectionKey: "saved-connection",
+      threadId: "thread",
+      audio: new Blob(["old"], { type: "audio/webm" }),
+      durationMs: 1_000,
+      mode: "send",
+      selectionStart: 0,
+      selectionEnd: 0,
+      draftUpdatedAt: null,
+      draft: { input: "", images: [], goalMode: false, annotations: [] },
+      localDraftUpdatedAt: 1,
+      serverDraftUpdatedAt: null,
+      createdAt: 1,
+      attempts: 1,
+      lastError: "Voice upload ID was reused for a different recording",
+    };
+    let stored: PendingVoiceRecording[] = [stuckRecording];
+    listPendingVoiceRecordings.mockImplementation(async () => stored);
+    putPendingVoiceRecording.mockImplementation(async (recording: PendingVoiceRecording) => {
+      stored = [...stored.filter((item) => item.id !== recording.id), recording];
+      return true;
+    });
+    deletePendingVoiceRecording.mockImplementation(async (id: string) => {
+      stored = stored.filter((item) => item.id !== id);
+    });
+    let finishActiveUpload!: (response: Response) => void;
+    const fetchMock = vi.fn((url: URL) => {
+      if (url.searchParams.get("clientUploadId") === "stuck-old") {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              error: {
+                code: "conflict",
+                message: "Voice upload ID was reused for a different recording",
+              },
+            }),
+            { status: 409 },
+          ),
+        );
+      }
+      if (url.pathname.endsWith("/draft")) {
+        return Promise.resolve(new Response("null", { status: 200 }));
+      }
+      return new Promise<Response>((resolve) => {
+        finishActiveUpload = resolve;
+      });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    vi.stubGlobal("WebSocket", FakeWebSocket);
+    let controls: ReturnType<typeof useConnection> | undefined;
+    const view = render(
+      <ConnectionProvider settings={{ baseUrl: "https://codexnest.example", token: "token" }}>
+        <ConnectionProbe
+          onConnection={(value) => {
+            controls = value;
+          }}
+        />
+      </ConnectionProvider>,
+    );
+
+    await waitFor(() => expect(controls!.pendingVoiceRecordingIds).toEqual(["stuck-old"]));
+
+    let activeUpload!: Promise<void>;
+    await act(async () => {
+      activeUpload = controls!.queueVoiceRecording({
+        id: "active-new",
+        threadId: "thread",
+        audio: new Blob(["new"], { type: "audio/webm" }),
+        durationMs: 1_200,
+        mode: "send",
+        selectionStart: 0,
+        selectionEnd: 0,
+        draftUpdatedAt: null,
+        draft: { input: "", images: [], goalMode: false, annotations: [] },
+      });
+    });
+    await waitFor(() => expect(finishActiveUpload).toBeTypeOf("function"));
+    expect(controls!.isVoiceRecordingPersisted("active-new")).toBe(true);
+
+    await act(async () => {
+      await controls!.discardPendingVoiceRecording("thread");
+    });
+
+    expect(deletePendingVoiceRecording).toHaveBeenCalledWith("stuck-old");
+    expect(deletePendingVoiceRecording).not.toHaveBeenCalledWith("active-new");
+    expect(controls!.pendingVoiceRecordingIds).toEqual(["active-new"]);
+    expect(controls!.isVoiceRecordingPersisted("active-new")).toBe(true);
+
+    await act(async () => {
+      finishActiveUpload(
+        new Response(JSON.stringify({ error: { code: "unavailable", message: "offline" } }), {
+          status: 503,
+        }),
+      );
+      await expect(activeUpload).rejects.toThrow("offline");
+    });
+    // Because active-new was not marked discarded, its failure is still persisted for recovery.
+    expect(controls!.pendingVoiceRecordingIds).toEqual(["active-new"]);
+    expect(controls!.pendingVoiceRecordingErrors).toEqual({ thread: "offline" });
+    view.unmount();
+  });
+
+  it("clears stale in-memory pending voice state when retry finds no recording in IndexedDB", async () => {
+    const staleRecording: PendingVoiceRecording = {
+      id: "deleted-in-other-tab",
+      connectionKey: "saved-connection",
+      threadId: "thread",
+      audio: new Blob(["audio"], { type: "audio/webm" }),
+      durationMs: 1_000,
+      mode: "send",
+      selectionStart: 0,
+      selectionEnd: 0,
+      draftUpdatedAt: null,
+      draft: { input: "", images: [], goalMode: false, annotations: [] },
+      localDraftUpdatedAt: 1,
+      serverDraftUpdatedAt: null,
+      createdAt: 1,
+      attempts: 1,
+      lastError: "Voice upload ID was reused for a different recording",
+    };
+    listPendingVoiceRecordings.mockResolvedValueOnce([staleRecording]).mockResolvedValue([]);
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          error: {
+            code: "conflict",
+            message: "Voice upload ID was reused for a different recording",
+          },
+        }),
+        { status: 409 },
+      ),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    vi.stubGlobal("WebSocket", FakeWebSocket);
+    let controls: ReturnType<typeof useConnection> | undefined;
+    const view = render(
+      <ConnectionProvider settings={{ baseUrl: "https://codexnest.example", token: "token" }}>
+        <ConnectionProbe
+          onConnection={(value) => {
+            controls = value;
+          }}
+        />
+      </ConnectionProvider>,
+    );
+
+    await waitFor(() =>
+      expect(controls!.pendingVoiceRecordingIds).toEqual(["deleted-in-other-tab"]),
+    );
+    expect(controls!.pendingVoiceRecordingThreadIds).toEqual(["thread"]);
+
+    await act(async () => {
+      await controls!.retryPendingVoiceRecording({
+        threadId: "thread",
+        mode: "send",
+        draft: { input: "", images: [], goalMode: false, annotations: [] },
+        draftUpdatedAt: null,
+      });
+    });
+
+    expect(controls!.pendingVoiceRecordingThreadIds).toEqual([]);
+    expect(controls!.pendingVoiceRecordingIds).toEqual([]);
+    expect(controls!.pendingVoiceRecordingErrors).toEqual({});
+    expect(controls!.isVoiceRecordingPersisted("deleted-in-other-tab")).toBe(false);
+    view.unmount();
+  });
+
+  it.each([
+    "Voice upload ID was reused for a different recording",
+    "Voice upload id belongs to another thread",
+  ])("does not auto-retry permanent upload ID 409 conflict: %s", async (message) => {
+    listPendingVoiceRecordings.mockResolvedValue([
+      {
+        id: "reused-recording",
+        connectionKey: "saved-connection",
+        threadId: "thread",
+        audio: new Blob(["audio"], { type: "audio/webm" }),
+        durationMs: 1_000,
+        mode: "send",
+        selectionStart: 0,
+        selectionEnd: 0,
+        draftUpdatedAt: null,
+        draft: { input: "", images: [], goalMode: false, annotations: [] },
+        localDraftUpdatedAt: 1,
+        serverDraftUpdatedAt: null,
+        createdAt: 1,
+        attempts: 1,
+        lastError: null,
+      },
+    ]);
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({ error: { code: "conflict", message } }), {
+        status: 409,
+      }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    vi.stubGlobal("WebSocket", FakeWebSocket);
+    let controls: ReturnType<typeof useConnection> | undefined;
+    const view = render(
+      <ConnectionProvider settings={{ baseUrl: "https://codexnest.example", token: "token" }}>
+        <ConnectionProbe
+          onConnection={(value) => {
+            controls = value;
+          }}
+        />
+      </ConnectionProvider>,
+    );
+
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledOnce());
+    await new Promise((resolve) => window.setTimeout(resolve, 1_500));
+    expect(fetchMock).toHaveBeenCalledOnce();
+    expect(controls!.pendingVoiceRecordingThreadIds).toEqual(["thread"]);
+    expect(controls!.pendingVoiceRecordingErrors).toEqual({ thread: message });
+    view.unmount();
+  });
+
+  it("still auto-retries temporary 409 conflicts during background voice recovery", async () => {
+    listPendingVoiceRecordings.mockResolvedValue([
+      {
+        id: "queued-conflict-recording",
+        connectionKey: "saved-connection",
+        threadId: "thread",
+        audio: new Blob(["audio"], { type: "audio/webm" }),
+        durationMs: 1_000,
+        mode: "send",
+        selectionStart: 0,
+        selectionEnd: 0,
+        draftUpdatedAt: null,
+        draft: { input: "", images: [], goalMode: false, annotations: [] },
+        localDraftUpdatedAt: 1,
+        serverDraftUpdatedAt: null,
+        createdAt: 1,
+        attempts: 1,
+        lastError: null,
+      },
+    ]);
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            error: {
+              code: "conflict",
+              message: "Voice transcription is already active in this session",
+            },
+          }),
+          { status: 409 },
+        ),
+      )
+      .mockResolvedValueOnce(new Response(null, { status: 204 }));
+    vi.stubGlobal("fetch", fetchMock);
+    vi.stubGlobal("WebSocket", FakeWebSocket);
+    let controls: ReturnType<typeof useConnection> | undefined;
+    const view = render(
+      <ConnectionProvider settings={{ baseUrl: "https://codexnest.example", token: "token" }}>
+        <ConnectionProbe
+          onConnection={(value) => {
+            controls = value;
+          }}
+        />
+      </ConnectionProvider>,
+    );
+
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2), { timeout: 3_000 });
+    await waitFor(() => expect(controls!.pendingVoiceRecordingThreadIds).toEqual([]));
+    expect(deletePendingVoiceRecording).toHaveBeenCalledWith("queued-conflict-recording");
+    view.unmount();
+  });
+
   it("deduplicates concurrent reads of the same thread page", async () => {
     const detail: ThreadDetail = {
       summary,

@@ -440,12 +440,104 @@ describe("common OpenNest features", () => {
       },
       payload: Buffer.from("recorded-audio-fixture"),
     };
-    expect((await app.inject(recording)).statusCode).toBe(202);
+    const created = await app.inject(recording);
+    expect(created.statusCode).toBe(202);
+    expect(created.json()).toMatchObject({
+      id: expect.any(String),
+      threadId: thread.id,
+      status: expect.stringMatching(/^(queued|transcribing)$/),
+      mode: "draft",
+    });
+    expect(created.json()).not.toHaveProperty("job");
     await vi.waitFor(() =>
       expect(engine.thread(thread.id).draft?.input).toBe("Распознанный голос"),
     );
-    expect((await app.inject(recording)).statusCode).toBe(202);
+    const duplicate = await app.inject(recording);
+    expect(duplicate.statusCode).toBe(204);
+    expect(duplicate.body).toBe("");
     expect(transcriptions).toBe(1);
+
+    // Retry with same audio and clientUploadId after mode/draft/selection change (steer -> send)
+    const sendSpy = vi.spyOn(engine, "send").mockResolvedValue({
+      id: "queued-voice-msg",
+      threadId: thread.id,
+      text: "Распознанный голос",
+      status: "queued",
+      createdAt: Date.now(),
+      deliveryMode: "steer",
+    });
+    const steerRevision = engine.thread(thread.id).draft!.updatedAt;
+    const steerAudio = Buffer.from("recorded-steer-audio");
+    const steerCreated = await app.inject({
+      method: "POST",
+      url: `/api/v1/threads/${thread.id}/voice-transcriptions?mode=steer&selectionStart=0&selectionEnd=5&draftUpdatedAt=${steerRevision}&clientUploadId=voice-steer-once`,
+      headers: {
+        ...headers,
+        "content-type": "audio/webm",
+        "x-codexnest-audio-duration-ms": "1500",
+      },
+      payload: steerAudio,
+    });
+    expect(steerCreated.statusCode).toBe(202);
+    const steerJob = steerCreated.json();
+    expect(steerJob).toMatchObject({
+      id: expect.any(String),
+      threadId: thread.id,
+      status: expect.stringMatching(/^(queued|transcribing)$/),
+      mode: "steer",
+    });
+    expect(steerJob).not.toHaveProperty("job");
+    await vi.waitFor(() => expect(engine.data.voice?.[steerJob.id]?.applied).toBe(true));
+    expect(transcriptions).toBe(2);
+    expect(sendSpy).toHaveBeenCalledTimes(1);
+
+    const retryUrl = `/api/v1/threads/${thread.id}/voice-transcriptions?mode=send&selectionStart=2&selectionEnd=4&draftUpdatedAt=999999&clientUploadId=voice-steer-once`;
+    const steerRepeated = await app.inject({
+      method: "POST",
+      url: retryUrl,
+      headers: {
+        ...headers,
+        "content-type": "audio/webm",
+        "x-codexnest-audio-duration-ms": "1500",
+      },
+      payload: steerAudio,
+    });
+    expect(steerRepeated.statusCode).toBe(204);
+    expect(steerRepeated.body).toBe("");
+    expect(transcriptions).toBe(2);
+
+    // Legacy record without audioFingerprint still deduplicates via legacy fingerprint
+    await engine.mutateVoice((voiceMap) => {
+      delete voiceMap[steerJob.id]!.audioFingerprint;
+    });
+    const legacyRepeated = await app.inject({
+      method: "POST",
+      url: retryUrl,
+      headers: {
+        ...headers,
+        "content-type": "audio/webm",
+        "x-codexnest-audio-duration-ms": "1500",
+      },
+      payload: steerAudio,
+    });
+    expect(legacyRepeated.statusCode).toBe(204);
+    expect(legacyRepeated.body).toBe("");
+    expect(transcriptions).toBe(2);
+
+    // Different audio with the same clientUploadId returns 409
+    const differentAudio = await app.inject({
+      method: "POST",
+      url: retryUrl,
+      headers: {
+        ...headers,
+        "content-type": "audio/webm",
+        "x-codexnest-audio-duration-ms": "1500",
+      },
+      payload: Buffer.from("different-open-audio"),
+    });
+    expect(differentAudio.statusCode).toBe(409);
+    expect(differentAudio.body).toContain("Voice upload ID was reused for a different recording");
+    sendSpy.mockRestore();
     engine.data.taskDefaults.classifyTasks = false;
     await engine.save();
     const board = await app.inject({

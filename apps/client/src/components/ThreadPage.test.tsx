@@ -8180,6 +8180,120 @@ describe("Activity", () => {
     });
   });
 
+  it("lets the user discard a stuck saved voice recording even without an error banner, disables actions while uploading, and clears local recovery error on completion", async () => {
+    installMediaRecorder(
+      async () => ({ getTracks: () => [{ stop: vi.fn() }] }) as unknown as MediaStream,
+    );
+    const api = threadApi();
+    let resolveNewUpload!: () => void;
+    api.createVoiceTranscription.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveNewUpload = () => resolve(null);
+        }),
+    );
+    const context = mockThreadConnection(api, summary);
+    let rejectRetry!: (error: Error) => void;
+    context.retryPendingVoiceRecording.mockImplementation(
+      () =>
+        new Promise<void>((_resolve, reject) => {
+          rejectRetry = reject;
+        }),
+    );
+    // Start with a pending recording that has no error text at all: discard must still be available.
+    context.pendingVoiceRecordingThreadIds = ["thread"];
+    context.pendingVoiceRecordingIds = ["stuck-recording"];
+    context.pendingVoiceRecordingErrors = {};
+    const view = render(voiceThreadRoute());
+
+    const retry = await screen.findByRole("button", { name: "Повторить сохранённую запись" });
+    const discard = screen.getByRole("button", { name: "Удалить запись" });
+    expect(discard).toBeEnabled();
+
+    // Starting a new voice upload must disable both retry and discard until it finishes.
+    fireEvent.click(screen.getByRole("button", { name: "Начать запись" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Остановить запись" }));
+    await waitFor(() => expect(resolveNewUpload).toBeTypeOf("function"));
+    expect(screen.getByRole("button", { name: "Повторить сохранённую запись" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Удалить запись" })).toBeDisabled();
+    act(() => resolveNewUpload());
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "Удалить запись" })).toBeEnabled(),
+    );
+
+    // Clicking retry disables discard while recovery is in flight.
+    fireEvent.click(retry);
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "Удалить запись" })).toBeDisabled(),
+    );
+
+    act(() => {
+      rejectRetry(new Error("Voice upload ID was reused for a different recording"));
+    });
+
+    expect(
+      await screen.findByText(
+        "Идентификатор голосовой записи уже использован для другой записи. Удалите сохранённую запись и запишите новую.",
+      ),
+    ).toBeInTheDocument();
+    const discardAfterError = screen.getByRole("button", { name: "Удалить запись" });
+    expect(discardAfterError).toBeEnabled();
+
+    fireEvent.click(discardAfterError);
+    await waitFor(() =>
+      expect(context.discardPendingVoiceRecording).toHaveBeenCalledWith("thread"),
+    );
+
+    // An unrelated higher-priority error (e.g. oversized file attachment) keeps discard visible.
+    const oversized = new File(["x"], "huge.bin", { type: "application/octet-stream" });
+    Object.defineProperty(oversized, "size", { value: 101 * 1024 * 1024 });
+    const fileInput = view.container.querySelector('input[type="file"]') as HTMLInputElement;
+    fireEvent.change(fileInput, { target: { files: [oversized] } });
+    expect(
+      await screen.findByText("Размер одного файла не должен превышать 100 МБ"),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Удалить запись" })).toBeEnabled();
+
+    // Clear the attachment error with a small image upload or test empty Error fallbacks directly.
+    const smallFile = new File(["ok"], "ok.txt", { type: "text/plain" });
+    api.uploadAttachment.mockResolvedValueOnce({
+      id: "att-1",
+      name: "ok.txt",
+      path: "/work/project/ok.txt",
+      mediaType: "text/plain",
+      size: 2,
+    });
+    fireEvent.change(fileInput, { target: { files: [smallFile] } });
+    await waitFor(() =>
+      expect(
+        screen.queryByText("Размер одного файла не должен превышать 100 МБ"),
+      ).not.toBeInTheDocument(),
+    );
+
+    // An empty Error message falls back to the localized discard/upload failure texts.
+    context.discardPendingVoiceRecording.mockRejectedValueOnce(new Error("   "));
+    fireEvent.click(screen.getByRole("button", { name: "Удалить запись" }));
+    expect(await screen.findByText("Не удалось удалить сохранённую запись")).toBeInTheDocument();
+
+    context.retryPendingVoiceRecording.mockRejectedValueOnce(new Error("   "));
+    fireEvent.click(screen.getByRole("button", { name: "Повторить сохранённую запись" }));
+    expect(await screen.findByText("Не удалось отправить запись на сервер")).toBeInTheDocument();
+
+    // Simulate background delivery clearing the pending recording after a failed retry error.
+    context.pendingVoiceRecordingThreadIds = [];
+    context.pendingVoiceRecordingIds = [];
+    context.pendingVoiceRecordingErrors = {};
+    view.rerender(voiceThreadRoute());
+
+    await waitFor(() =>
+      expect(screen.queryByText("Не удалось отправить запись на сервер")).not.toBeInTheDocument(),
+    );
+    expect(
+      screen.queryByRole("button", { name: "Повторить сохранённую запись" }),
+    ).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Удалить запись" })).not.toBeInTheDocument();
+  });
+
   it("uploads voice for its source session and leaves other sessions usable", async () => {
     installMediaRecorder(async () => {
       return { getTracks: () => [{ stop: vi.fn() }] } as unknown as MediaStream;
@@ -9416,8 +9530,11 @@ function mockThreadConnection(
       }),
     ),
     pendingVoiceRecordingThreadIds: [] as string[],
+    pendingVoiceRecordingIds: [] as string[],
+    isVoiceRecordingPersisted: vi.fn(() => false),
     pendingVoiceRecordingErrors: {} as Record<string, string>,
     retryPendingVoiceRecording: vi.fn().mockResolvedValue(undefined),
+    discardPendingVoiceRecording: vi.fn().mockResolvedValue(undefined),
     dispatch: vi.fn(),
   };
   connection.mockReturnValue(value);

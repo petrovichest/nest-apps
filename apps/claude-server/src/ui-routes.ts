@@ -761,18 +761,16 @@ export async function registerUiRoutes(
   app.post(
     "/api/v1/threads/:id/voice-transcriptions",
     { bodyLimit: 24 * 1024 * 1024 },
-    async (request, reply) =>
-      reply
-        .code(202)
-        .send(
-          await jobs.create(
-            params(request).id,
-            request.body as Buffer,
-            request.headers["content-type"] ?? "",
-            query(request),
-            Number(request.headers["x-codexnest-audio-duration-ms"]),
-          ),
-        ),
+    async (request, reply) => {
+      const job = await jobs.create(
+        params(request).id,
+        request.body as Buffer,
+        request.headers["content-type"] ?? "",
+        query(request),
+        Number(request.headers["x-codexnest-audio-duration-ms"]),
+      );
+      return job ? reply.code(202).send(job) : reply.code(204).send();
+    },
   );
   app.delete("/api/v1/threads/:id/voice-transcriptions", async (request, reply) => {
     await jobs.cancel(params(request).id);

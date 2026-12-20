@@ -677,6 +677,110 @@ process.stdin.on("end", () => {
     expect(launchAccount).toHaveBeenCalledOnce();
   });
 
+  it("returns 202 with VoiceTranscriptionJob directly and 204 on idempotent retries across context changes and legacy records", async () => {
+    const state = await fixture();
+    const { id } = await state.reserve();
+    const enqueueSpy = vi.spyOn(state.ui, "enqueue").mockResolvedValue({
+      id: randomUUID(),
+      threadId: id,
+      text: "voice text",
+      status: "queued",
+      createdAt: Date.now(),
+      deliveryMode: "steer",
+    });
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValue(Response.json({ text: "voice text" }));
+    cleanup.push(async () => fetchSpy.mockRestore());
+
+    await state.ui.store.update((data) => {
+      data.voiceSettings = {
+        provider: "local",
+        localUrl: "http://127.0.0.1:8178/inference",
+        language: "ru",
+        refineLocal: false,
+      };
+      data.threads[id]!.draft = {
+        input: "hello world",
+        images: [],
+        annotations: [],
+        goalMode: false,
+        updatedAt: 10,
+      };
+    });
+
+    const uploadId = `claude-voice-${randomUUID()}`;
+    const audio = Buffer.from("claude-recorded-audio");
+    const created = await state.app.inject({
+      method: "POST",
+      url: `/api/v1/threads/${id}/voice-transcriptions?mode=steer&selectionStart=0&selectionEnd=5&draftUpdatedAt=10&clientUploadId=${uploadId}`,
+      headers: {
+        ...state.headers,
+        "content-type": "audio/webm",
+        "x-codexnest-audio-duration-ms": "1500",
+      },
+      payload: audio,
+    });
+    expect(created.statusCode).toBe(202);
+    const createdBody = created.json();
+    expect(createdBody).toMatchObject({
+      id: expect.any(String),
+      threadId: id,
+      status: expect.stringMatching(/^(queued|transcribing)$/),
+      mode: "steer",
+    });
+    expect(createdBody).not.toHaveProperty("job");
+
+    await vi.waitFor(() => expect(state.ui.store.data.voice[createdBody.id]!.applied).toBe(true));
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(enqueueSpy).toHaveBeenCalledTimes(1);
+
+    const retryUrl = `/api/v1/threads/${id}/voice-transcriptions?mode=send&selectionStart=2&selectionEnd=4&draftUpdatedAt=999&clientUploadId=${uploadId}`;
+    const repeated = await state.app.inject({
+      method: "POST",
+      url: retryUrl,
+      headers: {
+        ...state.headers,
+        "content-type": "audio/webm",
+        "x-codexnest-audio-duration-ms": "1500",
+      },
+      payload: audio,
+    });
+    expect(repeated.statusCode).toBe(204);
+    expect(repeated.body).toBe("");
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+
+    await state.ui.store.update((data) => {
+      delete data.voice[createdBody.id]!.audioFingerprint;
+    });
+    const legacyRepeated = await state.app.inject({
+      method: "POST",
+      url: retryUrl,
+      headers: {
+        ...state.headers,
+        "content-type": "audio/webm",
+        "x-codexnest-audio-duration-ms": "1500",
+      },
+      payload: audio,
+    });
+    expect(legacyRepeated.statusCode).toBe(204);
+    expect(legacyRepeated.body).toBe("");
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+
+    const differentAudio = await state.app.inject({
+      method: "POST",
+      url: retryUrl,
+      headers: {
+        ...state.headers,
+        "content-type": "audio/webm",
+        "x-codexnest-audio-duration-ms": "1500",
+      },
+      payload: Buffer.from("different-claude-audio"),
+    });
+    expect(differentAudio.statusCode).toBe(409);
+    expect(differentAudio.body).toContain("Voice upload ID was reused for a different recording");
+  });
+
   it("sends turns and explicit steering straight to a busy owner while explicit FIFO waits", async () => {
     const state = await fixture(),
       { id } = await state.reserve();

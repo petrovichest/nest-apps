@@ -190,6 +190,9 @@ export function Composer({
   transcriptionStatus = null,
   transcriptionError = null,
   onDismissTranscriptionError,
+  pendingVoiceRecordingIds = [],
+  isVoiceRecordingPersisted,
+  pendingVoiceRecordingError = null,
   error,
   autoFocus = false,
   initialSelection,
@@ -260,6 +263,9 @@ export function Composer({
   transcriptionStatus?: ComposerTranscriptionStatus | null;
   transcriptionError?: string | null;
   onDismissTranscriptionError?(): void;
+  pendingVoiceRecordingIds?: readonly string[];
+  isVoiceRecordingPersisted?(id: string): boolean;
+  pendingVoiceRecordingError?: string | null;
   error: string | null;
   autoFocus?: boolean;
   initialSelection?: { start: number; end: number } | null;
@@ -427,6 +433,8 @@ export function Composer({
     onLayoutChange,
     onPendingAttachmentsChange,
     onRecordingReady,
+    pendingVoiceRecordingIds,
+    isVoiceRecordingPersisted,
     preserveRecordingOnSessionChange,
     onTranscribe,
     sessionIdentity,
@@ -448,6 +456,8 @@ export function Composer({
     onLayoutChange,
     onPendingAttachmentsChange,
     onRecordingReady,
+    pendingVoiceRecordingIds,
+    isVoiceRecordingPersisted,
     preserveRecordingOnSessionChange,
     onTranscribe,
     sessionIdentity,
@@ -730,13 +740,23 @@ export function Composer({
             : voiceUploadPending
               ? t("Отправляем запись — не закрывайте")
               : null));
+  const localizedError = localizeKnownServerText(language, error);
+  const localizedPendingVoiceError = localizeKnownServerText(language, pendingVoiceRecordingError);
   const composerError =
-    localizeKnownServerText(language, error) ??
+    localizedError ??
     attachmentError ??
     speechError ??
+    localizedPendingVoiceError ??
     transcriptionError;
+  const pendingVoiceErrorVisible =
+    !localizedError && !attachmentError && !speechError && Boolean(localizedPendingVoiceError);
   const voiceTranscriptionErrorVisible =
-    !error && !attachmentError && !speechError && Boolean(transcriptionError);
+    !localizedError &&
+    !attachmentError &&
+    !speechError &&
+    !pendingVoiceErrorVisible &&
+    Boolean(transcriptionError);
+  const voiceErrorBannerVisible = pendingVoiceErrorVisible || voiceTranscriptionErrorVisible;
 
   useLayoutEffect(() => {
     const sessionChanged = draftSessionIdentityRef.current !== sessionIdentity;
@@ -909,10 +929,45 @@ export function Composer({
     };
   }, []);
 
+  function isRecordingPersisted(id: string): boolean {
+    const latest = latestPropsRef.current;
+    return Boolean(
+      latest.isVoiceRecordingPersisted?.(id) || latest.pendingVoiceRecordingIds.includes(id),
+    );
+  }
+
+  useEffect(() => {
+    if (retryRecordingsRef.current.size === 0) return;
+    let removedAny = false;
+    let removedCurrent = false;
+    for (const [identity, entry] of [...retryRecordingsRef.current.entries()]) {
+      if (
+        isVoiceRecordingPersisted?.(entry.recording.id) ||
+        pendingVoiceRecordingIds.includes(entry.recording.id)
+      ) {
+        retryRecordingsRef.current.delete(identity);
+        removedAny = true;
+        if (identity === sessionIdentity) removedCurrent = true;
+      }
+    }
+    if (removedAny) setRetryRecordingCount(retryRecordingsRef.current.size);
+    if (removedCurrent) {
+      setHasRetryRecording(false);
+      setSpeechError(null);
+    }
+  }, [isVoiceRecordingPersisted, pendingVoiceRecordingIds, sessionIdentity]);
+
   useEffect(() => {
     if (sessionIdentityRef.current === sessionIdentity) return;
     sessionIdentityRef.current = sessionIdentity;
-    setHasRetryRecording(retryRecordingsRef.current.has(sessionIdentity));
+    const remembered = retryRecordingsRef.current.get(sessionIdentity);
+    if (remembered && isRecordingPersisted(remembered.recording.id)) {
+      retryRecordingsRef.current.delete(sessionIdentity);
+      setRetryRecordingCount(retryRecordingsRef.current.size);
+      setHasRetryRecording(false);
+    } else {
+      setHasRetryRecording(Boolean(remembered));
+    }
     clearRecordingTimers();
     clearTranscriptionTimer();
     cancelActiveRealtimeCapture(false);
@@ -1568,12 +1623,18 @@ export function Composer({
           setSpeechError(null);
         }
       } catch (caught) {
-        if (
-          ownedUi &&
-          aliveRef.current &&
-          latestPropsRef.current.sessionIdentity === recordingIdentity
-        ) {
-          const latest = latestPropsRef.current;
+        const latest = latestPropsRef.current;
+        if (isRecordingPersisted(recording.id)) {
+          if (retryRecordingsRef.current.get(recordingIdentity)?.recording.id === recording.id) {
+            retryRecordingsRef.current.delete(recordingIdentity);
+            if (aliveRef.current) {
+              setRetryRecordingCount(retryRecordingsRef.current.size);
+              if (ownedUi && latest.sessionIdentity === recordingIdentity) {
+                setHasRetryRecording(false);
+              }
+            }
+          }
+        } else if (ownedUi && aliveRef.current && latest.sessionIdentity === recordingIdentity) {
           setSpeechError(
             caught instanceof Error
               ? localizeKnownServerText(latest.language, caught.message)
@@ -1641,11 +1702,21 @@ export function Composer({
       }
     } catch (caught) {
       const latest = latestPropsRef.current;
-      setSpeechError(
-        caught instanceof Error
-          ? localizeKnownServerText(latest.language, caught.message)
-          : latest.t("Не удалось отправить запись на сервер"),
-      );
+      if (isRecordingPersisted(retry.recording.id)) {
+        if (retryRecordingsRef.current.get(retryIdentity)?.recording.id === retry.recording.id) {
+          retryRecordingsRef.current.delete(retryIdentity);
+          if (aliveRef.current) {
+            setRetryRecordingCount(retryRecordingsRef.current.size);
+            if (latest.sessionIdentity === retryIdentity) setHasRetryRecording(false);
+          }
+        }
+      } else if (aliveRef.current && latest.sessionIdentity === retryIdentity) {
+        setSpeechError(
+          caught instanceof Error
+            ? localizeKnownServerText(latest.language, caught.message)
+            : latest.t("Не удалось отправить запись на сервер"),
+        );
+      }
     } finally {
       clearTranscriptionTimer();
       if (aliveRef.current) setSpeechState("idle");
@@ -1992,10 +2063,10 @@ export function Composer({
         )}
         {composerError && (
           <div
-            className={`composer-error${voiceTranscriptionErrorVisible ? " voice-transcription-error" : ""}`}
+            className={`composer-error${voiceErrorBannerVisible ? " voice-transcription-error" : ""}`}
             role="alert"
           >
-            {voiceTranscriptionErrorVisible && <MicrophoneIcon />}
+            {voiceErrorBannerVisible && <MicrophoneIcon />}
             <span>{composerError}</span>
             {voiceTranscriptionErrorVisible && onDismissTranscriptionError && (
               <button

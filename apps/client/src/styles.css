@@ -5446,14 +5446,30 @@ button.composer-card-filter:active {
 }
 
 .voice-transcription-error-dismiss {
+  width: 28px;
+  height: 28px;
+  min-height: 28px;
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   margin-left: auto;
-  padding: 0 var(--space-1);
+  padding: 0;
   border: 0;
+  border-radius: 999px;
   background: none;
   color: inherit;
   font-size: var(--text-section);
   line-height: 1;
   cursor: pointer;
+}
+
+@media (pointer: coarse) {
+  .voice-transcription-error-dismiss {
+    width: 32px;
+    height: 32px;
+    min-height: 32px;
+  }
 }
 
 .voice-transcription-error svg {
@@ -5774,6 +5790,20 @@ button.composer-card-filter:active {
 .new-session-retry {
   align-self: center;
   margin: -4px auto var(--space-2-5);
+}
+
+.voice-recovery-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-1-5) var(--space-2);
+  width: calc(100% - 16px);
+  margin: -4px auto var(--space-2-5);
+}
+
+.voice-recovery-actions .new-session-retry {
+  margin: 0;
 }
 
 .session-inspector {

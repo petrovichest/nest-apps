@@ -341,7 +341,7 @@ const ENGLISH: Record<string, string> = {
   "Изображений: {{count}}": "Images: {{count}}",
   "Запись не отправлена.": "The recording was not sent.",
   "Отправить запись ещё раз": "Send the recording again",
-  "Удалить запись": "Discard the recording",
+  "Удалить запись": "Discard recording",
   "Не удалось прочитать запись": "Could not read the recording",
   "Комментарий для доработки": "Rework comment",
   "Что исправить? Можно надиктовать и приложить картинки":
@@ -779,6 +779,8 @@ const ENGLISH: Record<string, string> = {
   Повторить: "Retry",
   "Повторить сохранённую запись": "Retry saved recording",
   "Восстанавливаем сохранённую запись…": "Recovering saved recording…",
+  "Удалить сохранённую запись": "Discard saved recording",
+  "Не удалось удалить сохранённую запись": "Failed to discard the saved recording",
   "Получаем состояние Codex…": "Loading Codex state…",
   "Разрешить уведомления?": "Allow notifications?",
   "CodexNest сообщит, когда задача завершится или потребуется ваше решение.":
@@ -1909,6 +1911,24 @@ export function localizeKnownServerText(
       ? "В записи не обнаружена речь. Проверьте микрофон и запишите ещё раз."
       : "No speech was detected. Check your microphone and record again.";
   }
+  if (value === "Voice upload ID was reused for a different recording") {
+    return language === "ru"
+      ? "Идентификатор голосовой записи уже использован для другой записи. Удалите сохранённую запись и запишите новую."
+      : "This voice upload ID was already used for a different recording. Discard the saved recording and record a new one.";
+  }
+  if (value === "Voice upload id belongs to another thread") {
+    return language === "ru"
+      ? "Сохранённая голосовая запись относится к другой сессии. Удалите её и запишите новую."
+      : "This saved voice recording belongs to another session. Discard it and record a new one.";
+  }
+  if (
+    value === "The draft changed before voice upload" ||
+    value === "Draft changed before the recording upload"
+  ) {
+    return language === "ru"
+      ? "Черновик изменился; сохранённая запись не была потеряна. Повторите восстановление."
+      : "The draft changed before voice upload; your saved recording was not lost. Retry recovery.";
+  }
   if (
     value === "Vocabulary is too large" ||
     value === "Vocabulary must be at most 16 KiB" ||
@@ -1938,9 +1958,6 @@ export function localizeKnownServerText(
       return "Не удалось подготовить историю новой ветки.";
     if (value === "Context can be compacted when the session is idle")
       return "Контекст можно сжать, когда сессия свободна";
-    if (value === "The draft changed before voice upload") {
-      return "Черновик изменился; сохранённая запись не была потеряна. Повторите восстановление.";
-    }
     if (value === "Realtime speech recognition requires a local STT server") {
       return "Распознавание речи в реальном времени требует локальный STT-сервер";
     }

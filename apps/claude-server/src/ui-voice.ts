@@ -35,6 +35,7 @@ export interface VoiceUploadQuery {
 
 type VoiceRecord = StoredVoice & {
   fingerprint?: string;
+  audioFingerprint?: string;
   audioBytes?: number;
   sendInput?: QueueMessageRequest;
   sendDraftUpdatedAt?: number | null;
@@ -130,29 +131,50 @@ export class UiVoiceJobs {
           (typeof uploadId !== "string" || !/^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,199}$/.test(uploadId))
         )
           throw new AppError("invalid_request", "Invalid voice upload ID");
-        const fingerprint = createHash("sha256")
-          .update(
-            JSON.stringify({
-              threadId,
-              mode,
-              mediaType,
-              selectionStart,
-              selectionEnd,
-              revision,
-              audioDurationMs,
-            }),
-          )
-          .update(audio)
-          .digest("hex");
+        const fingerprint = voiceLegacyFingerprint(
+          {
+            threadId,
+            mode,
+            mediaType,
+            selectionStart,
+            selectionEnd,
+            revision,
+            audioDurationMs,
+          },
+          audio,
+        );
+        const audioFingerprint = voiceAudioFingerprint(threadId, mediaType, audioDurationMs, audio);
+        const uploads = this.ui.store.data.voiceUploads;
         const oldId =
-          uploadId === undefined ? undefined : this.ui.store.data.voiceUploads[uploadId as string];
+          typeof uploadId === "string" && Object.hasOwn(uploads, uploadId)
+            ? uploads[uploadId]
+            : undefined;
         if (oldId) {
-          const existing = this.ui.store.data.voice[oldId] as VoiceRecord | undefined;
-          if (
-            !existing ||
-            existing.job.threadId !== threadId ||
-            existing.fingerprint !== fingerprint
-          )
+          const voiceMap = this.ui.store.data.voice;
+          const existing = Object.hasOwn(voiceMap, oldId)
+            ? (voiceMap[oldId] as VoiceRecord | undefined)
+            : undefined;
+          const matchesAudio =
+            existing !== undefined &&
+            existing.job.threadId === threadId &&
+            existing.contentType === mediaType &&
+            existing.job.audioDurationMs === audioDurationMs &&
+            (existing.audioFingerprint !== undefined
+              ? existing.audioFingerprint === audioFingerprint
+              : existing.fingerprint !== undefined &&
+                voiceLegacyFingerprint(
+                  {
+                    threadId: existing.job.threadId,
+                    mode: existing.job.mode,
+                    mediaType: existing.contentType,
+                    selectionStart: existing.selectionStart,
+                    selectionEnd: existing.selectionEnd,
+                    revision: existing.draftUpdatedAt,
+                    audioDurationMs: existing.job.audioDurationMs,
+                  },
+                  audio,
+                ) === existing.fingerprint);
+          if (!matchesAudio)
             throw new AppError(
               "conflict",
               "Voice upload ID was reused for a different recording",
@@ -186,6 +208,7 @@ export class UiVoiceJobs {
           selectionEnd,
           draftUpdatedAt: revision,
           fingerprint,
+          audioFingerprint,
           audioBytes: audio.length,
         };
         const retired: VoiceRecord[] = [];
@@ -519,6 +542,33 @@ export class UiVoiceJobs {
       throw error;
     }
   }
+}
+
+function voiceAudioFingerprint(
+  threadId: string,
+  mediaType: string,
+  audioDurationMs: number,
+  audio: Buffer,
+): string {
+  return createHash("sha256")
+    .update(JSON.stringify({ threadId, mediaType, audioDurationMs }))
+    .update(audio)
+    .digest("hex");
+}
+
+function voiceLegacyFingerprint(
+  metadata: {
+    threadId: string;
+    mode: VoiceTranscriptionJob["mode"];
+    mediaType: string;
+    selectionStart: number;
+    selectionEnd: number;
+    revision: number | null;
+    audioDurationMs: number;
+  },
+  audio: Buffer,
+): string {
+  return createHash("sha256").update(JSON.stringify(metadata)).update(audio).digest("hex");
 }
 
 function integer(value: unknown, name: string): number {

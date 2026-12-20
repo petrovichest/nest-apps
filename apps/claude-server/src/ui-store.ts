@@ -98,6 +98,8 @@ export interface StoredVoice {
   draftUpdatedAt: number | null;
   cancelled?: boolean;
   applied?: boolean;
+  fingerprint?: string;
+  audioFingerprint?: string;
   sendInput?: QueueMessageRequest;
 }
 export interface UiForkOperation {

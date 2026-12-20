@@ -512,6 +512,64 @@ describe("durable Claude UI voice jobs", () => {
     result.resolve("voice");
   });
 
+  it("deduplicates repeated uploads by audio across mode, draft and selection changes, including legacy records", async () => {
+    const state = await fixture();
+    const audio = Buffer.from("same-recording");
+    const uploadId = `voice-${randomUUID()}`;
+    const job = await state.jobs.create(
+      state.threadId,
+      audio,
+      "audio/webm;codecs=opus",
+      {
+        mode: "steer",
+        clientUploadId: uploadId,
+        selectionStart: "0",
+        selectionEnd: "5",
+        draftUpdatedAt: "10",
+      },
+      1500,
+    );
+    await vi.waitFor(() => expect(state.store.data.voice[job!.id]!.applied).toBe(true));
+    expect(state.voice.transcribe).toHaveBeenCalledTimes(1);
+    expect(state.store.data.voice[job!.id]!.audioFingerprint).toEqual(expect.any(String));
+    expect(state.store.data.voice[job!.id]!.fingerprint).toEqual(expect.any(String));
+
+    const retryQuery = {
+      mode: "send",
+      clientUploadId: uploadId,
+      selectionStart: "3",
+      selectionEnd: "7",
+      draftUpdatedAt: "999",
+    };
+    expect(
+      await state.jobs.create(state.threadId, audio, "audio/webm", retryQuery, 1500),
+    ).toBeNull();
+    expect(state.voice.transcribe).toHaveBeenCalledTimes(1);
+
+    // Legacy record written before audioFingerprint existed must still deduplicate via legacy fingerprint.
+    await state.store.update((data) => {
+      delete data.voice[job!.id]!.audioFingerprint;
+    });
+    expect(
+      await state.jobs.create(state.threadId, audio, "audio/webm", retryQuery, 1500),
+    ).toBeNull();
+    expect(state.voice.transcribe).toHaveBeenCalledTimes(1);
+
+    // Different audio with the same clientUploadId must still be rejected with 409.
+    await expect(
+      state.jobs.create(
+        state.threadId,
+        Buffer.from("other-recording"),
+        "audio/webm",
+        retryQuery,
+        1500,
+      ),
+    ).rejects.toMatchObject({
+      status: 409,
+      message: "Voice upload ID was reused for a different recording",
+    });
+  });
+
   it("does not acknowledge audio when its metadata persistence fails", async () => {
     const state = await fixture();
     await state.jobs.initialize();

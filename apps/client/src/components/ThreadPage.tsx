@@ -762,9 +762,12 @@ export function ThreadPage({
     forgetReliableMessage = async () => undefined,
     queueVoiceRecording,
     pendingVoiceRecordingThreadIds = [],
+    pendingVoiceRecordingIds = [],
+    isVoiceRecordingPersisted,
     pendingVoiceRecordingErrors = {},
     pendingVoiceInputDismissals = {},
     retryPendingVoiceRecording = async () => undefined,
+    discardPendingVoiceRecording = async () => undefined,
   } = useConnection();
   const activeThreadIdRef = useRef(threadId);
   activeThreadIdRef.current = threadId;
@@ -999,6 +1002,17 @@ export function ThreadPage({
   const localVoiceJobIdsRef = useRef(new Set<string>());
   const [voiceCancellationPending, setVoiceCancellationPending] = useState(false);
   const [voiceRecoveryPending, setVoiceRecoveryPending] = useState(false);
+  const [voiceDiscardPending, setVoiceDiscardPending] = useState(false);
+  const [voiceRecoveryError, setVoiceRecoveryError] = useState<string | null>(null);
+  const hasPendingVoiceRecording = Boolean(
+    threadId && pendingVoiceRecordingThreadIds.includes(threadId),
+  );
+  useEffect(() => {
+    setVoiceRecoveryError(null);
+  }, [threadId]);
+  useEffect(() => {
+    if (!hasPendingVoiceRecording) setVoiceRecoveryError(null);
+  }, [hasPendingVoiceRecording]);
   const [transcriptionElapsedSeconds, setTranscriptionElapsedSeconds] = useState(0);
   const handledVoiceRemovalsRef = useRef(new Set<string>());
   const [renaming, setRenaming] = useState(false);
@@ -5127,23 +5141,42 @@ export function ThreadPage({
           workspaceSummary.state === "running",
         ),
       };
-  const hasPendingVoiceRecording = pendingVoiceRecordingThreadIds.includes(threadId);
   const pendingVoiceRecordingError = pendingVoiceRecordingErrors[threadId] ?? null;
+  const hasRecoverableVoiceRecording = hasPendingVoiceRecording && backgroundVoiceContext !== null;
 
   async function retryRecoveredVoiceRecording(): Promise<void> {
-    if (!backgroundVoiceContext || voiceRecoveryPending) return;
+    if (!backgroundVoiceContext || voiceRecoveryPending || voiceDiscardPending) return;
     setVoiceRecoveryPending(true);
     setError(null);
+    setVoiceRecoveryError(null);
     try {
       await retryPendingVoiceRecording({ threadId, ...backgroundVoiceContext });
     } catch (caught) {
-      setError(
-        caught instanceof Error
-          ? localizeKnownServerText(language, caught.message)
-          : t("Не удалось отправить запись на сервер"),
+      setVoiceRecoveryError(
+        caught instanceof Error && caught.message.trim()
+          ? caught.message
+          : "Не удалось отправить запись на сервер",
       );
     } finally {
       setVoiceRecoveryPending(false);
+    }
+  }
+
+  async function discardRecoveredVoiceRecording(): Promise<void> {
+    if (!backgroundVoiceContext || voiceRecoveryPending || voiceDiscardPending) return;
+    setVoiceDiscardPending(true);
+    setError(null);
+    setVoiceRecoveryError(null);
+    try {
+      await discardPendingVoiceRecording(threadId);
+    } catch (caught) {
+      setVoiceRecoveryError(
+        caught instanceof Error && caught.message.trim()
+          ? caught.message
+          : "Не удалось удалить сохранённую запись",
+      );
+    } finally {
+      setVoiceDiscardPending(false);
     }
   }
 
@@ -6116,7 +6149,16 @@ export function ThreadPage({
                 ? (localizeKnownServerText(language, voiceJob.error) ?? voiceJob.error)
                 : null
             }
-            error={error ?? pendingVoiceRecordingError}
+            pendingVoiceRecordingIds={backgroundVoiceContext ? pendingVoiceRecordingIds : undefined}
+            isVoiceRecordingPersisted={
+              backgroundVoiceContext ? isVoiceRecordingPersisted : undefined
+            }
+            pendingVoiceRecordingError={
+              hasRecoverableVoiceRecording
+                ? (voiceRecoveryError ?? pendingVoiceRecordingError)
+                : null
+            }
+            error={error}
             annotations={annotations}
             onOpenAnnotation={openAnnotation}
             onDeleteAnnotation={deleteAnnotation}
@@ -6157,21 +6199,41 @@ export function ThreadPage({
                 </button>
               </div>
             )}
-            {hasPendingVoiceRecording && backgroundVoiceContext && (
-              <button
-                className="new-session-retry"
-                type="button"
-                disabled={voiceRecoveryPending || busy || Boolean(activeVoiceJob || voiceUpload)}
-                onClick={() => void retryRecoveredVoiceRecording()}
-              >
-                {voiceRecoveryPending ? (
-                  <span className="working-text working-text-strong">
-                    {t("Восстанавливаем сохранённую запись…")}
-                  </span>
-                ) : (
-                  t("Повторить сохранённую запись")
-                )}
-              </button>
+            {hasRecoverableVoiceRecording && (
+              <div className="voice-recovery-actions">
+                <button
+                  className="new-session-retry"
+                  type="button"
+                  disabled={
+                    voiceRecoveryPending ||
+                    voiceDiscardPending ||
+                    busy ||
+                    Boolean(activeVoiceJob || voiceUpload)
+                  }
+                  onClick={() => void retryRecoveredVoiceRecording()}
+                >
+                  {voiceRecoveryPending ? (
+                    <span className="working-text working-text-strong">
+                      {t("Восстанавливаем сохранённую запись…")}
+                    </span>
+                  ) : (
+                    t("Повторить сохранённую запись")
+                  )}
+                </button>
+                <button
+                  className="voice-recovery-discard danger"
+                  type="button"
+                  disabled={
+                    voiceRecoveryPending ||
+                    voiceDiscardPending ||
+                    busy ||
+                    Boolean(activeVoiceJob || voiceUpload)
+                  }
+                  onClick={() => void discardRecoveredVoiceRecording()}
+                >
+                  {t("Удалить запись")}
+                </button>
+              </div>
             )}
             {storageWarning && preparationRef.current.active && (
               <p className="new-session-storage-warning" role="status">
