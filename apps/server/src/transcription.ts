@@ -202,13 +202,7 @@ export class TranscriptionService {
     }
 
     const text = await this.requestTranscription(provider, audio, mediaType, extension, signal);
-    if (
-      provider !== "local" ||
-      this.settings.inputMode === "realtime" ||
-      !this.settings.refineLocal ||
-      !this.options.refiner
-    )
-      return text;
+    if (provider !== "local" || !this.settings.refineLocal || !this.options.refiner) return text;
 
     try {
       return await this.options.refiner.refine(text, {
@@ -293,7 +287,7 @@ export class TranscriptionService {
 export function transcriptionTimingProfile(config: TranscriptionConfigResponse): string | null {
   if (config.provider === "openai") return `openai:${config.openAiModel}`;
   if (config.provider !== "local" || !config.localUrl) return null;
-  return config.refineLocal && config.inputMode !== "realtime"
+  return config.refineLocal
     ? `local:${config.localUrl}:refined:${config.refinementModel}`
     : `local:${config.localUrl}:raw`;
 }

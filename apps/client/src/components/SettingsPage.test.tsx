@@ -404,7 +404,6 @@ describe("SettingsPage", () => {
       expect(updateTranscriptionSettings).toHaveBeenCalledWith({
         provider: "openai",
         localUrl: "http://127.0.0.1:8178/inference",
-        inputMode: "record",
         vocabulary: "",
         openAiModel: "gpt-4o-transcribe",
         language: "ru",
@@ -418,11 +417,8 @@ describe("SettingsPage", () => {
     });
   });
 
-  it("switches local speech recognition between record and realtime input modes", async () => {
-    const updateTranscriptionSettings = vi.fn().mockResolvedValue({
-      ...transcriptionConfig,
-      inputMode: "realtime",
-    });
+  it("switches local speech recognition between record and realtime input modes per device without saving to the server", async () => {
+    const updateTranscriptionSettings = vi.fn().mockResolvedValue(transcriptionConfig);
     connection.mockReturnValue({
       api: {
         settings: { baseUrl: "https://codex.example" },
@@ -437,11 +433,23 @@ describe("SettingsPage", () => {
       },
     });
     const onTranscriptionConfigChange = vi.fn();
+    const onTranscriptionInputModeChange = vi.fn();
 
-    renderPage("system", vi.fn(), vi.fn(), "left", vi.fn(), "bottom-up", vi.fn(), {
-      config: transcriptionConfig,
-      onChange: onTranscriptionConfigChange,
-    });
+    const { rerender } = renderPage(
+      "system",
+      vi.fn(),
+      vi.fn(),
+      "left",
+      vi.fn(),
+      "bottom-up",
+      vi.fn(),
+      {
+        config: transcriptionConfig,
+        onChange: onTranscriptionConfigChange,
+        inputMode: "record",
+        onInputModeChange: onTranscriptionInputModeChange,
+      },
+    );
 
     const modeSelect = screen.getByRole("combobox", { name: "Режим ввода" });
     expect(modeSelect).toHaveValue("record");
@@ -455,6 +463,29 @@ describe("SettingsPage", () => {
     ).toBeInTheDocument();
 
     fireEvent.change(modeSelect, { target: { value: "realtime" } });
+    expect(onTranscriptionInputModeChange).toHaveBeenCalledWith("realtime");
+    expect(updateTranscriptionSettings).not.toHaveBeenCalled();
+
+    rerender(
+      <MemoryRouter initialEntries={["/settings"]}>
+        <SettingsPage
+          onOpenNavigation={() => undefined}
+          onSwitchServer={vi.fn()}
+          theme="system"
+          onThemeChange={vi.fn()}
+          sidebarSide="left"
+          onSidebarSideChange={vi.fn()}
+          projectListDirection="bottom-up"
+          onProjectListDirectionChange={vi.fn()}
+          transcriptionConfig={transcriptionConfig}
+          onTranscriptionConfigChange={onTranscriptionConfigChange}
+          transcriptionInputMode="realtime"
+          onTranscriptionInputModeChange={onTranscriptionInputModeChange}
+        />
+        <LocationProbe />
+      </MemoryRouter>,
+    );
+
     expect(modeSelect).toHaveValue("realtime");
     expect(
       screen.queryByRole("checkbox", {
@@ -475,7 +506,6 @@ describe("SettingsPage", () => {
       expect(updateTranscriptionSettings).toHaveBeenCalledWith({
         provider: "local",
         localUrl: "http://127.0.0.1:8178/inference",
-        inputMode: "realtime",
         vocabulary: "",
         openAiModel: "gpt-4o-transcribe",
         language: "ru",
@@ -485,11 +515,7 @@ describe("SettingsPage", () => {
     );
 
     fireEvent.change(modeSelect, { target: { value: "record" } });
-    expect(
-      screen.getByRole("checkbox", {
-        name: "Расставлять пунктуацию и исправлять очевидные ошибки через Codex",
-      }),
-    ).toBeInTheDocument();
+    expect(onTranscriptionInputModeChange).toHaveBeenLastCalledWith("record");
   });
 
   it("reads, edits, clears, and toggles visibility of the local speech term dictionary", async () => {
@@ -543,7 +569,6 @@ describe("SettingsPage", () => {
       expect(updateTranscriptionSettings).toHaveBeenCalledWith({
         provider: "local",
         localUrl: "http://127.0.0.1:8178/inference",
-        inputMode: "record",
         vocabulary: updatedVocabulary,
         openAiModel: "gpt-4o-transcribe",
         language: "ru",
@@ -1160,6 +1185,8 @@ function renderPage(
   transcription: {
     config: TranscriptionConfigResponse;
     onChange(config: TranscriptionConfigResponse): void;
+    inputMode?: TranscriptionConfigResponse["inputMode"];
+    onInputModeChange?(mode: TranscriptionConfigResponse["inputMode"]): void;
   } | null = null,
   initialEntry = "/settings",
 ) {
@@ -1176,6 +1203,8 @@ function renderPage(
         onProjectListDirectionChange={onProjectListDirectionChange}
         transcriptionConfig={transcription?.config}
         onTranscriptionConfigChange={transcription?.onChange}
+        transcriptionInputMode={transcription?.inputMode}
+        onTranscriptionInputModeChange={transcription?.onInputModeChange}
       />
       <LocationProbe />
     </MemoryRouter>,

@@ -5099,6 +5099,63 @@ describe("App routing and navigation", () => {
     ).toBeInTheDocument();
   });
 
+  it("stores speech input mode per device in localStorage without overwriting server settings", async () => {
+    const serverConfig = {
+      providers: ["local" as const],
+      provider: "local" as const,
+      localUrl: "http://127.0.0.1:8178/inference",
+      inputMode: "record" as const,
+      vocabulary: "",
+      openAiApiKeyConfigured: false,
+      openAiModel: "gpt-4o-transcribe" as const,
+      language: "ru" as const,
+      refineLocal: true,
+      refinementModel: "gpt-5.6-luna",
+      maxRecordingSeconds: 300,
+      maxUploadBytes: 24 * 1024 * 1024,
+    };
+    const api = mockConnection(snapshot([baseThread]));
+    api.readTranscriptionConfig.mockResolvedValue(serverConfig);
+    api.updateTranscriptionSettings.mockResolvedValue({
+      ...serverConfig,
+      vocabulary: "MEXC",
+    });
+
+    const first = renderApp("/settings?section=application");
+    const modeSelect = await screen.findByRole<HTMLSelectElement>("combobox", {
+      name: "Режим ввода",
+    });
+    expect(modeSelect).toHaveValue("record");
+
+    fireEvent.change(modeSelect, { target: { value: "realtime" } });
+    expect(modeSelect).toHaveValue("realtime");
+    expect(localStorage.getItem("codexnest.transcriptionInputMode")).toBe("realtime");
+    expect(api.updateTranscriptionSettings).not.toHaveBeenCalled();
+
+    const vocab = screen.getByRole("textbox", { name: "Словарь терминов распознавания речи" });
+    fireEvent.change(vocab, { target: { value: "MEXC" } });
+    fireEvent.click(screen.getByRole("button", { name: "Сохранить распознавание" }));
+    await waitFor(() => expect(api.updateTranscriptionSettings).toHaveBeenCalledOnce());
+    expect(api.updateTranscriptionSettings.mock.calls[0]?.[0]).not.toHaveProperty("inputMode");
+    expect(modeSelect).toHaveValue("realtime");
+
+    window.dispatchEvent(
+      new StorageEvent("storage", {
+        key: "codexnest.transcriptionInputMode",
+        newValue: "record",
+      }),
+    );
+    await waitFor(() => expect(modeSelect).toHaveValue("record"));
+
+    localStorage.setItem("codexnest.transcriptionInputMode", "realtime");
+    first.unmount();
+
+    renderApp("/settings?section=application");
+    expect(
+      await screen.findByRole<HTMLSelectElement>("combobox", { name: "Режим ввода" }),
+    ).toHaveValue("realtime");
+  });
+
   it("restores an early draft after creation fails without replacing the editor", async () => {
     const creation = deferred<{ thread: ThreadSummary }>();
     const api = mockConnection(snapshot([baseThread]));

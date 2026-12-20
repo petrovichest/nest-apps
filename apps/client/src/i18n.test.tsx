@@ -113,9 +113,19 @@ describe("interface localization", () => {
     expect(
       translate(
         "en",
-        "Распознавать после остановки записи или сразу вводить текст в поле во время речи.",
+        "Режим ввода сохраняется на этом устройстве; остальные настройки общие для всех клиентов и хранятся на сервере.",
       ),
-    ).toBe("Transcribe after stopping or stream text directly into the input while speaking.");
+    ).toBe(
+      "Input mode is saved on this device; other settings are shared across clients and stored on the server.",
+    );
+    expect(
+      translate(
+        "en",
+        "Сохраняется только на этом устройстве. Распознавать после остановки записи или сразу вводить текст во время речи.",
+      ),
+    ).toBe(
+      "Saved on this device only. Transcribe after stopping or stream text directly while speaking.",
+    );
     expect(translate("en", "После записи")).toBe("After recording");
     expect(translate("en", "В реальном времени")).toBe("Real-time");
     expect(

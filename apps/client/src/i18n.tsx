@@ -935,8 +935,8 @@ const ENGLISH: Record<string, string> = {
     "Settings were applied on the server for all clients.",
   "Не удалось сохранить настройки распознавания": "Failed to save speech recognition settings",
   "Распознавание речи": "Speech recognition",
-  "Эти настройки общие для всех клиентов и сохраняются на сервере.":
-    "These settings are shared by all clients and stored on the server.",
+  "Режим ввода сохраняется на этом устройстве; остальные настройки общие для всех клиентов и хранятся на сервере.":
+    "Input mode is saved on this device; other settings are shared across clients and stored on the server.",
   "Не удалось получить настройки распознавания: {{error}}":
     "Failed to load speech recognition settings: {{error}}",
   "Загружаем настройки…": "Loading settings…",
@@ -949,8 +949,8 @@ const ENGLISH: Record<string, string> = {
   "HTTP-адрес сервиса распознавания на вашем сервере.":
     "HTTP endpoint of the transcription service on your server.",
   "Режим ввода": "Input mode",
-  "Распознавать после остановки записи или сразу вводить текст в поле во время речи.":
-    "Transcribe after stopping or stream text directly into the input while speaking.",
+  "Сохраняется только на этом устройстве. Распознавать после остановки записи или сразу вводить текст во время речи.":
+    "Saved on this device only. Transcribe after stopping or stream text directly while speaking.",
   "После записи": "After recording",
   "В реальном времени": "Real-time",
   "Словарь терминов": "Term dictionary",

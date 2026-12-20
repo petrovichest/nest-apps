@@ -443,8 +443,8 @@ describe("Claude local voice", () => {
     );
   });
 
-  it("persists inputMode, preserves it when omitted, and skips refinement in realtime mode", async () => {
-    const refine = vi.fn(async () => "Should not refine");
+  it("persists inputMode, preserves it when omitted, and still refines batch recordings", async () => {
+    const refine = vi.fn(async () => "Исходный текст.");
     const voice = service({ refine });
     expect(voice.configuration().inputMode).toBe("record");
 
@@ -470,9 +470,9 @@ describe("Claude local voice", () => {
     expect(preserved.inputMode).toBe("realtime");
 
     await expect(voice.transcribe(Buffer.from("audio"), "audio/webm")).resolves.toBe(
-      "исходный текст",
+      "Исходный текст.",
     );
-    expect(refine).not.toHaveBeenCalled();
+    expect(refine).toHaveBeenCalledTimes(1);
   });
 
   it("persists, validates, and forwards vocabulary to local /inference", async () => {

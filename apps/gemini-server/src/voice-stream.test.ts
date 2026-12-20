@@ -112,8 +112,8 @@ function waitClose(ws: WebSocket): Promise<{ code: number; reason: string }> {
 }
 
 describe("GeminiNest realtime transcription stream and inputMode", () => {
-  it("supports inputMode in config, settings, validation, and skips refinement in realtime mode", async () => {
-    const refine = vi.fn(async () => "Should not refine");
+  it("supports inputMode in config, settings, validation, and still refines batch recordings", async () => {
+    const refine = vi.fn(async () => "Refined gemini text.");
     const voice = new GeminiVoiceService({
       refine,
       fetch: async () => Response.json({ text: "raw gemini text" }),
@@ -174,9 +174,9 @@ describe("GeminiNest realtime transcription stream and inputMode", () => {
     expect(invalid.statusCode).toBe(400);
 
     await expect(voice.transcribe(Buffer.from("audio"), "audio/webm")).resolves.toBe(
-      "raw gemini text",
+      "Refined gemini text.",
     );
-    expect(refine).not.toHaveBeenCalled();
+    expect(refine).toHaveBeenCalledTimes(1);
   });
 
   it("enforces auth and local provider requirement on /api/v1/transcriptions/stream", async () => {

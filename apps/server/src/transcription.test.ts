@@ -330,21 +330,21 @@ describe("TranscriptionService", () => {
     ).rejects.toMatchObject({ kind: "validation" });
   });
 
-  it("skips LLM refinement when inputMode is realtime", async () => {
-    const refiner = { refine: vi.fn(async () => "Should not run") };
+  it("still applies LLM refinement on POST /transcriptions even when server inputMode is realtime", async () => {
+    const refiner = { refine: vi.fn(async () => "Refined batch text.") };
     const service = createService({
       provider: "local",
       localUrl: "http://127.0.0.1:8178/inference",
       inputMode: "realtime",
       refineLocal: true,
       refiner,
-      fetch: vi.fn(async () => jsonResponse({ text: "raw realtime text" })),
+      fetch: vi.fn(async () => jsonResponse({ text: "raw batch text" })),
     });
 
     await expect(service.transcribe(Buffer.from("audio"), "audio/webm")).resolves.toBe(
-      "raw realtime text",
+      "Refined batch text.",
     );
-    expect(refiner.refine).not.toHaveBeenCalled();
+    expect(refiner.refine).toHaveBeenCalledTimes(1);
   });
 
   it("does not retry a local recording when the provider detects no speech", async () => {

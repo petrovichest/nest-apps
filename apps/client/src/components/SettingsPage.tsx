@@ -137,6 +137,8 @@ export function SettingsPage({
   transcriptionConfig = null,
   transcriptionConfigError = null,
   onTranscriptionConfigChange = () => undefined,
+  transcriptionInputMode,
+  onTranscriptionInputModeChange,
   initialAppUpdateStatus = null,
   onAppUpdateStatusChange,
 }: {
@@ -151,6 +153,8 @@ export function SettingsPage({
   transcriptionConfig?: TranscriptionConfigResponse | null;
   transcriptionConfigError?: string | null;
   onTranscriptionConfigChange?(config: TranscriptionConfigResponse): void;
+  transcriptionInputMode?: TranscriptionInputMode;
+  onTranscriptionInputModeChange?(mode: TranscriptionInputMode): void;
   initialAppUpdateStatus?: AppUpdateStatus | null;
   onAppUpdateStatusChange?(status: AppUpdateStatus): void;
 }) {
@@ -630,7 +634,9 @@ export function SettingsPage({
             <TranscriptionSettingsCard
               config={transcriptionConfig}
               configError={transcriptionConfigError}
+              inputMode={transcriptionInputMode}
               onChange={onTranscriptionConfigChange}
+              onInputModeChange={onTranscriptionInputModeChange}
             />
           </div>
 
@@ -1195,23 +1201,30 @@ function taskDefaultsPatch(
   };
 }
 
-type TranscriptionForm = Omit<UpdateTranscriptionSettingsRequest, "openAiApiKey"> & {
-  inputMode: TranscriptionInputMode;
+type TranscriptionForm = Omit<UpdateTranscriptionSettingsRequest, "openAiApiKey" | "inputMode"> & {
   vocabulary: string;
 };
 
 function TranscriptionSettingsCard({
   config,
   configError,
+  inputMode,
   onChange,
+  onInputModeChange,
 }: {
   config: TranscriptionConfigResponse | null;
   configError: string | null;
+  inputMode?: TranscriptionInputMode;
   onChange(config: TranscriptionConfigResponse): void;
+  onInputModeChange?(mode: TranscriptionInputMode): void;
 }) {
   const { api, state } = useConnection();
   const { language, t } = useI18n();
   const [form, setForm] = useState<TranscriptionForm>(() => transcriptionForm(config));
+  const [uncontrolledInputMode, setUncontrolledInputMode] = useState<TranscriptionInputMode>(
+    () => config?.inputMode ?? "record",
+  );
+  const activeInputMode = inputMode ?? uncontrolledInputMode;
   const [apiKey, setApiKey] = useState("");
   const [removeApiKey, setRemoveApiKey] = useState(false);
   const [showApiKey, setShowApiKey] = useState(false);
@@ -1227,6 +1240,12 @@ function TranscriptionSettingsCard({
     setApiKey("");
     setRemoveApiKey(false);
   }, [config]);
+
+  useEffect(() => {
+    if (config && inputMode === undefined) {
+      setUncontrolledInputMode(config.inputMode ?? "record");
+    }
+  }, [config, inputMode]);
 
   async function saveTranscriptionSettings(event: FormEvent) {
     event.preventDefault();
@@ -1259,7 +1278,9 @@ function TranscriptionSettingsCard({
   return (
     <SettingsGroup
       loading={!config && !configError}
-      description={t("Эти настройки общие для всех клиентов и сохраняются на сервере.")}
+      description={t(
+        "Режим ввода сохраняется на этом устройстве; остальные настройки общие для всех клиентов и хранятся на сервере.",
+      )}
       icon={<MicrophoneIcon />}
       title={t("Распознавание речи")}
     >
@@ -1333,7 +1354,7 @@ function TranscriptionSettingsCard({
               </SettingsRow>
               <SettingsRow
                 description={t(
-                  "Распознавать после остановки записи или сразу вводить текст в поле во время речи.",
+                  "Сохраняется только на этом устройстве. Распознавать после остановки записи или сразу вводить текст во время речи.",
                 )}
                 label={t("Режим ввода")}
                 labelFor="settings-transcription-input-mode"
@@ -1342,13 +1363,12 @@ function TranscriptionSettingsCard({
                   aria-label={t("Режим ввода")}
                   disabled={saving}
                   id="settings-transcription-input-mode"
-                  value={form.inputMode}
-                  onChange={(event) =>
-                    setForm((current) => ({
-                      ...current,
-                      inputMode: event.target.value as TranscriptionInputMode,
-                    }))
-                  }
+                  value={activeInputMode}
+                  onChange={(event) => {
+                    const nextMode = event.target.value as TranscriptionInputMode;
+                    if (inputMode === undefined) setUncontrolledInputMode(nextMode);
+                    onInputModeChange?.(nextMode);
+                  }}
                 >
                   <option value="record">{t("После записи")}</option>
                   <option value="realtime">{t("В реальном времени")}</option>
@@ -1375,7 +1395,7 @@ function TranscriptionSettingsCard({
                   }
                 />
               </SettingsRow>
-              {form.inputMode !== "realtime" && (
+              {activeInputMode !== "realtime" && (
                 <>
                   <SettingsRow
                     label={t("Расставлять пунктуацию и исправлять очевидные ошибки через Codex")}
@@ -1422,7 +1442,7 @@ function TranscriptionSettingsCard({
                 </>
               )}
               <div className="settings-notice" role="status">
-                {form.inputMode === "realtime"
+                {activeInputMode === "realtime"
                   ? t(
                       "Аудио остаётся на сервере. В режиме реального времени текст сразу появляется в поле ввода без дополнительной обработки моделью.",
                     )
@@ -1581,7 +1601,6 @@ function transcriptionForm(config: TranscriptionConfigResponse | null): Transcri
   return {
     provider: config?.provider ?? null,
     localUrl: config?.localUrl ?? null,
-    inputMode: config?.inputMode ?? "record",
     vocabulary: config?.vocabulary ?? "",
     openAiModel: config?.openAiModel ?? "gpt-4o-transcribe",
     language: config?.language ?? "ru",

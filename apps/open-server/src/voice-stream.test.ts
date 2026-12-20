@@ -95,17 +95,17 @@ function waitClose(ws: WebSocket): Promise<{ code: number; reason: string }> {
 }
 
 describe("OpenNest realtime transcription stream and inputMode", () => {
-  it("supports inputMode in config, settings, validation, and skips refinement in realtime mode", async () => {
-    const refine = vi.fn(async () => "Should not refine");
+  it("supports inputMode in config, settings, validation, and still refines batch recordings", async () => {
+    const refine = vi.fn(async () => "Refined open text.");
     const service = new OpenVoiceService({
       settings: { inputMode: "realtime", refineLocal: true },
       refine,
       fetch: async () => Response.json({ text: "raw open text" }),
     });
     await expect(service.transcribe(Buffer.from("audio"), "audio/webm")).resolves.toBe(
-      "raw open text",
+      "Refined open text.",
     );
-    expect(refine).not.toHaveBeenCalled();
+    expect(refine).toHaveBeenCalledTimes(1);
 
     const { app, headers } = await createOpenApp();
     const initial = await app.inject({ url: "/api/v1/transcriptions/config", headers });

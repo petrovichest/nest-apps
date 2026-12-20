@@ -293,12 +293,7 @@ export class ClaudeVoiceService {
       if (error instanceof VoiceServiceError) throw error;
       throw new VoiceServiceError("failed", "Local speech recognition request failed");
     }
-    if (
-      active.inputMode === "realtime" ||
-      !active.refineLocal ||
-      raw.length > MAX_REFINEMENT_CHARACTERS
-    )
-      return raw;
+    if (!active.refineLocal || raw.length > MAX_REFINEMENT_CHARACTERS) return raw;
     try {
       const refined = await (this.options.refine
         ? this.options.refine(raw, { model: active.refinementModel, signal })
@@ -608,7 +603,7 @@ function parseRefinement(output: string): string {
 }
 
 function timingProfile(settings: VoiceSettings): string {
-  return settings.refineLocal && settings.inputMode !== "realtime"
+  return settings.refineLocal
     ? `local:${settings.localUrl}:refined:${settings.refinementModel}`
     : `local:${settings.localUrl}:raw`;
 }

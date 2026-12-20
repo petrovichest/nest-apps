@@ -9,6 +9,7 @@ import {
   useCallback,
   useEffect,
   useId,
+  useMemo,
   useReducer,
   useRef,
   useState,
@@ -34,6 +35,7 @@ import type {
   Project,
   ThreadSummary,
   TranscriptionConfigResponse,
+  TranscriptionInputMode,
   TranscriptionTimingEstimate,
   UiLanguage,
 } from "@codexnest/protocol";
@@ -116,6 +118,7 @@ const SIDEBAR_TREE_STATE_KEY_PREFIX = `${application.storagePrefix}.sidebarTree.
 const LAST_THREAD_KEY_PREFIX = `${application.storagePrefix}.lastThread.v1:`;
 const SESSION_LIST_MODE_KEY = `${application.storagePrefix}.sessionListMode`;
 const BOARD_PROJECT_KEY = `${application.storagePrefix}.boardProject`;
+const TRANSCRIPTION_INPUT_MODE_KEY = `${application.storagePrefix}.transcriptionInputMode`;
 
 type SessionListMode = "projects" | "active";
 
@@ -214,6 +217,20 @@ export function App({
   const [notificationError, setNotificationError] = useState<string | null>(null);
   const [transcriptionConfig, setTranscriptionConfig] =
     useState<TranscriptionConfigResponse | null>(null);
+  const [deviceTranscriptionInputMode, setDeviceTranscriptionInputMode] =
+    useState<TranscriptionInputMode | null>(readDeviceTranscriptionInputMode);
+  const handleTranscriptionInputModeChange = useCallback((mode: TranscriptionInputMode) => {
+    setDeviceTranscriptionInputMode(mode);
+    storeText(TRANSCRIPTION_INPUT_MODE_KEY, mode);
+  }, []);
+  const effectiveTranscriptionInputMode: TranscriptionInputMode =
+    deviceTranscriptionInputMode ?? transcriptionConfig?.inputMode ?? "record";
+  const effectiveTranscriptionConfig = useMemo<TranscriptionConfigResponse | null>(() => {
+    if (!transcriptionConfig) return null;
+    return transcriptionConfig.inputMode === effectiveTranscriptionInputMode
+      ? transcriptionConfig
+      : { ...transcriptionConfig, inputMode: effectiveTranscriptionInputMode };
+  }, [effectiveTranscriptionInputMode, transcriptionConfig]);
   const updateTranscriptionTimingEstimate = useCallback(
     (timingEstimate: TranscriptionTimingEstimate) =>
       setTranscriptionConfig((current) => (current ? { ...current, timingEstimate } : current)),
@@ -394,6 +411,15 @@ export function App({
   }, [projectListDirection]);
 
   useEffect(() => {
+    const onStorage = (event: StorageEvent) => {
+      if (event.key !== TRANSCRIPTION_INPUT_MODE_KEY) return;
+      setDeviceTranscriptionInputMode(parseTranscriptionInputMode(event.newValue));
+    };
+    window.addEventListener("storage", onStorage);
+    return () => window.removeEventListener("storage", onStorage);
+  }, []);
+
+  useEffect(() => {
     let cancelled = false;
     setTranscriptionConfigError(null);
     void api
@@ -543,8 +569,8 @@ export function App({
             key={sessionWorkspaceKey}
             navigationOpen={drawer}
             projects={snapshot?.projects ?? []}
-            transcriptionProvider={activeTranscriptionProvider(transcriptionConfig)}
-            transcriptionConfig={transcriptionConfig}
+            transcriptionProvider={activeTranscriptionProvider(effectiveTranscriptionConfig)}
+            transcriptionConfig={effectiveTranscriptionConfig}
             onTranscriptionTimingEstimateChange={updateTranscriptionTimingEstimate}
             onOpenNavigation={openNavigation}
           />
@@ -569,8 +595,8 @@ export function App({
                 <KanbanBoard
                   projects={snapshot?.projects ?? []}
                   threads={snapshot?.threads ?? []}
-                  transcriptionConfig={transcriptionConfig}
-                  transcriptionProvider={activeTranscriptionProvider(transcriptionConfig)}
+                  transcriptionConfig={effectiveTranscriptionConfig}
+                  transcriptionProvider={activeTranscriptionProvider(effectiveTranscriptionConfig)}
                   onOpenNavigation={openNavigation}
                 />
               }
@@ -606,6 +632,8 @@ export function App({
                   transcriptionConfig={transcriptionConfig}
                   transcriptionConfigError={transcriptionConfigError}
                   onTranscriptionConfigChange={setTranscriptionConfig}
+                  transcriptionInputMode={effectiveTranscriptionInputMode}
+                  onTranscriptionInputModeChange={handleTranscriptionInputModeChange}
                   initialAppUpdateStatus={appUpdateStatus}
                   onAppUpdateStatusChange={acceptAppUpdateStatus}
                 />
@@ -619,8 +647,8 @@ export function App({
         <div className="global-attention">
           <AttentionPanel
             requests={attention.filter((item) => !item.threadId)}
-            transcriptionConfig={transcriptionConfig}
-            transcriptionProvider={activeTranscriptionProvider(transcriptionConfig)}
+            transcriptionConfig={effectiveTranscriptionConfig}
+            transcriptionProvider={activeTranscriptionProvider(effectiveTranscriptionConfig)}
             onTranscriptionTimingEstimateChange={updateTranscriptionTimingEstimate}
           />
         </div>
@@ -839,6 +867,14 @@ function readSessionListMode(): SessionListMode {
   } catch {
     return "projects";
   }
+}
+
+function parseTranscriptionInputMode(value: string | null): TranscriptionInputMode | null {
+  return value === "record" || value === "realtime" ? value : null;
+}
+
+function readDeviceTranscriptionInputMode(): TranscriptionInputMode | null {
+  return parseTranscriptionInputMode(readStoredText(TRANSCRIPTION_INPUT_MODE_KEY));
 }
 
 function readStoredText(key: string): string | null {
