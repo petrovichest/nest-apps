@@ -141,3 +141,300 @@ describe("mobile drawer backdrop and empty workspace header", () => {
     );
   });
 });
+
+type Specificity = [ids: number, classes: number, elements: number];
+
+function compareSpecificity(a: Specificity, b: Specificity): number {
+  return a[0] - b[0] || a[1] - b[1] || a[2] - b[2];
+}
+
+function splitTopLevelCommas(input: string): string[] {
+  const parts: string[] = [];
+  let depth = 0;
+  let start = 0;
+  for (let index = 0; index < input.length; index += 1) {
+    const ch = input[index];
+    if (ch === "(" || ch === "[") depth += 1;
+    else if (ch === ")" || ch === "]") depth = Math.max(0, depth - 1);
+    else if (ch === "," && depth === 0) {
+      parts.push(input.slice(start, index).trim());
+      start = index + 1;
+    }
+  }
+  const tail = input.slice(start).trim();
+  if (tail) parts.push(tail);
+  return parts;
+}
+
+function selectorSpecificity(selector: string): Specificity {
+  let ids = 0;
+  let classes = 0;
+  let elements = 0;
+
+  let index = 0;
+  const text = selector.trim();
+  while (index < text.length) {
+    const ch = text[index]!;
+    if (/\s|>|\+|~/.test(ch)) {
+      index += 1;
+      continue;
+    }
+    if (ch === "#") {
+      ids += 1;
+      index += 1;
+      while (index < text.length && /[A-Za-z0-9_-]/.test(text[index]!)) index += 1;
+      continue;
+    }
+    if (ch === ".") {
+      classes += 1;
+      index += 1;
+      while (index < text.length && /[A-Za-z0-9_-]/.test(text[index]!)) index += 1;
+      continue;
+    }
+    if (ch === "[") {
+      classes += 1;
+      const close = text.indexOf("]", index + 1);
+      index = close === -1 ? text.length : close + 1;
+      continue;
+    }
+    if (ch === ":") {
+      const isPseudoElement = text[index + 1] === ":";
+      index += isPseudoElement ? 2 : 1;
+      const nameStart = index;
+      while (index < text.length && /[A-Za-z0-9_-]/.test(text[index]!)) index += 1;
+      const name = text.slice(nameStart, index).toLowerCase();
+      let args: string | null = null;
+      if (text[index] === "(") {
+        let depth = 1;
+        const argStart = index + 1;
+        index += 1;
+        while (index < text.length && depth > 0) {
+          if (text[index] === "(") depth += 1;
+          else if (text[index] === ")") depth -= 1;
+          index += 1;
+        }
+        args = text.slice(argStart, index - 1);
+      }
+      if (isPseudoElement) {
+        elements += 1;
+      } else if (name === "where") {
+        // :where() always contributes 0 specificity.
+      } else if ((name === "is" || name === "not" || name === "has") && args !== null) {
+        const inner = splitTopLevelCommas(args).map(selectorSpecificity);
+        inner.sort((left, right) => compareSpecificity(right, left));
+        if (inner[0]) {
+          ids += inner[0][0];
+          classes += inner[0][1];
+          elements += inner[0][2];
+        }
+      } else {
+        classes += 1;
+      }
+      continue;
+    }
+    if (ch === "*") {
+      index += 1;
+      continue;
+    }
+    if (/[A-Za-z]/.test(ch)) {
+      elements += 1;
+      while (index < text.length && /[A-Za-z0-9_-]/.test(text[index]!)) index += 1;
+      continue;
+    }
+    index += 1;
+  }
+
+  return [ids, classes, elements];
+}
+
+function parseCssRules(file: string): { selector: string; body: string }[] {
+  const css = readFileSync(resolve(root, file), "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
+  const rules: { selector: string; body: string }[] = [];
+  for (const block of css.matchAll(/([^{}@]+)\{([^{}]+)\}/g)) {
+    const rawHeader = block[1]!.trim().replace(/\s+/g, " ");
+    const body = block[2]!.trim().replace(/\s+/g, " ");
+    for (const selector of splitTopLevelCommas(rawHeader)) {
+      rules.push({ selector, body });
+    }
+  }
+  return rules;
+}
+
+describe("schedules CSS cascade against later base stylesheets", () => {
+  const schedulesRules = parseCssRules("apps/client/src/components/schedules.css");
+  const controlsRules = parseCssRules("apps/client/src/styles/controls.css");
+  const primitivesRules = parseCssRules("apps/client/src/styles/primitives.css");
+  const stylesRules = parseCssRules("apps/client/src/styles.css");
+
+  function findRule(
+    rules: { selector: string; body: string }[],
+    matcher: (rule: { selector: string; body: string }) => boolean,
+  ) {
+    const found = rules.find(matcher);
+    expect(found).toBeDefined();
+    return found!;
+  }
+
+  it("styles .schedules-search in styles.css after primitives.css so the search icon never overlaps text", () => {
+    const primitiveInput = findRule(
+      primitivesRules,
+      ({ selector, body }) =>
+        selector.startsWith("input:not(") && /\bpadding-inline:\s*16px\b/.test(body),
+    );
+    const sharedSearchInput = findRule(
+      stylesRules,
+      ({ selector, body }) =>
+        selector.includes(".schedules-search") &&
+        /\binput$/.test(selector) &&
+        /\bpadding-(?:left|inline-start):\s*(?:3[4-9]|[4-9]\d)px\b/.test(body),
+    );
+
+    expect(
+      compareSpecificity(
+        selectorSpecificity(sharedSearchInput.selector),
+        selectorSpecificity(primitiveInput.selector),
+      ),
+    ).toBeGreaterThanOrEqual(0);
+
+    // Component-scoped schedules.css loads before primitives.css in main.tsx and must not rely on a losing rule.
+    expect(schedulesRules.some(({ selector }) => selector.includes(".schedules-search"))).toBe(
+      false,
+    );
+  });
+
+  it("keeps schedules.css rules strictly more specific than competing controls.css, primitives.css, and styles.css rules", () => {
+    const primaryButton = findRule(
+      primitivesRules,
+      ({ selector, body }) => selector === "button.primary" && /\bfont-weight:/.test(body),
+    );
+    const schedulesButton = findRule(
+      schedulesRules,
+      ({ selector, body }) =>
+        selector.includes(".schedules-workspace") &&
+        /\bbutton$/.test(selector) &&
+        /\bfont-weight:\s*var\(--weight-regular\)/.test(body),
+    );
+    expect(
+      compareSpecificity(
+        selectorSpecificity(schedulesButton.selector),
+        selectorSpecificity(primaryButton.selector),
+      ),
+    ).toBeGreaterThan(0);
+
+    const iconButton = findRule(
+      stylesRules,
+      ({ selector, body }) => selector === ".icon-button" && /\bmin-width:/.test(body),
+    );
+    const chipCloseButton = findRule(
+      schedulesRules,
+      ({ selector, body }) =>
+        selector.includes(".schedules-project-filter-chip") &&
+        selector.includes("button") &&
+        /\bmin-width:\s*24px\b/.test(body) &&
+        /\bwidth:\s*24px\b/.test(body),
+    );
+    expect(
+      compareSpecificity(
+        selectorSpecificity(chipCloseButton.selector),
+        selectorSpecificity(iconButton.selector),
+      ),
+    ).toBeGreaterThan(0);
+
+    for (const pseudo of [":hover", ":focus-visible", ":active"] as const) {
+      const controlButtonState = findRule(controlsRules, ({ selector }) =>
+        selector.startsWith(`button${pseudo}:not(`),
+      );
+      const taskSelectState = findRule(
+        schedulesRules,
+        ({ selector, body }) =>
+          selector.includes(".schedule-task-select") &&
+          selector.includes(pseudo) &&
+          /\bbackground:\s*transparent\b/.test(body) &&
+          /\bbox-shadow:\s*none\b/.test(body),
+      );
+      expect(
+        compareSpecificity(
+          selectorSpecificity(taskSelectState.selector),
+          selectorSpecificity(controlButtonState.selector),
+        ),
+      ).toBeGreaterThan(0);
+    }
+
+    const controlActive = findRule(controlsRules, ({ selector }) =>
+      selector.startsWith("button:active:not("),
+    );
+    for (const group of [".schedules-segmented", ".schedules-weekday-picker"] as const) {
+      const pressed = findRule(
+        schedulesRules,
+        ({ selector }) => selector.includes(group) && selector.includes('[aria-pressed="true"]'),
+      );
+      const active = findRule(
+        schedulesRules,
+        ({ selector }) => selector.includes(group) && selector.includes(":active:not(:disabled)"),
+      );
+      expect(
+        compareSpecificity(
+          selectorSpecificity(pressed.selector),
+          selectorSpecificity(controlActive.selector),
+        ),
+      ).toBeGreaterThan(0);
+      expect(
+        compareSpecificity(
+          selectorSpecificity(active.selector),
+          selectorSpecificity(pressed.selector),
+        ),
+      ).toBeGreaterThan(0);
+    }
+
+    const taskModelDropdown = findRule(
+      stylesRules,
+      ({ selector, body }) => selector === ".task-model-dropdown" && /\bz-index:\s*50\b/.test(body),
+    );
+    const schedulePickerDropdown = findRule(
+      schedulesRules,
+      ({ selector, body }) =>
+        selector.includes(".schedule-picker-dropdown") && /\bz-index:\s*140\b/.test(body),
+    );
+    expect(
+      compareSpecificity(
+        selectorSpecificity(schedulePickerDropdown.selector),
+        selectorSpecificity(taskModelDropdown.selector),
+      ),
+    ).toBeGreaterThan(0);
+
+    const taskModelSelected = findRule(
+      stylesRules,
+      ({ selector, body }) =>
+        selector === '.task-model-option[aria-selected="true"]' && /\bfont-weight:/.test(body),
+    );
+    const schedulePickerSelected = findRule(
+      schedulesRules,
+      ({ selector, body }) =>
+        selector.includes('.schedule-picker-option[aria-selected="true"]') &&
+        /\bfont-weight:\s*var\(--weight-regular\)/.test(body),
+    );
+    expect(
+      compareSpecificity(
+        selectorSpecificity(schedulePickerSelected.selector),
+        selectorSpecificity(taskModelSelected.selector),
+      ),
+    ).toBeGreaterThan(0);
+
+    const taskModelTrigger = findRule(
+      stylesRules,
+      ({ selector }) => selector === ".task-model-trigger",
+    );
+    const schedulePickerTrigger = findRule(
+      schedulesRules,
+      ({ selector, body }) =>
+        selector.includes(".schedule-picker-trigger") &&
+        /\bfont-weight:\s*var\(--weight-regular\)/.test(body),
+    );
+    expect(
+      compareSpecificity(
+        selectorSpecificity(schedulePickerTrigger.selector),
+        selectorSpecificity(taskModelTrigger.selector),
+      ),
+    ).toBeGreaterThan(0);
+  });
+});
