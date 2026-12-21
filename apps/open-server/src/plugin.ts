@@ -5,8 +5,13 @@ import {
   SCHEDULE_PROPOSE_CREATE_TOOL,
   SCHEDULE_PROPOSE_DELETE_TOOL,
   SCHEDULE_PROPOSE_UPDATE_TOOL,
+  SCHEDULE_SELF_CREATE_TOOL,
+  SCHEDULE_SELF_DELETE_TOOL,
+  SCHEDULE_SELF_UPDATE_TOOL,
+  SCHEDULED_TASK_MAX_DELAY_MINUTES,
   SCHEDULED_TASK_MAX_INTERVAL_MINUTES,
   SCHEDULED_TASK_MEMORY_MAX_BYTES,
+  SCHEDULED_TASK_MIN_DELAY_MINUTES,
   SCHEDULED_TASK_MIN_INTERVAL_MINUTES,
   SESSION_SEND_TOOL,
 } from "@codexnest/protocol";
@@ -65,6 +70,11 @@ export const OpenNestPlugin: Plugin = async () => {
   const scheduleSpec = tool.schema.object({
     kind: tool.schema.enum(["once", "interval", "cron"]),
     runAt: tool.schema.number().optional(),
+    delayMinutes: tool.schema
+      .number()
+      .min(SCHEDULED_TASK_MIN_DELAY_MINUTES)
+      .max(SCHEDULED_TASK_MAX_DELAY_MINUTES)
+      .optional(),
     everyMinutes: tool.schema
       .number()
       .int()
@@ -83,8 +93,9 @@ export const OpenNestPlugin: Plugin = async () => {
     personality: tool.schema.string().max(100).optional(),
   });
   const scheduleAssignee = tool.schema.object({
-    kind: tool.schema.enum(["session", "worker"]),
+    kind: tool.schema.enum(["session", "worker", "existing_session"]),
     workerId: tool.schema.string().max(200).optional(),
+    threadId: tool.schema.string().max(200).optional(),
     settings: scheduleSettings.optional(),
   });
   const missedPolicy = tool.schema.enum(["skip", "catch_up_once"]);
@@ -123,6 +134,40 @@ export const OpenNestPlugin: Plugin = async () => {
           scheduleId: tool.schema.string().max(200),
         },
         execute: call(SCHEDULE_GET_TOOL.name),
+      }),
+      schedule_self_create: tool({
+        description: SCHEDULE_SELF_CREATE_TOOL.description,
+        args: {
+          name: tool.schema.string().max(200),
+          prompt: tool.schema.string().max(40_000),
+          schedule: scheduleSpec,
+          missedPolicy: missedPolicy.optional(),
+          notificationPolicy: notificationPolicy.optional(),
+          enabled: tool.schema.boolean().optional(),
+          memory: tool.schema.string().max(SCHEDULED_TASK_MEMORY_MAX_BYTES).optional(),
+        },
+        execute: call(SCHEDULE_SELF_CREATE_TOOL.name),
+      }),
+      schedule_self_update: tool({
+        description: SCHEDULE_SELF_UPDATE_TOOL.description,
+        args: {
+          scheduleId: tool.schema.string().max(200),
+          name: tool.schema.string().max(200).optional(),
+          prompt: tool.schema.string().max(40_000).optional(),
+          schedule: scheduleSpec.optional(),
+          missedPolicy: missedPolicy.optional(),
+          notificationPolicy: notificationPolicy.optional(),
+          enabled: tool.schema.boolean().optional(),
+          memory: tool.schema.string().max(SCHEDULED_TASK_MEMORY_MAX_BYTES).optional(),
+        },
+        execute: call(SCHEDULE_SELF_UPDATE_TOOL.name),
+      }),
+      schedule_self_delete: tool({
+        description: SCHEDULE_SELF_DELETE_TOOL.description,
+        args: {
+          scheduleId: tool.schema.string().max(200),
+        },
+        execute: call(SCHEDULE_SELF_DELETE_TOOL.name),
       }),
       schedule_propose_create: tool({
         description: SCHEDULE_PROPOSE_CREATE_TOOL.description,

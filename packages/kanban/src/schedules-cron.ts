@@ -1,5 +1,7 @@
 import {
+  SCHEDULED_TASK_MAX_DELAY_MINUTES,
   SCHEDULED_TASK_MAX_INTERVAL_MINUTES,
+  SCHEDULED_TASK_MIN_DELAY_MINUTES,
   SCHEDULED_TASK_MIN_INTERVAL_MINUTES,
   type ScheduledTaskSpec,
 } from "@codexnest/protocol";
@@ -328,6 +330,30 @@ export function validateScheduleSpec(spec: unknown, now = Date.now()): Scheduled
   }
   const record = spec as Record<string, unknown>;
   if (record.kind === "once") {
+    const hasRunAt = record.runAt !== undefined;
+    const hasDelay = record.delayMinutes !== undefined;
+    if (hasRunAt && hasDelay) {
+      throw new KanbanError(
+        "invalid_schedule",
+        "once schedule accepts either runAt or delayMinutes, not both",
+        400,
+      );
+    }
+    if (hasDelay) {
+      if (
+        typeof record.delayMinutes !== "number" ||
+        !Number.isFinite(record.delayMinutes) ||
+        record.delayMinutes < SCHEDULED_TASK_MIN_DELAY_MINUTES ||
+        record.delayMinutes > SCHEDULED_TASK_MAX_DELAY_MINUTES
+      ) {
+        throw new KanbanError(
+          "invalid_schedule",
+          `once schedule delayMinutes must be a number between ${SCHEDULED_TASK_MIN_DELAY_MINUTES} and ${SCHEDULED_TASK_MAX_DELAY_MINUTES}`,
+          400,
+        );
+      }
+      return { kind: "once", runAt: now + Math.round(record.delayMinutes * 60_000) };
+    }
     if (
       typeof record.runAt !== "number" ||
       !Number.isFinite(record.runAt) ||
@@ -336,7 +362,7 @@ export function validateScheduleSpec(spec: unknown, now = Date.now()): Scheduled
     ) {
       throw new KanbanError(
         "invalid_schedule",
-        "once schedule requires a positive runAt UTC timestamp in milliseconds",
+        "once schedule requires either a positive runAt UTC timestamp in milliseconds or delayMinutes",
         400,
       );
     }

@@ -779,8 +779,14 @@ it("supports scheduled tasks REST API, scheduledRun ThreadSummary, and Gemini MC
   expect(listed.statusCode).toBe(200);
   const tools = listed.json().result.tools as Array<{ name: string; _meta?: unknown }>;
   expect(tools[0]!.name).toBe("send_message");
-  const memTool = tools.find((t) => t.name === "schedule_memory_update");
-  expect(memTool?._meta).toEqual({ "antigravity/alwaysLoad": true });
+  for (const name of [
+    "schedule_self_create",
+    "schedule_self_update",
+    "schedule_self_delete",
+    "schedule_memory_update",
+  ]) {
+    expect(tools.find((t) => t.name === name)?._meta).toEqual({ "antigravity/alwaysLoad": true });
+  }
 
   const memCall = await app.inject({
     method: "POST",
@@ -803,6 +809,54 @@ it("supports scheduled tasks REST API, scheduledRun ThreadSummary, and Gemini MC
   });
   const fetched = await app.inject({ url: `/api/v1/schedules/${task.id}`, headers });
   expect(fetched.json().memory).toBe("Saved from Gemini MCP");
+
+  // Self-schedule into current session with delayMinutes, archive it, then run -> auto-unarchives and delivers
+  const selfCreate = await app.inject({
+    method: "POST",
+    url: new URL(mcp.url).pathname,
+    headers: mcpHeaders,
+    payload: {
+      jsonrpc: "2.0",
+      id: 3,
+      method: "tools/call",
+      params: {
+        name: "schedule_self_create",
+        arguments: {
+          name: "Gemini self reminder",
+          prompt: "Verify Gemini follow-up",
+          schedule: { kind: "once", delayMinutes: 15 },
+        },
+      },
+    },
+  });
+  expect(selfCreate.statusCode).toBe(200);
+  const selfTask = (
+    JSON.parse(selfCreate.json().result.content[0].text) as {
+      created: boolean;
+      task: { id: string; assignee: { kind: string; threadId: string } };
+    }
+  ).task;
+  expect(selfTask.assignee).toMatchObject({ kind: "existing_session", threadId: run.threadId });
+
+  await engine.patchThread(run.threadId, { archived: true });
+  expect(engine.summary(run.threadId).archived).toBe(true);
+
+  const listRes = await app.inject({ url: "/api/v1/schedules", headers });
+  expect(listRes.statusCode).toBe(200);
+  expect(
+    listRes
+      .json<{ sessions: Array<{ id: string; archived: boolean }> }>()
+      .sessions.find((s) => s.id === run.threadId)?.archived,
+  ).toBe(true);
+
+  const existingRan = await app.inject({
+    method: "POST",
+    url: `/api/v1/schedules/${selfTask.id}/run`,
+    headers,
+  });
+  expect(existingRan.statusCode, existingRan.body).toBe(200);
+  expect(engine.summary(run.threadId).archived).toBe(false);
+  expect(existingRan.json().runs[0].threadId).toBe(run.threadId);
 });
 
 it("deduplicates repeated voice uploads by audio across mode/draft/selection changes and legacy records", async () => {

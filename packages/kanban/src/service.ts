@@ -129,9 +129,17 @@ type ThreadSignal = {
   signal: WorkerSession["threadSignal"];
 };
 
+export type AdapterSessionSummary = Pick<
+  ThreadSummary,
+  "id" | "title" | "projectId" | "cwd" | "archived" | "updatedAt" | "relation"
+> & {
+  standalone?: boolean;
+};
+
 export type KanbanProviderAdapter = {
   models?(): readonly ModelOption[];
   projects?(): readonly Project[];
+  listSessions?(): readonly AdapterSessionSummary[];
   architectSkill?(cwd: string): Promise<string | undefined>;
   chooseModel?(prompt: string, cwd: string): Promise<string | undefined>;
   available?(): boolean;
@@ -148,10 +156,13 @@ export type KanbanProviderAdapter = {
     id: string;
     images?: string[];
     workerResult?: true;
+    clientMessageId?: string;
+    automatic?: boolean;
   }): Promise<void>;
   /** Map an admitted message to its user input ID in a completed native turn. */
   workerResultInputId?(threadId: string, clientId: string): string | undefined;
   archive?(threadId: string): Promise<void>;
+  unarchive?(threadId: string): Promise<void>;
   /** Stops a replaced task session or a classifier that exceeded its deadline. */
   interrupt?(threadId: string): Promise<void>;
   /** Read only the owning application's already loaded projection. */

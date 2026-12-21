@@ -59,6 +59,10 @@ export async function registerGeminiKanban(
       models: () => engine.data.models,
       chooseModel: (prompt) => engine.chooseWorkerModel(prompt),
       projects: () => engine.data.projects,
+      listSessions: () =>
+        Object.keys(engine.data.threads)
+          .map((id) => engine.summary(id))
+          .filter((thread) => thread.relation.kind === "session"),
       architectSkill: async (cwd) =>
         readArchitectSkill(
           (
@@ -110,7 +114,7 @@ export async function registerGeminiKanban(
         return { threadId: thread.id, sessionUrl: `/threads/${encodeURIComponent(thread.id)}` };
       },
       async resume(job) {
-        const clientMessageId = kanbanResumeMessageId(job.id);
+        const clientMessageId = job.clientMessageId ?? kanbanResumeMessageId(job.id);
         // An old result may already have been admitted in the legacy delivery mode.
         const previous = engine.data.threads[job.threadId]?.receipts[clientMessageId];
         await engine.send(
@@ -120,7 +124,9 @@ export async function registerGeminiKanban(
             ...(job.images?.length ? { images: job.images } : {}),
             clientMessageId,
           },
-          Boolean(job.workerResult && previous?.message.deliveryMode !== "steer"),
+          Boolean(
+            job.automatic || (job.workerResult && previous?.message.deliveryMode !== "steer"),
+          ),
         );
       },
       threadSummary: (id) => (engine.data.threads[id] ? engine.summary(id) : undefined),
@@ -132,6 +138,11 @@ export async function registerGeminiKanban(
       },
       async archive(id) {
         if (engine.data.threads[id]) await engine.patchThread(id, { archived: true });
+      },
+      async unarchive(id) {
+        if (engine.data.threads[id]?.detail.summary.archived) {
+          await engine.patchThread(id, { archived: false });
+        }
       },
       async readReply(id) {
         if (!engine.checkReply || !engine.data.threads[id]) return null;

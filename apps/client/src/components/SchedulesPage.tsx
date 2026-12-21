@@ -303,10 +303,14 @@ function formStateFromSpecAndFields(input: {
   if (input.assignee?.kind === "worker") {
     base.assigneeKind = "worker";
     base.workerId = input.assignee.workerId;
+  } else if (input.assignee?.kind === "session") {
+    base.assigneeKind = "session";
+    base.model = input.assignee.settings?.model ?? "";
+    base.reasoningEffort = input.assignee.settings?.reasoningEffort ?? "";
   } else {
     base.assigneeKind = "session";
-    base.model = input.assignee?.settings?.model ?? "";
-    base.reasoningEffort = input.assignee?.settings?.reasoningEffort ?? "";
+    base.model = "";
+    base.reasoningEffort = "";
   }
   base.memory = input.memory ?? "";
   return base;
@@ -702,6 +706,12 @@ export function SchedulesPage({
       return {
         icon: "worker",
         text: workerNameFor(task.projectKey, task.assignee.workerId),
+      };
+    }
+    if (task.assignee.kind === "existing_session") {
+      return {
+        icon: "model",
+        text: task.assignee.threadTitle || task.assignee.threadId,
       };
     }
     const modelId = task.assignee.settings?.model;
@@ -2590,9 +2600,11 @@ function ProposalReviewPanel({
       const formatAssignee = (assignee: ScheduledTaskAssignee) =>
         assignee.kind === "worker"
           ? `${t("Работник проекта")}: ${workerNameFor(targetTask.projectKey, assignee.workerId)}`
-          : assignee.settings?.model
-            ? `${t("Обычная сессия")}: ${assignee.settings.model}`
-            : t("Обычная сессия");
+          : assignee.kind === "existing_session"
+            ? assignee.threadTitle || assignee.threadId
+            : assignee.settings?.model
+              ? `${t("Обычная сессия")}: ${assignee.settings.model}`
+              : t("Обычная сессия");
       const before = formatAssignee(targetTask.assignee);
       const after = formatAssignee(draft.assignee);
       if (before !== after) {

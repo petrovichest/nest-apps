@@ -4577,6 +4577,14 @@ export function registerApi(app: FastifyInstance, services: ApiServices): void {
           effort: projection.newSessionSettings.reasoningEffort,
         }) ?? Promise.resolve(undefined),
       projects: () => store.view().projects,
+      listSessions: () =>
+        projection
+          .snapshot()
+          .threads.filter(
+            (thread) =>
+              thread.relation.kind === "session" &&
+              !store.view().threadMeta[thread.id]?.managedParent,
+          ),
       async architectSkill(cwd) {
         const entry = skillsByCwd.get(cwd) ?? (await listSkillsForCwd(bridge, cwd, false));
         skillsByCwd.set(cwd, entry);
@@ -4676,9 +4684,9 @@ export function registerApi(app: FastifyInstance, services: ApiServices): void {
           job.threadId,
           job.prompt,
           job.images ?? [],
-          kanbanResumeMessageId(job.id),
+          job.clientMessageId ?? kanbanResumeMessageId(job.id),
           {
-            automatic: job.workerResult,
+            automatic: Boolean(job.workerResult || job.automatic),
           },
         );
       },
@@ -4719,6 +4727,12 @@ export function registerApi(app: FastifyInstance, services: ApiServices): void {
       },
       async archive(threadId) {
         await archiveKanbanThread(threadId);
+      },
+      async unarchive(threadId) {
+        const summary = projection.summary(threadId);
+        if (!summary?.archived) return;
+        await bridge.request("thread/unarchive", { threadId });
+        await projection.setArchived(threadId, false);
       },
       async readReply(threadId) {
         const summary = projection.summary(threadId);

@@ -835,5 +835,84 @@ describe("common OpenNest features", () => {
 
     const fetched = await app.inject({ url: `/api/v1/schedules/${task.id}`, headers });
     expect(fetched.json().memory).toBe("Saved from OpenNest tool");
+
+    // Self-schedule into current session with delayMinutes via internal tool -> no confirmation
+    const selfRes = await app.inject({
+      method: "POST",
+      url: "/api/v1/internal/tools",
+      headers,
+      payload: {
+        sessionID: thread.id,
+        messageID: "msg_sched_3",
+        callID: "call_sched_3",
+        tool: "schedule_self_create",
+        args: {
+          name: "OpenNest self follow-up",
+          prompt: "Check build again",
+          schedule: { kind: "once", delayMinutes: 45 },
+        },
+      },
+    });
+    expect(selfRes.statusCode, selfRes.body).toBe(200);
+    const selfTask = selfRes.json<{
+      created: boolean;
+      task: { id: string; assignee: { kind: string; threadId: string } };
+    }>().task;
+    expect(selfTask.assignee).toMatchObject({ kind: "existing_session", threadId: thread.id });
+
+    // Archive target session, trigger run -> automatically unarchives and delivers to existing session
+    await engine.patchThread(thread.id, { archived: true });
+    expect(engine.summary(thread.id).archived).toBe(true);
+
+    const listAll = await app.inject({ url: "/api/v1/schedules", headers });
+    expect(listAll.statusCode).toBe(200);
+    const listBody = listAll.json<{
+      sessions: Array<{ id: string; archived: boolean }>;
+      tasks: Array<{ id: string; assigneeSessionUrl?: string }>;
+    }>();
+    expect(listBody.sessions.find((s) => s.id === thread.id)?.archived).toBe(true);
+    expect(listBody.tasks.find((t) => t.id === selfTask.id)?.assigneeSessionUrl).toBe(
+      `/threads/${encodeURIComponent(thread.id)}`,
+    );
+
+    const existingRan = await app.inject({
+      method: "POST",
+      url: `/api/v1/schedules/${selfTask.id}/run`,
+      headers,
+    });
+    expect(existingRan.statusCode, existingRan.body).toBe(200);
+    expect(engine.summary(thread.id).archived).toBe(false);
+    expect(existingRan.json().runs[0].threadId).toBe(thread.id);
+
+    // Pause and delete self-owned task directly without confirmation
+    const updRes = await app.inject({
+      method: "POST",
+      url: "/api/v1/internal/tools",
+      headers,
+      payload: {
+        sessionID: thread.id,
+        messageID: "msg_sched_4",
+        callID: "call_sched_4",
+        tool: "schedule_self_update",
+        args: { scheduleId: selfTask.id, enabled: false },
+      },
+    });
+    expect(updRes.statusCode, updRes.body).toBe(200);
+    expect(updRes.json()).toMatchObject({ updated: true, task: { enabled: false } });
+
+    const delRes = await app.inject({
+      method: "POST",
+      url: "/api/v1/internal/tools",
+      headers,
+      payload: {
+        sessionID: thread.id,
+        messageID: "msg_sched_5",
+        callID: "call_sched_5",
+        tool: "schedule_self_delete",
+        args: { scheduleId: selfTask.id },
+      },
+    });
+    expect(delRes.statusCode, delRes.body).toBe(200);
+    expect(delRes.json()).toEqual({ deleted: true, scheduleId: selfTask.id });
   });
 });

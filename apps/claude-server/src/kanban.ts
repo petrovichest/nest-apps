@@ -71,6 +71,10 @@ export async function registerClaudeKanban(
           ui.store.data.taskDefaults.openRouterEndpoint,
         ) ?? Promise.resolve(undefined),
       projects: () => ui.store.data.projects,
+      listSessions: () =>
+        Object.keys(ui.store.data.threads)
+          .map((id) => ui.summary(id))
+          .filter((thread) => thread.relation.kind === "session"),
       architectSkill: async (cwd) =>
         readArchitectSkill((await listClaudeSkills(configDir, cwd)).skills),
       available: () => ui.manager.accepting,
@@ -123,8 +127,8 @@ export async function registerClaudeKanban(
         await ui.enqueue(job.threadId, {
           input: job.prompt,
           ...(job.images?.length ? { images: job.images } : {}),
-          clientMessageId: kanbanResumeMessageId(job.id),
-          ...(job.workerResult ? { draftUpdatedAt: null } : {}),
+          clientMessageId: job.clientMessageId ?? kanbanResumeMessageId(job.id),
+          ...(job.workerResult || job.automatic ? { draftUpdatedAt: null } : {}),
         });
       },
       workerResultInputId: (_id, clientId) => commandId(clientId),
@@ -137,6 +141,9 @@ export async function registerClaudeKanban(
       },
       async archive(id) {
         if (ui.store.data.threads[id]) await ui.setArchived(id, true);
+      },
+      async unarchive(id) {
+        if (ui.store.data.threads[id]?.archived) await ui.setArchived(id, false);
       },
       async readReply(id) {
         if (!ui.checkReply || !ui.store.data.threads[id]) return null;

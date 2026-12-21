@@ -174,6 +174,7 @@ function makeListResponse(tasks: ScheduledTask[]): ScheduledTasksResponse {
       },
     ],
     tasks,
+    sessions: [],
   };
 }
 

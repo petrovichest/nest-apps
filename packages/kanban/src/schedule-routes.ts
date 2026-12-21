@@ -42,14 +42,32 @@ export function registerScheduleRoutes(
     return new URL(path, base).href;
   };
 
-  const withLinks = (task: ScheduledTask, request: FastifyRequest): ScheduledTask => ({
-    ...task,
-    runs: task.runs.map((run) =>
-      run.sessionUrl
-        ? { ...run, sessionUrl: sessionLink(run.sessionUrl, run.provider, request) }
-        : run,
-    ),
-  });
+  const withLinks = (task: ScheduledTask, request: FastifyRequest): ScheduledTask => {
+    let assignee = task.assignee;
+    let assigneeSessionUrl: string | undefined;
+    if (assignee.kind === "existing_session") {
+      const liveTitle =
+        task.provider === provider ? service.liveSessionTitle(assignee.threadId) : undefined;
+      if (liveTitle && liveTitle !== assignee.threadTitle) {
+        assignee = { ...assignee, threadTitle: liveTitle };
+      }
+      assigneeSessionUrl = sessionLink(
+        `/threads/${encodeURIComponent(assignee.threadId)}`,
+        task.provider,
+        request,
+      );
+    }
+    return {
+      ...task,
+      assignee,
+      ...(assigneeSessionUrl !== undefined ? { assigneeSessionUrl } : {}),
+      runs: task.runs.map((run) =>
+        run.sessionUrl
+          ? { ...run, sessionUrl: sessionLink(run.sessionUrl, run.provider, request) }
+          : run,
+      ),
+    };
+  };
 
   const handle = async <T>(
     reply: FastifyReply,
@@ -118,7 +136,8 @@ export function registerScheduleRoutes(
           });
         }
 
-        return { provider, projects: projectRefs, tasks };
+        const sessions = await service.listSessionOptions();
+        return { provider, projects: projectRefs, tasks, sessions };
       }),
   );
 

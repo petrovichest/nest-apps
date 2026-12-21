@@ -10061,6 +10061,9 @@ describe("scheduled tasks", () => {
         expect.arrayContaining([
           "schedule_list",
           "schedule_get",
+          "schedule_self_create",
+          "schedule_self_update",
+          "schedule_self_delete",
           "schedule_propose_create",
           "schedule_propose_update",
           "schedule_propose_delete",
@@ -10101,6 +10104,89 @@ describe("scheduled tasks", () => {
         headers,
       });
       expect(fetched.json().memory).toBe("Build green on Codex");
+
+      // Self-schedule into current thread with delayMinutes without confirmation
+      const selfCreated = dynamicToolJson(
+        await callTeamTool(
+          bridge,
+          "thread",
+          "schedule_self_create",
+          {
+            name: "Codex follow-up",
+            prompt: "Verify rollout status",
+            schedule: { kind: "once", delayMinutes: 120 },
+          },
+          "call-self-create-1",
+          "turn-self-1",
+        ),
+      ) as { created: boolean; task: { id: string; assignee: { kind: string; threadId: string } } };
+      expect(selfCreated.created).toBe(true);
+      expect(selfCreated.task.assignee).toMatchObject({
+        kind: "existing_session",
+        threadId: "thread",
+      });
+
+      // Archive the target thread, then run the existing_session task -> auto-unarchives and delivers
+      await projection.setArchived("thread", true);
+      expect(projection.summary("thread")?.archived).toBe(true);
+
+      const listRes = await app.inject({ method: "GET", url: "/api/v1/schedules", headers });
+      expect(listRes.statusCode).toBe(200);
+      const listJson = listRes.json<{
+        sessions: Array<{ id: string; archived: boolean }>;
+        tasks: Array<{ id: string; assigneeSessionUrl?: string }>;
+      }>();
+      expect(listJson.sessions.find((s) => s.id === "thread")?.archived).toBe(true);
+      expect(listJson.tasks.find((t) => t.id === selfCreated.task.id)?.assigneeSessionUrl).toBe(
+        "/threads/thread",
+      );
+
+      const startsBeforeExistingRun = bridge.request.mock.calls.filter(
+        ([method]) => method === "thread/start",
+      ).length;
+      const existingRan = await app.inject({
+        method: "POST",
+        url: `/api/v1/schedules/${selfCreated.task.id}/run`,
+        headers,
+      });
+      expect(existingRan.statusCode, existingRan.body).toBe(200);
+      expect(
+        bridge.request.mock.calls.some(
+          ([method, params]) =>
+            method === "thread/unarchive" &&
+            (params as { threadId?: string }).threadId === "thread",
+        ),
+      ).toBe(true);
+      expect(projection.summary("thread")?.archived).toBe(false);
+      // No new thread was created
+      expect(bridge.request.mock.calls.filter(([method]) => method === "thread/start").length).toBe(
+        startsBeforeExistingRun,
+      );
+
+      // Pause and delete directly via schedule_self_update / schedule_self_delete
+      const selfPaused = dynamicToolJson(
+        await callTeamTool(
+          bridge,
+          "thread",
+          "schedule_self_update",
+          { scheduleId: selfCreated.task.id, enabled: false },
+          "call-self-upd-1",
+          "turn-self-2",
+        ),
+      ) as { updated: boolean; task: { enabled: boolean } };
+      expect(selfPaused).toMatchObject({ updated: true, task: { enabled: false } });
+
+      const selfDeleted = dynamicToolJson(
+        await callTeamTool(
+          bridge,
+          "thread",
+          "schedule_self_delete",
+          { scheduleId: selfCreated.task.id },
+          "call-self-del-1",
+          "turn-self-3",
+        ),
+      ) as { deleted: boolean; scheduleId: string };
+      expect(selfDeleted).toEqual({ deleted: true, scheduleId: selfCreated.task.id });
     } finally {
       await app.close();
     }
@@ -12532,6 +12618,9 @@ class SettingsBridge extends EventEmitter {
         },
         rateLimitResetCredits: null,
       };
+    }
+    if (method === "thread/unarchive") {
+      return {};
     }
     if (method === "config/read") {
       return {

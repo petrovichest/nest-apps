@@ -96,10 +96,20 @@ describe("cron parser and timezone calculations", () => {
     expect(() => validateScheduleSpec({ kind: "once", runAt: -1 })).toThrow();
   });
 
-  it("computes nextRunAt for once and interval specs", () => {
+  it("computes nextRunAt for once and interval specs and converts delayMinutes to runAt", () => {
     const now = Date.parse("2026-06-01T10:00:00Z");
     expect(computeNextRunAt({ kind: "once", runAt: now + 5_000 }, now)).toBe(now + 5_000);
     expect(computeNextRunAt({ kind: "interval", everyMinutes: 30 }, now)).toBe(now + 30 * 60_000);
+
+    expect(validateScheduleSpec({ kind: "once", delayMinutes: 1440 }, now)).toEqual({
+      kind: "once",
+      runAt: now + 1440 * 60_000,
+    });
+    expect(() =>
+      validateScheduleSpec({ kind: "once", runAt: now + 60_000, delayMinutes: 5 }, now),
+    ).toThrow(/not both/i);
+    expect(() => validateScheduleSpec({ kind: "once", delayMinutes: 0 }, now)).toThrow();
+    expect(() => validateScheduleSpec({ kind: "once", delayMinutes: 525_601 }, now)).toThrow();
   });
 });
 
@@ -111,7 +121,20 @@ type FakeThread = {
   prompt: string;
   settings?: KanbanLaunch["settings"];
   state: string;
+  currentTurnId?: string | null;
+  queuedMessageCount?: number;
+  archived?: boolean;
+  standalone?: boolean;
+  updatedAt?: number;
   answer: string | null;
+};
+
+type ResumedCall = {
+  id: string;
+  threadId: string;
+  prompt: string;
+  clientMessageId?: string;
+  automatic?: boolean;
 };
 
 async function createScheduleFixture(provider: KanbanProvider = "codex", sharedDir?: string) {
@@ -131,6 +154,8 @@ async function createScheduleFixture(provider: KanbanProvider = "codex", sharedD
   let available = true;
   let seq = 0;
   const launched: FakeThread[] = [];
+  const resumed: ResumedCall[] = [];
+  const unarchived: string[] = [];
   const threadsById = new Map<string, FakeThread>();
 
   const projects = [
@@ -162,6 +187,26 @@ async function createScheduleFixture(provider: KanbanProvider = "codex", sharedD
       },
     ],
     projects: () => projects,
+    listSessions: () =>
+      [...threadsById.values()].map((t) => ({
+        id: t.id,
+        title: t.title ?? t.id,
+        projectId: t.projectId,
+        cwd: t.cwd,
+        archived: Boolean(t.archived),
+        updatedAt: t.updatedAt ?? currentTime,
+        relation:
+          t.standalone === false
+            ? ({
+                kind: "subagent",
+                sessionId: t.id,
+                parentThreadId: "parent",
+                nickname: null,
+                role: null,
+              } as const)
+            : ({ kind: "session", sessionId: t.id } as const),
+        standalone: t.standalone ?? true,
+      })),
     available: () => available,
     async launch(job, beforePublish) {
       seq += 1;
@@ -174,6 +219,11 @@ async function createScheduleFixture(provider: KanbanProvider = "codex", sharedD
         prompt: job.prompt,
         settings: job.settings,
         state: "running",
+        currentTurnId: "turn-1",
+        queuedMessageCount: 0,
+        archived: false,
+        standalone: true,
+        updatedAt: currentTime,
         answer: null,
       };
       threadsById.set(id, record);
@@ -181,19 +231,57 @@ async function createScheduleFixture(provider: KanbanProvider = "codex", sharedD
       beforePublish?.(id);
       return { threadId: id, sessionUrl: `/threads/${id}` };
     },
-    async resume() {},
+    async resume(job) {
+      resumed.push({
+        id: job.id,
+        threadId: job.threadId,
+        prompt: job.prompt,
+        clientMessageId: job.clientMessageId,
+        automatic: job.automatic,
+      });
+      const target = threadsById.get(job.threadId);
+      if (!target) throw new Error("Session not found");
+      if (target.state === "running") {
+        target.queuedMessageCount = (target.queuedMessageCount ?? 0) + 1;
+      } else {
+        target.state = "running";
+        target.currentTurnId = `turn-${resumed.length}`;
+      }
+      target.updatedAt = currentTime;
+    },
+    async unarchive(id) {
+      const target = threadsById.get(id);
+      if (target && target.archived) {
+        target.archived = false;
+        unarchived.push(id);
+      }
+    },
     threadSummary: (id) => {
       const t = threadsById.get(id);
       if (!t) return undefined;
       return {
         id: t.id,
+        title: t.title ?? t.id,
         projectId: t.projectId,
         cwd: t.cwd,
         state: t.state,
-        currentTurnId: t.state === "running" ? "turn-1" : null,
+        currentTurnId:
+          t.currentTurnId !== undefined ? t.currentTurnId : t.state === "running" ? "turn-1" : null,
+        queuedMessageCount: t.queuedMessageCount ?? 0,
+        archived: Boolean(t.archived),
+        relation:
+          t.standalone === false
+            ? {
+                kind: "subagent",
+                sessionId: t.id,
+                parentThreadId: "parent",
+                nickname: null,
+                role: null,
+              }
+            : { kind: "session", sessionId: t.id },
         unread: false,
         unseen: false,
-        updatedAt: currentTime,
+        updatedAt: t.updatedAt ?? currentTime,
       } as unknown as ThreadSummary;
     },
     threadState: (id) => threadsById.get(id)?.state ?? null,
@@ -227,6 +315,8 @@ async function createScheduleFixture(provider: KanbanProvider = "codex", sharedD
     kanban,
     schedules,
     launched,
+    resumed,
+    unarchived,
     threadsById,
     setNow: (ms: number) => {
       currentTime = ms;
@@ -866,5 +956,293 @@ describe("Schedule REST routes and MCP tools", () => {
     expect(body.provider).toBe("gemini");
     expect(body.tasks).toEqual([]);
     expect(body.models).toHaveLength(1);
+  });
+
+  it("supports existing_session delivery, auto-unarchive across re-archives, busy queue tracking, missing target error, and self-schedule tools", async () => {
+    vi.stubEnv("KANBAN_CLAUDE_URL", "https://claude.example.test");
+    const h = await startHttp("codex");
+    const chatId = h.callerThreadId;
+    const otherChatId = "20000000-0000-4000-8000-000000000002";
+    const subagentId = "20000000-0000-4000-8000-000000000003";
+
+    h.threadsById.set(chatId, {
+      id: chatId,
+      projectId: "proj-a",
+      cwd: h.projectPath,
+      title: "My active chat",
+      prompt: "",
+      state: "idle",
+      currentTurnId: null,
+      queuedMessageCount: 0,
+      archived: false,
+      standalone: true,
+      updatedAt: h.getNow(),
+      answer: null,
+    });
+    h.threadsById.set(otherChatId, {
+      id: otherChatId,
+      projectId: "proj-a",
+      cwd: h.projectPath,
+      title: "Archived peer chat",
+      prompt: "",
+      state: "completed",
+      currentTurnId: null,
+      queuedMessageCount: 0,
+      archived: true,
+      standalone: true,
+      updatedAt: h.getNow() - 1000,
+      answer: null,
+    });
+    h.threadsById.set(subagentId, {
+      id: subagentId,
+      projectId: "proj-a",
+      cwd: h.projectPath,
+      title: "Subagent",
+      prompt: "",
+      state: "idle",
+      archived: false,
+      standalone: false,
+      updatedAt: h.getNow(),
+      answer: null,
+    });
+
+    // 1. schedule_self_create with delayMinutes creates directly WITHOUT proposal
+    const selfCreated = (await h.schedules.callTool(chatId, "schedule_self_create", {
+      name: "Check tomorrow",
+      prompt: "Check deployment metrics",
+      schedule: { kind: "once", delayMinutes: 60 },
+      memory: "Baseline latency: 120ms",
+    })) as { created: boolean; task: ScheduledTask; scheduleUrl: string };
+    expect(selfCreated.created).toBe(true);
+    expect(selfCreated.scheduleUrl).toBe(`/schedules?task=${selfCreated.task.id}`);
+    expect(selfCreated.task.schedule).toEqual({
+      kind: "once",
+      runAt: h.getNow() + 60 * 60_000,
+    });
+    expect(selfCreated.task.assignee).toEqual({
+      kind: "existing_session",
+      threadId: chatId,
+      threadTitle: "My active chat",
+    });
+
+    // 2. schedule_propose_create targeting current session ALSO creates directly without proposal
+    const selfViaPropose = (await h.schedules.callTool(chatId, "schedule_propose_create", {
+      name: "Recurring self check",
+      prompt: "Poll API health",
+      schedule: { kind: "interval", everyMinutes: 10 },
+      assignee: { kind: "existing_session" },
+    })) as { created: boolean; task: ScheduledTask; scheduleUrl: string };
+    expect(selfViaPropose.created).toBe(true);
+    expect(selfViaPropose.task.assignee).toEqual({
+      kind: "existing_session",
+      threadId: chatId,
+      threadTitle: "My active chat",
+    });
+
+    // 3. schedule_propose_create targeting ANOTHER session still creates a proposal
+    const foreignProposal = (await h.schedules.callTool(chatId, "schedule_propose_create", {
+      name: "Ping peer session",
+      prompt: "Wake up peer",
+      schedule: { kind: "interval", everyMinutes: 15 },
+      assignee: { kind: "existing_session", threadId: otherChatId },
+    })) as { proposalId: string; approvalUrl: string };
+    expect(foreignProposal.approvalUrl).toBe(`/schedules?proposal=${foreignProposal.proposalId}`);
+
+    const approvedForeign = await h.schedules.approveProposal(foreignProposal.proposalId);
+    expect(approvedForeign.action).toBe("create");
+    const foreignTask = (approvedForeign as { action: "create"; task: ScheduledTask }).task;
+    expect(foreignTask.assignee).toEqual({
+      kind: "existing_session",
+      threadId: otherChatId,
+      threadTitle: "Archived peer chat",
+    });
+
+    // 4. schedule_self_update & schedule_self_delete refuse foreign/other-session tasks
+    await expect(
+      h.schedules.callTool(chatId, "schedule_self_update", {
+        scheduleId: foreignTask.id,
+        enabled: false,
+      }),
+    ).rejects.toMatchObject({ status: 403, code: "forbidden" });
+    await expect(
+      h.schedules.callTool(chatId, "schedule_self_delete", {
+        scheduleId: foreignTask.id,
+      }),
+    ).rejects.toMatchObject({ status: 403, code: "forbidden" });
+
+    // Refuses changing assignee in schedule_self_update
+    await expect(
+      h.schedules.callTool(chatId, "schedule_self_update", {
+        scheduleId: selfCreated.task.id,
+        assignee: { kind: "session" },
+      }),
+    ).rejects.toMatchObject({ status: 400 });
+
+    // 5. schedule_self_update & schedule_self_delete succeed on own tasks without confirmation
+    const paused = (await h.schedules.callTool(chatId, "schedule_self_update", {
+      scheduleId: selfCreated.task.id,
+      enabled: false,
+    })) as { updated: boolean; task: ScheduledTask };
+    expect(paused.updated).toBe(true);
+    expect(paused.task.enabled).toBe(false);
+
+    const deleted = (await h.schedules.callTool(chatId, "schedule_self_delete", {
+      scheduleId: selfCreated.task.id,
+    })) as { deleted: boolean; scheduleId: string };
+    expect(deleted).toEqual({ deleted: true, scheduleId: selfCreated.task.id });
+
+    // 6. REST GET /api/v1/schedules returns standalone sessions (active + archived, no subagents) and assigneeSessionUrl
+    const listRes = await h.app.inject({ method: "GET", url: "/api/v1/schedules" });
+    expect(listRes.statusCode).toBe(200);
+    const listBody = listRes.json<ScheduledTasksResponse>();
+    expect(listBody.sessions.map((s) => s.id)).toEqual([chatId, otherChatId]);
+    expect(listBody.sessions.find((s) => s.id === otherChatId)?.archived).toBe(true);
+    expect(listBody.tasks.find((t) => t.id === selfViaPropose.task.id)?.assigneeSessionUrl).toBe(
+      `/threads/${encodeURIComponent(chatId)}`,
+    );
+
+    // 7. Delivery into ARCHIVED session unarchives automatically, delivers via resume without creating a new session,
+    //    and works again after re-archiving!
+    h.setNow(h.getNow() + 15 * 60_000);
+    await h.schedules.tick();
+    expect(h.launched).toHaveLength(0);
+    expect(h.unarchived).toEqual([otherChatId]);
+    expect(h.threadsById.get(otherChatId)!.archived).toBe(false);
+    const firstPeerDelivery = h.resumed.find((r) => r.threadId === otherChatId)!;
+    expect(firstPeerDelivery.clientMessageId).toMatch(/^schedule:.*:deliver$/);
+    expect(firstPeerDelivery.automatic).toBe(true);
+    expect(firstPeerDelivery.prompt).toContain("[Задача по расписанию: Ping peer session]");
+    expect(firstPeerDelivery.prompt).toContain("Wake up peer");
+
+    // Overlap protection while still running
+    h.setNow(h.getNow() + 15 * 60_000);
+    await h.schedules.tick();
+    const overlappedPeer = await h.schedules.getTask(foreignTask.id);
+    expect(overlappedPeer.runs[0]!.status).toBe("skipped");
+
+    // Complete first peer run, then re-archive peer session
+    const peerThread = h.threadsById.get(otherChatId)!;
+    peerThread.state = "completed";
+    peerThread.currentTurnId = null;
+    peerThread.answer = "Peer checked OK";
+    await h.schedules.notifyThread(otherChatId, "completed", {
+      id: otherChatId,
+      state: "completed",
+      currentTurnId: null,
+      queuedMessageCount: 0,
+    });
+    expect((await h.schedules.getTask(foreignTask.id)).runs[1]).toMatchObject({
+      status: "completed",
+      summary: "Peer checked OK",
+    });
+
+    // Re-archive peer and trigger again -> unarchives a second time!
+    peerThread.archived = true;
+    h.setNow(h.getNow() + 15 * 60_000);
+    await h.schedules.tick();
+    expect(h.unarchived).toEqual([otherChatId, otherChatId]);
+    expect(peerThread.archived).toBe(false);
+    peerThread.state = "completed";
+    peerThread.currentTurnId = null;
+    await h.schedules.notifyThread(otherChatId, "completed");
+
+    // 8. Busy session with an active user turn: does NOT close prematurely when user turn ends!
+    const chatThread = h.threadsById.get(chatId)!;
+    chatThread.state = "running";
+    chatThread.currentTurnId = "user-turn-1";
+    chatThread.queuedMessageCount = 0;
+
+    // First clear selfViaPropose's running run from earlier tick
+    const selfCurrent = await h.schedules.getTask(selfViaPropose.task.id);
+    if (selfCurrent.runningRunId) {
+      await h.schedules.notifyThread(chatId, "completed");
+    }
+    chatThread.state = "running";
+    chatThread.currentTurnId = "user-turn-1";
+    chatThread.queuedMessageCount = 0;
+
+    const busyRun = await h.schedules.runNow(selfViaPropose.task.id);
+    expect(busyRun.runningRunId).not.toBeNull();
+    expect(chatThread.queuedMessageCount).toBe(1);
+
+    // User's turn completes while scheduled message is still queued -> must NOT finalize!
+    chatThread.answer = "User turn answer";
+    await h.schedules.notifyThread(chatId, "completed", {
+      id: chatId,
+      state: "completed",
+      currentTurnId: null,
+      queuedMessageCount: 1,
+    });
+    expect((await h.schedules.getTask(selfViaPropose.task.id)).runningRunId).toBe(
+      busyRun.runningRunId,
+    );
+
+    // Now the scheduled turn starts and completes -> finalizes with scheduled answer!
+    chatThread.queuedMessageCount = 0;
+    chatThread.state = "running";
+    chatThread.currentTurnId = "sched-turn-2";
+    await h.schedules.notifyThread(chatId, "running", {
+      id: chatId,
+      state: "running",
+      currentTurnId: "sched-turn-2",
+      queuedMessageCount: 0,
+    });
+    chatThread.state = "completed";
+    chatThread.currentTurnId = null;
+    chatThread.answer = "API health green";
+    await h.schedules.notifyThread(chatId, "completed", {
+      id: chatId,
+      state: "completed",
+      currentTurnId: null,
+      queuedMessageCount: 0,
+    });
+    const completedSelf = await h.schedules.getTask(selfViaPropose.task.id);
+    expect(completedSelf.runningRunId).toBeNull();
+    expect(completedSelf.runs[0]).toMatchObject({
+      status: "completed",
+      summary: "API health green",
+    });
+
+    // schedule_memory_update without scheduleId works on existing_session!
+    await h.schedules.callTool(chatId, "schedule_memory_update", {
+      mode: "replace",
+      content: "Updated from existing session",
+    });
+    expect((await h.schedules.getTask(selfViaPropose.task.id)).memory).toBe(
+      "Updated from existing session",
+    );
+
+    // 9. Deleted target session fails gracefully without crashing scheduler
+    h.threadsById.delete(otherChatId);
+    h.setNow(h.getNow() + 15 * 60_000);
+    await h.schedules.tick();
+    const missingTarget = await h.schedules.getTask(foreignTask.id);
+    expect(missingTarget.runningRunId).toBeNull();
+    expect(missingTarget.runs[0]).toMatchObject({
+      status: "failed",
+      error: "Target session was not found",
+    });
+
+    // 10. Cross-app assigneeSessionUrl & transfer resetting existing_session to new session
+    await h.schedules.store.update((tasks) => {
+      tasks[foreignTask.id]!.provider = "claude";
+    });
+    const foreignGot = await h.app.inject({
+      method: "GET",
+      url: `/api/v1/schedules/${foreignTask.id}`,
+    });
+    expect(foreignGot.statusCode).toBe(200);
+    expect(foreignGot.json<ScheduledTask>().assigneeSessionUrl).toBe(
+      `https://claude.example.test/threads/${encodeURIComponent(otherChatId)}`,
+    );
+
+    const transferred = await h.app.inject({
+      method: "POST",
+      url: `/api/v1/schedules/${foreignTask.id}/transfer`,
+      payload: {},
+    });
+    expect(transferred.statusCode, transferred.body).toBe(200);
+    expect(transferred.json<ScheduledTask>().provider).toBe("codex");
+    expect(transferred.json<ScheduledTask>().assignee).toEqual({ kind: "session" });
   });
 });

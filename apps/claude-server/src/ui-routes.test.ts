@@ -1880,6 +1880,9 @@ process.stdin.on("end", () => {
     expect(listed.statusCode).toBe(200);
     const toolNames = (listed.json().result.tools as Array<{ name: string }>).map((t) => t.name);
     expect(toolNames[0]).toBe("send_message");
+    expect(toolNames).toContain("schedule_self_create");
+    expect(toolNames).toContain("schedule_self_update");
+    expect(toolNames).toContain("schedule_self_delete");
     expect(toolNames).toContain("schedule_memory_update");
     expect(toolNames).toContain("schedule_propose_create");
 
@@ -1908,6 +1911,59 @@ process.stdin.on("end", () => {
       headers,
     });
     expect(fetched.json().memory).toBe("Saved from Claude MCP");
+
+    // Self-schedule into current session with delayMinutes, archive it, then run -> auto-unarchives and delivers
+    const selfCreate = await app.inject({
+      method: "POST",
+      url: new URL(mcp.url).pathname,
+      headers: mcp.headers,
+      payload: {
+        jsonrpc: "2.0",
+        id: 3,
+        method: "tools/call",
+        params: {
+          name: "schedule_self_create",
+          arguments: {
+            name: "Claude follow-up",
+            prompt: "Check Claude status",
+            schedule: { kind: "once", delayMinutes: 30 },
+          },
+        },
+      },
+    });
+    expect(selfCreate.statusCode).toBe(200);
+    const selfResult = JSON.parse(selfCreate.json().result.content[0].text) as {
+      created: boolean;
+      task: { id: string; assignee: { kind: string; threadId: string } };
+    };
+    expect(selfResult.created).toBe(true);
+    expect(selfResult.task.assignee).toMatchObject({
+      kind: "existing_session",
+      threadId: run.threadId,
+    });
+
+    await ui.setArchived(run.threadId, true);
+    expect(ui.summary(run.threadId).archived).toBe(true);
+
+    const listAll = await app.inject({ url: "/api/v1/schedules", headers });
+    expect(listAll.statusCode).toBe(200);
+    const listData = listAll.json<{
+      sessions: Array<{ id: string; archived: boolean }>;
+      tasks: Array<{ id: string; assigneeSessionUrl?: string }>;
+    }>();
+    expect(listData.sessions.find((s) => s.id === run.threadId)?.archived).toBe(true);
+    expect(listData.tasks.find((t) => t.id === selfResult.task.id)?.assigneeSessionUrl).toBe(
+      `/threads/${encodeURIComponent(run.threadId)}`,
+    );
+
+    const existingRun = await app.inject({
+      method: "POST",
+      url: `/api/v1/schedules/${selfResult.task.id}/run`,
+      headers,
+    });
+    expect(existingRun.statusCode, existingRun.body).toBe(200);
+    expect(ui.summary(run.threadId).archived).toBe(false);
+    expect(existingRun.json().runs[0].threadId).toBe(run.threadId);
   });
 
   it("cascades PUT /api/v1/threads/:id/read to finishable descendants before parent and skips stale, viewed, running, and pinned", async () => {

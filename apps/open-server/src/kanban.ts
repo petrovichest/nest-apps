@@ -51,6 +51,11 @@ export async function registerOpenKanban(
       models: () => engine.models,
       chooseModel: (prompt) => engine.oneShot(prompt),
       projects: () => engine.data.projects,
+      listSessions: () =>
+        Object.entries(engine.data.threads)
+          .filter(([, thread]) => !thread.parentThreadId && !thread.workflow?.parentId)
+          .map(([id]) => engine.summary(id))
+          .filter((thread) => thread.relation.kind === "session"),
       async architectSkill(cwd) {
         const { discovered, builtinGrilling } = await effectiveOpenSkills(engine, cwd);
         const skills = builtinGrilling ? [...discovered, builtinGrilling] : discovered;
@@ -100,9 +105,9 @@ export async function registerOpenKanban(
           {
             input: job.prompt,
             ...(job.images?.length ? { images: job.images } : {}),
-            clientMessageId: kanbanResumeMessageId(job.id),
+            clientMessageId: job.clientMessageId ?? kanbanResumeMessageId(job.id),
           },
-          job.workerResult,
+          Boolean(job.workerResult || job.automatic),
         );
       },
       workerResultInputId: (id, clientId) =>
@@ -116,6 +121,11 @@ export async function registerOpenKanban(
       },
       async archive(id) {
         if (engine.data.threads[id]) await engine.patchThread(id, { archived: true });
+      },
+      async unarchive(id) {
+        if (engine.data.threads[id]?.summary.archived) {
+          await engine.patchThread(id, { archived: false });
+        }
       },
       async readReply(id) {
         if (!engine.data.threads[id]) return null;

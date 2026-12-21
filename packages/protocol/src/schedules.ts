@@ -5,9 +5,21 @@ export const SCHEDULED_TASK_MEMORY_MAX_BYTES = 65_536;
 export const SCHEDULED_TASK_MAX_RUNS = 50;
 export const SCHEDULED_TASK_MIN_INTERVAL_MINUTES = 1;
 export const SCHEDULED_TASK_MAX_INTERVAL_MINUTES = 43_200;
+export const SCHEDULED_TASK_MIN_DELAY_MINUTES = 1;
+export const SCHEDULED_TASK_MAX_DELAY_MINUTES = 525_600;
 
 export type ScheduledTaskSpec =
   | { kind: "once"; runAt: number }
+  | { kind: "interval"; everyMinutes: number }
+  | { kind: "cron"; expression: string; timezone?: string };
+
+/**
+ * Input variant accepted when creating/updating schedules or proposals.
+ * For kind="once", callers may provide either an absolute UTC runAt (ms)
+ * or a relative delayMinutes (1..525600), which the server converts to runAt on save.
+ */
+export type ScheduledTaskSpecInput =
+  | { kind: "once"; runAt?: number; delayMinutes?: number }
   | { kind: "interval"; everyMinutes: number }
   | { kind: "cron"; expression: string; timezone?: string };
 
@@ -15,7 +27,9 @@ export type ScheduledTaskMissedPolicy = "skip" | "catch_up_once";
 export type ScheduledTaskNotificationPolicy = "always" | "attention" | "never";
 
 export type ScheduledTaskAssignee =
-  { kind: "session"; settings?: SessionSettings } | { kind: "worker"; workerId: string };
+  | { kind: "session"; settings?: SessionSettings }
+  | { kind: "worker"; workerId: string }
+  | { kind: "existing_session"; threadId: string; threadTitle?: string };
 
 export type ScheduledTaskRunStatus = "running" | "completed" | "failed" | "skipped";
 export type ScheduledTaskRunTrigger = "schedule" | "manual" | "catch_up";
@@ -47,6 +61,8 @@ export type ScheduledTask = {
   notificationPolicy: ScheduledTaskNotificationPolicy;
   provider: KanbanProvider;
   assignee: ScheduledTaskAssignee;
+  /** Computed by REST API for existing_session tasks (including cross-app URLs). */
+  assigneeSessionUrl?: string | null;
   enabled: boolean;
   completedAt: number | null;
   nextRunAt: number | null;
@@ -72,6 +88,10 @@ export type ScheduledTaskDraft = {
   memory?: string;
 };
 
+export type ScheduledTaskDraftInput = Omit<ScheduledTaskDraft, "schedule"> & {
+  schedule?: ScheduledTaskSpecInput;
+};
+
 export type ScheduledTaskProposalAction = "create" | "update" | "delete";
 
 export type ScheduledTaskProposal = {
@@ -93,12 +113,21 @@ export type ScheduledRunSummary = {
   runId: string;
 };
 
+export type ScheduledTaskSessionOption = {
+  id: string;
+  title: string;
+  projectKey: string | null;
+  projectPath: string | null;
+  archived: boolean;
+  updatedAt: number;
+};
+
 export type CreateScheduledTaskRequest = {
   projectId?: string;
   projectPath?: string;
   name: string;
   prompt: string;
-  schedule: ScheduledTaskSpec;
+  schedule: ScheduledTaskSpecInput;
   missedPolicy?: ScheduledTaskMissedPolicy;
   notificationPolicy?: ScheduledTaskNotificationPolicy;
   assignee?: ScheduledTaskAssignee;
@@ -110,7 +139,7 @@ export type UpdateScheduledTaskRequest = {
   revision?: number;
   name?: string;
   prompt?: string;
-  schedule?: ScheduledTaskSpec;
+  schedule?: ScheduledTaskSpecInput;
   missedPolicy?: ScheduledTaskMissedPolicy;
   notificationPolicy?: ScheduledTaskNotificationPolicy;
   assignee?: ScheduledTaskAssignee;
@@ -126,8 +155,8 @@ export type UpdateScheduledTaskMemoryRequest = {
   memory: string;
 };
 
-export type ApproveScheduledTaskProposalRequest = ScheduledTaskDraft & {
-  draft?: ScheduledTaskDraft;
+export type ApproveScheduledTaskProposalRequest = ScheduledTaskDraftInput & {
+  draft?: ScheduledTaskDraftInput;
 };
 
 export type ApproveScheduledTaskProposalResponse =
@@ -144,6 +173,7 @@ export type ScheduledTasksResponse = {
   provider: KanbanProvider;
   projects: ScheduledTasksProjectRef[];
   tasks: ScheduledTask[];
+  sessions: ScheduledTaskSessionOption[];
 };
 
 export type ScheduledTaskProposalResponse = {
@@ -154,10 +184,20 @@ export type ScheduledTaskProposalResponse = {
 const scheduleSpecPropertySchema = {
   type: "object",
   description:
-    'Schedule specification. kind="once" requires runAt (UTC ms); kind="interval" requires everyMinutes (1..43200); kind="cron" requires 5-field expression and optional IANA timezone.',
+    'Schedule specification. kind="once" requires either runAt (UTC ms) or delayMinutes (1..525600 minutes from now); kind="interval" requires everyMinutes (1..43200); kind="cron" requires 5-field expression and optional IANA timezone.',
   properties: {
     kind: { type: "string", enum: ["once", "interval", "cron"] },
-    runAt: { type: "number", description: 'UTC timestamp in milliseconds for kind="once".' },
+    runAt: {
+      type: "number",
+      description: 'Absolute UTC timestamp in milliseconds for kind="once".',
+    },
+    delayMinutes: {
+      type: "number",
+      minimum: SCHEDULED_TASK_MIN_DELAY_MINUTES,
+      maximum: SCHEDULED_TASK_MAX_DELAY_MINUTES,
+      description:
+        'Relative delay in minutes from now (1..525600) for kind="once", converted to UTC runAt on save. Alternative to runAt.',
+    },
     everyMinutes: {
       type: "integer",
       minimum: SCHEDULED_TASK_MIN_INTERVAL_MINUTES,
@@ -196,10 +236,16 @@ const sessionSettingsPropertySchema = {
 const assigneePropertySchema = {
   type: "object",
   description:
-    'Who runs the scheduled task: kind="session" (ordinary session with optional settings) or kind="worker" (project worker by workerId).',
+    'Who runs the scheduled task: kind="session" (new ordinary session with optional settings), kind="worker" (new session for a project worker by workerId), or kind="existing_session" (deliver into an existing session by threadId; omit threadId to target the current session).',
   properties: {
-    kind: { type: "string", enum: ["session", "worker"] },
+    kind: { type: "string", enum: ["session", "worker", "existing_session"] },
     workerId: { type: "string", maxLength: 200 },
+    threadId: {
+      type: "string",
+      maxLength: 200,
+      description:
+        'Target session ID for kind="existing_session". Omit to target the current session.',
+    },
     settings: sessionSettingsPropertySchema,
   },
   required: ["kind"],
@@ -240,10 +286,81 @@ export const SCHEDULE_GET_TOOL = {
   },
 } as const;
 
+export const SCHEDULE_SELF_CREATE_TOOL = {
+  name: "schedule_self_create",
+  description:
+    'Directly create a scheduled task delivered into THIS current session WITHOUT user confirmation. Use this whenever you want to schedule a delayed or recurring follow-up for yourself in this chat (for example, checking results in 24 hours via kind="once" with delayMinutes: 1440, or polling periodically via interval/cron). Works even if this session is later archived (it is unarchived automatically on trigger). To pause, edit, or remove such a task later, use schedule_self_update (e.g. enabled: false) or schedule_self_delete.',
+  inputSchema: {
+    type: "object",
+    properties: {
+      name: { type: "string", maxLength: 200, description: "Short human-readable task name." },
+      prompt: {
+        type: "string",
+        maxLength: 40_000,
+        description: "Message/instructions delivered into this session on each trigger.",
+      },
+      schedule: scheduleSpecPropertySchema,
+      missedPolicy: { type: "string", enum: ["skip", "catch_up_once"] },
+      notificationPolicy: { type: "string", enum: ["always", "attention", "never"] },
+      enabled: { type: "boolean" },
+      memory: {
+        type: "string",
+        maxLength: SCHEDULED_TASK_MEMORY_MAX_BYTES,
+        description: "Optional initial Markdown memory for the scheduled task (up to 64 KB UTF-8).",
+      },
+    },
+    required: ["name", "prompt", "schedule"],
+    additionalProperties: false,
+  },
+} as const;
+
+export const SCHEDULE_SELF_UPDATE_TOOL = {
+  name: "schedule_self_update",
+  description:
+    "Directly update, pause (enabled: false), or resume (enabled: true) a scheduled task bound to THIS current session WITHOUT user confirmation. Cannot change assignee or modify tasks belonging to other sessions or workers (use schedule_propose_update for those).",
+  inputSchema: {
+    type: "object",
+    properties: {
+      scheduleId: {
+        type: "string",
+        maxLength: 200,
+        description: "ID of the scheduled task bound to the current session.",
+      },
+      name: { type: "string", maxLength: 200 },
+      prompt: { type: "string", maxLength: 40_000 },
+      schedule: scheduleSpecPropertySchema,
+      missedPolicy: { type: "string", enum: ["skip", "catch_up_once"] },
+      notificationPolicy: { type: "string", enum: ["always", "attention", "never"] },
+      enabled: { type: "boolean" },
+      memory: { type: "string", maxLength: SCHEDULED_TASK_MEMORY_MAX_BYTES },
+    },
+    required: ["scheduleId"],
+    additionalProperties: false,
+  },
+} as const;
+
+export const SCHEDULE_SELF_DELETE_TOOL = {
+  name: "schedule_self_delete",
+  description:
+    "Directly delete a scheduled task bound to THIS current session WITHOUT user confirmation (for example, when the user asks to cancel a follow-up in this chat). Refuses tasks belonging to other sessions or workers (use schedule_propose_delete for those).",
+  inputSchema: {
+    type: "object",
+    properties: {
+      scheduleId: {
+        type: "string",
+        maxLength: 200,
+        description: "ID of the scheduled task bound to the current session.",
+      },
+    },
+    required: ["scheduleId"],
+    additionalProperties: false,
+  },
+} as const;
+
 export const SCHEDULE_PROPOSE_CREATE_TOOL = {
   name: "schedule_propose_create",
   description:
-    "Create a proposal to add a new scheduled task for the current project. Requires user confirmation via the returned approvalUrl. Always show approvalUrl to the user as a clickable Markdown link [text](url) without backticks.",
+    'Create a proposal to add a new scheduled task for the current project (new session, worker, or another existing session). Requires user confirmation via the returned approvalUrl — always show approvalUrl as a clickable Markdown link [text](url) without backticks. For a delayed or recurring follow-up into THIS current session without confirmation, prefer schedule_self_create (passing assignee.kind="existing_session" for the current session here also creates it directly without confirmation).',
   inputSchema: {
     type: "object",
     properties: {
@@ -273,7 +390,7 @@ export const SCHEDULE_PROPOSE_CREATE_TOOL = {
 export const SCHEDULE_PROPOSE_UPDATE_TOOL = {
   name: "schedule_propose_update",
   description:
-    "Create a proposal to update an existing scheduled task in the current project. Requires user confirmation via the returned approvalUrl. Always show approvalUrl to the user as a clickable Markdown link [text](url) without backticks.",
+    "Create a proposal to update an existing scheduled task in the current project. Requires user confirmation via the returned approvalUrl — always show approvalUrl as a clickable Markdown link [text](url) without backticks. To update/pause a task bound to THIS current session without confirmation, use schedule_self_update.",
   inputSchema: {
     type: "object",
     properties: {
@@ -296,7 +413,7 @@ export const SCHEDULE_PROPOSE_UPDATE_TOOL = {
 export const SCHEDULE_PROPOSE_DELETE_TOOL = {
   name: "schedule_propose_delete",
   description:
-    "Create a proposal to delete a scheduled task in the current project. Requires user confirmation via the returned approvalUrl. Always show approvalUrl to the user as a clickable Markdown link [text](url) without backticks.",
+    "Create a proposal to delete a scheduled task in the current project. Requires user confirmation via the returned approvalUrl — always show approvalUrl as a clickable Markdown link [text](url) without backticks. To delete a task bound to THIS current session without confirmation, use schedule_self_delete.",
   inputSchema: {
     type: "object",
     properties: {
@@ -346,6 +463,9 @@ export const SCHEDULE_MEMORY_UPDATE_TOOL = {
 export const SCHEDULE_TOOLS = [
   SCHEDULE_LIST_TOOL,
   SCHEDULE_GET_TOOL,
+  SCHEDULE_SELF_CREATE_TOOL,
+  SCHEDULE_SELF_UPDATE_TOOL,
+  SCHEDULE_SELF_DELETE_TOOL,
   SCHEDULE_PROPOSE_CREATE_TOOL,
   SCHEDULE_PROPOSE_UPDATE_TOOL,
   SCHEDULE_PROPOSE_DELETE_TOOL,
