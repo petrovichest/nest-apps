@@ -1232,4 +1232,163 @@ describe("SchedulesPage", () => {
       "/threads/sess-alpha-active",
     );
   });
+
+  it("uses targetTask.provider for cross-provider update proposals in both directions", async () => {
+    // Direction 1: task belongs to ClaudeNest, proposal created from CodexNest, opened in CodexNest
+    const claudeTask = makeTask({
+      id: "sched-claude-target",
+      provider: "claude",
+      name: "Claude ночной аудит",
+      assignee: {
+        kind: "existing_session",
+        threadId: "claude-thread-77",
+        threadTitle: "Сессия Claude",
+      },
+      assigneeSessionUrl: "http://127.0.0.1:4311/threads/claude-thread-77",
+      runs: [],
+    });
+    const api = mockApi([claudeTask], defaultSessions);
+    api.readScheduleProposal.mockResolvedValueOnce({
+      proposal: {
+        id: "prop-cross-to-claude",
+        action: "update",
+        projectKey: "key-alpha",
+        projectPath: "/work/alpha",
+        provider: "codex",
+        createdAt: 1,
+        target: { id: claudeTask.id, revision: claudeTask.revision },
+        draft: {
+          prompt: "Обновлённый промпт для Claude",
+        },
+      },
+      targetTask: claudeTask,
+    });
+    api.approveScheduleProposal.mockResolvedValueOnce({
+      action: "update",
+      task: { ...claudeTask, prompt: "Обновлённый промпт для Claude", revision: 4 },
+    });
+
+    const first = renderSchedules("/schedules?proposal=prop-cross-to-claude");
+    expect(await screen.findByText("Целевая сессия (ClaudeNest)")).toBeInTheDocument();
+    expect(screen.getByText("Сессия Claude")).toBeInTheDocument();
+    const foreignLink = screen.getByRole("link", { name: "Открыть сессию" });
+    expect(foreignLink).toHaveAttribute("href", "http://127.0.0.1:4311/threads/claude-thread-77");
+    expect(foreignLink).toHaveAttribute("target", "_blank");
+    expect(screen.queryByLabelText("Существующая сессия")).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Подтвердить" }));
+    await waitFor(() => {
+      expect(api.approveScheduleProposal).toHaveBeenCalledWith("prop-cross-to-claude", {});
+    });
+    first.unmount();
+
+    // Direction 2: task belongs to CodexNest, proposal created from ClaudeNest, opened in CodexNest
+    const codexTask = makeTask({
+      id: "sched-codex-target",
+      provider: "codex",
+      name: "Codex дежурный",
+      assignee: {
+        kind: "existing_session",
+        threadId: "sess-alpha-active",
+        threadTitle: "Релизный дежурный",
+      },
+      assigneeSessionUrl: "/threads/sess-alpha-active",
+      runs: [],
+    });
+    api.listSchedules.mockResolvedValue(makeListResponse([codexTask], defaultSessions));
+    api.readScheduleProposal.mockResolvedValueOnce({
+      proposal: {
+        id: "prop-cross-to-codex",
+        action: "update",
+        projectKey: "key-alpha",
+        projectPath: "/work/alpha",
+        provider: "claude",
+        createdAt: 1,
+        target: { id: codexTask.id, revision: codexTask.revision },
+        draft: {
+          prompt: "Обновлённый промпт из Claude",
+        },
+      },
+      targetTask: codexTask,
+    });
+    api.approveScheduleProposal.mockResolvedValueOnce({
+      action: "update",
+      task: {
+        ...codexTask,
+        prompt: "Обновлённый промпт из Claude",
+        assignee: {
+          kind: "existing_session",
+          threadId: "sess-alpha-archived",
+          threadTitle: "Старый разбор логов",
+        },
+        revision: 4,
+      },
+    });
+
+    renderSchedules("/schedules?proposal=prop-cross-to-codex");
+    const sessionPicker = await screen.findByLabelText("Существующая сессия");
+    expect(screen.queryByText("Целевая сессия (ClaudeNest)")).not.toBeInTheDocument();
+    fireEvent.click(sessionPicker);
+    fireEvent.click(screen.getByRole("option", { name: /Старый разбор логов/ }));
+    fireEvent.click(screen.getByRole("button", { name: "Подтвердить" }));
+    await waitFor(() => {
+      expect(api.approveScheduleProposal).toHaveBeenCalledWith("prop-cross-to-codex", {
+        assignee: {
+          kind: "existing_session",
+          threadId: "sess-alpha-archived",
+          threadTitle: "Старый разбор логов",
+        },
+      });
+    });
+  });
+
+  it("preserves stored threadTitle when re-clicking a missing session in SearchablePicker", async () => {
+    const missingSessionTask = makeTask({
+      id: "sched-missing-sess",
+      name: "Задача с удалённой сессией",
+      assignee: {
+        kind: "existing_session",
+        threadId: "deleted-thread-1234567890",
+        threadTitle: "Удалённый релизный чат",
+      },
+      assigneeSessionUrl: "/threads/deleted-thread-1234567890",
+      runs: [],
+    });
+    const api = mockApi([missingSessionTask], defaultSessions);
+    api.updateSchedule.mockResolvedValue({
+      ...missingSessionTask,
+      name: "Задача с удалённой сессией (обновлено)",
+      revision: 4,
+    });
+
+    renderSchedules("/schedules?task=sched-missing-sess");
+    const sessionPicker = await screen.findByLabelText("Существующая сессия");
+    expect(sessionPicker).toHaveTextContent("Удалённый релизный чат");
+
+    // Re-click the missing session option inside SearchablePicker -> title is preserved
+    fireEvent.click(sessionPicker);
+    fireEvent.click(screen.getByRole("option", { name: /Удалённый релизный чат/ }));
+    expect(sessionPicker).toHaveTextContent("Удалённый релизный чат");
+    expect(sessionPicker).not.toHaveTextContent("deleted-");
+
+    // Re-open picker to verify the fallback option still keeps the original title
+    fireEvent.click(sessionPicker);
+    expect(screen.getByRole("option", { name: /Удалённый релизный чат/ })).toBeInTheDocument();
+    fireEvent.keyDown(screen.getByPlaceholderText("Найти сессию"), { key: "Escape" });
+
+    // Edit another field and save -> unchanged assignee is omitted, not overwritten
+    fireEvent.change(screen.getByLabelText("Название"), {
+      target: { value: "Задача с удалённой сессией (обновлено)" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Сохранить" }));
+    await waitFor(() => {
+      expect(api.updateSchedule).toHaveBeenCalledWith(
+        "sched-missing-sess",
+        expect.objectContaining({
+          name: "Задача с удалённой сессией (обновлено)",
+        }),
+      );
+    });
+    expect(api.updateSchedule.mock.calls[0]?.[1]).not.toHaveProperty("assignee");
+  });
 });

@@ -1828,7 +1828,9 @@ function ScheduleFields({
                     onChange((current) => ({
                       ...current,
                       threadId,
-                      threadTitle: matched?.title ?? "",
+                      threadTitle:
+                        matched?.title ??
+                        (threadId === current.threadId ? current.threadTitle : ""),
                     }));
                   }}
                 />
@@ -2896,6 +2898,10 @@ function ProposalReviewPanel({
     ? sessionsForProject(proposal.projectKey, projectRef?.projectPath ?? proposal.projectPath)
     : [];
 
+  const effectiveProvider =
+    proposal?.action === "update" && targetTask ? targetTask.provider : proposal?.provider;
+  const isForeignProposal = Boolean(effectiveProvider && effectiveProvider !== currentProvider);
+
   const diffRows = useMemo(() => {
     if (!proposal || proposal.action !== "update" || !targetTask || !proposal.draft) return [];
     const rows: { field: string; before: string; after: string }[] = [];
@@ -2956,7 +2962,7 @@ function ProposalReviewPanel({
               ? `${t("Обычная сессия")}: ${assignee.settings.model}`
               : t("Обычная сессия");
       const before = formatAssignee(targetTask.assignee, targetTask.provider === currentProvider);
-      const after = formatAssignee(draft.assignee, proposal.provider === currentProvider);
+      const after = formatAssignee(draft.assignee, effectiveProvider === currentProvider);
       if (before !== after) {
         rows.push({ field: t("Исполнитель задачи"), before, after });
       }
@@ -2969,9 +2975,17 @@ function ProposalReviewPanel({
       });
     }
     return rows;
-  }, [allSessions, currentProvider, language, proposal, t, targetTask, workerNameFor]);
+  }, [
+    allSessions,
+    currentProvider,
+    effectiveProvider,
+    language,
+    proposal,
+    t,
+    targetTask,
+    workerNameFor,
+  ]);
 
-  const isForeignProposal = Boolean(proposal && proposal.provider !== currentProvider);
   const initialAssignee = proposal?.draft?.assignee ?? targetTask?.assignee;
   const updateMissingTarget = proposal?.action === "update" && !targetTask;
 
@@ -3091,9 +3105,9 @@ function ProposalReviewPanel({
               <span>{projectRef?.displayName ?? proposal.projectPath}</span>
               <span
                 className="schedule-provider-badge"
-                data-foreign={proposal.provider !== currentProvider || undefined}
+                data-foreign={isForeignProposal || undefined}
               >
-                {PROVIDER_NAMES[proposal.provider]}
+                {PROVIDER_NAMES[effectiveProvider ?? proposal.provider]}
               </span>
             </p>
           )}
@@ -3218,7 +3232,9 @@ function ProposalReviewPanel({
                 lockSessionModel={isForeignProposal}
                 allowForeignSessionReturn={!initialAssignee || initialAssignee.kind === "session"}
                 allowForeignExistingSessionReturn={initialAssignee?.kind === "existing_session"}
-                foreignProviderName={PROVIDER_NAMES[proposal.provider]}
+                foreignProviderName={
+                  effectiveProvider ? PROVIDER_NAMES[effectiveProvider] : undefined
+                }
                 existingSessionUrl={
                   initialAssignee?.kind === "existing_session" &&
                   targetTask?.assignee.kind === "existing_session" &&
