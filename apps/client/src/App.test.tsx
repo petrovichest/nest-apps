@@ -1224,6 +1224,669 @@ describe("App routing and navigation", () => {
       await waitFor(() => expect(finish).toBeEnabled());
       expect(finish.closest("details")).toHaveAttribute("open");
     });
+
+    it("dissolves and removes a parent with finished worker children after cascading thread.upserted events", async () => {
+      localStorage.setItem("codexnest.sessionListMode", "active");
+      const lead: ThreadSummary = {
+        ...baseThread,
+        id: "team-lead",
+        title: "Релиз клиента",
+        state: "completed",
+        unread: true,
+        updatedAt: 200,
+        workerSession: { name: "Тимлид" },
+      };
+      const child: ThreadSummary = {
+        ...baseThread,
+        id: "team-child",
+        title: "Доработка сайдбара",
+        state: "completed",
+        unread: true,
+        updatedAt: 210,
+        workerSession: { name: "Фронтенд", parentThreadId: lead.id },
+      };
+      const grandchild: ThreadSummary = {
+        ...baseThread,
+        id: "team-grandchild",
+        title: "Проверка сборки",
+        state: "completed",
+        unread: true,
+        updatedAt: 220,
+        workerSession: { name: "Контролёр", parentThreadId: child.id },
+      };
+      const instanceId = "finish-cascade-test";
+      let clientState = clientReducer(initialState, {
+        type: "snapshot",
+        snapshot: { ...snapshot([lead, child, grandchild, running]), instanceId },
+      });
+      const api = mockConnection(clientState.snapshot);
+      const view = renderApp("/threads/running");
+      const context = connection.mock.results.at(-1)!.value;
+      function receive(event: ServerEvent) {
+        const { sequence } = clientState.snapshot!;
+        clientState = clientReducer(clientState, {
+          type: "event",
+          version: { instanceId, sequence: sequence + 1 },
+          event,
+        });
+        context.state.snapshot = clientState.snapshot;
+        view.rerender(
+          <MemoryRouter initialEntries={["/threads/running"]} useTransitions={false}>
+            <ThemedApp
+              settings={{ baseUrl: "https://pi.local", token: "secret" }}
+              onDisconnected={() => undefined}
+            />
+          </MemoryRouter>,
+        );
+      }
+
+      fireEvent.click(screen.getByLabelText("Действия с сессией «Релиз клиента»"));
+      const finishButton = screen.getByRole("button", {
+        name: "Закончить сессию «Релиз клиента»",
+      });
+      fireEvent.click(finishButton);
+      fireEvent.click(finishButton);
+      await waitFor(() =>
+        expect(api.markRead).toHaveBeenCalledExactlyOnceWith(lead.id, { observedUpdatedAt: 200 }),
+      );
+
+      receive({ type: "thread.upserted", thread: { ...grandchild, unread: false } });
+      receive({ type: "thread.upserted", thread: { ...child, unread: false } });
+      expect(screen.getByText("Релиз клиента").closest(".thread-branch")).not.toHaveClass(
+        "leaving",
+      );
+
+      receive({ type: "thread.upserted", thread: { ...lead, unread: false } });
+      const branch = screen.getByText("Релиз клиента").closest(".thread-branch")!;
+      expect(branch).toHaveClass("leaving");
+      endAnimation(branch, "thread-leave-collapse");
+      expect(screen.queryByText("Релиз клиента")).not.toBeInTheDocument();
+      expect(screen.getByRole("link", { name: /Выполняется/ })).toBeInTheDocument();
+    });
+
+    it("lets the user finish a read parent that still has finishable children and cancels leaving if a child becomes active again", async () => {
+      localStorage.setItem("codexnest.sessionListMode", "active");
+      const grayLead: ThreadSummary = {
+        ...baseThread,
+        id: "gray-lead",
+        title: "Серый тимлид",
+        state: "completed",
+        unread: false,
+        updatedAt: 300,
+        workerSession: { name: "Тимлид" },
+      };
+      const unreadChild: ThreadSummary = {
+        ...baseThread,
+        id: "unread-child",
+        title: "Завершённый работник",
+        state: "completed",
+        unread: true,
+        updatedAt: 310,
+        workerSession: { name: "Бэкенд", parentThreadId: grayLead.id },
+      };
+      const instanceId = "finish-gray-parent-test";
+      let clientState = clientReducer(initialState, {
+        type: "snapshot",
+        snapshot: { ...snapshot([grayLead, unreadChild, running]), instanceId },
+      });
+      const api = mockConnection(clientState.snapshot);
+      const view = renderApp("/threads/running");
+      const context = connection.mock.results.at(-1)!.value;
+      function receive(event: ServerEvent) {
+        const { sequence } = clientState.snapshot!;
+        clientState = clientReducer(clientState, {
+          type: "event",
+          version: { instanceId, sequence: sequence + 1 },
+          event,
+        });
+        context.state.snapshot = clientState.snapshot;
+        view.rerender(
+          <MemoryRouter initialEntries={["/threads/running"]} useTransitions={false}>
+            <ThemedApp
+              settings={{ baseUrl: "https://pi.local", token: "secret" }}
+              onDisconnected={() => undefined}
+            />
+          </MemoryRouter>,
+        );
+      }
+
+      const leadLink = screen.getByRole("link", { name: /Серый тимлид/ });
+      expect(leadLink).toHaveClass("finishable");
+      fireEvent.click(screen.getByLabelText("Действия с сессией «Серый тимлид»"));
+      const finishButton = screen.getByRole("button", {
+        name: "Закончить сессию «Серый тимлид»",
+      });
+      fireEvent.click(finishButton);
+      fireEvent.click(finishButton);
+      await waitFor(() =>
+        expect(api.markRead).toHaveBeenCalledExactlyOnceWith(grayLead.id, {
+          observedUpdatedAt: 300,
+        }),
+      );
+
+      receive({ type: "thread.upserted", thread: { ...unreadChild, unread: false } });
+      receive({ type: "thread.upserted", thread: { ...grayLead, unread: false } });
+
+      const branch = screen.getByText("Серый тимлид").closest<HTMLElement>(".thread-branch")!;
+      expect(branch).toHaveClass("leaving");
+      expect(
+        within(branch).getByRole("button", { name: "Закончить сессию «Серый тимлид»" }),
+      ).toBeInTheDocument();
+
+      // If a child wakes up mid-dissolve, the parent cancels leaving and stays active.
+      receive({
+        type: "thread.upserted",
+        thread: { ...unreadChild, state: "running", unread: false },
+      });
+      expect(screen.getByText("Серый тимлид").closest(".thread-branch")).not.toHaveClass("leaving");
+
+      // Once that child finishes and is marked read, the parent dissolves cleanly and leaves Active.
+      receive({
+        type: "thread.upserted",
+        thread: { ...unreadChild, state: "completed", unread: true },
+      });
+      receive({
+        type: "thread.upserted",
+        thread: { ...unreadChild, state: "completed", unread: false },
+      });
+      const dissolvingAgain = screen.getByText("Серый тимлид").closest(".thread-branch")!;
+      expect(dissolvingAgain).toHaveClass("leaving");
+      endAnimation(dissolvingAgain, "thread-leave-collapse");
+      expect(screen.queryByText("Серый тимлид")).not.toBeInTheDocument();
+    });
+
+    it("keeps a parent in Active with a blue running marker while another descendant is still running", async () => {
+      localStorage.setItem("codexnest.sessionListMode", "active");
+      const lead: ThreadSummary = {
+        ...baseThread,
+        id: "mixed-lead",
+        title: "Координация задачи",
+        state: "completed",
+        unread: true,
+        updatedAt: 400,
+        workerSession: { name: "Тимлид" },
+      };
+      const doneChild: ThreadSummary = {
+        ...baseThread,
+        id: "done-child",
+        title: "Готовый бэкенд",
+        state: "completed",
+        unread: true,
+        updatedAt: 410,
+        workerSession: { name: "Бэкенд", parentThreadId: lead.id },
+      };
+      const runningChild: ThreadSummary = {
+        ...baseThread,
+        id: "running-child",
+        title: "Активный фронтенд",
+        state: "running",
+        unread: false,
+        updatedAt: 420,
+        workerSession: { name: "Фронтенд", parentThreadId: lead.id },
+      };
+      const instanceId = "mixed-descendants-test";
+      let clientState = clientReducer(initialState, {
+        type: "snapshot",
+        snapshot: { ...snapshot([lead, doneChild, runningChild, running]), instanceId },
+      });
+      mockConnection(clientState.snapshot);
+      const view = renderApp("/threads/running");
+      const context = connection.mock.results.at(-1)!.value;
+      function receive(event: ServerEvent) {
+        const { sequence } = clientState.snapshot!;
+        clientState = clientReducer(clientState, {
+          type: "event",
+          version: { instanceId, sequence: sequence + 1 },
+          event,
+        });
+        context.state.snapshot = clientState.snapshot;
+        view.rerender(
+          <MemoryRouter initialEntries={["/threads/running"]} useTransitions={false}>
+            <ThemedApp
+              settings={{ baseUrl: "https://pi.local", token: "secret" }}
+              onDisconnected={() => undefined}
+            />
+          </MemoryRouter>,
+        );
+      }
+
+      // Finish the parent and its already-completed child while runningChild is still working.
+      receive({ type: "thread.upserted", thread: { ...doneChild, unread: false } });
+      receive({ type: "thread.upserted", thread: { ...lead, unread: false } });
+
+      const leadLink = screen.getByRole("link", { name: /Координация задачи/ });
+      expect(leadLink).toBeInTheDocument();
+      expect(leadLink.closest(".thread-branch")).not.toHaveClass("leaving");
+      expect(leadLink.querySelector(".status")).toHaveClass("status-running");
+      expect(leadLink).not.toHaveClass("finishable");
+
+      // After the running descendant completes and is marked read, the parent leaves Active.
+      receive({
+        type: "thread.upserted",
+        thread: { ...runningChild, state: "completed", unread: true },
+      });
+      expect(leadLink.querySelector(".status")).not.toHaveClass("status-running");
+      expect(leadLink).toHaveClass("finishable");
+
+      receive({
+        type: "thread.upserted",
+        thread: { ...runningChild, state: "completed", unread: false },
+      });
+      const branch = screen.getByText("Координация задачи").closest(".thread-branch")!;
+      expect(branch).toHaveClass("leaving");
+      endAnimation(branch, "thread-leave-collapse");
+      expect(screen.queryByText("Координация задачи")).not.toBeInTheDocument();
+    });
+
+    it("does not mark a read parent finishable when only a pinned child is unread", async () => {
+      const lead: ThreadSummary = {
+        ...baseThread,
+        id: "lead-with-pinned-child",
+        title: "Родитель без завершаемых",
+        state: "completed",
+        unread: false,
+        updatedAt: 500,
+        workerSession: { name: "Тимлид" },
+      };
+      const pinnedChild: ThreadSummary = {
+        ...baseThread,
+        id: "pinned-child",
+        title: "Закреплённый потомок",
+        state: "completed",
+        unread: true,
+        pinned: true,
+        updatedAt: 510,
+        workerSession: { name: "Бэкенд", parentThreadId: lead.id },
+      };
+      mockConnection(snapshot([lead, pinnedChild, running]));
+      await renderList("/threads/running");
+
+      const leadLink = screen.getByRole("link", { name: /Родитель без завершаемых/ });
+      expect(leadLink).not.toHaveClass("finishable");
+      fireEvent.click(screen.getByLabelText("Действия с сессией «Родитель без завершаемых»"));
+      expect(
+        screen.queryByRole("button", { name: "Закончить сессию «Родитель без завершаемых»" }),
+      ).toBeNull();
+    });
+
+    it("closes the actions menu and keeps a pinned parent out of leaving after finishing its children", async () => {
+      localStorage.setItem("codexnest.sessionListMode", "active");
+      const pinnedLead: ThreadSummary = {
+        ...baseThread,
+        id: "pinned-lead",
+        title: "Закреплённый родитель",
+        state: "completed",
+        unread: false,
+        pinned: true,
+        updatedAt: 520,
+        workerSession: { name: "Тимлид" },
+      };
+      const child: ThreadSummary = {
+        ...baseThread,
+        id: "pinned-lead-child",
+        title: "Завершаемый потомок",
+        state: "completed",
+        unread: true,
+        updatedAt: 530,
+        workerSession: { name: "Бэкенд", parentThreadId: pinnedLead.id },
+      };
+      const instanceId = "pinned-parent-finish-test";
+      let clientState = clientReducer(initialState, {
+        type: "snapshot",
+        snapshot: { ...snapshot([pinnedLead, child, running]), instanceId },
+      });
+      const api = mockConnection(clientState.snapshot);
+      const view = renderApp("/threads/running");
+      const context = connection.mock.results.at(-1)!.value;
+      function receive(event: ServerEvent) {
+        const { sequence } = clientState.snapshot!;
+        clientState = clientReducer(clientState, {
+          type: "event",
+          version: { instanceId, sequence: sequence + 1 },
+          event,
+        });
+        context.state.snapshot = clientState.snapshot;
+        view.rerender(
+          <MemoryRouter initialEntries={["/threads/running"]} useTransitions={false}>
+            <ThemedApp
+              settings={{ baseUrl: "https://pi.local", token: "secret" }}
+              onDisconnected={() => undefined}
+            />
+          </MemoryRouter>,
+        );
+      }
+
+      const trigger = screen.getByLabelText("Действия с сессией «Закреплённый родитель»");
+      const menu = trigger.closest("details")!;
+      fireEvent.click(trigger);
+      const finishButton = screen.getByRole("button", {
+        name: "Закончить сессию «Закреплённый родитель»",
+      });
+      fireEvent.click(finishButton);
+      fireEvent.click(finishButton);
+      await waitFor(() =>
+        expect(api.markRead).toHaveBeenCalledExactlyOnceWith(pinnedLead.id, {
+          observedUpdatedAt: 520,
+        }),
+      );
+
+      receive({ type: "thread.upserted", thread: { ...child, unread: false } });
+      await waitFor(() => expect(menu).not.toHaveAttribute("open"));
+      expect(document.activeElement).toBe(trigger);
+      const branch = screen.getByText("Закреплённый родитель").closest(".thread-branch")!;
+      expect(branch).not.toHaveClass("leaving");
+      expect(screen.getByRole("link", { name: /Закреплённый родитель/ })).not.toHaveClass(
+        "finishable",
+      );
+    });
+
+    it("marks non-teamLead sessions and worker chains finishable when a native subagent is unread", async () => {
+      const plainParent: ThreadSummary = {
+        ...baseThread,
+        id: "plain-parent",
+        title: "Обычный родитель",
+        state: "completed",
+        unread: false,
+        updatedAt: 600,
+      };
+      const plainSubagent: ThreadSummary = {
+        ...baseThread,
+        id: "plain-subagent",
+        title: "Нативный субагент",
+        state: "completed",
+        unread: true,
+        updatedAt: 610,
+        relation: {
+          kind: "subagent",
+          sessionId: "plain-subagent-session",
+          parentThreadId: plainParent.id,
+          nickname: "research",
+          role: "worker",
+        },
+      };
+      const workerRoot: ThreadSummary = {
+        ...baseThread,
+        id: "worker-root",
+        title: "Корневой работник",
+        state: "idle",
+        unread: false,
+        updatedAt: 620,
+        workerSession: { name: "Тимлид" },
+      };
+      const workerMid: ThreadSummary = {
+        ...baseThread,
+        id: "worker-mid",
+        title: "Средний работник",
+        state: "completed",
+        unread: false,
+        updatedAt: 630,
+        workerSession: { name: "Фронтенд", parentThreadId: workerRoot.id },
+      };
+      const nestedSubagent: ThreadSummary = {
+        ...baseThread,
+        id: "nested-subagent",
+        title: "Вложенный субагент",
+        state: "failed",
+        unread: true,
+        updatedAt: 640,
+        relation: {
+          kind: "subagent",
+          sessionId: "nested-subagent-session",
+          parentThreadId: workerMid.id,
+          nickname: "checker",
+          role: "worker",
+        },
+      };
+      mockConnection(
+        snapshot([plainParent, plainSubagent, workerRoot, workerMid, nestedSubagent, running]),
+      );
+      await renderList("/threads/running");
+
+      expect(screen.getByRole("link", { name: /Обычный родитель/ })).toHaveClass("finishable");
+      expect(screen.getByRole("link", { name: /Корневой работник/ })).toHaveClass("finishable");
+
+      fireEvent.click(screen.getByLabelText("Действия с сессией «Обычный родитель»"));
+      expect(
+        screen.getByRole("button", { name: "Закончить сессию «Обычный родитель»" }),
+      ).toBeInTheDocument();
+
+      fireEvent.click(screen.getByLabelText("Действия с сессией «Корневой работник»"));
+      expect(
+        screen.getByRole("button", { name: "Закончить сессию «Корневой работник»" }),
+      ).toBeInTheDocument();
+    });
+
+    it("closes the actions menu and restores focus to summary when finishing a parent with mixed running and completed children", async () => {
+      localStorage.setItem("codexnest.sessionListMode", "active");
+      const lead: ThreadSummary = {
+        ...baseThread,
+        id: "mixed-focus-lead",
+        title: "Смешанная команда",
+        state: "completed",
+        unread: true,
+        updatedAt: 700,
+        workerSession: { name: "Тимлид" },
+      };
+      const doneChild: ThreadSummary = {
+        ...baseThread,
+        id: "mixed-done-child",
+        title: "Завершённый бэкенд",
+        state: "completed",
+        unread: true,
+        updatedAt: 710,
+        workerSession: { name: "Бэкенд", parentThreadId: lead.id },
+      };
+      const runningChild: ThreadSummary = {
+        ...baseThread,
+        id: "mixed-running-child",
+        title: "Работающий фронтенд",
+        state: "running",
+        unread: false,
+        updatedAt: 720,
+        workerSession: { name: "Фронтенд", parentThreadId: lead.id },
+      };
+      const instanceId = "mixed-menu-close-test";
+      let clientState = clientReducer(initialState, {
+        type: "snapshot",
+        snapshot: { ...snapshot([lead, doneChild, runningChild, running]), instanceId },
+      });
+      const api = mockConnection(clientState.snapshot);
+      const view = renderApp("/threads/running");
+      const context = connection.mock.results.at(-1)!.value;
+      function receive(event: ServerEvent) {
+        const { sequence } = clientState.snapshot!;
+        clientState = clientReducer(clientState, {
+          type: "event",
+          version: { instanceId, sequence: sequence + 1 },
+          event,
+        });
+        context.state.snapshot = clientState.snapshot;
+        view.rerender(
+          <MemoryRouter initialEntries={["/threads/running"]} useTransitions={false}>
+            <ThemedApp
+              settings={{ baseUrl: "https://pi.local", token: "secret" }}
+              onDisconnected={() => undefined}
+            />
+          </MemoryRouter>,
+        );
+      }
+
+      const trigger = screen.getByLabelText("Действия с сессией «Смешанная команда»");
+      const menu = trigger.closest("details")!;
+      fireEvent.click(trigger);
+      const finishButton = screen.getByRole("button", {
+        name: "Закончить сессию «Смешанная команда»",
+      });
+      finishButton.focus();
+      fireEvent.click(finishButton);
+      fireEvent.click(finishButton);
+      await waitFor(() =>
+        expect(api.markRead).toHaveBeenCalledExactlyOnceWith(lead.id, { observedUpdatedAt: 700 }),
+      );
+
+      receive({ type: "thread.upserted", thread: { ...doneChild, unread: false } });
+      receive({ type: "thread.upserted", thread: { ...lead, unread: false } });
+
+      await waitFor(() => expect(menu).not.toHaveAttribute("open"));
+      expect(document.activeElement).toBe(trigger);
+      const branch = screen.getByText("Смешанная команда").closest(".thread-branch")!;
+      expect(branch).not.toHaveClass("leaving");
+      expect(branch.querySelector(".status")).toHaveClass("status-running");
+    });
+
+    it.each(["failed", "interrupted"] as const)(
+      "keeps the finish button mounted between child and parent updates and during leaving for a %s unread parent",
+      async (parentState) => {
+        localStorage.setItem("codexnest.sessionListMode", "active");
+        const lead: ThreadSummary = {
+          ...baseThread,
+          id: `${parentState}-lead`,
+          title: `Родитель ${parentState}`,
+          state: parentState,
+          unread: true,
+          updatedAt: 800,
+          workerSession: { name: "Тимлид" },
+        };
+        const child: ThreadSummary = {
+          ...baseThread,
+          id: `${parentState}-child`,
+          title: "Завершённый работник",
+          state: "completed",
+          unread: true,
+          updatedAt: 810,
+          workerSession: { name: "Бэкенд", parentThreadId: lead.id },
+        };
+        const instanceId = `finish-${parentState}-test`;
+        let clientState = clientReducer(initialState, {
+          type: "snapshot",
+          snapshot: { ...snapshot([lead, child, running]), instanceId },
+        });
+        const api = mockConnection(clientState.snapshot);
+        const view = renderApp("/threads/running");
+        const context = connection.mock.results.at(-1)!.value;
+        function receive(event: ServerEvent) {
+          const { sequence } = clientState.snapshot!;
+          clientState = clientReducer(clientState, {
+            type: "event",
+            version: { instanceId, sequence: sequence + 1 },
+            event,
+          });
+          context.state.snapshot = clientState.snapshot;
+          view.rerender(
+            <MemoryRouter initialEntries={["/threads/running"]} useTransitions={false}>
+              <ThemedApp
+                settings={{ baseUrl: "https://pi.local", token: "secret" }}
+                onDisconnected={() => undefined}
+              />
+            </MemoryRouter>,
+          );
+        }
+
+        fireEvent.click(screen.getByLabelText(`Действия с сессией «Родитель ${parentState}»`));
+        const finishButton = screen.getByRole("button", {
+          name: `Закончить сессию «Родитель ${parentState}»`,
+        });
+        fireEvent.click(finishButton);
+        fireEvent.click(finishButton);
+        await waitFor(() =>
+          expect(api.markRead).toHaveBeenCalledExactlyOnceWith(lead.id, { observedUpdatedAt: 800 }),
+        );
+
+        // Intermediate frame after child is marked read, before parent's own thread.upserted arrives.
+        receive({ type: "thread.upserted", thread: { ...child, unread: false } });
+        const intermediateBranch = screen
+          .getByText(`Родитель ${parentState}`)
+          .closest<HTMLElement>(".thread-branch")!;
+        expect(intermediateBranch).not.toHaveClass("leaving");
+        expect(intermediateBranch.querySelector(".thread-finish-action")).toBeInTheDocument();
+
+        // Parent's own thread.upserted enters leaving with the finish button and subagent badge preserved.
+        receive({ type: "thread.upserted", thread: { ...lead, unread: false } });
+        const leavingBranch = screen
+          .getByText(`Родитель ${parentState}`)
+          .closest<HTMLElement>(".thread-branch")!;
+        expect(leavingBranch).toHaveClass("leaving");
+        expect(leavingBranch.querySelector(".thread-finish-action")).toBeInTheDocument();
+        expect(leavingBranch.querySelector(".thread-subagent-count")).toHaveTextContent("1");
+
+        endAnimation(leavingBranch, "thread-leave-collapse");
+        expect(screen.queryByText(`Родитель ${parentState}`)).not.toBeInTheDocument();
+      },
+    );
+
+    it("preserves .thread-subagent-count while a parent with active children dissolves", async () => {
+      localStorage.setItem("codexnest.sessionListMode", "active");
+      const lead: ThreadSummary = {
+        ...baseThread,
+        id: "count-lead",
+        title: "Родитель со счётчиком",
+        state: "completed",
+        unread: true,
+        updatedAt: 900,
+        workerSession: { name: "Тимлид" },
+      };
+      const firstChild: ThreadSummary = {
+        ...baseThread,
+        id: "count-child-1",
+        title: "Работник 1",
+        state: "completed",
+        unread: true,
+        updatedAt: 910,
+        workerSession: { name: "Бэкенд", parentThreadId: lead.id },
+      };
+      const secondChild: ThreadSummary = {
+        ...baseThread,
+        id: "count-child-2",
+        title: "Работник 2",
+        state: "completed",
+        unread: true,
+        updatedAt: 920,
+        workerSession: { name: "Фронтенд", parentThreadId: lead.id },
+      };
+      const instanceId = "preserve-subagent-count-test";
+      let clientState = clientReducer(initialState, {
+        type: "snapshot",
+        snapshot: { ...snapshot([lead, firstChild, secondChild, running]), instanceId },
+      });
+      mockConnection(clientState.snapshot);
+      const view = renderApp("/threads/running");
+      const context = connection.mock.results.at(-1)!.value;
+      function receive(event: ServerEvent) {
+        const { sequence } = clientState.snapshot!;
+        clientState = clientReducer(clientState, {
+          type: "event",
+          version: { instanceId, sequence: sequence + 1 },
+          event,
+        });
+        context.state.snapshot = clientState.snapshot;
+        view.rerender(
+          <MemoryRouter initialEntries={["/threads/running"]} useTransitions={false}>
+            <ThemedApp
+              settings={{ baseUrl: "https://pi.local", token: "secret" }}
+              onDisconnected={() => undefined}
+            />
+          </MemoryRouter>,
+        );
+      }
+
+      const initialBranch = screen
+        .getByText("Родитель со счётчиком")
+        .closest<HTMLElement>(".thread-branch")!;
+      expect(initialBranch.querySelector(".thread-subagent-count")).toHaveTextContent("2");
+
+      receive({ type: "thread.upserted", thread: { ...firstChild, unread: false } });
+      receive({ type: "thread.upserted", thread: { ...secondChild, unread: false } });
+      receive({ type: "thread.upserted", thread: { ...lead, unread: false } });
+
+      const leavingBranch = screen
+        .getByText("Родитель со счётчиком")
+        .closest<HTMLElement>(".thread-branch")!;
+      expect(leavingBranch).toHaveClass("leaving");
+      expect(leavingBranch.querySelector(".thread-subagent-count")).toBeInTheDocument();
+
+      endAnimation(leavingBranch, "thread-leave-collapse");
+      expect(screen.queryByText("Родитель со счётчиком")).not.toBeInTheDocument();
+    });
   });
 
   it("shows the entire cross-project active feed in recency order", () => {

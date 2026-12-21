@@ -912,6 +912,72 @@ describe("automatic session finishing", () => {
     expect(projection.summary(threads[17]!.id)?.unread).toBe(true);
   });
 
+  it("cascades auto-finish to finishable descendants before parent while leaving running and pinned children untouched", async () => {
+    const { projection, store, threads } = await autoFinishHarness(now, [
+      ...Array.from({ length: 15 }, (_, index) => now - 60_000 - index * 1_000),
+      now - 4 * 86_400_000,
+    ]);
+    const oldParent = threads[15]!;
+    const doneSubagent = thread("sub-done", "/work", Math.floor(now / 1_000));
+    const doneWorkerChild = thread("child-done", "/work", Math.floor(now / 1_000));
+    const runningChild = thread("child-running", "/work", Math.floor(now / 1_000));
+    const pinnedChild = thread("child-pinned", "/work", Math.floor(now / 1_000));
+
+    projection.upsertThread({ ...doneSubagent, parentThreadId: oldParent.id });
+    projection.upsertThread(doneWorkerChild);
+    projection.upsertThread(runningChild);
+    projection.upsertThread(pinnedChild);
+    projection.setWorkerSummaryProvider((id) =>
+      id === doneWorkerChild.id || id === runningChild.id || id === pinnedChild.id
+        ? {
+            workerSession: {
+              name: `Worker ${id}`,
+              workerId: `w-${id}`,
+              parentThreadId: oldParent.id,
+            },
+          }
+        : {},
+    );
+    await store.update((state) => {
+      state.threadMeta[doneSubagent.id] = {
+        pinned: false,
+        lastReadUpdatedAt: 0,
+        lastOutcome: "completed",
+      };
+      state.threadMeta[doneWorkerChild.id] = {
+        pinned: false,
+        lastReadUpdatedAt: 0,
+        lastOutcome: "completed",
+      };
+      state.threadMeta[runningChild.id] = {
+        pinned: false,
+        lastReadUpdatedAt: 0,
+        lastOutcome: "completed",
+      };
+      state.threadMeta[pinnedChild.id] = {
+        pinned: true,
+        lastReadUpdatedAt: 0,
+        lastOutcome: "completed",
+      };
+    });
+    await projection.setCurrentTurn(runningChild.id, "active-turn");
+
+    const upserted: string[] = [];
+    projection.on("event", (_seq, event: ServerEvent) => {
+      if (event.type === "thread.upserted") upserted.push(event.thread.id);
+    });
+
+    await expect(projection.finishInactiveSessions(now)).resolves.toBe(3);
+    expect(projection.summary(oldParent.id)).toMatchObject({ unread: false, unseen: false });
+    expect(projection.summary(doneSubagent.id)).toMatchObject({ unread: false, unseen: false });
+    expect(projection.summary(doneWorkerChild.id)).toMatchObject({ unread: false, unseen: false });
+    expect(projection.summary(runningChild.id)).toMatchObject({ state: "running" });
+    expect(projection.summary(pinnedChild.id)).toMatchObject({ pinned: true, unread: true });
+    expect(upserted.at(-1)).toBe(oldParent.id);
+    expect(upserted.slice(0, -1).sort()).toEqual([doneSubagent.id, doneWorkerChild.id].sort());
+    await store.flushed();
+  });
+
   it("rechecks activity and the count after queued writes", async () => {
     const { projection, store, threads } = await autoFinishHarness(now);
     const newest = threads[0]!;

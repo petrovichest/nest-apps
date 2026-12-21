@@ -633,6 +633,47 @@ export function isActiveFeedEligible(thread: ThreadSummary): boolean {
   );
 }
 
+export function isFinishableThread(thread: ThreadSummary): boolean {
+  return (
+    thread.unread &&
+    thread.queuedMessageCount === 0 &&
+    (thread.state === "completed" || thread.state === "failed" || thread.state === "interrupted")
+  );
+}
+
+export function collectFinishableDescendantThreadIds(
+  rootId: string,
+  threads: readonly ThreadSummary[],
+): string[] {
+  const byId = new Map(threads.map((thread) => [thread.id, thread]));
+  const childrenByParent = new Map<string, ThreadSummary[]>();
+  for (const thread of threads) {
+    let parent: ThreadSummary | undefined;
+    if (thread.relation.kind === "subagent") {
+      parent = byId.get(thread.relation.parentThreadId);
+    } else if (!thread.pinned && thread.workerSession?.parentThreadId) {
+      parent = byId.get(thread.workerSession.parentThreadId);
+    }
+    if (!parent || parent.id === thread.id || parent.archived !== thread.archived) continue;
+    const children = childrenByParent.get(parent.id);
+    if (children) children.push(thread);
+    else childrenByParent.set(parent.id, [thread]);
+  }
+
+  const visited = new Set<string>([rootId]);
+  const queue: ThreadSummary[] = [...(childrenByParent.get(rootId) ?? [])];
+  const finishable: string[] = [];
+  for (let index = 0; index < queue.length; index += 1) {
+    const descendant = queue[index]!;
+    if (visited.has(descendant.id)) continue;
+    visited.add(descendant.id);
+    if (isFinishableThread(descendant)) finishable.push(descendant.id);
+    const nested = childrenByParent.get(descendant.id);
+    if (nested) queue.push(...nested);
+  }
+  return finishable;
+}
+
 export type AsyncQuestionReference = { turnId: string; itemId: string };
 
 export type AsyncUserInputQuestion = { title: string; options: string[] | null };

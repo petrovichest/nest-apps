@@ -1909,4 +1909,192 @@ process.stdin.on("end", () => {
     });
     expect(fetched.json().memory).toBe("Saved from Claude MCP");
   });
+
+  it("cascades PUT /api/v1/threads/:id/read to finishable descendants before parent and skips stale, viewed, running, and pinned", async () => {
+    const state = await fixture();
+    const { app, ui, headers, directory, config } = state;
+
+    const projectRes = await app.inject({
+      method: "POST",
+      url: "/api/v1/projects",
+      headers,
+      payload: { path: directory },
+    });
+    expect(projectRes.statusCode).toBe(200);
+    const project = projectRes.json<Project>();
+
+    const createThread = async () => {
+      const res = await app.inject({
+        method: "POST",
+        url: `/api/v1/projects/${project.id}/threads`,
+        headers,
+        payload: { clientCreationId: randomUUID() },
+      });
+      expect(res.statusCode).toBe(200);
+      return res.json<{ thread: { id: string } }>().thread.id;
+    };
+
+    const parentId = await createThread();
+    const doneChildId = await createThread();
+    const readMidId = await createThread();
+    const grandchildId = await createThread();
+    const runningChildId = await createThread();
+    const pinnedChildId = await createThread();
+    const lateChildId = await createThread();
+
+    const historyDir = join(config.configDir, "projects", "test");
+    await mkdir(historyDir, { recursive: true });
+    const seedCompleted = async (id: string) => {
+      const lines = [
+        JSON.stringify({
+          type: "user",
+          uuid: `u-${id}`,
+          cwd: directory,
+          message: { role: "user", content: "hi" },
+        }),
+        JSON.stringify({
+          type: "assistant",
+          uuid: `a-${id}`,
+          cwd: directory,
+          message: {
+            id: `m-${id}`,
+            role: "assistant",
+            stop_reason: "end_turn",
+            content: [{ type: "text", text: "done" }],
+          },
+        }),
+      ];
+      await writeFile(join(historyDir, `${id}.jsonl`), `${lines.join("\n")}\n`);
+      await ui.detail(id);
+    };
+
+    await Promise.all([
+      seedCompleted(parentId),
+      seedCompleted(doneChildId),
+      seedCompleted(readMidId),
+      seedCompleted(grandchildId),
+      seedCompleted(pinnedChildId),
+    ]);
+    await attachActive(state, runningChildId);
+
+    const parents: Record<string, string> = {
+      [doneChildId]: parentId,
+      [readMidId]: parentId,
+      [grandchildId]: readMidId,
+      [runningChildId]: parentId,
+      [pinnedChildId]: parentId,
+      [lateChildId]: parentId,
+    };
+    ui.setWorkerSummaryProvider((id) =>
+      parents[id]
+        ? {
+            workerSession: {
+              name: `Worker ${id}`,
+              workerId: `w-${id}`,
+              parentThreadId: parents[id],
+            },
+          }
+        : {},
+    );
+
+    await ui.store.update((data) => {
+      data.threads[parentId]!.updatedAt = 10_000;
+      data.threads[parentId]!.readAt = 0;
+      data.threads[parentId]!.viewedAt = 0;
+
+      data.threads[doneChildId]!.updatedAt = 11_000;
+      data.threads[doneChildId]!.readAt = 0;
+      data.threads[doneChildId]!.viewedAt = 0;
+
+      data.threads[readMidId]!.updatedAt = 11_500;
+      data.threads[readMidId]!.readAt = 11_500;
+      data.threads[readMidId]!.viewedAt = 11_500;
+
+      data.threads[grandchildId]!.updatedAt = 12_000;
+      data.threads[grandchildId]!.readAt = 0;
+      data.threads[grandchildId]!.viewedAt = 0;
+
+      data.threads[runningChildId]!.updatedAt = 12_500;
+      data.threads[runningChildId]!.readAt = 0;
+      data.threads[runningChildId]!.viewedAt = 0;
+
+      data.threads[pinnedChildId]!.updatedAt = 13_000;
+      data.threads[pinnedChildId]!.readAt = 0;
+      data.threads[pinnedChildId]!.viewedAt = 0;
+      data.threads[pinnedChildId]!.pinned = true;
+
+      data.threads[lateChildId]!.updatedAt = 13_500;
+      data.threads[lateChildId]!.readAt = 13_500;
+      data.threads[lateChildId]!.viewedAt = 13_500;
+    });
+
+    const upserted: string[] = [];
+    ui.on("frame", (frame: ServerFrame) => {
+      if (frame.type === "event" && frame.event.type === "thread.upserted") {
+        upserted.push(frame.event.thread.id);
+      }
+    });
+
+    // 1. /viewed must NOT cascade
+    const viewedRes = await app.inject({
+      method: "PUT",
+      url: `/api/v1/threads/${parentId}/viewed`,
+      headers,
+      payload: { observedUpdatedAt: 10_000 },
+    });
+    expect(viewedRes.statusCode).toBe(204);
+    expect(ui.summary(parentId)).toMatchObject({ unread: true, unseen: false });
+    expect(ui.summary(doneChildId)).toMatchObject({ unread: true, unseen: true });
+    expect(ui.summary(grandchildId)).toMatchObject({ unread: true, unseen: true });
+    expect(upserted).toEqual([parentId]);
+
+    // 2. Stale observedUpdatedAt on /read must NOT cascade
+    upserted.length = 0;
+    const staleRes = await app.inject({
+      method: "PUT",
+      url: `/api/v1/threads/${parentId}/read`,
+      headers,
+      payload: { observedUpdatedAt: 9_999 },
+    });
+    expect(staleRes.statusCode).toBe(204);
+    expect(ui.summary(parentId).unread).toBe(true);
+    expect(ui.summary(doneChildId).unread).toBe(true);
+    expect(ui.summary(grandchildId).unread).toBe(true);
+    expect(upserted).toEqual([parentId]);
+
+    // 3. Up-to-date /read cascades to finishable descendants, publishes descendants before parent
+    upserted.length = 0;
+    const readRes = await app.inject({
+      method: "PUT",
+      url: `/api/v1/threads/${parentId}/read`,
+      headers,
+      payload: { observedUpdatedAt: 10_000 },
+    });
+    expect(readRes.statusCode).toBe(204);
+    expect(ui.summary(parentId)).toMatchObject({ unread: false, unseen: false });
+    expect(ui.summary(doneChildId)).toMatchObject({ unread: false, unseen: false });
+    expect(ui.summary(grandchildId)).toMatchObject({ unread: false, unseen: false });
+    expect(ui.summary(runningChildId)).toMatchObject({ state: "running", unread: true });
+    expect(ui.summary(pinnedChildId)).toMatchObject({ pinned: true, unread: true });
+    expect(upserted.at(-1)).toBe(parentId);
+    expect(upserted.slice(0, -1).sort()).toEqual([doneChildId, grandchildId].sort());
+
+    // 4. Even when parent is already unread: false, /read still cascades to newly finishable descendants
+    await seedCompleted(lateChildId);
+    await ui.store.update((data) => {
+      data.threads[lateChildId]!.updatedAt = 14_000;
+      data.threads[lateChildId]!.readAt = 0;
+      data.threads[lateChildId]!.viewedAt = 0;
+    });
+    upserted.length = 0;
+    const secondReadRes = await app.inject({
+      method: "PUT",
+      url: `/api/v1/threads/${parentId}/read`,
+      headers,
+      payload: { observedUpdatedAt: 10_000 },
+    });
+    expect(secondReadRes.statusCode).toBe(204);
+    expect(ui.summary(lateChildId)).toMatchObject({ unread: false, unseen: false });
+    expect(upserted).toEqual([lateChildId, parentId]);
+  });
 });

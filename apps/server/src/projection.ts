@@ -3,6 +3,7 @@ import {
   appendUserInputRecordings,
   asyncQuestionReplyMessageId,
   canonicalServiceTier,
+  collectFinishableDescendantThreadIds,
   modelServiceTier,
   parseWorkerMemorySave,
   pastedText,
@@ -1167,12 +1168,41 @@ export class AppProjection extends EventEmitter {
   async markRead(threadId: string, observedUpdatedAt: number): Promise<void> {
     const cached = this.threads.get(threadId);
     if (!cached) throw new Error("Thread not found");
-    const safeObserved = Math.min(observedUpdatedAt, cached.thread.updatedAt * 1_000);
+    let descendantIds: string[] = [];
     await this.store.update((state) => {
+      const current = this.threads.get(threadId);
+      if (!current) return;
+      const parentUpdatedAt = current.thread.updatedAt * 1_000;
+      const safeObserved = Number.isFinite(observedUpdatedAt)
+        ? Math.min(observedUpdatedAt, parentUpdatedAt)
+        : 0;
       const meta = state.threadMeta[threadId] ?? { pinned: false, lastReadUpdatedAt: 0 };
       meta.lastReadUpdatedAt = Math.max(meta.lastReadUpdatedAt, safeObserved);
       state.threadMeta[threadId] = meta;
+      if (!Number.isFinite(observedUpdatedAt) || observedUpdatedAt < parentUpdatedAt) return;
+      const visibleSummaries = [...this.threads.values()]
+        .filter(
+          (entry) =>
+            !this.removedThreads.has(entry.thread.id) &&
+            this.isThreadVisible(entry.thread.id, state),
+        )
+        .map((entry) => this.toSummary(entry, state));
+      descendantIds = collectFinishableDescendantThreadIds(threadId, visibleSummaries);
+      for (const descendantId of descendantIds) {
+        const descendant = this.threads.get(descendantId);
+        if (!descendant) continue;
+        const descendantMeta = state.threadMeta[descendantId] ?? {
+          pinned: false,
+          lastReadUpdatedAt: 0,
+        };
+        descendantMeta.lastReadUpdatedAt = Math.max(
+          descendantMeta.lastReadUpdatedAt,
+          descendant.thread.updatedAt * 1_000,
+        );
+        state.threadMeta[descendantId] = descendantMeta;
+      }
     });
+    for (const descendantId of descendantIds) this.publishThread(descendantId);
     this.publishThread(threadId);
   }
 
@@ -1189,6 +1219,13 @@ export class AppProjection extends EventEmitter {
       // Recompute after waiting for earlier writes, so new activity and manual
       // finishes cannot leave a stale selection outside the newest fifteen.
       if (this.bridge.state !== "ready" || this.syncPromise) return;
+      const allVisibleSummaries = [...this.threads.values()]
+        .filter(
+          (entry) =>
+            !this.removedThreads.has(entry.thread.id) &&
+            this.isThreadVisible(entry.thread.id, state),
+        )
+        .map((entry) => this.toSummary(entry, state));
       const candidates = [...this.threads.values()]
         .filter(
           (cached) =>
@@ -1210,18 +1247,45 @@ export class AppProjection extends EventEmitter {
         )
         .slice(AUTO_FINISH_SESSION_LIMIT);
 
+      const finishedSet = new Set<string>();
       for (const { cached, summary } of candidates) {
         if (
+          finishedSet.has(summary.id) ||
           summary.currentTurnId !== null ||
           cached.thread.status.type === "active" ||
           summary.queuedMessageCount > 0 ||
           now - summary.updatedAt <= AUTO_FINISH_INACTIVITY_MS
         )
           continue;
+        for (const descendantId of collectFinishableDescendantThreadIds(
+          summary.id,
+          allVisibleSummaries,
+        )) {
+          if (finishedSet.has(descendantId)) continue;
+          const descendant = this.threads.get(descendantId);
+          if (
+            !descendant ||
+            descendant.currentTurnId !== null ||
+            descendant.thread.status.type === "active"
+          )
+            continue;
+          const descendantMeta = state.threadMeta[descendantId] ?? {
+            pinned: false,
+            lastReadUpdatedAt: 0,
+          };
+          descendantMeta.lastReadUpdatedAt = Math.max(
+            descendantMeta.lastReadUpdatedAt,
+            descendant.thread.updatedAt * 1_000,
+          );
+          state.threadMeta[descendantId] = descendantMeta;
+          finishedSet.add(descendantId);
+          finished.push(descendantId);
+        }
         const meta = state.threadMeta[summary.id] ?? { pinned: false, lastReadUpdatedAt: 0 };
         // Use the same acknowledgement as Finish, limited to the observed activity.
         meta.lastReadUpdatedAt = Math.max(meta.lastReadUpdatedAt, summary.updatedAt);
         state.threadMeta[summary.id] = meta;
+        finishedSet.add(summary.id);
         finished.push(summary.id);
       }
     });

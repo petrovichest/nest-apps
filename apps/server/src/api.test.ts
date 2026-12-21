@@ -2085,6 +2085,151 @@ describe("plan dismissal", () => {
     }
   });
 
+  it("cascades PUT /api/v1/threads/:id/read to finishable descendants before parent and skips stale, viewed, running, and pinned", async () => {
+    const { app, headers, store, projection } = await createTeamHarness();
+    try {
+      const parentId = "parent-lead";
+      const doneChildId = "child-done";
+      const readMidId = "child-read-mid";
+      const grandchildId = "grandchild-done";
+      const runningChildId = "child-running";
+      const pinnedChildId = "child-pinned";
+      const lateChildId = "child-late";
+
+      projection.upsertThread({ ...testThread(parentId), updatedAt: 10 });
+      projection.upsertThread({ ...testThread(doneChildId), updatedAt: 11 });
+      projection.upsertThread({ ...testThread(readMidId), updatedAt: 11 });
+      projection.upsertThread({ ...testThread(grandchildId), updatedAt: 12 });
+      projection.upsertThread({ ...testThread(runningChildId), updatedAt: 12 });
+      projection.upsertThread({ ...testThread(pinnedChildId), updatedAt: 13 });
+      projection.upsertThread({ ...testThread(lateChildId), updatedAt: 13 });
+
+      const parents: Record<string, string> = {
+        [doneChildId]: parentId,
+        [readMidId]: parentId,
+        [grandchildId]: readMidId,
+        [runningChildId]: parentId,
+        [pinnedChildId]: parentId,
+        [lateChildId]: parentId,
+      };
+      projection.setWorkerSummaryProvider((id) =>
+        parents[id]
+          ? {
+              workerSession: {
+                name: `Worker ${id}`,
+                workerId: `w-${id}`,
+                parentThreadId: parents[id],
+              },
+            }
+          : {},
+      );
+
+      await store.update((state) => {
+        state.threadMeta[parentId] = {
+          pinned: false,
+          lastReadUpdatedAt: 0,
+          lastOutcome: "completed",
+        };
+        state.threadMeta[doneChildId] = {
+          pinned: false,
+          lastReadUpdatedAt: 0,
+          lastOutcome: "completed",
+        };
+        state.threadMeta[readMidId] = {
+          pinned: false,
+          lastReadUpdatedAt: 11_000,
+          lastOutcome: "completed",
+        };
+        state.threadMeta[grandchildId] = {
+          pinned: false,
+          lastReadUpdatedAt: 0,
+          lastOutcome: "failed",
+        };
+        state.threadMeta[runningChildId] = {
+          pinned: false,
+          lastReadUpdatedAt: 0,
+          lastOutcome: "completed",
+        };
+        state.threadMeta[pinnedChildId] = {
+          pinned: true,
+          lastReadUpdatedAt: 0,
+          lastOutcome: "completed",
+        };
+        state.threadMeta[lateChildId] = {
+          pinned: false,
+          lastReadUpdatedAt: 13_000,
+          lastOutcome: "completed",
+        };
+      });
+      await projection.setCurrentTurn(runningChildId, "turn-running");
+      await app.ready();
+
+      const upserted: string[] = [];
+      projection.on("event", (_seq, event: ServerEvent) => {
+        if (event.type === "thread.upserted") upserted.push(event.thread.id);
+      });
+
+      // 1. /viewed must NOT cascade
+      const viewedRes = await app.inject({
+        method: "PUT",
+        url: `/api/v1/threads/${parentId}/viewed`,
+        headers,
+        payload: { observedUpdatedAt: 10_000 },
+      });
+      expect(viewedRes.statusCode).toBe(204);
+      expect(projection.summary(parentId)).toMatchObject({ unread: true, unseen: false });
+      expect(projection.summary(doneChildId)).toMatchObject({ unread: true, unseen: true });
+      expect(projection.summary(grandchildId)).toMatchObject({ unread: true, unseen: true });
+      expect(upserted).toEqual([parentId]);
+
+      // 2. Stale observedUpdatedAt on /read must NOT cascade
+      upserted.length = 0;
+      const staleRes = await app.inject({
+        method: "PUT",
+        url: `/api/v1/threads/${parentId}/read`,
+        headers,
+        payload: { observedUpdatedAt: 9_999 },
+      });
+      expect(staleRes.statusCode).toBe(204);
+      expect(projection.summary(parentId)?.unread).toBe(true);
+      expect(projection.summary(doneChildId)?.unread).toBe(true);
+      expect(projection.summary(grandchildId)?.unread).toBe(true);
+      expect(upserted).toEqual([parentId]);
+
+      // 3. Up-to-date /read cascades to finishable descendants, publishes descendants before parent
+      upserted.length = 0;
+      const readRes = await app.inject({
+        method: "PUT",
+        url: `/api/v1/threads/${parentId}/read`,
+        headers,
+        payload: { observedUpdatedAt: 10_000 },
+      });
+      expect(readRes.statusCode).toBe(204);
+      expect(projection.summary(parentId)).toMatchObject({ unread: false, unseen: false });
+      expect(projection.summary(doneChildId)).toMatchObject({ unread: false, unseen: false });
+      expect(projection.summary(grandchildId)).toMatchObject({ unread: false, unseen: false });
+      expect(projection.summary(runningChildId)).toMatchObject({ state: "running" });
+      expect(projection.summary(pinnedChildId)).toMatchObject({ pinned: true, unread: true });
+      expect(upserted.at(-1)).toBe(parentId);
+      expect(upserted.slice(0, -1).sort()).toEqual([doneChildId, grandchildId].sort());
+
+      // 4. Even when parent is already unread: false, /read still cascades to newly finishable descendants
+      projection.upsertThread({ ...testThread(lateChildId), updatedAt: 14 });
+      upserted.length = 0;
+      const secondReadRes = await app.inject({
+        method: "PUT",
+        url: `/api/v1/threads/${parentId}/read`,
+        headers,
+        payload: { observedUpdatedAt: 10_000 },
+      });
+      expect(secondReadRes.statusCode).toBe(204);
+      expect(projection.summary(lateChildId)).toMatchObject({ unread: false, unseen: false });
+      expect(upserted).toEqual([lateChildId, parentId]);
+    } finally {
+      await app.close();
+    }
+  });
+
   it.each(["old-turn", "old-version", "running", "queued", "new-plan"])(
     "rejects %s without clearing attention",
     async (scenario) => {

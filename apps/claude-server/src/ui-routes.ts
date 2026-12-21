@@ -22,7 +22,7 @@ import type { UiService } from "./ui-service";
 import type { ScheduledTaskService } from "@nest-apps/kanban";
 import { registerClaudeKanban } from "./kanban";
 import { BrowserExtensionError, type BrowserExtensionServer } from "./browser-extension";
-import { mergeProjectDraft } from "@codexnest/protocol";
+import { collectFinishableDescendantThreadIds, mergeProjectDraft } from "@codexnest/protocol";
 import { emptyDraft, validateDraft } from "./ui-service";
 import { forkTarget } from "./ui-store";
 import { AppError, record, type ClaudePermissionMode } from "./types";
@@ -635,12 +635,31 @@ export async function registerUiRoutes(
       const id = params(request).id;
       ui.thread(id);
       const observed = Number(record(request.body).observedUpdatedAt);
-      await ui.store.update((data) => {
+      const descendantIds = await ui.store.update((data) => {
         const thread = data.threads[id]!;
         const value = Math.min(Number.isFinite(observed) ? observed : 0, thread.updatedAt);
-        if (action === "read") thread.readAt = Math.max(thread.readAt, value);
-        else thread.viewedAt = Math.max(thread.viewedAt, value);
+        if (action === "read") {
+          thread.readAt = Math.max(thread.readAt, value);
+          thread.viewedAt = Math.max(thread.viewedAt, value);
+          if (!Number.isFinite(observed) || observed < thread.updatedAt) return [];
+          const ids = collectFinishableDescendantThreadIds(
+            id,
+            ui.threadIds.map((threadId) => ui.summary(threadId)),
+          );
+          for (const descendantId of ids) {
+            const descendant = data.threads[descendantId];
+            if (!descendant) continue;
+            descendant.readAt = Math.max(descendant.readAt, descendant.updatedAt);
+            descendant.viewedAt = Math.max(descendant.viewedAt, descendant.updatedAt);
+          }
+          return ids;
+        }
+        thread.viewedAt = Math.max(thread.viewedAt, value);
+        return [];
       });
+      for (const descendantId of descendantIds) {
+        ui.publish({ type: "thread.upserted", thread: ui.summary(descendantId) });
+      }
       ui.publish({ type: "thread.upserted", thread: ui.summary(id) });
       return reply.code(204).send();
     });

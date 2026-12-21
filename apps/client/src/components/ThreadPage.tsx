@@ -38,6 +38,7 @@ import { Link, matchPath, Navigate, useLocation, useNavigate, useParams } from "
 import {
   DEFAULT_SESSION_SETTINGS,
   WORKER_ARCHITECT_ID,
+  collectFinishableDescendantThreadIds,
   parseWorkerMemorySave,
   canonicalServiceTier,
   modelServiceTier,
@@ -894,6 +895,12 @@ export function ThreadPage({
         (thread) =>
           thread.relation.kind === "subagent" && thread.relation.parentThreadId === threadId,
       ),
+    [state.snapshot?.threads, threadId],
+  );
+  const hasFinishableDescendants = useMemo(
+    () =>
+      Boolean(threadId) &&
+      collectFinishableDescendantThreadIds(threadId, state.snapshot?.threads ?? []).length > 0,
     [state.snapshot?.threads, threadId],
   );
   const inputUnavailable = summary?.canAcceptDirectInput === false;
@@ -5989,8 +5996,13 @@ export function ThreadPage({
                     {!isSubagent &&
                       !activeVoiceJob &&
                       !voiceUpload &&
-                      ["completed", "failed", "interrupted"].includes(workspaceSummary.state) &&
-                      workspaceSummary.unread && (
+                      ((["completed", "failed", "interrupted"].includes(workspaceSummary.state) &&
+                        workspaceSummary.unread) ||
+                        (!workspaceSummary.queuedMessageCount &&
+                          ["completed", "failed", "interrupted", "idle"].includes(
+                            workspaceSummary.state,
+                          ) &&
+                          hasFinishableDescendants)) && (
                         <button
                           className="finish-thread-action"
                           disabled={finishing}

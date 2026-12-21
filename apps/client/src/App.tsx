@@ -25,7 +25,7 @@ import {
 
 import { App as CapacitorApp } from "@capacitor/app";
 import { Capacitor } from "@capacitor/core";
-import { isActiveFeedEligible } from "@codexnest/protocol";
+import { isActiveFeedEligible, isFinishableThread } from "@codexnest/protocol";
 import type {
   AppUpdateStatus,
   CodexRateLimitWindow,
@@ -1040,8 +1040,17 @@ function Sidebar({
     byParent: new Map(),
   });
   // Finished sessions stay in the Active list as they were until their exit animation ends.
-  const leavingThreadsRef = useRef<Map<string, ThreadSummary>>(new Map());
+  const leavingThreadsRef = useRef<
+    Map<string, { thread: ThreadSummary; hasFinishableDescendants: boolean; subagentCount: number }>
+  >(new Map());
   const previousFeedRef = useRef<ThreadSummary[]>([]);
+  const previousActiveAncestorsRef = useRef<Set<string>>(new Set());
+  const previousFinishableAncestorsRef = useRef<Set<string>>(new Set());
+  const previousActiveChildCountRef = useRef<Map<string, number>>(new Map());
+  const lastNonZeroActiveChildCountRef = useRef<Map<string, { count: number; updatedAt: number }>>(
+    new Map(),
+  );
+  const pendingFinishableWhileUnreadRef = useRef<Map<string, number>>(new Map());
   const [, refreshLeavingThreads] = useReducer((count: number) => count + 1, 0);
   const releaseLeavingThread = useCallback((threadId: string) => {
     if (leavingThreadsRef.current.delete(threadId)) refreshLeavingThreads();
@@ -1080,6 +1089,11 @@ function Sidebar({
     activeFeedRunningOrderRef.current = { serverBaseUrl, byParent: new Map() };
     leavingThreadsRef.current.clear();
     previousFeedRef.current = [];
+    previousActiveAncestorsRef.current = new Set();
+    previousFinishableAncestorsRef.current = new Set();
+    previousActiveChildCountRef.current.clear();
+    lastNonZeroActiveChildCountRef.current.clear();
+    pendingFinishableWhileUnreadRef.current.clear();
   }
   const snapshot = state.snapshot;
   const snapshotReady = snapshot !== null;
@@ -1099,19 +1113,55 @@ function Sidebar({
       .map((operation) => operation.sourceThreadId),
   );
   const tree = sidebarThreadTree(allThreads);
-  const { childrenByParent, teamParentByChild, teamStatusParentByChild } = tree;
+  const { childrenByParent, teamParentByChild, teamStatusParentByChild, finishParentByChild } =
+    tree;
   const threadRouteId = matchPath("/threads/:threadId", location.pathname)?.params.threadId;
   const team: SidebarTeamState = {
     activeAncestors: new Set(),
+    nonFinishableActiveAncestors: new Set(),
+    finishableAncestors: new Set(),
     selectedAncestors: new Set(),
     leadsWithRunningWork: new Set(),
     parentsByChild: teamParentByChild,
   };
+  const allThreadsById = new Map(allThreads.map((thread) => [thread.id, thread]));
   for (const thread of allThreads) {
-    if (isActiveFeedEligible(thread) || pendingForkSourceIds.has(thread.id))
+    const pendingFork = pendingForkSourceIds.has(thread.id);
+    if (isActiveFeedEligible(thread) || pendingFork)
       addTeamAncestors(team.activeAncestors, teamParentByChild, thread.id);
+    if (pendingFork || (isActiveFeedEligible(thread) && !isFinishableThread(thread)))
+      addTeamAncestors(team.nonFinishableActiveAncestors, teamParentByChild, thread.id);
+    if (isFinishableThread(thread))
+      addTeamAncestors(team.finishableAncestors, finishParentByChild, thread.id);
     if (thread.state === "running")
       addTeamAncestors(team.leadsWithRunningWork, teamStatusParentByChild, thread.id);
+  }
+  // Keep a failed/interrupted unread parent finishable during the frame between child and parent
+  // thread.upserted events so its action button does not unmount before leaving begins.
+  const pendingFinishableWhileUnread = pendingFinishableWhileUnreadRef.current;
+  for (const [threadId, updatedAt] of [...pendingFinishableWhileUnread.entries()]) {
+    const thread = allThreadsById.get(threadId);
+    if (
+      !thread ||
+      thread.archived ||
+      !thread.unread ||
+      thread.updatedAt !== updatedAt ||
+      (thread.state !== "failed" && thread.state !== "interrupted")
+    ) {
+      pendingFinishableWhileUnread.delete(threadId);
+      continue;
+    }
+    team.finishableAncestors.add(threadId);
+  }
+  for (const thread of allThreads) {
+    if (
+      !thread.archived &&
+      thread.unread &&
+      (thread.state === "failed" || thread.state === "interrupted") &&
+      team.finishableAncestors.has(thread.id)
+    ) {
+      pendingFinishableWhileUnread.set(thread.id, thread.updatedAt);
+    }
   }
   if (threadRouteId) addTeamAncestors(team.selectedAncestors, teamParentByChild, threadRouteId);
 
@@ -1123,16 +1173,24 @@ function Sidebar({
   const activeRootsById = new Map(activeRoots.map((thread) => [thread.id, thread]));
   for (const threadId of [...leavingThreads.keys()]) {
     const live = activeRootsById.get(threadId);
-    if (!dissolveFinished || !live || isActiveFeedEligible(live)) leavingThreads.delete(threadId);
+    if (
+      !dissolveFinished ||
+      !live ||
+      isActiveFeedEligible(live) ||
+      team.activeAncestors.has(threadId)
+    ) {
+      leavingThreads.delete(threadId);
+    }
   }
   const buildActiveFeed = () =>
     pinnedThreadsFirst(
       sortActiveFeedThreads(
         activeRoots
-          .map((thread) => leavingThreads.get(thread.id) ?? thread)
+          .map((thread) => leavingThreads.get(thread.id)?.thread ?? thread)
           .filter(
             (thread) =>
               thread.pinned ||
+              leavingThreads.has(thread.id) ||
               isActiveFeedEligible(thread) ||
               team.activeAncestors.has(thread.id) ||
               pendingForkSourceIds.has(thread.id),
@@ -1149,17 +1207,56 @@ function Sidebar({
       const live = activeRootsById.get(previous.id);
       if (
         !listedIds.has(previous.id) &&
-        isActiveFeedEligible(previous) &&
+        (isActiveFeedEligible(previous) || previousActiveAncestorsRef.current.has(previous.id)) &&
         live &&
-        isFinishedThread(live)
+        (isFinishedThread(live) || (live.state === "idle" && !live.unread))
       ) {
-        leavingThreads.set(previous.id, previous);
+        const previousChildCount = previousActiveChildCountRef.current.get(previous.id) ?? 0;
+        const lastNonZeroChildCount = lastNonZeroActiveChildCountRef.current.get(previous.id);
+        const leavingSubagentCount =
+          previousChildCount > 0
+            ? previousChildCount
+            : previous.unread && lastNonZeroChildCount?.updatedAt === previous.updatedAt
+              ? lastNonZeroChildCount.count
+              : 0;
+        leavingThreads.set(previous.id, {
+          thread: previous,
+          hasFinishableDescendants: previousFinishableAncestorsRef.current.has(previous.id),
+          subagentCount: leavingSubagentCount,
+        });
       }
     }
     if (leavingThreads.size) activeFeedRoots = buildActiveFeed();
   }
   // Rows already on their way out must not be detected as leaving again once released.
-  previousFeedRef.current = activeFeedRoots.filter((thread) => !leavingThreads.has(thread.id));
+  const stableActiveFeedRoots = activeFeedRoots.filter((thread) => !leavingThreads.has(thread.id));
+  previousFeedRef.current = stableActiveFeedRoots;
+  previousActiveAncestorsRef.current = new Set(team.activeAncestors);
+  previousFinishableAncestorsRef.current = new Set(team.finishableAncestors);
+  const nextActiveChildCounts = new Map<string, number>();
+  const stableActiveFeedIds = new Set<string>();
+  for (const thread of stableActiveFeedRoots) {
+    stableActiveFeedIds.add(thread.id);
+    const childCount = activeBranchChildren(thread.id, childrenByParent, team).length;
+    nextActiveChildCounts.set(thread.id, childCount);
+    if (childCount > 0 && thread.unread) {
+      lastNonZeroActiveChildCountRef.current.set(thread.id, {
+        count: childCount,
+        updatedAt: thread.updatedAt,
+      });
+    } else if (
+      !thread.unread ||
+      lastNonZeroActiveChildCountRef.current.get(thread.id)?.updatedAt !== thread.updatedAt
+    ) {
+      lastNonZeroActiveChildCountRef.current.delete(thread.id);
+    }
+  }
+  for (const threadId of [...lastNonZeroActiveChildCountRef.current.keys()]) {
+    if (!stableActiveFeedIds.has(threadId)) {
+      lastNonZeroActiveChildCountRef.current.delete(threadId);
+    }
+  }
+  previousActiveChildCountRef.current = nextActiveChildCounts;
   const groups = groupedThreads(
     snapshot?.projects ?? [],
     sessionListMode === "projects"
@@ -1366,6 +1463,13 @@ function Sidebar({
   }
 
   function renderActiveThread(thread: ThreadSummary) {
+    const leavingEntry = leavingThreadsRef.current.get(thread.id);
+    const rowDissolvesOnFinish =
+      dissolveFinished &&
+      !thread.pinned &&
+      thread.queuedMessageCount === 0 &&
+      !pendingForkSourceIds.has(thread.id) &&
+      !team.nonFinishableActiveAncestors.has(thread.id);
     return (
       <ActiveThreadBranch
         onNewSession={openNewSession}
@@ -1375,8 +1479,10 @@ function Sidebar({
         key={thread.id}
         onNavigate={onClose}
         runningOrderByParent={activeFeedRunningOrderRef.current.byParent}
-        leaving={leavingThreadsRef.current.has(thread.id)}
-        dissolveOnFinish={dissolveFinished}
+        leaving={leavingEntry !== undefined}
+        leavingHasFinishableDescendants={leavingEntry?.hasFinishableDescendants ?? false}
+        leavingSubagentCount={leavingEntry?.subagentCount ?? 0}
+        dissolveOnFinish={rowDissolvesOnFinish}
         onLeft={releaseLeavingThread}
         projectLabel={
           (thread.projectId ? projectNames.get(thread.projectId) : null) ?? t("Без проекта")
@@ -2273,6 +2379,8 @@ function Sidebar({
 
 type SidebarTeamState = {
   activeAncestors: Set<string>;
+  nonFinishableActiveAncestors: Set<string>;
+  finishableAncestors: Set<string>;
   selectedAncestors: Set<string>;
   leadsWithRunningWork: Set<string>;
   parentsByChild: Map<string, string>;
@@ -2310,6 +2418,7 @@ function ThreadBranch({
       <ThreadLink
         thread={thread}
         onNavigate={onNavigate}
+        hasFinishableDescendants={team.finishableAncestors.has(thread.id)}
         hasRunningTeamWork={team.leadsWithRunningWork.has(thread.id)}
         teamLead={
           thread.teamLead ||
@@ -2358,6 +2467,8 @@ function ActiveThreadBranch({
   projectLabel,
   runningOrderByParent,
   leaving = false,
+  leavingHasFinishableDescendants = false,
+  leavingSubagentCount = 0,
   dissolveOnFinish = false,
   onLeft,
 }: {
@@ -2369,6 +2480,8 @@ function ActiveThreadBranch({
   projectLabel?: string;
   runningOrderByParent: Map<string | null, string[]>;
   leaving?: boolean;
+  leavingHasFinishableDescendants?: boolean;
+  leavingSubagentCount?: number;
   dissolveOnFinish?: boolean;
   onLeft?(threadId: string): void;
 }) {
@@ -2382,11 +2495,7 @@ function ActiveThreadBranch({
       (operation.status === "preparing" || operation.status === "reconciling"),
   );
   const children = sortActiveFeedThreads(
-    (childrenByParent.get(thread.id) ?? []).filter((child) =>
-      team.parentsByChild.has(child.id)
-        ? isActiveFeedEligible(child) || team.activeAncestors.has(child.id)
-        : isActiveChildFeedEligible(child),
-    ),
+    activeBranchChildren(thread.id, childrenByParent, team),
     childrenByParent,
     thread.id,
     runningOrderByParent,
@@ -2418,12 +2527,15 @@ function ActiveThreadBranch({
         secondaryLabel={projectLabel}
         onNewSession={onNewSession}
         dissolveOnFinish={dissolveOnFinish}
+        hasFinishableDescendants={
+          team.finishableAncestors.has(thread.id) || leavingHasFinishableDescendants
+        }
         hasRunningTeamWork={team.leadsWithRunningWork.has(thread.id)}
         teamLead={
           thread.teamLead ||
           childrenByParent.get(thread.id)?.some((child) => team.parentsByChild.has(child.id))
         }
-        subagentCount={children.length}
+        subagentCount={leaving ? leavingSubagentCount : children.length}
         subagentsExpanded={expanded}
         subagentsId={childrenId}
         onToggleSubagents={() => setExpansion(!expanded)}
@@ -2550,6 +2662,7 @@ function ThreadLink({
   secondaryLabel,
   onNewSession,
   dissolveOnFinish = false,
+  hasFinishableDescendants = false,
   hasRunningTeamWork = false,
   teamLead = false,
   subagentCount = 0,
@@ -2562,6 +2675,7 @@ function ThreadLink({
   secondaryLabel?: string;
   onNewSession?(projectId: string): void;
   dissolveOnFinish?: boolean;
+  hasFinishableDescendants?: boolean;
   hasRunningTeamWork?: boolean;
   teamLead?: boolean;
   subagentCount?: number;
@@ -2576,6 +2690,9 @@ function ThreadLink({
   const titleRef = useRef<HTMLSpanElement>(null);
   const menuRef = useRef<HTMLDetailsElement>(null);
   const keyboardActionsRef = useRef(true);
+  const menuFocusedRef = useRef(false);
+  const dissolveOnFinishRef = useRef(dissolveOnFinish);
+  dissolveOnFinishRef.current = dissolveOnFinish;
   const [pinning, setPinning] = useState(false);
   const [pinError, setPinError] = useState<string | null>(null);
   const [finishConfirmationUpdatedAt, setFinishConfirmationUpdatedAt] = useState<number | null>(
@@ -2639,7 +2756,16 @@ function ThreadLink({
     ? t("Открепить сессию «{{title}}»", { title: displayTitle })
     : t("Закрепить сессию «{{title}}»", { title: displayTitle });
   const canFinish =
-    thread.relation.kind === "session" && thread.state === "completed" && thread.unread;
+    thread.relation.kind === "session" &&
+    ((thread.state === "completed" && thread.unread) ||
+      (hasFinishableDescendants &&
+        thread.queuedMessageCount === 0 &&
+        (thread.state === "completed" ||
+          thread.state === "failed" ||
+          thread.state === "interrupted" ||
+          thread.state === "idle")));
+  const showFinishAction = canFinish || finishing;
+  const hadFinishActionRef = useRef(showFinishAction);
   const finishConfirmationArmed = finishConfirmationUpdatedAt === thread.updatedAt;
   const finishLabel = finishing
     ? t("Заканчиваем сессию «{{title}}»", { title: displayTitle })
@@ -2660,6 +2786,16 @@ function ThreadLink({
     resetFinishInteraction();
     if (restoreFocus) menu.querySelector("summary")?.focus();
   }
+
+  useEffect(() => {
+    const hadFinishAction = hadFinishActionRef.current;
+    hadFinishActionRef.current = showFinishAction;
+    if (hadFinishAction && !canFinish && !finishing && !dissolveOnFinish && menuRef.current?.open) {
+      closeActions(
+        menuFocusedRef.current || Boolean(menuRef.current.contains(document.activeElement)),
+      );
+    }
+  }, [canFinish, dissolveOnFinish, finishing, showFinishAction]);
 
   async function togglePin() {
     if (pinning) return;
@@ -2688,13 +2824,15 @@ function ThreadLink({
       return;
     }
 
+    const hadFocusInMenu =
+      menuFocusedRef.current || Boolean(menuRef.current?.contains(document.activeElement));
     setFinishConfirmationUpdatedAt(null);
     setFinishing(true);
     try {
       await api.markRead(thread.id, { observedUpdatedAt: thread.updatedAt });
       // A row that is about to dissolve keeps its buttons until it is gone.
-      if (!dissolveOnFinish || thread.pinned) {
-        closeActions(menuRef.current?.contains(document.activeElement));
+      if (!dissolveOnFinishRef.current || thread.pinned) {
+        closeActions(hadFocusInMenu || Boolean(menuRef.current?.contains(document.activeElement)));
       }
     } catch (caught) {
       setFinishError(
@@ -2712,7 +2850,10 @@ function ThreadLink({
       ? state.snapshot?.projects.find((candidate) => candidate.id === thread.projectId)
       : undefined;
   const actionCount =
-    Number(Boolean(project)) + Number(Boolean(boardProject)) + Number(canPin) + Number(canFinish);
+    Number(Boolean(project)) +
+    Number(Boolean(boardProject)) +
+    Number(canPin) +
+    Number(showFinishAction);
   const hasActions = actionCount > 0;
   const hasBrowserStatus =
     thread.browserStatus === "connected" || thread.browserStatus === "disconnected";
@@ -2764,7 +2905,7 @@ function ThreadLink({
           {pinning ? <span className="spinner small" /> : <PinIcon />}
         </button>
       )}
-      {canFinish && (
+      {showFinishAction && (
         <button
           aria-busy={finishing}
           aria-label={finishLabel}
@@ -2911,6 +3052,14 @@ function ThreadLink({
             className="thread-row-menu"
             data-dismiss-on-outside-click
             ref={menuRef}
+            onFocusCapture={() => {
+              menuFocusedRef.current = true;
+            }}
+            onBlurCapture={(event) => {
+              if (!event.currentTarget.contains(event.relatedTarget)) {
+                menuFocusedRef.current = false;
+              }
+            }}
             onToggle={(event) => {
               if (!event.currentTarget.open) resetFinishInteraction();
               prepareThreadTitleScroll(titleRef.current);
@@ -3054,11 +3203,24 @@ function sortThreadBranchesByActivity(
   return [...threads].sort((a, b) => branchUpdatedAt(b) - branchUpdatedAt(a));
 }
 
+function activeBranchChildren(
+  threadId: string,
+  childrenByParent: ReadonlyMap<string, ThreadSummary[]>,
+  team: SidebarTeamState,
+): ThreadSummary[] {
+  return (childrenByParent.get(threadId) ?? []).filter((child) =>
+    team.parentsByChild.has(child.id)
+      ? isActiveFeedEligible(child) || team.activeAncestors.has(child.id)
+      : isActiveChildFeedEligible(child),
+  );
+}
+
 function sidebarThreadTree(threads: ThreadSummary[]) {
   const byId = new Map(threads.map((thread) => [thread.id, thread]));
   const childrenByParent = new Map<string, ThreadSummary[]>();
   const teamParentByChild = new Map<string, string>();
   const teamStatusParentByChild = new Map<string, string>();
+  const finishParentByChild = new Map<string, string>();
   const roots: ThreadSummary[] = [];
   for (const thread of threads) {
     const { relation } = thread;
@@ -3078,6 +3240,14 @@ function sidebarThreadTree(threads: ThreadSummary[]) {
 
     const parentId = isSubagent ? relation.parentThreadId : workerTeamParent?.id;
     const nestedWorker = !isSubagent && !thread.pinned && workerTeamParent !== undefined;
+    const finishParent =
+      isSubagent && parent && parent.id !== thread.id && parent.archived === thread.archived
+        ? parent
+        : nestedWorker
+          ? workerTeamParent
+          : undefined;
+    if (finishParent) finishParentByChild.set(thread.id, finishParent.id);
+
     if (!parentId || (!isSubagent && !nestedWorker)) {
       roots.push(thread);
       continue;
@@ -3087,7 +3257,13 @@ function sidebarThreadTree(threads: ThreadSummary[]) {
     childrenByParent.set(parentId, children);
     if (nestedWorker || managedTeamParent) teamParentByChild.set(thread.id, parentId);
   }
-  return { roots, childrenByParent, teamParentByChild, teamStatusParentByChild };
+  return {
+    roots,
+    childrenByParent,
+    teamParentByChild,
+    teamStatusParentByChild,
+    finishParentByChild,
+  };
 }
 
 function addTeamAncestors(

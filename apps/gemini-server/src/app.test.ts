@@ -4,6 +4,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
+import type { ServerFrame } from "@codexnest/protocol";
 import {
   BROWSER_EXTENSION_PROTOCOL,
   BROWSER_EXTENSION_PROTOCOL_VERSION,
@@ -937,4 +938,164 @@ it("deduplicates repeated voice uploads by audio across mode/draft/selection cha
   });
   expect(differentAudio.statusCode).toBe(409);
   expect(differentAudio.body).toContain("Voice upload ID was reused for a different recording");
+});
+
+it("cascades PUT /api/v1/threads/:id/read to finishable descendants before parent and skips stale, viewed, running, and pinned", async () => {
+  const root = await mkdtemp(join(tmpdir(), "gemininest-cascade-read-"));
+  cleanups.push(() => rm(root, { recursive: true, force: true }));
+  const config = {
+    ...paths({
+      GEMININEST_CONFIG_DIR: root,
+      GEMININEST_STATE_DIR: join(root, "state"),
+      GEMININEST_RUNTIME_DIR: root,
+      GEMININEST_AGY_BIN: "/bin/true",
+    }),
+    token: "t".repeat(48),
+  };
+  const engine = new Engine(config);
+  await engine.initialize();
+  cleanups.push(() => engine.close());
+  const app = await buildApp(engine);
+  await app.ready();
+  cleanups.push(() => app.close());
+
+  const headers = { authorization: `Bearer ${config.token}`, "content-type": "application/json" };
+  const project = (
+    await app.inject({
+      method: "POST",
+      url: "/api/v1/projects",
+      headers,
+      payload: { path: root },
+    })
+  ).json() as { id: string };
+
+  const create = async (key: string) => {
+    const res = await app.inject({
+      method: "POST",
+      url: `/api/v1/projects/${project.id}/threads`,
+      headers,
+      payload: { clientCreationId: key },
+    });
+    expect(res.statusCode).toBe(200);
+    return res.json().thread.id as string;
+  };
+
+  const parentId = await create("parent");
+  const doneChildId = await create("done-child");
+  const readMidId = await create("read-mid");
+  const grandchildId = await create("grandchild");
+  const runningChildId = await create("running-child");
+  const pinnedChildId = await create("pinned-child");
+  const lateChildId = await create("late-child");
+
+  const parents: Record<string, string> = {
+    [doneChildId]: parentId,
+    [readMidId]: parentId,
+    [grandchildId]: readMidId,
+    [runningChildId]: parentId,
+    [pinnedChildId]: parentId,
+    [lateChildId]: parentId,
+  };
+  engine.setWorkerSummaryProvider((id) =>
+    parents[id]
+      ? {
+          workerSession: {
+            name: `Worker ${id}`,
+            workerId: `w-${id}`,
+            parentThreadId: parents[id],
+          },
+        }
+      : {},
+  );
+
+  const setState = (
+    id: string,
+    patch: {
+      state: "completed" | "failed" | "running";
+      unread: boolean;
+      unseen: boolean;
+      updatedAt: number;
+      pinned?: boolean;
+    },
+  ) => {
+    Object.assign(engine.thread(id).detail.summary, patch);
+  };
+
+  setState(parentId, { state: "completed", unread: true, unseen: true, updatedAt: 10_000 });
+  setState(doneChildId, { state: "completed", unread: true, unseen: true, updatedAt: 11_000 });
+  setState(readMidId, { state: "completed", unread: false, unseen: false, updatedAt: 11_500 });
+  setState(grandchildId, { state: "failed", unread: true, unseen: true, updatedAt: 12_000 });
+  setState(runningChildId, { state: "running", unread: true, unseen: true, updatedAt: 12_500 });
+  setState(pinnedChildId, {
+    state: "completed",
+    unread: true,
+    unseen: true,
+    updatedAt: 13_000,
+    pinned: true,
+  });
+  setState(lateChildId, { state: "running", unread: false, unseen: false, updatedAt: 13_500 });
+
+  const upserted: string[] = [];
+  engine.on("frame", (frame: ServerFrame) => {
+    if (frame.type === "event" && frame.event.type === "thread.upserted") {
+      upserted.push(frame.event.thread.id);
+    }
+  });
+
+  // 1. /viewed must NOT cascade
+  const viewedRes = await app.inject({
+    method: "PUT",
+    url: `/api/v1/threads/${parentId}/viewed`,
+    headers,
+    payload: { observedUpdatedAt: 10_000 },
+  });
+  expect(viewedRes.statusCode).toBe(200);
+  expect(engine.summary(parentId)).toMatchObject({ unread: true, unseen: false });
+  expect(engine.summary(doneChildId)).toMatchObject({ unread: true, unseen: true });
+  expect(engine.summary(grandchildId)).toMatchObject({ unread: true, unseen: true });
+  expect(upserted).toEqual([parentId]);
+
+  // 2. Stale observedUpdatedAt on /read must NOT cascade
+  upserted.length = 0;
+  const staleRes = await app.inject({
+    method: "PUT",
+    url: `/api/v1/threads/${parentId}/read`,
+    headers,
+    payload: { observedUpdatedAt: 9_999 },
+  });
+  expect(staleRes.statusCode).toBe(200);
+  expect(engine.summary(parentId).unread).toBe(true);
+  expect(engine.summary(doneChildId).unread).toBe(true);
+  expect(engine.summary(grandchildId).unread).toBe(true);
+  expect(upserted).toEqual([parentId]);
+
+  // 3. Up-to-date /read cascades to finishable descendants, publishes descendants before parent
+  upserted.length = 0;
+  const readRes = await app.inject({
+    method: "PUT",
+    url: `/api/v1/threads/${parentId}/read`,
+    headers,
+    payload: { observedUpdatedAt: 10_000 },
+  });
+  expect(readRes.statusCode).toBe(200);
+  expect(engine.summary(parentId)).toMatchObject({ unread: false, unseen: false });
+  expect(engine.summary(doneChildId)).toMatchObject({ unread: false, unseen: false });
+  expect(engine.summary(grandchildId)).toMatchObject({ unread: false, unseen: false });
+  expect(engine.summary(runningChildId)).toMatchObject({ unread: true, unseen: true });
+  expect(engine.summary(pinnedChildId)).toMatchObject({ unread: true, unseen: true });
+  expect(upserted.at(-1)).toBe(parentId);
+  expect(upserted.slice(0, -1).sort()).toEqual([doneChildId, grandchildId].sort());
+
+  // 4. Even when parent is already unread: false, /read still cascades to newly finishable descendants
+  setState(lateChildId, { state: "completed", unread: true, unseen: true, updatedAt: 14_000 });
+  upserted.length = 0;
+  const secondReadRes = await app.inject({
+    method: "PUT",
+    url: `/api/v1/threads/${parentId}/read`,
+    headers,
+    payload: { observedUpdatedAt: 10_000 },
+  });
+  expect(secondReadRes.statusCode).toBe(200);
+  expect(engine.summary(lateChildId)).toMatchObject({ unread: false, unseen: false });
+  expect(upserted).toEqual([lateChildId, parentId]);
 });

@@ -29,6 +29,8 @@ import {
   isFastServiceTier,
   mergeProjectDraft,
   isActiveFeedEligible,
+  isFinishableThread,
+  collectFinishableDescendantThreadIds,
   isBrowserExtensionClientFrame,
   isBrowserExtensionServerFrame,
   isClientFrame,
@@ -143,6 +145,184 @@ describe("active feed eligibility", () => {
     eligible: boolean;
   }>)("returns $eligible for $name", ({ overrides, eligible }) => {
     expect(isActiveFeedEligible({ ...activeFeedThread, ...overrides })).toBe(eligible);
+  });
+});
+
+describe("finishable thread descendants", () => {
+  const makeThread = (id: string, overrides: Partial<ThreadSummary> = {}): ThreadSummary => ({
+    ...activeFeedThread,
+    id,
+    relation: { kind: "session", sessionId: id },
+    ...overrides,
+  });
+
+  const workerChild = (
+    id: string,
+    parentThreadId: string,
+    overrides: Partial<ThreadSummary> = {},
+  ): ThreadSummary =>
+    makeThread(id, {
+      workerSession: {
+        name: `Worker ${id}`,
+        workerId: `worker-${id}`,
+        parentThreadId,
+      },
+      ...overrides,
+    });
+
+  const subagentChild = (
+    id: string,
+    parentThreadId: string,
+    overrides: Partial<ThreadSummary> = {},
+  ): ThreadSummary =>
+    makeThread(id, {
+      relation: {
+        kind: "subagent",
+        sessionId: id,
+        parentThreadId,
+        nickname: null,
+        role: null,
+      },
+      ...overrides,
+    });
+
+  it.each([
+    { name: "unread completed", overrides: { state: "completed", unread: true }, finishable: true },
+    { name: "unread failed", overrides: { state: "failed", unread: true }, finishable: true },
+    {
+      name: "unread interrupted",
+      overrides: { state: "interrupted", unread: true },
+      finishable: true,
+    },
+    { name: "read completed", overrides: { state: "completed", unread: false }, finishable: false },
+    {
+      name: "completed with queued messages",
+      overrides: { state: "completed", unread: true, queuedMessageCount: 1 },
+      finishable: false,
+    },
+    { name: "running", overrides: { state: "running", unread: true }, finishable: false },
+    { name: "queued", overrides: { state: "queued", unread: true }, finishable: false },
+    {
+      name: "needsAttention",
+      overrides: { state: "needsAttention", unread: true },
+      finishable: false,
+    },
+    { name: "idle", overrides: { state: "idle", unread: true }, finishable: false },
+    { name: "unavailable", overrides: { state: "unavailable", unread: true }, finishable: false },
+  ] satisfies Array<{
+    name: string;
+    overrides: Partial<ThreadSummary>;
+    finishable: boolean;
+  }>)("isFinishableThread returns $finishable for $name", ({ overrides, finishable }) => {
+    expect(isFinishableThread(makeThread("t", overrides))).toBe(finishable);
+  });
+
+  it("collects direct worker and subagent finishable children without including root", () => {
+    const root = makeThread("root", { state: "completed", unread: true });
+    const workerDone = workerChild("worker-done", "root", { state: "completed", unread: true });
+    const workerFailed = workerChild("worker-failed", "root", { state: "failed", unread: true });
+    const subagentDone = subagentChild("sub-done", "root", { state: "interrupted", unread: true });
+    const unrelated = makeThread("unrelated", { state: "completed", unread: true });
+
+    expect(
+      collectFinishableDescendantThreadIds("root", [
+        root,
+        workerDone,
+        workerFailed,
+        subagentDone,
+        unrelated,
+      ]),
+    ).toEqual(["worker-done", "worker-failed", "sub-done"]);
+  });
+
+  it("traverses multi-level descendants through already-finished and idle intermediaries", () => {
+    const root = makeThread("root", { state: "completed", unread: false });
+    const finishedMid = workerChild("mid-finished", "root", {
+      state: "completed",
+      unread: false,
+    });
+    const idleMid = workerChild("mid-idle", "root", { state: "idle", unread: false });
+    const grandchildA = workerChild("grand-a", "mid-finished", {
+      state: "completed",
+      unread: true,
+    });
+    const grandchildB = subagentChild("grand-b", "mid-idle", { state: "failed", unread: true });
+    const greatGrandchild = workerChild("great-grand", "grand-a", {
+      state: "interrupted",
+      unread: true,
+    });
+
+    expect(
+      collectFinishableDescendantThreadIds("root", [
+        root,
+        finishedMid,
+        idleMid,
+        grandchildA,
+        grandchildB,
+        greatGrandchild,
+      ]),
+    ).toEqual(["grand-a", "grand-b", "great-grand"]);
+  });
+
+  it("skips active, queued, pinned worker, and differently archived descendants", () => {
+    const root = makeThread("root", { state: "completed", unread: true, archived: false });
+    const running = workerChild("running", "root", { state: "running", unread: true });
+    const queuedState = workerChild("queued-state", "root", { state: "queued", unread: true });
+    const needsAttention = workerChild("attention", "root", {
+      state: "needsAttention",
+      unread: true,
+    });
+    const queuedMsg = workerChild("queued-msg", "root", {
+      state: "completed",
+      unread: true,
+      queuedMessageCount: 1,
+    });
+    const pinnedWorker = workerChild("pinned-worker", "root", {
+      state: "completed",
+      unread: true,
+      pinned: true,
+    });
+    const pinnedWorkerChild = workerChild("pinned-worker-child", "pinned-worker", {
+      state: "completed",
+      unread: true,
+    });
+    const archivedChild = workerChild("archived-child", "root", {
+      state: "completed",
+      unread: true,
+      archived: true,
+    });
+    const archivedSubagent = subagentChild("archived-sub", "root", {
+      state: "completed",
+      unread: true,
+      archived: true,
+    });
+    const finishable = workerChild("finishable", "root", { state: "completed", unread: true });
+
+    expect(
+      collectFinishableDescendantThreadIds("root", [
+        root,
+        running,
+        queuedState,
+        needsAttention,
+        queuedMsg,
+        pinnedWorker,
+        pinnedWorkerChild,
+        archivedChild,
+        archivedSubagent,
+        finishable,
+      ]),
+    ).toEqual(["finishable"]);
+  });
+
+  it("protects against parent cycles and self-parent links", () => {
+    const root = workerChild("root", "child-b", { state: "completed", unread: true });
+    const childA = workerChild("child-a", "root", { state: "completed", unread: true });
+    const childB = workerChild("child-b", "child-a", { state: "completed", unread: true });
+    const selfParent = workerChild("self", "self", { state: "completed", unread: true });
+
+    expect(
+      collectFinishableDescendantThreadIds("root", [root, childA, childB, selfParent]),
+    ).toEqual(["child-a", "child-b"]);
   });
 });
 

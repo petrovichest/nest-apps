@@ -25,6 +25,7 @@ import type {
 import {
   BROWSER_EXTENSION_WEBSOCKET_PATH,
   GEMINI_BROWSER_EXTENSION_ORIGIN,
+  collectFinishableDescendantThreadIds,
   mergeProjectDraft,
   pastedText,
   validPastedText,
@@ -824,13 +825,35 @@ export async function buildApp(engine: Engine, options: BuildAppOptions = {}) {
   for (const action of ["read", "viewed"] as const)
     app.put<{ Params: { id: string } }>(`/api/v1/threads/:id/${action}`, async (req) => {
       const summary = engine.thread(req.params.id).detail.summary;
-      if (object(req.body).observedUpdatedAt >= summary.updatedAt) {
+      const observedUpdatedAt = object(req.body).observedUpdatedAt;
+      let descendantIds: string[] = [];
+      if (
+        typeof observedUpdatedAt === "number" &&
+        Number.isFinite(observedUpdatedAt) &&
+        observedUpdatedAt >= summary.updatedAt
+      ) {
         summary.unseen = false;
-        if (action === "read") summary.unread = false;
+        if (action === "read") {
+          summary.unread = false;
+          descendantIds = collectFinishableDescendantThreadIds(
+            req.params.id,
+            Object.keys(engine.data.threads).map((id) => engine.summary(id)),
+          );
+          for (const descendantId of descendantIds) {
+            const descendant = engine.thread(descendantId).detail.summary;
+            descendant.unseen = false;
+            descendant.unread = false;
+          }
+        }
       }
-      await engine.saveThread(req.params.id);
+      if (descendantIds.length > 0) {
+        await engine.saveThreads([req.params.id, ...descendantIds]);
+      } else {
+        await engine.saveThread(req.params.id);
+      }
+      for (const descendantId of descendantIds) engine.changed(descendantId);
       engine.changed(summary.id);
-      return summary;
+      return engine.summary(summary.id);
     });
   app.put<{ Params: { id: string }; Querystring: { expectedUpdatedAt?: string } }>(
     "/api/v1/threads/:id/draft",

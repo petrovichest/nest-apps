@@ -13,7 +13,12 @@ import type {
   ServerFrame,
   ThreadDraft,
 } from "@codexnest/protocol";
-import { mergeProjectDraft, pastedText, validPastedText } from "@codexnest/protocol";
+import {
+  collectFinishableDescendantThreadIds,
+  mergeProjectDraft,
+  pastedText,
+  validPastedText,
+} from "@codexnest/protocol";
 import { readGitChanges } from "../../claude-server/src/git-changes";
 import { AppError, blankDraft, type Engine, object, text } from "./engine";
 import { OpenCodeError } from "./opencode";
@@ -442,10 +447,28 @@ export async function buildApp(engine: Engine) {
   for (const action of ["read", "viewed"] as const)
     app.put<{ Params: { id: string } }>(`/api/v1/threads/:id/${action}`, async (request) => {
       const thread = engine.thread(request.params.id);
-      if (object(request.body).observedUpdatedAt >= thread.summary.updatedAt) {
+      const observedUpdatedAt = object(request.body).observedUpdatedAt;
+      if (
+        typeof observedUpdatedAt === "number" &&
+        Number.isFinite(observedUpdatedAt) &&
+        observedUpdatedAt >= thread.summary.updatedAt
+      ) {
         thread.summary.unseen = false;
-        if (action === "read") thread.summary.unread = false;
+        let descendantIds: string[] = [];
+        if (action === "read") {
+          thread.summary.unread = false;
+          descendantIds = collectFinishableDescendantThreadIds(
+            request.params.id,
+            Object.keys(engine.data.threads).map((id) => engine.summary(id)),
+          );
+          for (const descendantId of descendantIds) {
+            const descendant = engine.thread(descendantId);
+            descendant.summary.unseen = false;
+            descendant.summary.unread = false;
+          }
+        }
         await engine.save();
+        for (const descendantId of descendantIds) engine.changed(descendantId);
         engine.changed(request.params.id);
       }
       return engine.summary(request.params.id);

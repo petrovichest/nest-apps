@@ -4064,6 +4064,96 @@ describe("Activity", () => {
     expect(api.interrupt).not.toHaveBeenCalled();
   });
 
+  it.each(["completed", "idle"] as const)(
+    "shows the finish action for a read %s parent when a descendant worker is finishable",
+    (parentState) => {
+      const api = threadApi();
+      const parent: ThreadSummary = {
+        ...summary,
+        id: "thread",
+        state: parentState,
+        unread: false,
+        updatedAt: 456,
+        workerSession: { name: "Тимлид" },
+      };
+      const finishableChild: ThreadSummary = {
+        ...summary,
+        id: "child-worker",
+        title: "Готовая подзадача",
+        state: "completed",
+        unread: true,
+        updatedAt: 500,
+        workerSession: { name: "Бэкенд", parentThreadId: parent.id },
+      };
+      const context = mockThreadConnection(api, parent);
+      context.state.snapshot.threads = [parent, finishableChild];
+
+      const view = renderThread();
+
+      const finish = screen.getByRole("button", { name: "Закончить" });
+      fireEvent.click(finish);
+      expect(api.markRead).toHaveBeenCalledExactlyOnceWith("thread", { observedUpdatedAt: 456 });
+
+      context.state.snapshot.threads = [parent, { ...finishableChild, unread: false }];
+      view.rerender(threadRoute());
+      expect(screen.queryByRole("button", { name: "Закончить" })).toBeNull();
+    },
+  );
+
+  it("hides the finish action for a read parent when descendants are running, pinned, or already read", () => {
+    const api = threadApi();
+    const parent: ThreadSummary = {
+      ...summary,
+      id: "thread",
+      state: "completed",
+      unread: false,
+      updatedAt: 456,
+      workerSession: { name: "Тимлид" },
+    };
+    const runningChild: ThreadSummary = {
+      ...summary,
+      id: "running-child",
+      title: "В работе",
+      state: "running",
+      unread: false,
+      workerSession: { name: "Фронтенд", parentThreadId: parent.id },
+    };
+    const pinnedChild: ThreadSummary = {
+      ...summary,
+      id: "pinned-child",
+      title: "Закреплённый работник",
+      state: "completed",
+      unread: true,
+      pinned: true,
+      workerSession: { name: "Контролёр", parentThreadId: parent.id },
+    };
+    const readChild: ThreadSummary = {
+      ...summary,
+      id: "read-child",
+      title: "Уже прочитан",
+      state: "completed",
+      unread: false,
+      workerSession: { name: "Ревьюер", parentThreadId: parent.id },
+    };
+    const context = mockThreadConnection(api, parent);
+    context.state.snapshot.threads = [parent, runningChild, pinnedChild, readChild];
+
+    const view = renderThread();
+    expect(screen.queryByRole("button", { name: "Закончить" })).toBeNull();
+
+    // Even with a finishable child, a queued message on the parent suppresses the finish button.
+    const finishableChild: ThreadSummary = {
+      ...readChild,
+      id: "finishable-child",
+      unread: true,
+    };
+    const parentWithQueue: ThreadSummary = { ...parent, queuedMessageCount: 1 };
+    context.state.snapshot.threads = [parentWithQueue, finishableChild];
+    context.state.details.thread.summary = parentWithQueue;
+    view.rerender(threadRoute());
+    expect(screen.queryByRole("button", { name: "Закончить" })).toBeNull();
+  });
+
   it("offers session copying in the actions menu without an eager request", () => {
     const api = threadApi();
     mockThreadConnection(api, summary);
