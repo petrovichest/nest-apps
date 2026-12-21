@@ -14,6 +14,7 @@ import {
   type ScheduledTaskNotificationPolicy,
   type ScheduledTaskProposalResponse,
   type ScheduledTaskRun,
+  type ScheduledTaskSessionOption,
   type ScheduledTaskSpec,
   type ScheduledTasksProjectRef,
   type ScheduledTasksResponse,
@@ -31,6 +32,7 @@ import { ActionLabel } from "./ActionLabel";
 import { Dialog } from "./Dialog";
 import {
   ArrowLeftIcon,
+  ArrowRightIcon,
   ChevronRightIcon,
   ModelIcon,
   PlayIcon,
@@ -70,10 +72,12 @@ type ScheduleFormState = {
   missedPolicy: ScheduledTaskMissedPolicy;
   notificationPolicy: ScheduledTaskNotificationPolicy;
   enabled: boolean;
-  assigneeKind: "session" | "worker";
+  assigneeKind: ScheduledTaskAssignee["kind"];
   model: string;
   reasoningEffort: string;
   workerId: string;
+  threadId: string;
+  threadTitle: string;
   memory: string;
 };
 
@@ -262,6 +266,8 @@ function createEmptyFormState(): ScheduleFormState {
     model: "",
     reasoningEffort: "",
     workerId: "",
+    threadId: "",
+    threadTitle: "",
     memory: "",
   };
 }
@@ -303,6 +309,10 @@ function formStateFromSpecAndFields(input: {
   if (input.assignee?.kind === "worker") {
     base.assigneeKind = "worker";
     base.workerId = input.assignee.workerId;
+  } else if (input.assignee?.kind === "existing_session") {
+    base.assigneeKind = "existing_session";
+    base.threadId = input.assignee.threadId;
+    base.threadTitle = input.assignee.threadTitle ?? "";
   } else if (input.assignee?.kind === "session") {
     base.assigneeKind = "session";
     base.model = input.assignee.settings?.model ?? "";
@@ -352,16 +362,51 @@ function buildScheduleSpec(
   };
 }
 
+function shortSessionId(threadId: string): string {
+  const trimmed = threadId.trim();
+  return trimmed.length > 16 ? `${trimmed.slice(0, 8)}…` : trimmed;
+}
+
+function resolveSessionTitle(
+  threadId: string,
+  threadTitle: string | undefined,
+  sessions?: readonly ScheduledTaskSessionOption[],
+): string {
+  const live = sessions?.find((session) => session.id === threadId)?.title.trim();
+  if (live) return live;
+  const fallback = threadTitle?.trim();
+  if (fallback) return fallback;
+  return shortSessionId(threadId);
+}
+
 function buildAssignee(
   form: ScheduleFormState,
   t: Translate,
   baseSettings?: SessionSettings,
+  sessions?: readonly ScheduledTaskSessionOption[],
 ): { assignee: ScheduledTaskAssignee } | { error: string } {
   if (form.assigneeKind === "worker") {
     if (!form.workerId.trim()) {
       return { error: t("Выберите работника проекта.") };
     }
     return { assignee: { kind: "worker", workerId: form.workerId.trim() } };
+  }
+  if (form.assigneeKind === "existing_session") {
+    const threadId = form.threadId.trim();
+    if (!threadId) {
+      return { error: t("Выберите существующую сессию.") };
+    }
+    const matchedTitle =
+      sessions?.find((session) => session.id === threadId)?.title.trim() ||
+      form.threadTitle.trim() ||
+      undefined;
+    return {
+      assignee: {
+        kind: "existing_session",
+        threadId,
+        ...(matchedTitle ? { threadTitle: matchedTitle } : {}),
+      },
+    };
   }
   const hasBaseSettings = Boolean(baseSettings);
   if (!hasBaseSettings && !form.model && !form.reasoningEffort) {
@@ -418,6 +463,9 @@ function sessionSettingsEqual(a?: SessionSettings, b?: SessionSettings): boolean
 function assigneesEqual(a: ScheduledTaskAssignee, b: ScheduledTaskAssignee): boolean {
   if (a.kind !== b.kind) return false;
   if (a.kind === "worker" && b.kind === "worker") return a.workerId === b.workerId;
+  if (a.kind === "existing_session" && b.kind === "existing_session") {
+    return a.threadId === b.threadId;
+  }
   if (a.kind === "session" && b.kind === "session") {
     return sessionSettingsEqual(a.settings, b.settings);
   }
@@ -455,7 +503,8 @@ function formsEqual(a: ScheduleFormState, b: ScheduleFormState): boolean {
     a.assigneeKind === b.assigneeKind &&
     a.model === b.model &&
     a.reasoningEffort === b.reasoningEffort &&
-    a.workerId === b.workerId
+    a.workerId === b.workerId &&
+    a.threadId === b.threadId
   );
 }
 
@@ -511,6 +560,56 @@ function notificationPolicyLabel(policy: ScheduledTaskNotificationPolicy, t: Tra
     case "never":
       return t("Не уведомлять");
   }
+}
+
+function SessionOpenLink({ url, label }: { url: string; label?: string }) {
+  const { t } = useI18n();
+  const internalPath = resolveInternalPath(url);
+  const text = label ?? t("Открыть сессию");
+  return internalPath ? (
+    <Link className="schedules-run-link" to={internalPath}>
+      <span>{text}</span>
+      <ChevronRightIcon />
+    </Link>
+  ) : (
+    <a className="schedules-run-link" href={url} target="_blank" rel="noopener noreferrer">
+      <span>{text}</span>
+      <ChevronRightIcon />
+    </a>
+  );
+}
+
+function buildSessionPickerOptions(
+  projectSessions: readonly ScheduledTaskSessionOption[],
+  allSessions: readonly ScheduledTaskSessionOption[],
+  currentThreadId: string,
+  currentThreadTitle: string,
+  t: Translate,
+  language: UiLanguage,
+): SearchablePickerOption[] {
+  const formatOption = (session: ScheduledTaskSessionOption): SearchablePickerOption => {
+    const time = formatDateTime(session.updatedAt, language);
+    return {
+      value: session.id,
+      label: session.title.trim() || shortSessionId(session.id),
+      description: session.archived ? `${t("В архиве")} · ${time}` : time,
+    };
+  };
+  const items = projectSessions.map(formatOption);
+  const trimmedId = currentThreadId.trim();
+  if (trimmedId && !projectSessions.some((session) => session.id === trimmedId)) {
+    const inAll = allSessions.find((session) => session.id === trimmedId);
+    if (inAll) {
+      items.unshift(formatOption(inAll));
+    } else {
+      items.unshift({
+        value: trimmedId,
+        label: currentThreadTitle.trim() || shortSessionId(trimmedId),
+        description: t("Выбранная сессия (не найдена в списке)"),
+      });
+    }
+  }
+  return items;
 }
 
 function localizedError(language: UiLanguage, cause: unknown): string {
@@ -687,6 +786,19 @@ export function SchedulesPage({
     [projectFilterId, projectRefs, projects],
   );
 
+  const allSessions = useMemo(() => data?.sessions ?? [], [data?.sessions]);
+
+  function sessionsForProject(
+    projectKey: string,
+    projectPath: string,
+  ): ScheduledTaskSessionOption[] {
+    return allSessions.filter(
+      (session) =>
+        (session.projectKey !== null && session.projectKey === projectKey) ||
+        (session.projectPath !== null && session.projectPath === projectPath),
+    );
+  }
+
   function workersForProject(projectKey: string, projectId: string | null): WorkerProfile[] {
     if (projectId) {
       const byId = workersByProjectId.get(projectId);
@@ -701,7 +813,10 @@ export function SchedulesPage({
     return workers.find((worker) => worker.id === workerId)?.name ?? workerId;
   }
 
-  function assigneeSummary(task: ScheduledTask): { icon: "worker" | "model"; text: string } {
+  function assigneeSummary(task: ScheduledTask): {
+    icon: "worker" | "model" | "existing_session";
+    text: string;
+  } {
     if (task.assignee.kind === "worker") {
       return {
         icon: "worker",
@@ -709,9 +824,14 @@ export function SchedulesPage({
       };
     }
     if (task.assignee.kind === "existing_session") {
+      const title = resolveSessionTitle(
+        task.assignee.threadId,
+        task.assignee.threadTitle,
+        task.provider === currentProvider ? allSessions : undefined,
+      );
       return {
-        icon: "model",
-        text: task.assignee.threadTitle || task.assignee.threadId,
+        icon: "existing_session",
+        text: t("В сессию: {{title}}", { title }),
       };
     }
     const modelId = task.assignee.settings?.model;
@@ -994,7 +1114,13 @@ export function SchedulesPage({
                                 {PROVIDER_NAMES[task.provider]}
                               </span>
                               <span className="schedule-assignee-label">
-                                {assignee.icon === "worker" ? <WorkerIcon /> : <ModelIcon />}
+                                {assignee.icon === "worker" ? (
+                                  <WorkerIcon />
+                                ) : assignee.icon === "existing_session" ? (
+                                  <ArrowRightIcon />
+                                ) : (
+                                  <ModelIcon />
+                                )}
                                 <span>{assignee.text}</span>
                               </span>
                             </div>
@@ -1064,6 +1190,8 @@ export function SchedulesPage({
                 projectRefs={projectRefs}
                 workersForProject={workersForProject}
                 workerNameFor={workerNameFor}
+                allSessions={allSessions}
+                sessionsForProject={sessionsForProject}
                 onBack={closeDetail}
                 onApproved={(result) => {
                   reload();
@@ -1087,6 +1215,8 @@ export function SchedulesPage({
                 currentProvider={currentProvider}
                 models={models}
                 workersForProject={workersForProject}
+                allSessions={allSessions}
+                sessionsForProject={sessionsForProject}
                 onBack={closeDetail}
                 onCreated={(task) => {
                   replaceTaskInState(task);
@@ -1108,6 +1238,8 @@ export function SchedulesPage({
                   selectedTask.projectKey,
                   projectRefByKey.get(selectedTask.projectKey)?.projectId ?? null,
                 )}
+                sessions={sessionsForProject(selectedTask.projectKey, selectedTask.projectPath)}
+                allSessions={allSessions}
                 workerNameFor={workerNameFor}
                 initialTransferOpen={focusTransferForId === selectedTask.id}
                 onBack={closeDetail}
@@ -1151,10 +1283,15 @@ function ScheduleFields({
   onChange,
   models,
   workers,
+  sessions,
+  allSessions,
   disabled = false,
   lockSessionModel = false,
   allowForeignSessionReturn = false,
+  allowForeignExistingSessionReturn = false,
   foreignProviderName,
+  existingSessionUrl,
+  initialExistingThreadId,
   includeMemory = false,
 }: {
   idPrefix: string;
@@ -1162,10 +1299,15 @@ function ScheduleFields({
   onChange(updater: (current: ScheduleFormState) => ScheduleFormState): void;
   models: ModelOption[];
   workers: WorkerProfile[];
+  sessions: readonly ScheduledTaskSessionOption[];
+  allSessions: readonly ScheduledTaskSessionOption[];
   disabled?: boolean;
   lockSessionModel?: boolean;
   allowForeignSessionReturn?: boolean;
+  allowForeignExistingSessionReturn?: boolean;
   foreignProviderName?: string;
+  existingSessionUrl?: string | null;
+  initialExistingThreadId?: string;
   includeMemory?: boolean;
 }) {
   const { language, t } = useI18n();
@@ -1196,6 +1338,37 @@ function ScheduleFields({
     }
     return items;
   }, [form.workerId, workers]);
+
+  const sessionOptions: SearchablePickerOption[] = useMemo(
+    () =>
+      buildSessionPickerOptions(
+        sessions,
+        allSessions,
+        form.threadId,
+        form.threadTitle,
+        t,
+        language,
+      ),
+    [allSessions, form.threadId, form.threadTitle, language, sessions, t],
+  );
+
+  const selectedSession = useMemo(
+    () => (form.threadId ? allSessions.find((session) => session.id === form.threadId) : undefined),
+    [allSessions, form.threadId],
+  );
+
+  const resolvedSessionLinkUrl = useMemo(() => {
+    if (form.assigneeKind !== "existing_session" || !form.threadId.trim()) return null;
+    if (lockSessionModel) return existingSessionUrl ?? null;
+    if (existingSessionUrl && form.threadId === initialExistingThreadId) return existingSessionUrl;
+    return `/threads/${encodeURIComponent(form.threadId.trim())}`;
+  }, [
+    existingSessionUrl,
+    form.assigneeKind,
+    form.threadId,
+    initialExistingThreadId,
+    lockSessionModel,
+  ]);
 
   const memoryBytes = includeMemory ? utf8ByteLength(form.memory) : 0;
 
@@ -1514,6 +1687,26 @@ function ScheduleFields({
           >
             {t("Работник проекта")}
           </button>
+          <button
+            type="button"
+            disabled={disabled || (lockSessionModel && !allowForeignExistingSessionReturn)}
+            aria-pressed={form.assigneeKind === "existing_session"}
+            onClick={() =>
+              onChange((current) => {
+                const fallbackSession = !lockSessionModel ? sessions[0] : undefined;
+                return {
+                  ...current,
+                  assigneeKind: "existing_session",
+                  threadId: current.threadId || fallbackSession?.id || "",
+                  threadTitle: current.threadId
+                    ? current.threadTitle
+                    : (fallbackSession?.title ?? ""),
+                };
+              })
+            }
+          >
+            {t("Существующая сессия")}
+          </button>
         </div>
         {lockSessionModel && foreignProviderName && form.assigneeKind === "session" && (
           <p className="schedules-field-hint">
@@ -1593,6 +1786,75 @@ function ScheduleFields({
         </div>
       )}
 
+      {form.assigneeKind === "existing_session" &&
+        (lockSessionModel ? (
+          <div className="schedules-field">
+            <div className="schedules-foreign-session">
+              <span className="schedules-diff-field">
+                {foreignProviderName
+                  ? t("Целевая сессия ({{app}})", { app: foreignProviderName })
+                  : t("Существующая сессия")}
+              </span>
+              <span className="schedules-diff-after">
+                {resolveSessionTitle(form.threadId, form.threadTitle)}
+              </span>
+              {resolvedSessionLinkUrl && <SessionOpenLink url={resolvedSessionLinkUrl} />}
+            </div>
+            {foreignProviderName && (
+              <p className="schedules-field-hint">
+                {t(
+                  "Сессия принадлежит {{app}}. Перенесите задачу в текущее приложение, чтобы выбрать локальную сессию.",
+                  { app: foreignProviderName },
+                )}
+              </p>
+            )}
+          </div>
+        ) : (
+          <div className="schedules-field">
+            <label htmlFor={`${idPrefix}-session`}>{t("Существующая сессия")}</label>
+            {sessionOptions.length > 0 ? (
+              <>
+                <SearchablePicker
+                  id={`${idPrefix}-session`}
+                  label={t("Существующая сессия")}
+                  searchPlaceholder={t("Найти сессию")}
+                  emptyText={t("Сессии не найдены")}
+                  options={sessionOptions}
+                  value={form.threadId}
+                  placeholder={t("Выберите сессию")}
+                  disabled={disabled}
+                  onChange={(threadId) => {
+                    const matched = allSessions.find((session) => session.id === threadId);
+                    onChange((current) => ({
+                      ...current,
+                      threadId,
+                      threadTitle: matched?.title ?? "",
+                    }));
+                  }}
+                />
+                <div className="schedules-session-meta-row">
+                  <p className="schedules-field-hint">
+                    {selectedSession?.archived
+                      ? t(
+                          "Эта сессия в архиве. При срабатывании задача автоматически доставит сообщение и вернёт сессию из архива.",
+                        )
+                      : t(
+                          "Сообщение будет доставлено в выбранную сессию. Если она окажется в архиве, задача автоматически разархивирует её.",
+                        )}
+                  </p>
+                  {resolvedSessionLinkUrl && <SessionOpenLink url={resolvedSessionLinkUrl} />}
+                </div>
+              </>
+            ) : (
+              <p className="schedules-field-hint">
+                {t(
+                  "В этом проекте пока нет сессий. Создайте сессию или выберите другой тип исполнителя.",
+                )}
+              </p>
+            )}
+          </div>
+        ))}
+
       <div className="schedules-toggle-row">
         <div className="schedules-toggle-copy">
           <span>{t("Задача включена")}</span>
@@ -1652,6 +1914,8 @@ function CreateSchedulePanel({
   currentProvider,
   models,
   workersForProject,
+  allSessions,
+  sessionsForProject,
   onBack,
   onCreated,
 }: {
@@ -1661,6 +1925,8 @@ function CreateSchedulePanel({
   currentProvider: KanbanProvider;
   models: ModelOption[];
   workersForProject(projectKey: string, projectId: string | null): WorkerProfile[];
+  allSessions: readonly ScheduledTaskSessionOption[];
+  sessionsForProject(projectKey: string, projectPath: string): ScheduledTaskSessionOption[];
   onBack(): void;
   onCreated(task: ScheduledTask): void;
 }) {
@@ -1690,6 +1956,9 @@ function CreateSchedulePanel({
   const projectWorkers = selectedProject
     ? workersForProject(selectedProject.projectKey, selectedProject.projectId)
     : [];
+  const projectSessions = selectedProject
+    ? sessionsForProject(selectedProject.projectKey, selectedProject.projectPath)
+    : [];
 
   async function submit() {
     if (!selectedProject) {
@@ -1709,7 +1978,7 @@ function CreateSchedulePanel({
       setError(specResult.error);
       return;
     }
-    const assigneeResult = buildAssignee(form, t);
+    const assigneeResult = buildAssignee(form, t, undefined, allSessions);
     if ("error" in assigneeResult) {
       setError(assigneeResult.error);
       return;
@@ -1784,7 +2053,12 @@ function CreateSchedulePanel({
               disabled={busy}
               onChange={(projectKey) => {
                 setSelectedProjectKey(projectKey);
-                setForm((current) => ({ ...current, workerId: "" }));
+                setForm((current) => ({
+                  ...current,
+                  workerId: "",
+                  threadId: "",
+                  threadTitle: "",
+                }));
               }}
             />
           ) : (
@@ -1800,6 +2074,8 @@ function CreateSchedulePanel({
           onChange={setForm}
           models={models}
           workers={projectWorkers}
+          sessions={projectSessions}
+          allSessions={allSessions}
           disabled={busy}
           includeMemory
         />
@@ -1828,6 +2104,8 @@ function ScheduleDetailPanel({
   currentProvider,
   models,
   workers,
+  sessions,
+  allSessions,
   workerNameFor,
   initialTransferOpen,
   onBack,
@@ -1839,6 +2117,8 @@ function ScheduleDetailPanel({
   currentProvider: KanbanProvider;
   models: ModelOption[];
   workers: WorkerProfile[];
+  sessions: readonly ScheduledTaskSessionOption[];
+  allSessions: readonly ScheduledTaskSessionOption[];
   workerNameFor(projectKey: string, workerId: string): string;
   initialTransferOpen: boolean;
   onBack(): void;
@@ -1880,7 +2160,7 @@ function ScheduleDetailPanel({
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [transferOpen, setTransferOpen] = useState(initialTransferOpen);
   const [transferring, setTransferring] = useState(false);
-  const [transferKind, setTransferKind] = useState<"session" | "worker">(
+  const [transferKind, setTransferKind] = useState<ScheduledTaskAssignee["kind"]>(
     task.assignee.kind === "worker" ? "worker" : "session",
   );
   const [transferModel, setTransferModel] = useState("");
@@ -1888,6 +2168,7 @@ function ScheduleDetailPanel({
   const [transferWorkerId, setTransferWorkerId] = useState(
     task.assignee.kind === "worker" ? task.assignee.workerId : (workers[0]?.id ?? ""),
   );
+  const [transferThreadId, setTransferThreadId] = useState(sessions[0]?.id ?? "");
   const [error, setError] = useState<string>();
   const [statusMessage, setStatusMessage] = useState<string>();
   const [memoryMessage, setMemoryMessage] = useState<string>();
@@ -1935,6 +2216,15 @@ function ScheduleDetailPanel({
       })),
     [workers],
   );
+  const transferSessionOptions: SearchablePickerOption[] = useMemo(
+    () => buildSessionPickerOptions(sessions, allSessions, transferThreadId, "", t, language),
+    [allSessions, language, sessions, t, transferThreadId],
+  );
+  const transferSelectedSession = useMemo(
+    () =>
+      transferThreadId ? allSessions.find((session) => session.id === transferThreadId) : undefined,
+    [allSessions, transferThreadId],
+  );
 
   async function saveTask() {
     if (!form.name.trim()) {
@@ -1954,7 +2244,7 @@ function ScheduleDetailPanel({
     let assigneePayload: ScheduledTaskAssignee | undefined;
     if (!isForeign || form.assigneeKind === "worker") {
       const baseSettings = task.assignee.kind === "session" ? task.assignee.settings : undefined;
-      const assigneeResult = buildAssignee(form, t, baseSettings);
+      const assigneeResult = buildAssignee(form, t, baseSettings, allSessions);
       if ("error" in assigneeResult) {
         setError(assigneeResult.error);
         return;
@@ -2002,6 +2292,18 @@ function ScheduleDetailPanel({
         return;
       }
       assignee = { kind: "worker", workerId: transferWorkerId };
+    } else if (transferKind === "existing_session") {
+      const threadId = transferThreadId.trim();
+      if (!threadId) {
+        setError(t("Выберите существующую сессию."));
+        return;
+      }
+      const matchedTitle = allSessions.find((session) => session.id === threadId)?.title.trim();
+      assignee = {
+        kind: "existing_session",
+        threadId,
+        ...(matchedTitle ? { threadTitle: matchedTitle } : {}),
+      };
     } else {
       const settings: SessionSettings | undefined =
         transferModel || transferEffort
@@ -2189,6 +2491,17 @@ function ScheduleDetailPanel({
                   >
                     {t("Работник проекта")}
                   </button>
+                  <button
+                    type="button"
+                    disabled={transferring}
+                    aria-pressed={transferKind === "existing_session"}
+                    onClick={() => {
+                      setTransferKind("existing_session");
+                      if (!transferThreadId && sessions[0]) setTransferThreadId(sessions[0].id);
+                    }}
+                  >
+                    {t("Существующая сессия")}
+                  </button>
                 </div>
               </div>
 
@@ -2229,7 +2542,7 @@ function ScheduleDetailPanel({
                     </select>
                   </div>
                 </div>
-              ) : (
+              ) : transferKind === "worker" ? (
                 <div className="schedules-field">
                   <label htmlFor={`${idPrefix}-transfer-worker`}>{t("Работник проекта")}</label>
                   {transferWorkerOptions.length > 0 ? (
@@ -2247,6 +2560,40 @@ function ScheduleDetailPanel({
                   ) : (
                     <p className="schedules-field-hint">
                       {t("В этом проекте пока нет работников.")}
+                    </p>
+                  )}
+                </div>
+              ) : (
+                <div className="schedules-field">
+                  <label htmlFor={`${idPrefix}-transfer-session`}>{t("Существующая сессия")}</label>
+                  {transferSessionOptions.length > 0 ? (
+                    <>
+                      <SearchablePicker
+                        id={`${idPrefix}-transfer-session`}
+                        label={t("Существующая сессия")}
+                        searchPlaceholder={t("Найти сессию")}
+                        emptyText={t("Сессии не найдены")}
+                        options={transferSessionOptions}
+                        value={transferThreadId}
+                        placeholder={t("Выберите сессию")}
+                        disabled={transferring}
+                        onChange={setTransferThreadId}
+                      />
+                      <p className="schedules-field-hint">
+                        {transferSelectedSession?.archived
+                          ? t(
+                              "Эта сессия в архиве. При срабатывании задача автоматически доставит сообщение и вернёт сессию из архива.",
+                            )
+                          : t(
+                              "Сообщение будет доставлено в выбранную сессию. Если она окажется в архиве, задача автоматически разархивирует её.",
+                            )}
+                      </p>
+                    </>
+                  ) : (
+                    <p className="schedules-field-hint">
+                      {t(
+                        "В этом проекте пока нет сессий. Создайте сессию или выберите другой тип исполнителя.",
+                      )}
                     </p>
                   )}
                 </div>
@@ -2292,10 +2639,17 @@ function ScheduleDetailPanel({
           onChange={setForm}
           models={models}
           workers={workers}
+          sessions={sessions}
+          allSessions={allSessions}
           disabled={saving}
           lockSessionModel={isForeign}
           allowForeignSessionReturn={task.assignee.kind === "session"}
+          allowForeignExistingSessionReturn={task.assignee.kind === "existing_session"}
           foreignProviderName={PROVIDER_NAMES[task.provider]}
+          existingSessionUrl={task.assigneeSessionUrl}
+          initialExistingThreadId={
+            task.assignee.kind === "existing_session" ? task.assignee.threadId : undefined
+          }
         />
         <div className="schedules-actions-row">
           <button
@@ -2369,7 +2723,6 @@ function ScheduleDetailPanel({
         ) : (
           <ul className="schedules-runs-list" role="list">
             {task.runs.map((run) => {
-              const internalPath = run.sessionUrl ? resolveInternalPath(run.sessionUrl) : null;
               const executorLabel = run.workerId
                 ? workerNameFor(task.projectKey, run.workerId)
                 : run.model
@@ -2397,23 +2750,7 @@ function ScheduleDetailPanel({
                   </div>
                   {run.summary && <p className="schedules-run-summary">{run.summary}</p>}
                   {run.error && <p className="schedules-run-error">{run.error}</p>}
-                  {run.sessionUrl &&
-                    (internalPath ? (
-                      <Link className="schedules-run-link" to={internalPath}>
-                        <span>{t("Открыть сессию")}</span>
-                        <ChevronRightIcon />
-                      </Link>
-                    ) : (
-                      <a
-                        className="schedules-run-link"
-                        href={run.sessionUrl}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                      >
-                        <span>{t("Открыть сессию")}</span>
-                        <ChevronRightIcon />
-                      </a>
-                    ))}
+                  {run.sessionUrl && <SessionOpenLink url={run.sessionUrl} />}
                 </li>
               );
             })}
@@ -2478,6 +2815,8 @@ function ProposalReviewPanel({
   projectRefs,
   workersForProject,
   workerNameFor,
+  allSessions,
+  sessionsForProject,
   onBack,
   onApproved,
   onRejected,
@@ -2488,6 +2827,8 @@ function ProposalReviewPanel({
   projectRefs: ScheduledTasksProjectRef[];
   workersForProject(projectKey: string, projectId: string | null): WorkerProfile[];
   workerNameFor(projectKey: string, workerId: string): string;
+  allSessions: readonly ScheduledTaskSessionOption[];
+  sessionsForProject(projectKey: string, projectPath: string): ScheduledTaskSessionOption[];
   onBack(): void;
   onApproved(
     result:
@@ -2551,6 +2892,9 @@ function ProposalReviewPanel({
   const projectWorkers = proposal
     ? workersForProject(proposal.projectKey, projectRef?.projectId ?? null)
     : [];
+  const projectSessions = proposal
+    ? sessionsForProject(proposal.projectKey, projectRef?.projectPath ?? proposal.projectPath)
+    : [];
 
   const diffRows = useMemo(() => {
     if (!proposal || proposal.action !== "update" || !targetTask || !proposal.draft) return [];
@@ -2597,16 +2941,22 @@ function ProposalReviewPanel({
       });
     }
     if (draft.assignee !== undefined) {
-      const formatAssignee = (assignee: ScheduledTaskAssignee) =>
+      const formatAssignee = (assignee: ScheduledTaskAssignee, isLocalProvider: boolean) =>
         assignee.kind === "worker"
           ? `${t("Работник проекта")}: ${workerNameFor(targetTask.projectKey, assignee.workerId)}`
           : assignee.kind === "existing_session"
-            ? assignee.threadTitle || assignee.threadId
+            ? t("В сессию: {{title}}", {
+                title: resolveSessionTitle(
+                  assignee.threadId,
+                  assignee.threadTitle,
+                  isLocalProvider ? allSessions : undefined,
+                ),
+              })
             : assignee.settings?.model
               ? `${t("Обычная сессия")}: ${assignee.settings.model}`
               : t("Обычная сессия");
-      const before = formatAssignee(targetTask.assignee);
-      const after = formatAssignee(draft.assignee);
+      const before = formatAssignee(targetTask.assignee, targetTask.provider === currentProvider);
+      const after = formatAssignee(draft.assignee, proposal.provider === currentProvider);
       if (before !== after) {
         rows.push({ field: t("Исполнитель задачи"), before, after });
       }
@@ -2619,7 +2969,7 @@ function ProposalReviewPanel({
       });
     }
     return rows;
-  }, [language, proposal, t, targetTask, workerNameFor]);
+  }, [allSessions, currentProvider, language, proposal, t, targetTask, workerNameFor]);
 
   const isForeignProposal = Boolean(proposal && proposal.provider !== currentProvider);
   const initialAssignee = proposal?.draft?.assignee ?? targetTask?.assignee;
@@ -2679,7 +3029,7 @@ function ProposalReviewPanel({
       if (!isForeignProposal || form.assigneeKind === "worker") {
         const baseSettings =
           initialAssignee?.kind === "session" ? initialAssignee.settings : undefined;
-        const assigneeResult = buildAssignee(form, t, baseSettings);
+        const assigneeResult = buildAssignee(form, t, baseSettings, allSessions);
         if ("error" in assigneeResult) {
           setError(assigneeResult.error);
           return;
@@ -2780,7 +3130,21 @@ function ProposalReviewPanel({
                   <span className="schedules-field-hint">
                     {describeSchedule(targetTask.schedule, t, language)}
                   </span>
+                  {targetTask.assignee.kind === "existing_session" && (
+                    <span className="schedules-field-hint">
+                      {t("В сессию: {{title}}", {
+                        title: resolveSessionTitle(
+                          targetTask.assignee.threadId,
+                          targetTask.assignee.threadTitle,
+                          targetTask.provider === currentProvider ? allSessions : undefined,
+                        ),
+                      })}
+                    </span>
+                  )}
                   <p className="schedules-run-summary">{targetTask.prompt}</p>
+                  {targetTask.assigneeSessionUrl && (
+                    <SessionOpenLink url={targetTask.assigneeSessionUrl} />
+                  )}
                 </div>
               ) : (
                 <p className="schedules-field-hint">{t("Целевая задача больше не найдена.")}</p>
@@ -2848,10 +3212,25 @@ function ProposalReviewPanel({
                 onChange={setForm}
                 models={models}
                 workers={projectWorkers}
+                sessions={projectSessions}
+                allSessions={allSessions}
                 disabled={busy !== null || updateMissingTarget}
                 lockSessionModel={isForeignProposal}
                 allowForeignSessionReturn={!initialAssignee || initialAssignee.kind === "session"}
+                allowForeignExistingSessionReturn={initialAssignee?.kind === "existing_session"}
                 foreignProviderName={PROVIDER_NAMES[proposal.provider]}
+                existingSessionUrl={
+                  initialAssignee?.kind === "existing_session" &&
+                  targetTask?.assignee.kind === "existing_session" &&
+                  targetTask.assignee.threadId === initialAssignee.threadId
+                    ? targetTask.assigneeSessionUrl
+                    : null
+                }
+                initialExistingThreadId={
+                  initialAssignee?.kind === "existing_session"
+                    ? initialAssignee.threadId
+                    : undefined
+                }
                 includeMemory
               />
 

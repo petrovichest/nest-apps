@@ -222,6 +222,23 @@ describe("interface localization", () => {
     ).toMatch(
       /Память задачи занимает 70[\s\u00a0]000 байт и превышает лимит 65[\s\u00a0]536 байт\./,
     );
+    expect(translate("en", "Существующая сессия")).toBe("Existing session");
+    expect(translate("en", "В сессию: {{title}}", { title: "Release chat" })).toBe(
+      "Into session: Release chat",
+    );
+    expect(translate("en", "Выберите существующую сессию.")).toBe("Select an existing session.");
+    expect(localizeKnownServerText("ru", "Target session was not found in this application")).toBe(
+      "Целевая сессия не найдена в этом приложении",
+    );
+    expect(
+      localizeKnownServerText("ru", "Scheduled task target must be a standalone session"),
+    ).toBe("Целью задачи может быть только обычная самостоятельная сессия");
+    expect(
+      localizeKnownServerText(
+        "ru",
+        "schedule_self_update cannot change assignee; use schedule_propose_update instead",
+      ),
+    ).toBe("schedule_self_update не может менять исполнителя; используйте schedule_propose_update");
   });
 
   it("localizes reserve account labels and auto-switch description", () => {

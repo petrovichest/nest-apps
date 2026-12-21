@@ -459,6 +459,7 @@ button.schedule-task-select {
 
 .schedules-segmented button {
   min-height: var(--control-height);
+  max-width: 100%;
   padding-inline: var(--space-3);
   color: var(--color-muted-strong);
   font-size: var(--text-label);
@@ -731,6 +732,30 @@ button.schedule-task-select {
 .schedules-diff-after {
   color: var(--color-ink-strong);
   overflow-wrap: anywhere;
+}
+
+.schedules-session-meta-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.schedules-session-meta-row .schedules-field-hint {
+  flex: 1 1 220px;
+}
+
+.schedules-foreign-session {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--space-1);
+  padding: var(--space-3) var(--space-4);
+  border-radius: var(--chat-radius-card);
+  background: var(--color-floating);
+  box-shadow: var(--chat-inner-shadow);
+  font-size: var(--text-small);
 }
 
 .task-model-trigger.schedule-picker-trigger {

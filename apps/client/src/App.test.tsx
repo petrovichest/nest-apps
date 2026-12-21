@@ -6841,7 +6841,9 @@ function mockConnection(
     // A board without tasks: every session of the project is listed under Sessions.
     readKanban: vi.fn().mockResolvedValue({ ...taskBoard(), cards: [], runs: [] }),
     createKanbanCard: vi.fn().mockResolvedValue({ ...taskBoard(), cards: [], runs: [] }),
-    listSchedules: vi.fn().mockResolvedValue({ provider: "codex", projects: [], tasks: [] }),
+    listSchedules: vi
+      .fn()
+      .mockResolvedValue({ provider: "codex", projects: [], tasks: [], sessions: [] }),
     workerCatalogue: vi.fn().mockResolvedValue({ common: [], projects: [] }),
     updateThreadDraft: vi.fn().mockImplementation(async (_id, draft) => ({
       ...draft,

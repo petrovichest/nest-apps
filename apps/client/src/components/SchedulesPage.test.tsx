@@ -6,6 +6,7 @@ import type {
   Project,
   ScheduledTask,
   ScheduledTaskProposalResponse,
+  ScheduledTaskSessionOption,
   ScheduledTasksResponse,
   WorkerCatalogue,
 } from "@codexnest/protocol";
@@ -156,7 +157,37 @@ function makeTask(overrides: Partial<ScheduledTask> = {}): ScheduledTask {
   };
 }
 
-function makeListResponse(tasks: ScheduledTask[]): ScheduledTasksResponse {
+const defaultSessions: ScheduledTaskSessionOption[] = [
+  {
+    id: "sess-alpha-active",
+    title: "Релизный дежурный",
+    projectKey: "key-alpha",
+    projectPath: "/work/alpha",
+    archived: false,
+    updatedAt: Date.UTC(2026, 11, 21, 9, 0, 0),
+  },
+  {
+    id: "sess-alpha-archived",
+    title: "Старый разбор логов",
+    projectKey: "key-alpha",
+    projectPath: "/work/alpha",
+    archived: true,
+    updatedAt: Date.UTC(2026, 11, 10, 8, 30, 0),
+  },
+  {
+    id: "sess-beta-active",
+    title: "Beta мониторинг",
+    projectKey: "key-beta",
+    projectPath: "/work/beta",
+    archived: false,
+    updatedAt: Date.UTC(2026, 11, 21, 7, 15, 0),
+  },
+];
+
+function makeListResponse(
+  tasks: ScheduledTask[],
+  sessions: ScheduledTaskSessionOption[] = defaultSessions,
+): ScheduledTasksResponse {
   return {
     provider: "codex",
     projects: [
@@ -174,13 +205,16 @@ function makeListResponse(tasks: ScheduledTask[]): ScheduledTasksResponse {
       },
     ],
     tasks,
-    sessions: [],
+    sessions,
   };
 }
 
-function mockApi(tasks: ScheduledTask[] = [makeTask()]) {
+function mockApi(
+  tasks: ScheduledTask[] = [makeTask()],
+  sessions: ScheduledTaskSessionOption[] = defaultSessions,
+) {
   const api = {
-    listSchedules: vi.fn().mockResolvedValue(makeListResponse(tasks)),
+    listSchedules: vi.fn().mockResolvedValue(makeListResponse(tasks, sessions)),
     readSchedule: vi.fn().mockImplementation(async (id: string) => {
       const found = tasks.find((task) => task.id === id);
       if (!found) throw new Error("Scheduled task not found");
@@ -939,5 +973,263 @@ describe("SchedulesPage", () => {
       target: { value: "0 9 * * *" },
     });
     expect(customBtn).toHaveAttribute("aria-pressed", "true");
+  });
+
+  it("creates an existing_session task via SearchablePicker, shows archived unarchive hint, and validates empty selection", async () => {
+    // 1. Validation when project has no sessions
+    const emptyApi = mockApi([], []);
+    const first = renderSchedules("/schedules");
+    await screen.findByText("Задач по расписанию пока нет");
+
+    fireEvent.click(screen.getAllByRole("button", { name: "Новая задача" })[0]!);
+    fireEvent.change(screen.getByLabelText("Название"), { target: { value: "В сессию" } });
+    fireEvent.change(screen.getByLabelText("Промпт"), { target: { value: "Отправь напоминание" } });
+    fireEvent.click(screen.getByRole("button", { name: "Существующая сессия" }));
+    expect(
+      screen.getByText(
+        "В этом проекте пока нет сессий. Создайте сессию или выберите другой тип исполнителя.",
+      ),
+    ).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Создать задачу" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Выберите существующую сессию.");
+    expect(emptyApi.createSchedule).not.toHaveBeenCalled();
+    first.unmount();
+
+    // 2. Picking an archived session in project Alpha
+    const api = mockApi([], defaultSessions);
+    const createdTask = makeTask({
+      id: "sched-existing-1",
+      name: "Напоминание в архивную сессию",
+      assignee: {
+        kind: "existing_session",
+        threadId: "sess-alpha-archived",
+        threadTitle: "Старый разбор логов",
+      },
+      assigneeSessionUrl: "/threads/sess-alpha-archived",
+      runs: [],
+    });
+    api.createSchedule.mockResolvedValue(createdTask);
+
+    renderSchedules("/schedules");
+    await screen.findByText("Задач по расписанию пока нет");
+
+    fireEvent.click(screen.getAllByRole("button", { name: "Новая задача" })[0]!);
+    fireEvent.change(screen.getByLabelText("Название"), {
+      target: { value: "Напоминание в архивную сессию" },
+    });
+    fireEvent.change(screen.getByLabelText("Промпт"), {
+      target: { value: "Проверь новые ошибки" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Существующая сессия" }));
+
+    // Open session picker, verify archived description, filter and select archived session
+    fireEvent.click(screen.getByLabelText("Существующая сессия"));
+    const sessionSearch = screen.getByRole("combobox", { name: "Найти сессию" });
+    expect(sessionSearch).toHaveFocus();
+    expect(screen.queryByRole("option", { name: /Beta мониторинг/ })).not.toBeInTheDocument();
+    fireEvent.change(sessionSearch, { target: { value: "логов" } });
+    const archivedOption = screen.getByRole("option", { name: /Старый разбор логов/ });
+    expect(archivedOption).toHaveTextContent("В архиве");
+    fireEvent.click(archivedOption);
+
+    expect(
+      screen.getByText(
+        "Эта сессия в архиве. При срабатывании задача автоматически доставит сообщение и вернёт сессию из архива.",
+      ),
+    ).toBeInTheDocument();
+    const openLink = screen.getByRole("link", { name: "Открыть сессию" });
+    expect(openLink).toHaveAttribute("href", "/threads/sess-alpha-archived");
+    expect(openLink).not.toHaveAttribute("target");
+
+    fireEvent.click(screen.getByRole("button", { name: "Создать задачу" }));
+    await waitFor(() => {
+      expect(api.createSchedule).toHaveBeenCalledWith(
+        expect.objectContaining({
+          projectId: "proj-alpha",
+          name: "Напоминание в архивную сессию",
+          assignee: {
+            kind: "existing_session",
+            threadId: "sess-alpha-archived",
+            threadTitle: "Старый разбор логов",
+          },
+        }),
+      );
+    });
+  });
+
+  it("displays existing_session tasks in list and detail, supports foreign existing_session link/return and transfer to local existing_session", async () => {
+    const localExisting = makeTask({
+      id: "sched-local-sess",
+      name: "Отчёт в тред",
+      assignee: {
+        kind: "existing_session",
+        threadId: "sess-alpha-active",
+        threadTitle: "Релизный дежурный",
+      },
+      assigneeSessionUrl: "/threads/sess-alpha-active",
+      runs: [],
+    });
+    const foreignExisting = makeTask({
+      id: "sched-claude-sess",
+      name: "Claude сессия",
+      provider: "claude",
+      assignee: {
+        kind: "existing_session",
+        threadId: "claude-thread-99",
+        threadTitle: "Дежурный Claude",
+      },
+      assigneeSessionUrl: "http://127.0.0.1:4311/threads/claude-thread-99",
+      runs: [],
+    });
+    const api = mockApi([localExisting, foreignExisting], defaultSessions);
+    api.updateSchedule.mockResolvedValue({
+      ...localExisting,
+      assignee: {
+        kind: "existing_session",
+        threadId: "sess-alpha-archived",
+        threadTitle: "Старый разбор логов",
+      },
+      assigneeSessionUrl: "/threads/sess-alpha-archived",
+      revision: 4,
+    });
+    api.transferSchedule.mockResolvedValue({
+      ...foreignExisting,
+      provider: "codex",
+      assignee: {
+        kind: "existing_session",
+        threadId: "sess-alpha-active",
+        threadTitle: "Релизный дежурный",
+      },
+      assigneeSessionUrl: "/threads/sess-alpha-active",
+      revision: 4,
+    });
+
+    renderSchedules("/schedules?task=sched-local-sess");
+    expect(await screen.findByText("В сессию: Релизный дежурный")).toBeInTheDocument();
+    expect(screen.getByText("В сессию: Дежурный Claude")).toBeInTheDocument();
+
+    // Local detail panel shows internal Open session link and lets user change target session
+    const localLink = screen.getByRole("link", { name: "Открыть сессию" });
+    expect(localLink).toHaveAttribute("href", "/threads/sess-alpha-active");
+    expect(localLink).not.toHaveAttribute("target");
+
+    fireEvent.click(screen.getByLabelText("Существующая сессия"));
+    fireEvent.click(screen.getByRole("option", { name: /Старый разбор логов/ }));
+    fireEvent.click(screen.getByRole("button", { name: "Сохранить" }));
+    await waitFor(() => {
+      expect(api.updateSchedule).toHaveBeenCalledWith(
+        "sched-local-sess",
+        expect.objectContaining({
+          assignee: {
+            kind: "existing_session",
+            threadId: "sess-alpha-archived",
+            threadTitle: "Старый разбор логов",
+          },
+        }),
+      );
+    });
+
+    // Open foreign existing_session task -> shows external link, allows safe return from worker tab, and transfers to local existing_session
+    fireEvent.click(screen.getByRole("button", { name: /Claude сессия/ }));
+    expect(await screen.findByText("Целевая сессия (ClaudeNest)")).toBeInTheDocument();
+    const foreignLink = screen.getByRole("link", { name: "Открыть сессию" });
+    expect(foreignLink).toHaveAttribute("href", "http://127.0.0.1:4311/threads/claude-thread-99");
+    expect(foreignLink).toHaveAttribute("target", "_blank");
+
+    // Toggle to worker and safely return to original foreign existing_session
+    const workerBtn = screen.getByRole("button", { name: "Работник проекта" });
+    const existingBtn = screen.getByRole("button", { name: "Существующая сессия" });
+    fireEvent.click(workerBtn);
+    expect(existingBtn).not.toBeDisabled();
+    fireEvent.click(existingBtn);
+    expect(screen.getByText("Дежурный Claude")).toBeInTheDocument();
+
+    // Transfer to current app using existing_session
+    fireEvent.click(screen.getByRole("button", { name: "Перенести в CodexNest" }));
+    const transferPanel = screen.getByRole("group", { name: "Новый исполнитель" });
+    fireEvent.click(within(transferPanel).getByRole("button", { name: "Существующая сессия" }));
+    fireEvent.click(screen.getByRole("button", { name: "Подтвердить перенос" }));
+
+    await waitFor(() => {
+      expect(api.transferSchedule).toHaveBeenCalledWith("sched-claude-sess", {
+        assignee: {
+          kind: "existing_session",
+          threadId: "sess-alpha-active",
+          threadTitle: "Релизный дежурный",
+        },
+      });
+    });
+  });
+
+  it("renders existing_session diff in update proposal, approves without spurious overrides, and links target session in delete proposal", async () => {
+    const target = makeTask({
+      id: "sched-prop-sess",
+      assignee: { kind: "session", settings: { collaborationMode: "default", model: "gpt-5.4" } },
+      runs: [],
+    });
+    const updatedTask = makeTask({
+      id: "sched-prop-sess",
+      assignee: {
+        kind: "existing_session",
+        threadId: "sess-alpha-active",
+        threadTitle: "Релизный дежурный",
+      },
+      assigneeSessionUrl: "/threads/sess-alpha-active",
+      runs: [],
+    });
+    const api = mockApi([target], defaultSessions);
+    api.readScheduleProposal.mockResolvedValueOnce({
+      proposal: {
+        id: "prop-to-existing",
+        action: "update",
+        projectKey: "key-alpha",
+        projectPath: "/work/alpha",
+        provider: "codex",
+        createdAt: 1,
+        target: { id: "sched-prop-sess", revision: 3 },
+        draft: {
+          assignee: {
+            kind: "existing_session",
+            threadId: "sess-alpha-active",
+            threadTitle: "Релизный дежурный",
+          },
+        },
+      },
+      targetTask: target,
+    });
+    api.approveScheduleProposal.mockResolvedValueOnce({ action: "update", task: updatedTask });
+
+    const first = renderSchedules("/schedules?proposal=prop-to-existing");
+    expect(
+      await screen.findByRole("heading", { level: 2, name: "Предложение: изменить задачу" }),
+    ).toBeInTheDocument();
+    const diffList = screen.getByText("Предложенные изменения").parentElement as HTMLElement;
+    expect(within(diffList).getByText("В сессию: Релизный дежурный")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Подтвердить" }));
+    await waitFor(() => {
+      expect(api.approveScheduleProposal).toHaveBeenCalledWith("prop-to-existing", {});
+    });
+    first.unmount();
+
+    // Delete proposal shows existing_session label and link
+    api.readScheduleProposal.mockResolvedValueOnce({
+      proposal: {
+        id: "prop-del-existing",
+        action: "delete",
+        projectKey: "key-alpha",
+        projectPath: "/work/alpha",
+        provider: "codex",
+        createdAt: 1,
+        target: { id: "sched-prop-sess", revision: 4 },
+      },
+      targetTask: updatedTask,
+    });
+    renderSchedules("/schedules?proposal=prop-del-existing");
+    expect(await screen.findByText("В сессию: Релизный дежурный")).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Открыть сессию" })).toHaveAttribute(
+      "href",
+      "/threads/sess-alpha-active",
+    );
   });
 });

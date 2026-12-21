@@ -83,6 +83,23 @@ const ENGLISH: Record<string, string> = {
   "Только ошибки и внимание": "Errors & attention only",
   "Не уведомлять": "Never notify",
   "Обычная сессия": "Regular session",
+  "Существующая сессия": "Existing session",
+  "В сессию: {{title}}": "Into session: {{title}}",
+  "Выберите существующую сессию.": "Select an existing session.",
+  "Найти сессию": "Find a session",
+  "Сессии не найдены": "No sessions found",
+  "Выберите сессию": "Select a session",
+  "В архиве": "Archived",
+  "Выбранная сессия (не найдена в списке)": "Selected session (not found in list)",
+  "Целевая сессия ({{app}})": "Target session ({{app}})",
+  "Сессия принадлежит {{app}}. Перенесите задачу в текущее приложение, чтобы выбрать локальную сессию.":
+    "This session belongs to {{app}}. Transfer the task to the current app to pick a local session.",
+  "Эта сессия в архиве. При срабатывании задача автоматически доставит сообщение и вернёт сессию из архива.":
+    "This session is archived. When the schedule triggers, the message will be delivered and the session will be unarchived automatically.",
+  "Сообщение будет доставлено в выбранную сессию. Если она окажется в архиве, задача автоматически разархивирует её.":
+    "The message will be delivered into the selected session. If it gets archived, the task will unarchive it automatically.",
+  "В этом проекте пока нет сессий. Создайте сессию или выберите другой тип исполнителя.":
+    "This project has no sessions yet. Create a session or choose another assignee type.",
   "Например, утренняя проверка релизов": "For example, morning release check",
   Промпт: "Prompt",
   "Что агент должен сделать при каждом запуске…": "What the agent should do on each run…",
@@ -1993,6 +2010,52 @@ export function localizeKnownServerText(
     if (value === "Scheduled task changed since this proposal was created")
       return "Задача изменилась после создания этого предложения";
     if (value === "The session engine is not ready") return "Движок сессий ещё не готов";
+    if (
+      value === "Target session was not found in this application" ||
+      value === "Target session was not found"
+    ) {
+      return "Целевая сессия не найдена в этом приложении";
+    }
+    if (value === "Scheduled task target must be a standalone session") {
+      return "Целью задачи может быть только обычная самостоятельная сессия";
+    }
+    if (value === "Architect cannot be assigned to a scheduled task") {
+      return "Архитектора нельзя назначить исполнителем задачи по расписанию";
+    }
+    if (
+      value === "schedule_self_update cannot change assignee; use schedule_propose_update instead"
+    ) {
+      return "schedule_self_update не может менять исполнителя; используйте schedule_propose_update";
+    }
+    if (
+      value ===
+      "This scheduled task does not belong to the current session; use schedule_propose_update to request changes with user confirmation"
+    ) {
+      return "Эта задача не принадлежит текущей сессии; запросите изменения через schedule_propose_update";
+    }
+    if (
+      value ===
+      "This scheduled task does not belong to the current session; use schedule_propose_delete to request deletion with user confirmation"
+    ) {
+      return "Эта задача не принадлежит текущей сессии; запросите удаление через schedule_propose_delete";
+    }
+    if (value === "Scheduled task tools require a session attached to a project directory") {
+      return "Инструменты расписания требуют сессию, привязанную к каталогу проекта";
+    }
+    if (
+      value === "This session is not linked to a single scheduled task; pass scheduleId explicitly"
+    ) {
+      return "Эта сессия не связана с одной задачей по расписанию; укажите scheduleId явно";
+    }
+    if (value === "Unable to determine session project") {
+      return "Не удалось определить проект сессии";
+    }
+    if (value === "Provide at least one field to update") {
+      return "Укажите хотя бы одно поле для обновления";
+    }
+    if (value === 'assignee.kind must be "session", "worker", or "existing_session"') {
+      return "Неподдерживаемый тип исполнителя задачи";
+    }
     const providerMismatch =
       /^This scheduled task belongs to (.+?)\. Transfer it to (.+?) before running it here\.$/u.exec(
         value,

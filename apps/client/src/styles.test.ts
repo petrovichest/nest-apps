@@ -436,5 +436,12 @@ describe("schedules CSS cascade against later base stylesheets", () => {
         selectorSpecificity(taskModelTrigger.selector),
       ),
     ).toBeGreaterThan(0);
+
+    const segmentedButton = findRule(
+      schedulesRules,
+      ({ selector, body }) =>
+        selector === ".schedules-segmented button" && /\bmax-width:\s*100%(?:;|$|\s)/.test(body),
+    );
+    expect(segmentedButton.body).toMatch(/\bfont-weight:\s*var\(--weight-regular\)/);
   });
 });
