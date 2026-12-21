@@ -98,17 +98,22 @@ that share a session get one first message with a heading per task and all their
 pictures. The task panel lists the other tasks in the same session.
 
 Open **Workers** from the sidebar to browse each project's workers. Open the
-Architect and select a project, then design a worker and approve its proposed
-profile for that project. Each application uses its own model catalogue. An unavailable saved
+Architect in a direct chat and select a project to inspect the repository and
+existing workers, agree on new profiles or updates with the user, and apply them
+directly after confirmation in chat. When the Architect is consulted indirectly
+by another worker (for example via `worker_ask`), or when any worker proposes
+changes to its own instructions, Nest returns a `/workers?proposal=...` link for
+manual approval. Each application uses its own model catalogue. An unavailable saved
 model is reported on the card so you can retry or change the worker's settings.
 
 Workers open directly in their project and can be assigned to cards on that
 project's board. To start work from chat, open a worker and send the task in that
 conversation. A card is optional. The Architect inspects the selected project
-when designing a profile and uses relevant files and conventions in its proposal. During the
+when designing or updating a profile and uses relevant files and conventions. During the
 transition, cards assigned to former shared workers switch to the standard
-session for future launches and retain their existing sessions. Use the Architect to grant or revoke permission to coordinate tasks,
-then approve the proposal. Workers can ask a colleague a question from a project
+session for future launches and retain their existing sessions. Use the Architect
+in a direct chat to grant or revoke permission to coordinate tasks (or approve
+the proposal link when requested through a child session). Workers can ask a colleague a question from a project
 session. A coordinator can delegate work to a colleague from a direct project
 chat or a Kanban card. Direct assignments stay entirely in the worker process.
 Assignments from cards create linked tasks on the board. The colleague gets a

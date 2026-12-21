@@ -9,10 +9,13 @@ import { promisify } from "node:util";
 import Fastify from "fastify";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  WORKER_ARCHITECT_ID,
   WORKER_MEMORY_SAVED_MARKER,
   type KanbanBoard,
   type KanbanRun,
+  type ModelOption,
   type WorkerProcess,
+  type WorkerProfile,
   type WorkerSessionSummary,
 } from "@codexnest/protocol";
 import { PUBLISH_PROMPT } from "./agent.js";
@@ -61,6 +64,7 @@ async function fixture(
     states?: ReadonlyMap<string, string>;
     earlyStates?: ReadonlyMap<string, ObservedThread["state"]>;
   },
+  customModels?: (provider: "codex" | "claude") => ModelOption[],
 ) {
   const directory = await mkdtemp(join(tmpdir(), "kanban-service-"));
   cleanups.push(() => rm(directory, { recursive: true, force: true }));
@@ -106,17 +110,20 @@ async function fixture(
       },
       adapter: {
         architectSkill,
-        models: () => [
-          {
-            id: provider + "-model",
-            displayName: provider,
-            description: "",
-            isDefault: true,
-            reasoningEfforts: [{ value: "high", description: null, isDefault: true }],
-            serviceTiers: [],
-            supportsPersonality: false,
-          },
-        ],
+        models: () =>
+          customModels
+            ? customModels(provider)
+            : [
+                {
+                  id: provider + "-model",
+                  displayName: provider,
+                  description: "",
+                  isDefault: true,
+                  reasoningEfforts: [{ value: "high", description: null, isDefault: true }],
+                  serviceTiers: [],
+                  supportsPersonality: false,
+                },
+              ],
         projects: () => [
           { id: "project", path: project, displayName: "Project", createdAt: "", updatedAt: "" },
         ],
@@ -235,7 +242,18 @@ async function fixture(
         try {
           return JSON.parse(await readFile(join(directory, "results", `${id}.json`), "utf8")) as {
             ok: boolean;
-            result?: { id?: string; url?: string };
+            result?: Record<string, unknown> & {
+              id?: string;
+              url?: string;
+              created?: boolean;
+              updated?: boolean;
+              worker?: WorkerProfile & {
+                coordinates?: boolean;
+                model?: string | null;
+                reasoningEffort?: string | null;
+              };
+              workers?: Array<Record<string, unknown>>;
+            };
             code?: string;
             error?: string;
             memorySaved?: true;
@@ -1313,7 +1331,7 @@ it("keeps thread and card action sources independent and ignores a late unread c
   expect(await codex.processes.list()).toEqual([]);
 });
 
-it("creates a worker with explicit approval, groups its tasks and shares its project memory across apps", async () => {
+it("lets direct Architect create workers immediately, groups its tasks and shares project memory across apps", async () => {
   const f = await fixture(undefined, undefined, () => false);
   async function workerTool(
     provider: "codex" | "claude",
@@ -1336,41 +1354,42 @@ it("creates a worker with explicit approval, groups its tasks and shares its pro
   expect(f.inputs.codex[0]?.cwd).toBe(f.project);
   const architectContext = f.inputs.codex[0]?.workerContext;
   expect(architectContext).toContain(JSON.stringify({ id: "project", path: f.project }));
-  expect(architectContext).toContain(
-    "предложи профиль через инструмент propose и покажи возвращённую ссылку для утверждения кликабельной Markdown-ссылкой [текст](url), без обратных кавычек",
-  );
-  expect(architectContext).toContain(
-    "затем покажи возвращённую ссылку для утверждения кликабельной Markdown-ссылкой [текст](url), без обратных кавычек",
-  );
-  expect(architectContext).toContain(
-    "Покажи возвращённую ссылку из результата кликабельной Markdown-ссылкой [текст](url), без обратных кавычек",
-  );
+  expect(architectContext).toContain("worker_create");
+  expect(architectContext).toContain("worker_update");
+  expect(architectContext).toContain("worker_get");
+  expect(architectContext).toContain("[Работники](/workers)");
   expect(architectContext).toContain(
     "Любую ссылку для пользователя (включая /workers?proposal=..., /workers/processes/... и внешние URL) ВСЕГДА оформляй кликабельной Markdown-ссылкой [текст](url), без обратных кавычек",
   );
   expect(f.inputs.codex[0]?.settings).toBeUndefined();
-  const draft = await workerTool("codex", architect, "propose", {
+  const projectKey = await f.services.codex.workers.projectKey(f.project);
+  const created = await workerTool("codex", architect, "propose", {
     name: "Lead",
     role: "Check work",
     instructions: "Review changes",
     model: "codex-model",
     reasoningEffort: "high",
   });
-  const proposal = await f.services.codex.workers.proposal(draft.url!.split("=")[1]!);
-  expect(proposal).toMatchObject({
-    projectId: "project",
-    projectKey: await f.services.codex.workers.projectKey(f.project),
+  expect(created).toMatchObject({
+    created: true,
+    url: "/workers",
+    worker: {
+      name: "Lead",
+      role: "Check work",
+      instructions: "Review changes",
+      projectKey,
+      revision: 1,
+    },
   });
+  const profile = created.worker!;
   expect(f.services.codex.workerSession(threadId)).toEqual({
     name: "Архитектор работников",
     workerId: "architect",
-    projectKey: proposal.projectKey,
+    projectKey,
     processId: architect,
     sessionId: architect,
   });
-  expect(await f.services.codex.workers.list(proposal.projectKey)).toHaveLength(1);
-  const profile = await f.services.codex.workers.approveProposal(proposal);
-  expect(await f.services.codex.workers.approveProposal(proposal)).toEqual(profile);
+  expect(await f.services.codex.workers.list(projectKey)).toHaveLength(2);
 
   async function card(text: string, workerId?: string) {
     return (
@@ -4577,5 +4596,516 @@ describe("OpenNest private-to-shared Kanban migration and shared board operation
       expect(current.cards.find((c) => c.id === codexCardId)?.stageId).toBe("working");
       expect(current.runs.find((r) => r.id === codexRun.id)?.status).toBe("running");
     });
+  });
+});
+
+describe("Architect direct and child worker management", () => {
+  const multiModels = (provider: "codex" | "claude"): ModelOption[] => [
+    {
+      id: `${provider}-pro`,
+      displayName: `${provider} Pro`,
+      description: "",
+      isDefault: true,
+      reasoningEfforts: [
+        { value: "medium", description: null, isDefault: false },
+        { value: "high", description: null, isDefault: true },
+      ],
+      serviceTiers: [],
+      supportsPersonality: false,
+    },
+    {
+      id: `${provider}-mini`,
+      displayName: `${provider} Mini`,
+      description: "",
+      isDefault: false,
+      reasoningEfforts: [{ value: "low", description: null, isDefault: true }],
+      serviceTiers: [],
+      supportsPersonality: false,
+    },
+    {
+      id: `${provider}-plain`,
+      displayName: `${provider} Plain`,
+      description: "",
+      isDefault: false,
+      reasoningEfforts: [],
+      serviceTiers: [],
+      supportsPersonality: false,
+    },
+  ];
+
+  it("supports worker_get, idempotent worker_create, atomic worker_update, model/effort rules, and keeps propose_personality manual", async () => {
+    const f = await fixture(undefined, undefined, () => false, undefined, undefined, multiModels);
+    const { codex } = f.services;
+    const projectKey = await codex.workers.projectKey(f.project);
+
+    // Worker in another project must not be visible via worker_get.
+    const foreign = await codex.workers.create(
+      { name: "Foreign", role: "Other project", instructions: "Stay out", settings: {} },
+      "other-project-key",
+    );
+
+    const architectId = randomUUID();
+    await codex.startWorker(WORKER_ARCHITECT_ID, f.project, architectId);
+
+    // Direct worker_create with idempotency by request.id.
+    const createRequestId = randomUUID();
+    const created = await f.workerTool(
+      "codex",
+      architectId,
+      "worker_create",
+      {
+        name: "Backend",
+        role: "Maintain backend services",
+        instructions: "Run npm test",
+        model: "codex-pro",
+        reasoningEffort: "high",
+        coordinates: false,
+      },
+      createRequestId,
+    );
+    expect(created).toMatchObject({
+      ok: true,
+      result: {
+        created: true,
+        url: "/workers",
+        worker: {
+          id: createRequestId,
+          projectKey,
+          name: "Backend",
+          role: "Maintain backend services",
+          instructions: "Run npm test",
+          coordinates: false,
+          revision: 1,
+          settings: {
+            codex: {
+              collaborationMode: "default",
+              model: "codex-pro",
+              reasoningEffort: "high",
+            },
+          },
+        },
+      },
+    });
+    // Simulate crash recovery: remove cached result and replay with the exact same request.id.
+    await rm(join(codex.store.directory, "results", `${createRequestId}.json`), { force: true });
+    const replayed = await f.workerTool(
+      "codex",
+      architectId,
+      "worker_create",
+      {
+        name: "Backend Duplicate",
+        role: "Duplicate",
+        instructions: "Duplicate",
+        model: "codex-pro",
+        reasoningEffort: "high",
+      },
+      createRequestId,
+    );
+    expect(replayed).toMatchObject({
+      ok: true,
+      result: {
+        created: true,
+        url: "/workers",
+        worker: created?.result?.worker,
+      },
+    });
+
+    // Preserve Claude settings when Codex updates the worker.
+    const withClaude = await codex.workers.edit(createRequestId, projectKey, 1, {
+      ...created!.result!.worker!,
+      settings: {
+        ...created!.result!.worker!.settings,
+        claude: { collaborationMode: "default", model: "claude-pro", reasoningEffort: "high" },
+      },
+    });
+    expect(withClaude.revision).toBe(2);
+
+    // worker_get list & single & rejections.
+    expect(await f.workerTool("codex", architectId, "worker_get", {})).toEqual({
+      ok: true,
+      result: {
+        workers: [
+          {
+            id: createRequestId,
+            name: "Backend",
+            role: "Maintain backend services",
+            instructions: "Run npm test",
+            coordinates: false,
+            settings: {
+              collaborationMode: "default",
+              model: "codex-pro",
+              reasoningEffort: "high",
+            },
+            model: "codex-pro",
+            reasoningEffort: "high",
+            revision: 2,
+          },
+        ],
+      },
+    });
+    expect(
+      await f.workerTool("codex", architectId, "worker_get", { workerId: createRequestId }),
+    ).toMatchObject({
+      ok: true,
+      result: { worker: { id: createRequestId, revision: 2 } },
+    });
+    expect(
+      await f.workerTool("codex", architectId, "worker_get", { workerId: WORKER_ARCHITECT_ID }),
+    ).toMatchObject({ ok: false, code: "invalid_worker" });
+    expect(
+      await f.workerTool("codex", architectId, "worker_get", { workerId: foreign.id }),
+    ).toMatchObject({ ok: false, code: "worker_not_found" });
+
+    // worker_update validations.
+    expect(
+      await f.workerTool("codex", architectId, "worker_update", { workerId: createRequestId }),
+    ).toMatchObject({ ok: false, code: "invalid_worker" });
+    expect(
+      await f.workerTool("codex", architectId, "worker_update", {
+        workerId: WORKER_ARCHITECT_ID,
+        instructions: "Self edit",
+      }),
+    ).toMatchObject({ ok: false, code: "invalid_worker" });
+    expect(
+      await f.workerTool("codex", architectId, "worker_update", {
+        workerId: createRequestId,
+        instructions: "   ",
+      }),
+    ).toMatchObject({ ok: false, code: "invalid_request" });
+    expect(
+      await f.workerTool("codex", architectId, "worker_update", {
+        workerId: createRequestId,
+        name: "Stale",
+        revision: 1,
+      }),
+    ).toMatchObject({ ok: false, code: "worker_changed" });
+
+    // Switch model without reasoningEffort -> incompatible "high" is dropped, claude preserved.
+    const switchedToMini = await f.workerTool("codex", architectId, "worker_update", {
+      workerId: createRequestId,
+      name: "Backend Lead",
+      role: "Lead backend work",
+      instructions: "Run tests and typecheck",
+      coordinates: true,
+      model: "codex-mini",
+      revision: 2,
+    });
+    expect(switchedToMini).toMatchObject({
+      ok: true,
+      result: {
+        updated: true,
+        url: "/workers",
+        worker: {
+          name: "Backend Lead",
+          role: "Lead backend work",
+          instructions: "Run tests and typecheck",
+          coordinates: true,
+          revision: 3,
+          settings: {
+            claude: { collaborationMode: "default", model: "claude-pro", reasoningEffort: "high" },
+            codex: { collaborationMode: "default", model: "codex-mini" },
+          },
+        },
+      },
+    });
+
+    // Set reasoningEffort on existing model: valid succeeds, invalid fails.
+    expect(
+      await f.workerTool("codex", architectId, "worker_update", {
+        workerId: createRequestId,
+        reasoningEffort: "high",
+      }),
+    ).toMatchObject({ ok: false, code: "invalid_worker" });
+    const effortSet = await f.workerTool("codex", architectId, "worker_update", {
+      workerId: createRequestId,
+      reasoningEffort: "low",
+    });
+    expect(effortSet?.result?.worker?.settings.codex).toEqual({
+      collaborationMode: "default",
+      model: "codex-mini",
+      reasoningEffort: "low",
+    });
+
+    // Switch to model with no reasoningEfforts -> drops reasoningEffort.
+    const switchedToPlain = await f.workerTool("codex", architectId, "worker_update", {
+      workerId: createRequestId,
+      model: "codex-plain",
+    });
+    expect(switchedToPlain?.result?.worker?.settings.codex).toEqual({
+      collaborationMode: "default",
+      model: "codex-plain",
+    });
+
+    // reasoningEffort: null removes effort without deleting model.
+    await f.workerTool("codex", architectId, "worker_update", {
+      workerId: createRequestId,
+      model: "codex-pro",
+      reasoningEffort: "medium",
+    });
+    const effortCleared = await f.workerTool("codex", architectId, "worker_update", {
+      workerId: createRequestId,
+      reasoningEffort: null,
+    });
+    expect(effortCleared?.result?.worker?.settings.codex).toEqual({
+      collaborationMode: "default",
+      model: "codex-pro",
+    });
+
+    // model: null + non-null reasoningEffort fails with 400; model: null clears only current provider.
+    expect(
+      await f.workerTool("codex", architectId, "worker_update", {
+        workerId: createRequestId,
+        model: null,
+        reasoningEffort: "high",
+      }),
+    ).toMatchObject({ ok: false, code: "invalid_worker" });
+    const modelCleared = await f.workerTool("codex", architectId, "worker_update", {
+      workerId: createRequestId,
+      model: null,
+    });
+    expect(modelCleared?.result?.worker?.settings.codex).toBeUndefined();
+    expect(modelCleared?.result?.worker?.settings.claude).toEqual({
+      collaborationMode: "default",
+      model: "claude-pro",
+      reasoningEffort: "high",
+    });
+
+    // Setting reasoningEffort when current provider has no model fails.
+    expect(
+      await f.workerTool("codex", architectId, "worker_update", {
+        workerId: createRequestId,
+        reasoningEffort: "high",
+      }),
+    ).toMatchObject({ ok: false, code: "invalid_worker" });
+
+    // Clearing reasoningEffort when provider settings are absent does not create dummy settings.
+    const nullEffortNoSettings = await f.workerTool("codex", architectId, "worker_update", {
+      workerId: createRequestId,
+      reasoningEffort: null,
+    });
+    expect(nullEffortNoSettings?.ok).toBe(true);
+    expect(nullEffortNoSettings?.result?.worker?.settings.codex).toBeUndefined();
+
+    // Direct backward compatibility: propose_coordination and propose_worker_update apply directly.
+    const directCoord = await f.workerTool("codex", architectId, "propose_coordination", {
+      workerId: createRequestId,
+      coordinates: false,
+    });
+    expect(directCoord).toMatchObject({
+      ok: true,
+      result: { updated: true, url: "/workers", worker: { coordinates: false } },
+    });
+    const directProposeUpdate = await f.workerTool("codex", architectId, "propose_worker_update", {
+      workerId: createRequestId,
+      name: "Backend Owner",
+    });
+    expect(directProposeUpdate).toMatchObject({
+      ok: true,
+      result: { updated: true, url: "/workers", worker: { name: "Backend Owner" } },
+    });
+
+    // Architect's own instructions still require manual proposal approval.
+    const selfProposal = await f.workerTool("codex", architectId, "propose_personality", {
+      instructions: "Always inspect existing workers first",
+    });
+    expect(selfProposal?.ok).toBe(true);
+    expect(selfProposal?.result?.url).toMatch(/^\/workers\?proposal=/);
+    expect(
+      (await codex.workers.snapshot(WORKER_ARCHITECT_ID, projectKey)).profile.instructions,
+    ).toBe("");
+  });
+
+  it("enforces proposal-only flow in child Architect sessions, fail-closed guards, scheduled ban, and non-architect isolation", async () => {
+    const f = await fixture(undefined, undefined, () => false, undefined, undefined, multiModels);
+    const { codex } = f.services;
+    const projectKey = await codex.workers.projectKey(f.project);
+
+    // Scheduled runs cannot launch Architect.
+    await expect(
+      codex.launchScheduledWorker({
+        runId: randomUUID(),
+        workerId: WORKER_ARCHITECT_ID,
+        projectPath: f.project,
+        title: "Scheduled Architect",
+        prompt: "Create workers",
+      }),
+    ).rejects.toMatchObject({ code: "invalid_worker", status: 400 });
+
+    const lead = await codex.workers.create(
+      {
+        name: "Lead",
+        role: "Coordinate team",
+        instructions: "Coordinate tasks",
+        coordinates: true,
+        settings: {
+          claude: { collaborationMode: "default", model: "claude-pro", reasoningEffort: "high" },
+        },
+      },
+      projectKey,
+    );
+
+    // Non-architect cannot call any Architect management tool, but can still use propose_personality.
+    const leadSessionId = randomUUID();
+    await codex.startWorker(lead.id, f.project, leadSessionId);
+    for (const command of [
+      "worker_get",
+      "worker_create",
+      "worker_update",
+      "propose",
+      "propose_coordination",
+      "propose_worker_update",
+    ]) {
+      expect(await f.workerTool("codex", leadSessionId, command, {})).toMatchObject({
+        ok: false,
+        code: "invalid_request",
+      });
+    }
+    const leadPersonality = await f.workerTool("codex", leadSessionId, "propose_personality", {
+      instructions: "Updated lead instructions",
+    });
+    expect(leadPersonality?.ok).toBe(true);
+    expect(leadPersonality?.result?.url).toMatch(/^\/workers\?proposal=/);
+
+    // Ask Architect from Lead -> spawns child Architect session (parentId !== null, kind === "question").
+    const childArchitectId = randomUUID();
+    expect(
+      await f.workerTool(
+        "codex",
+        leadSessionId,
+        "worker_ask",
+        {
+          workerId: WORKER_ARCHITECT_ID,
+          title: "Design QA worker",
+          description: "Propose a QA worker and update Lead",
+          expectedResult: "Proposal links",
+        },
+        childArchitectId,
+      ),
+    ).toMatchObject({ ok: true, result: { id: childArchitectId } });
+    const childSession = await until(
+      async () => (await codex.processes.read())[childArchitectId],
+      (session) => Boolean(session?.threadId),
+    );
+    expect(childSession).toMatchObject({
+      workerId: WORKER_ARCHITECT_ID,
+      parentId: leadSessionId,
+      kind: "question",
+    });
+
+    // Child Architect prompt explicitly instructs proposals, not direct mutation.
+    const childPrompt = f.inputs.codex.find(({ id }) => id === childArchitectId)?.prompt ?? "";
+    expect(childPrompt).toContain("worker_get");
+    expect(childPrompt).toContain("propose_worker_update");
+    expect(childPrompt).toContain("propose_coordination");
+    expect(childPrompt).toContain("/workers?proposal=...");
+    expect(childPrompt).not.toContain("worker_create");
+    expect(childPrompt).not.toMatch(/\bworker_update\b/);
+
+    // worker_get works in child Architect session.
+    expect(await f.workerTool("codex", childArchitectId, "worker_get", {})).toMatchObject({
+      ok: true,
+      result: { workers: [expect.objectContaining({ id: lead.id, name: "Lead" })] },
+    });
+
+    // Direct mutation tools are forbidden (403) in child Architect session.
+    expect(
+      await f.workerTool("codex", childArchitectId, "worker_create", {
+        name: "QA",
+        role: "Test releases",
+        instructions: "Run e2e tests",
+        model: "codex-pro",
+      }),
+    ).toMatchObject({ ok: false, code: "forbidden" });
+    expect(
+      await f.workerTool("codex", childArchitectId, "worker_update", {
+        workerId: lead.id,
+        name: "Lead v2",
+      }),
+    ).toMatchObject({ ok: false, code: "forbidden" });
+
+    // propose returns a proposal link and does not create until approved.
+    const proposedNew = await f.workerTool("codex", childArchitectId, "propose", {
+      name: "QA",
+      role: "Test releases",
+      instructions: "Run e2e tests",
+      model: "codex-pro",
+      reasoningEffort: "medium",
+      coordinates: false,
+    });
+    expect(proposedNew?.ok).toBe(true);
+    expect(proposedNew?.result?.url).toMatch(/^\/workers\?proposal=/);
+    expect(await codex.workers.list(projectKey)).toHaveLength(2);
+    const newProposal = await codex.workers.proposal(proposedNew!.result!.url!.split("=")[1]!);
+    const approvedQa = await codex.workers.approveProposal(newProposal);
+    expect(approvedQa).toMatchObject({ name: "QA", projectKey, revision: 1 });
+    expect(await codex.workers.list(projectKey)).toHaveLength(3);
+
+    // propose_coordination returns a proposal link and preserves absent codex settings.
+    const proposedCoord = await f.workerTool("codex", childArchitectId, "propose_coordination", {
+      workerId: lead.id,
+      coordinates: false,
+    });
+    expect(proposedCoord?.ok).toBe(true);
+    expect(proposedCoord?.result?.url).toMatch(/^\/workers\?proposal=/);
+    expect((await codex.workers.snapshot(lead.id, projectKey)).profile.coordinates).toBe(true);
+    const coordProposal = await codex.workers.proposal(proposedCoord!.result!.url!.split("=")[1]!);
+    const approvedCoord = await codex.workers.approveProposal(coordProposal);
+    expect(approvedCoord.coordinates).toBe(false);
+    expect(approvedCoord.settings.codex).toBeUndefined();
+    expect(approvedCoord.settings.claude).toEqual(lead.settings.claude);
+
+    // propose_worker_update returns a proposal link and applies full update on approval.
+    const proposedEdit = await f.workerTool("codex", childArchitectId, "propose_worker_update", {
+      workerId: lead.id,
+      name: "Tech Lead",
+      role: "Coordinate architecture",
+      instructions: "Review and delegate carefully",
+      coordinates: true,
+      model: "codex-pro",
+      reasoningEffort: "high",
+      revision: approvedCoord.revision,
+    });
+    expect(proposedEdit?.ok).toBe(true);
+    expect(proposedEdit?.result?.url).toMatch(/^\/workers\?proposal=/);
+    expect((await codex.workers.snapshot(lead.id, projectKey)).profile.name).toBe("Lead");
+    const editProposal = await codex.workers.proposal(proposedEdit!.result!.url!.split("=")[1]!);
+    expect(editProposal.target?.updateSettings).toBe(true);
+    const approvedEdit = await codex.workers.approveProposal(editProposal);
+    expect(approvedEdit).toMatchObject({
+      id: lead.id,
+      name: "Tech Lead",
+      role: "Coordinate architecture",
+      instructions: "Review and delegate carefully",
+      coordinates: true,
+      settings: {
+        claude: lead.settings.claude,
+        codex: { collaborationMode: "default", model: "codex-pro", reasoningEffort: "high" },
+      },
+    });
+    expect(await codex.workers.approveProposal(editProposal)).toEqual(approvedEdit);
+
+    // Fail-closed: if the process session record is missing or marked with a boardId, direct mutation is forbidden.
+    const directId = randomUUID();
+    await codex.startWorker(WORKER_ARCHITECT_ID, f.project, directId);
+    await codex.processes.update((sessions) => {
+      sessions[directId]!.boardId = "some-board";
+    });
+    expect(
+      await f.workerTool("codex", directId, "worker_create", {
+        name: "Blocked",
+        role: "Blocked",
+        instructions: "Blocked",
+        model: "codex-pro",
+      }),
+    ).toMatchObject({ ok: false, code: "forbidden" });
+    await codex.processes.update((sessions) => {
+      delete sessions[directId];
+    });
+    expect(
+      await f.workerTool("codex", directId, "worker_update", {
+        workerId: lead.id,
+        name: "Blocked",
+      }),
+    ).toMatchObject({ ok: false, code: "forbidden" });
   });
 });

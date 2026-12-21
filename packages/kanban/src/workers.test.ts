@@ -1,9 +1,10 @@
 import { randomUUID } from "node:crypto";
-import { mkdir, mkdtemp, rm, symlink } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it } from "vitest";
 import { WORKER_ARCHITECT_ID } from "@codexnest/protocol";
+import { atomicJson } from "./store.js";
 import { curateMemory, memoryLimits, workerMemoryPrompt } from "./worker-memory.js";
 import { WorkerStore } from "./workers.js";
 
@@ -293,4 +294,216 @@ it("adds a high-usage cleanup reminder in workerMemoryPrompt at >= 85% and prior
     expect(full.result.error).toContain("obsolete entries");
     expect(full.result.error).toContain("one operations batch");
   }
+});
+
+it("supports idempotent create by ID, atomic patch, and extended approveProposal without clobbering missing settings", async ({
+  onTestFinished,
+}) => {
+  const directory = await mkdtemp(join(tmpdir(), "nest-worker-direct-"));
+  onTestFinished(() => rm(directory, { recursive: true, force: true }));
+  const store = new WorkerStore(directory);
+
+  const workerId = randomUUID();
+  const created = await store.create(
+    {
+      name: "Backend",
+      role: "API services",
+      instructions: "Run tests",
+      settings: {
+        claude: { collaborationMode: "default", model: "claude-sonnet", reasoningEffort: "high" },
+      },
+    },
+    "proj-a",
+    workerId,
+  );
+  expect(created).toMatchObject({ id: workerId, projectKey: "proj-a", revision: 1 });
+  expect(
+    await store.create(
+      {
+        name: "Different",
+        role: "Other",
+        instructions: "Other",
+        settings: {},
+      },
+      "proj-a",
+      workerId,
+    ),
+  ).toEqual(created);
+  await expect(
+    store.create(
+      { name: "Other", role: "Other", instructions: "Other", settings: {} },
+      "proj-b",
+      workerId,
+    ),
+  ).rejects.toMatchObject({ code: "conflict" });
+  await expect(
+    store.create(
+      { name: "Other", role: "Other", instructions: "Other", settings: {} },
+      "proj-a",
+      WORKER_ARCHITECT_ID,
+    ),
+  ).rejects.toMatchObject({ code: "conflict" });
+
+  // propose_personality / propose_coordination without updateSettings must not create missing provider settings.
+  const personalityProposal = await store.propose({
+    provider: "codex",
+    projectKey: "proj-a",
+    name: created.name,
+    role: created.role,
+    instructions: "Run tests and typecheck",
+    settings: { collaborationMode: "default" },
+    target: {
+      id: created.id,
+      revision: created.revision,
+      previousInstructions: created.instructions,
+    },
+  });
+  const afterPersonality = await store.approveProposal(personalityProposal);
+  expect(afterPersonality.revision).toBe(2);
+  expect(afterPersonality.instructions).toBe("Run tests and typecheck");
+  expect(afterPersonality.settings.codex).toBeUndefined();
+  expect(afterPersonality.settings.claude).toEqual(created.settings.claude);
+  expect(await store.approveProposal(personalityProposal)).toEqual(afterPersonality);
+
+  const coordProposal = await store.propose({
+    provider: "codex",
+    projectKey: "proj-a",
+    name: afterPersonality.name,
+    role: afterPersonality.role,
+    instructions: afterPersonality.instructions,
+    coordinates: true,
+    settings: { collaborationMode: "default" },
+    target: {
+      id: afterPersonality.id,
+      revision: afterPersonality.revision,
+      previousInstructions: afterPersonality.instructions,
+    },
+  });
+  const afterCoord = await store.approveProposal(coordProposal);
+  expect(afterCoord.revision).toBe(3);
+  expect(afterCoord.coordinates).toBe(true);
+  expect(afterCoord.settings.codex).toBeUndefined();
+  expect(await store.approveProposal(coordProposal)).toEqual(afterCoord);
+
+  // Extended target proposal updates name, role, instructions, coordinates, and settings[provider].
+  const updateProposal = await store.propose({
+    provider: "codex",
+    projectKey: "proj-a",
+    name: "Backend Lead",
+    role: "Own backend architecture",
+    instructions: "Run tests, typecheck, and check compatibility",
+    coordinates: false,
+    settings: { collaborationMode: "default", model: "codex-model", reasoningEffort: "high" },
+    target: {
+      id: afterCoord.id,
+      revision: afterCoord.revision,
+      previousInstructions: afterCoord.instructions,
+      updateSettings: true,
+    },
+  });
+  const afterUpdate = await store.approveProposal(updateProposal);
+  expect(afterUpdate).toMatchObject({
+    id: workerId,
+    name: "Backend Lead",
+    role: "Own backend architecture",
+    instructions: "Run tests, typecheck, and check compatibility",
+    coordinates: false,
+    revision: 4,
+    settings: {
+      claude: created.settings.claude,
+      codex: { collaborationMode: "default", model: "codex-model", reasoningEffort: "high" },
+    },
+  });
+  expect(await store.approveProposal(updateProposal)).toEqual(afterUpdate);
+
+  // Proposal with clearSettings deletes only the proposal's provider settings.
+  const clearProposal = await store.propose({
+    provider: "codex",
+    projectKey: "proj-a",
+    name: afterUpdate.name,
+    role: afterUpdate.role,
+    instructions: afterUpdate.instructions,
+    settings: { collaborationMode: "default" },
+    target: {
+      id: afterUpdate.id,
+      revision: afterUpdate.revision,
+      previousInstructions: afterUpdate.instructions,
+      updateSettings: true,
+      clearSettings: true,
+    },
+  });
+  const afterClear = await store.approveProposal(clearProposal);
+  expect(afterClear.revision).toBe(5);
+  expect(afterClear.settings.codex).toBeUndefined();
+  expect(afterClear.settings.claude).toEqual(created.settings.claude);
+  expect(await store.approveProposal(clearProposal)).toEqual(afterClear);
+
+  // Atomic patch checks revision, preserves other providers, and rejects architect.
+  await expect(store.patch(workerId, "proj-a", () => ({ name: "Stale" }), 1)).rejects.toMatchObject(
+    { code: "worker_changed" },
+  );
+  await expect(
+    store.patch(WORKER_ARCHITECT_ID, "proj-a", () => ({ name: "Hacked" })),
+  ).rejects.toMatchObject({ code: "invalid_worker" });
+  const patched = await store.patch(
+    workerId,
+    "proj-a",
+    () => ({
+      name: "Backend Engineer",
+      providerSettings: {
+        provider: "codex",
+        value: { collaborationMode: "default", model: "codex-fast" },
+      },
+    }),
+    afterClear.revision,
+  );
+  expect(patched.revision).toBe(6);
+  expect(patched.name).toBe("Backend Engineer");
+  expect(patched.settings).toEqual({
+    claude: created.settings.claude,
+    codex: { collaborationMode: "default", model: "codex-fast" },
+  });
+
+  // Architect target proposal only updates instructions (never name/role/coordinates/settings).
+  const architectProposal = await store.propose({
+    provider: "codex",
+    projectKey: null,
+    name: "Renamed Architect",
+    role: "Different role",
+    instructions: "Always inspect AGENTS.md first",
+    coordinates: true,
+    settings: { collaborationMode: "default", model: "codex-model" },
+    target: {
+      id: WORKER_ARCHITECT_ID,
+      revision: 0,
+      previousInstructions: "",
+      updateSettings: true,
+    },
+  });
+  const updatedArchitect = await store.approveProposal(architectProposal);
+  expect(updatedArchitect).toMatchObject({
+    id: WORKER_ARCHITECT_ID,
+    name: "Архитектор работников",
+    role: "Создаёт работников вместе с пользователем",
+    instructions: "Always inspect AGENTS.md first",
+    settings: {},
+    revision: 1,
+  });
+  expect(updatedArchitect.coordinates).toBeUndefined();
+
+  // Retired worker cannot be reused by create(id) or patched.
+  const registry = join(directory, "workers.json");
+  const raw = JSON.parse(await readFile(registry, "utf8"));
+  raw[workerId].profile.projectKey = null;
+  await atomicJson(registry, raw);
+  await expect(
+    store.create(
+      { name: "Recreated", role: "Role", instructions: "Do work", settings: {} },
+      "proj-a",
+      workerId,
+    ),
+  ).rejects.toMatchObject({ code: "conflict" });
+  await expect(store.patch(workerId, "proj-a", () => ({ name: "Edited" }))).rejects.toMatchObject({
+    code: "worker_not_found",
+  });
 });

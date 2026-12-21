@@ -542,12 +542,14 @@ export class KanbanService {
     runId: string,
     existingRun = false,
     startsEmpty = false,
+    directArchitect = false,
   ) {
     const projectKey = await this.workers.projectKey(projectPath);
     const { profile, memory } = existingRun
       ? await this.workers.snapshot(id, projectKey)
       : await this.workers.availableSnapshot(id, projectKey);
     const architect = id === WORKER_ARCHITECT_ID;
+    const isDirectArchitect = architect && directArchitect;
     const models = this.options.adapter.models?.();
     const configured = profile.settings[this.options.provider];
     let settings = configured;
@@ -579,7 +581,7 @@ export class KanbanService {
       );
     const projects = architect ? (this.options.adapter.projects?.() ?? []) : [];
     const currentProject = projects.find(({ path }) => path === projectPath);
-    const skill = architect
+    const skill = isDirectArchitect
       ? await this.options.adapter.architectSkill?.(projectPath).catch((error: unknown) => {
           this.options.onError?.(error);
           return undefined;
@@ -595,32 +597,46 @@ export class KanbanService {
       : [
           "Согласуй профиль с пользователем: задай вопросы раундом, предложи вариант для каждого открытого решения, а зависимые вопросы отложи до следующего раунда. Используй найденные в проекте факты. Выясни задачи работника и способ проверить его результат.",
         ];
-    const role = architect
+    const architectModels = models?.length
+      ? [
+          `Модели этого Nest: ${JSON.stringify(
+            models.map(({ id, displayName, reasoningEfforts }) => ({
+              id,
+              displayName,
+              reasoningEfforts: reasoningEfforts.map(({ value }) => value),
+            })),
+          )}`,
+        ]
+      : [];
+    const role = isDirectArchitect
       ? [
           ARCHITECT_PROMPT_HEADER,
           `Текущий проект: ${JSON.stringify({ id: currentProject?.id, path: projectPath })}.`,
-          "Когда пользователь опишет нужного работника, сначала изучи текущий проект. Прочитай README и AGENTS.md, если они есть, и файлы, относящиеся к будущей роли. При подготовке профиля работай с файлами в режиме чтения.",
+          "Когда пользователь описывает нужного работника или просит изменить существующих работников проекта, сначала изучи текущий проект и при необходимости прочитай существующие профили через worker_get (не через worker_ask к каждому работнику). Прочитай README и AGENTS.md, если они есть, и файлы, относящиеся к роли. При подготовке профиля работай с файлами в режиме чтения.",
           ...architectSkillGuidance,
-          "Опирайся на проверенные в проекте команды, пути и соглашения при составлении постоянных инструкций. Создавай работника для текущего проекта.",
+          "Опирайся на проверенные в проекте команды, пути и соглашения при составлении постоянных инструкций. Создавай и редактируй работников только для текущего проекта.",
           "Пиши инструкции для работы и в прямом чате, и с карточки Kanban. Поручение из чата должно выполняться без создания карточки.",
           "Для поля name подбирай короткое название должности по задачам работника в проекте. Например, «Инженер по сборке» для контроля сборки и «Ревьюер кода» для проверки изменений. В поле role кратко опиши обязанности.",
-          "Согласуй с пользователем название должности, описание роли, постоянные инструкции, модель и уровень рассуждений.",
+          "Согласуй с пользователем состав и параметры: название должности, описание роли, постоянные инструкции, модель и уровень рассуждений.",
           "Уточни, может ли работник как координатор поручать подзадачи в проектном чате и на Kanban. Передай coordinates: true только при согласии пользователя.",
           "Модель и уровень рассуждений подбирай по назначению работника из доступных вариантов.",
-          "В конце предложи профиль через инструмент propose и покажи возвращённую ссылку для утверждения кликабельной Markdown-ссылкой [текст](url), без обратных кавычек.",
-          ...(models?.length
-            ? [
-                `Модели этого Nest: ${JSON.stringify(
-                  models.map(({ id, displayName, reasoningEfforts }) => ({
-                    id,
-                    displayName,
-                    reasoningEfforts: reasoningEfforts.map(({ value }) => value),
-                  })),
-                )}`,
-              ]
-            : []),
+          "Только после явного подтверждения пользователя в чате создай или обнови работников напрямую через worker_create и worker_update (без ссылок /workers?proposal=...). После этого дай краткий итог изменений и покажи кликабельную Markdown-ссылку [Работники](/workers), без обратных кавычек.",
+          ...architectModels,
         ].join("\n")
-      : `Ты работаешь как «${profile.name}». Роль: ${profile.role}.`;
+      : architect
+        ? [
+            ARCHITECT_PROMPT_HEADER,
+            `Текущий проект: ${JSON.stringify({ id: currentProject?.id, path: projectPath })}.`,
+            "Эта сессия запущена по запросу другого работника, а не напрямую пользователем: прямое создание и редактирование работников недоступно — используй инструменты предложений для ручного подтверждения пользователем.",
+            "Сначала изучи текущий проект и при необходимости прочитай существующих работников через worker_get (не через worker_ask к каждому работнику). Прочитай README и AGENTS.md, если они есть, и файлы, относящиеся к роли. При подготовке профиля работай с файлами в режиме чтения.",
+            "Опирайся на проверенные в проекте команды, пути и соглашения при составлении постоянных инструкций. Готовь предложения только для текущего проекта.",
+            "Пиши инструкции для работы и в прямом чате, и с карточки Kanban. Поручение из чата должно выполняться без создания карточки.",
+            "Для поля name подбирай короткое название должности по задачам работника в проекте. Например, «Инженер по сборке» для контроля сборки и «Ревьюер кода» для проверки изменений. В поле role кратко опиши обязанности.",
+            "Модель и уровень рассуждений подбирай по назначению работника из доступных вариантов. Передай coordinates: true только если это требуется по запросу и подлежит подтверждению пользователем.",
+            "Для создания или изменения работников используй propose, propose_worker_update или propose_coordination и верни кликабельные Markdown-ссылки [текст](url) вида /workers?proposal=..., без обратных кавычек, для ручного подтверждения пользователем.",
+            ...architectModels,
+          ].join("\n")
+        : `Ты работаешь как «${profile.name}». Роль: ${profile.role}.`;
     const context = [
       role,
       profile.instructions,
@@ -670,13 +686,22 @@ export class KanbanService {
         : []),
       "Когда запрос завершится, Nest автоматически поставит его итог в очередь этой сессии. Если дальнейшая работа зависит от ответа, закончи текущий ход. Для фонового поручения укажи wait: false. Текущие статусы доступны через worker_results с {}.",
       'Если эту сессию запустил другой работник для вопроса или поручения, верни ему итог через worker_finish с {"result":"ответ, выполненная работа и ссылки на результаты"} либо {"error":"почему не удалось"}. Затем закончи ход. Если отчёта нет, Nest возьмёт итог из последнего ответа.',
-      ...(architect
+      ...(isDirectArchitect
         ? [
-            'Для утверждения профиля вызови propose с {"name":"…","role":"…","instructions":"…","model":"ID модели","reasoningEffort":"значение уровня" или null,"coordinates":false}.',
-            'Чтобы изменить право существующего работника поручать задачи, вызови propose_coordination с {"workerId":"ID работника","coordinates":true}, затем покажи возвращённую ссылку для утверждения кликабельной Markdown-ссылкой [текст](url), без обратных кавычек.',
-            "Покажи возвращённую ссылку из результата кликабельной Markdown-ссылкой [текст](url), без обратных кавычек. Профиль появляется после подтверждения пользователем на странице работников.",
+            'Для просмотра существующих работников текущего проекта вызови worker_get с {} или {"workerId":"ID работника"} (не используй worker_ask для чтения профилей).',
+            'После явного подтверждения пользователя в чате создай нового работника напрямую через worker_create с {"name":"…","role":"…","instructions":"…","model":"ID модели","reasoningEffort":"значение уровня" или null,"coordinates":false}.',
+            'После явного подтверждения пользователя в чате обнови существующего работника напрямую через worker_update с {"workerId":"ID работника","name":"…","role":"…","instructions":"…","coordinates":false,"model":"ID модели" или null,"reasoningEffort":"значение уровня" или null,"revision":1} (передай только нужные изменяемые поля).',
+            "После создания или обновления работников дай краткий итог и покажи кликабельную Markdown-ссылку [Работники](/workers), без обратных кавычек.",
           ]
-        : []),
+        : architect
+          ? [
+              'Для просмотра существующих работников текущего проекта вызови worker_get с {} или {"workerId":"ID работника"}.',
+              'Для предложения нового работника вызови propose с {"name":"…","role":"…","instructions":"…","model":"ID модели","reasoningEffort":"значение уровня" или null,"coordinates":false}.',
+              'Для предложения изменений существующего работника вызови propose_worker_update с {"workerId":"ID работника","name":"…","role":"…","instructions":"…","coordinates":false,"model":"ID модели" или null,"reasoningEffort":"значение уровня" или null,"revision":1} (передай только нужные изменяемые поля).',
+              'Чтобы предложить изменение права существующего работника поручать задачи, вызови propose_coordination с {"workerId":"ID работника","coordinates":true}.',
+              "Покажи все возвращённые ссылки /workers?proposal=... кликабельными Markdown-ссылками [текст](url), без обратных кавычек. Изменения применяются после подтверждения пользователем на странице работников.",
+            ]
+          : []),
     ].join("\n");
     return { profile, settings, projectKey, context: `${context}\n\n${tools}` };
   }
@@ -804,6 +829,7 @@ export class KanbanService {
         creationId,
         false,
         true,
+        id === WORKER_ARCHITECT_ID,
       );
       const { session } = await this.registerWorkerSession({
         id: creationId,
@@ -848,6 +874,12 @@ export class KanbanService {
     },
     beforePublish?: (threadId: string) => void,
   ): Promise<{ threadId: string; sessionUrl?: string; model?: string }> {
+    if (input.workerId === WORKER_ARCHITECT_ID)
+      throw new KanbanError(
+        "invalid_worker",
+        "The system Architect cannot be run by a scheduled task",
+        400,
+      );
     const projectPath = requireWorkerProject(input.projectPath);
     if (this.options.adapter.available?.() === false)
       throw new KanbanError("app_server_unavailable", "The session engine is not ready", 503);
@@ -987,6 +1019,94 @@ export class KanbanService {
       });
       return { url: `/workers?proposal=${proposal.id}` };
     }
+    if (workerId === WORKER_ARCHITECT_ID && request.command === "worker_get") {
+      if (!projectKey) throw new KanbanError("not_found", "Project not found", 404);
+      if (input.workerId !== undefined) {
+        const targetId = text(input.workerId, "Worker", 120);
+        if (targetId === WORKER_ARCHITECT_ID)
+          throw new KanbanError(
+            "invalid_worker",
+            "The system Architect cannot be inspected with this tool",
+            400,
+          );
+        const { profile } = await this.workers.availableSnapshot(targetId, projectKey);
+        return { worker: this.formatWorkerSummary(profile) };
+      }
+      const profiles = await this.workers.list(projectKey);
+      return {
+        workers: profiles
+          .filter((profile) => profile.id !== WORKER_ARCHITECT_ID)
+          .map((profile) => this.formatWorkerSummary(profile)),
+      };
+    }
+    if (workerId === WORKER_ARCHITECT_ID && request.command === "worker_create") {
+      if (!(await this.isDirectArchitectSession(request, scope)))
+        throw new KanbanError(
+          "forbidden",
+          "Direct worker management is only available in a direct Architect chat",
+          403,
+        );
+      const parsed = this.parseCreateWorkerInput(input, scope);
+      const profile = await this.workers.create(
+        {
+          name: parsed.name,
+          role: parsed.role,
+          instructions: parsed.instructions,
+          ...(parsed.coordinates !== undefined ? { coordinates: parsed.coordinates } : {}),
+          settings: { [this.options.provider]: parsed.settings },
+        },
+        parsed.projectKey,
+        request.id,
+      );
+      return { created: true, worker: profile, url: "/workers" };
+    }
+    if (workerId === WORKER_ARCHITECT_ID && request.command === "worker_update") {
+      if (!(await this.isDirectArchitectSession(request, scope)))
+        throw new KanbanError(
+          "forbidden",
+          "Direct worker management is only available in a direct Architect chat",
+          403,
+        );
+      return this.applyDirectWorkerUpdate(this.parseUpdateWorkerInput(input, scope));
+    }
+    if (workerId === WORKER_ARCHITECT_ID && request.command === "propose_worker_update") {
+      const parsed = this.parseUpdateWorkerInput(input, scope);
+      if (await this.isDirectArchitectSession(request, scope))
+        return this.applyDirectWorkerUpdate(parsed);
+      const { profile } = await this.workers.availableSnapshot(parsed.workerId, parsed.projectKey);
+      if (parsed.revision !== undefined && profile.revision !== parsed.revision)
+        throw new KanbanError("worker_changed", "Worker profile changed; reload before saving");
+      const providerSettings = this.resolveUpdatedProviderSettings(
+        profile.settings[this.options.provider],
+        parsed.modelOption,
+        parsed.effort,
+      );
+      const updateSettings = providerSettings !== undefined;
+      const clearSettings = providerSettings?.value === null;
+      const proposal = await this.workers.propose({
+        provider: this.options.provider,
+        projectId: parsed.project.id,
+        projectName: parsed.project.displayName,
+        projectKey: parsed.projectKey,
+        name: parsed.name ?? profile.name,
+        role: parsed.role ?? profile.role,
+        instructions: parsed.instructions ?? profile.instructions,
+        ...(parsed.coordinates !== undefined ? { coordinates: parsed.coordinates } : {}),
+        settings:
+          providerSettings?.value ??
+          (clearSettings
+            ? { collaborationMode: "default" }
+            : (profile.settings[this.options.provider] ?? { collaborationMode: "default" })),
+        target: {
+          id: profile.id,
+          revision: profile.revision,
+          previousInstructions: profile.instructions,
+          ...(updateSettings ? { updateSettings: true } : {}),
+          ...(clearSettings ? { clearSettings: true } : {}),
+        },
+      });
+      return { url: `/workers?proposal=${proposal.id}` };
+    }
     if (workerId === WORKER_ARCHITECT_ID && request.command === "propose_coordination") {
       if (typeof input.coordinates !== "boolean" || input.workerId === WORKER_ARCHITECT_ID)
         throw new KanbanError(
@@ -994,20 +1114,29 @@ export class KanbanService {
           "Choose a worker and set its coordination permission",
           400,
         );
-      const project = this.options.adapter
-        .projects?.()
-        .find(({ path }) => path === scope.projectPath);
-      if (!project || !projectKey || (input.projectId != null && input.projectId !== project.id))
-        throw new KanbanError("not_found", "Project not found", 404);
-      const { profile } = await this.workers.availableSnapshot(
-        text(input.workerId, "Worker", 120),
-        projectKey,
+      const { project, projectKey: scopedProjectKey } = this.requireScopedProject(
+        scope,
+        input.projectId,
       );
+      const targetId = text(input.workerId, "Worker", 120);
+      if (targetId === WORKER_ARCHITECT_ID)
+        throw new KanbanError(
+          "invalid_worker",
+          "Choose a worker and set its coordination permission",
+          400,
+        );
+      if (await this.isDirectArchitectSession(request, scope)) {
+        const profile = await this.workers.patch(targetId, scopedProjectKey, () => ({
+          coordinates: input.coordinates as boolean,
+        }));
+        return { updated: true, worker: profile, url: "/workers" };
+      }
+      const { profile } = await this.workers.availableSnapshot(targetId, scopedProjectKey);
       const proposal = await this.workers.propose({
         provider: this.options.provider,
         projectId: project.id,
         projectName: project.displayName,
-        projectKey,
+        projectKey: scopedProjectKey,
         name: profile.name,
         role: profile.role,
         instructions: profile.instructions,
@@ -1022,42 +1151,301 @@ export class KanbanService {
       return { url: `/workers?proposal=${proposal.id}` };
     }
     if (workerId === WORKER_ARCHITECT_ID && request.command === "propose") {
-      if (input.coordinates !== undefined && typeof input.coordinates !== "boolean")
-        throw new KanbanError("invalid_worker", "Invalid coordination permission", 400);
-      const model = this.options.adapter.models?.().find((option) => option.id === input.model);
-      const effort = input.reasoningEffort;
+      const parsed = this.parseCreateWorkerInput(input, scope);
+      if (await this.isDirectArchitectSession(request, scope)) {
+        const profile = await this.workers.create(
+          {
+            name: parsed.name,
+            role: parsed.role,
+            instructions: parsed.instructions,
+            ...(parsed.coordinates !== undefined ? { coordinates: parsed.coordinates } : {}),
+            settings: { [this.options.provider]: parsed.settings },
+          },
+          parsed.projectKey,
+          request.id,
+        );
+        return { created: true, worker: profile, url: "/workers" };
+      }
+      const proposal = await this.workers.propose({
+        provider: this.options.provider,
+        projectId: parsed.project.id,
+        projectName: parsed.project.displayName,
+        projectKey: parsed.projectKey,
+        name: parsed.name,
+        role: parsed.role,
+        instructions: parsed.instructions,
+        ...(parsed.coordinates !== undefined ? { coordinates: parsed.coordinates } : {}),
+        settings: parsed.settings,
+      });
+      return { url: `/workers?proposal=${proposal.id}` };
+    }
+    throw new KanbanError("invalid_request", "Unknown worker tool", 400);
+  }
+
+  private async isDirectArchitectSession(
+    request: AgentRequest,
+    scope: WorkerCapability,
+  ): Promise<boolean> {
+    if (scope.workerId !== WORKER_ARCHITECT_ID) return false;
+    const session = (await this.processes.read())[request.runId];
+    return Boolean(
+      session &&
+      session.workerId === WORKER_ARCHITECT_ID &&
+      session.kind === "session" &&
+      session.parentId === null &&
+      !session.boardId &&
+      session.projectKey === scope.projectKey &&
+      session.provider === this.options.provider,
+    );
+  }
+
+  private formatWorkerSummary(profile: WorkerProfile) {
+    const settings = profile.settings[this.options.provider] ?? null;
+    return {
+      id: profile.id,
+      name: profile.name,
+      role: profile.role,
+      instructions: profile.instructions,
+      coordinates: Boolean(profile.coordinates),
+      settings,
+      model: settings?.model ?? null,
+      reasoningEffort: settings?.reasoningEffort ?? null,
+      revision: profile.revision,
+    };
+  }
+
+  private requireScopedProject(scope: WorkerCapability, projectId: unknown) {
+    const project = this.options.adapter
+      .projects?.()
+      .find(({ path }) => path === scope.projectPath);
+    if (!project || !scope.projectKey || (projectId != null && projectId !== project.id))
+      throw new KanbanError("not_found", "Project not found", 404);
+    return { project, projectKey: scope.projectKey };
+  }
+
+  private parseCreateWorkerInput(input: Record<string, unknown>, scope: WorkerCapability) {
+    if (input.coordinates !== undefined && typeof input.coordinates !== "boolean")
+      throw new KanbanError("invalid_worker", "Invalid coordination permission", 400);
+    const model = this.options.adapter.models?.().find((option) => option.id === input.model);
+    const effort = input.reasoningEffort;
+    if (
+      !model ||
+      (effort != null &&
+        (typeof effort !== "string" ||
+          !model.reasoningEfforts.some(({ value }) => value === effort)))
+    )
+      throw new KanbanError(
+        "invalid_worker",
+        "Select an available model and level of reasoning",
+        400,
+      );
+    const { project, projectKey } = this.requireScopedProject(scope, input.projectId);
+    const name = text(input.name, "Worker name", 120);
+    const role = text(input.role, "Worker role", 500);
+    const instructions = text(input.instructions, "Worker instructions", 16_000);
+    const settings: SessionSettings = {
+      collaborationMode: "default",
+      model: model.id,
+      ...(typeof effort === "string" ? { reasoningEffort: effort } : {}),
+    };
+    return {
+      project,
+      projectKey,
+      name,
+      role,
+      instructions,
+      coordinates: input.coordinates,
+      settings,
+    };
+  }
+
+  private parseUpdateWorkerInput(input: Record<string, unknown>, scope: WorkerCapability) {
+    const { project, projectKey } = this.requireScopedProject(scope, input.projectId);
+    const targetId = text(input.workerId, "Worker", 120);
+    if (targetId === WORKER_ARCHITECT_ID)
+      throw new KanbanError(
+        "invalid_worker",
+        "The system Architect cannot be modified with this tool",
+        400,
+      );
+    const hasMutableField =
+      input.name !== undefined ||
+      input.role !== undefined ||
+      input.instructions !== undefined ||
+      input.coordinates !== undefined ||
+      input.model !== undefined ||
+      input.reasoningEffort !== undefined;
+    if (!hasMutableField)
+      throw new KanbanError("invalid_worker", "Specify at least one field to update", 400);
+    const name = input.name !== undefined ? text(input.name, "Worker name", 120) : undefined;
+    const role = input.role !== undefined ? text(input.role, "Worker role", 500) : undefined;
+    const instructions =
+      input.instructions !== undefined
+        ? text(input.instructions, "Worker instructions", 16_000)
+        : undefined;
+    if (input.coordinates !== undefined && typeof input.coordinates !== "boolean")
+      throw new KanbanError("invalid_worker", "Invalid coordination permission", 400);
+    const coordinates = input.coordinates;
+    let revision: number | undefined;
+    if (input.revision !== undefined) {
       if (
-        !model ||
-        (effort != null && !model.reasoningEfforts.some(({ value }) => value === effort))
+        typeof input.revision !== "number" ||
+        !Number.isInteger(input.revision) ||
+        input.revision < 0
       )
+        throw new KanbanError("invalid_worker", "Invalid worker revision", 400);
+      revision = input.revision;
+    }
+    let modelOption: ModelOption | null | undefined;
+    if (input.model !== undefined) {
+      if (input.model === null) {
+        modelOption = null;
+      } else if (typeof input.model === "string") {
+        const found = this.options.adapter.models?.().find((option) => option.id === input.model);
+        if (!found)
+          throw new KanbanError(
+            "invalid_worker",
+            "Select an available model and level of reasoning",
+            400,
+          );
+        modelOption = found;
+      } else {
         throw new KanbanError(
           "invalid_worker",
           "Select an available model and level of reasoning",
           400,
         );
-      const project = this.options.adapter
-        .projects?.()
-        .find(({ path }) => path === scope.projectPath);
-      if (!project || !projectKey || (input.projectId != null && input.projectId !== project.id))
-        throw new KanbanError("not_found", "Project not found", 404);
-      const proposal = await this.workers.propose({
-        provider: this.options.provider,
-        projectId: project.id,
-        projectName: project.displayName,
-        projectKey,
-        name: text(input.name, "Worker name", 120),
-        role: text(input.role, "Worker role", 500),
-        instructions: text(input.instructions, "Worker instructions", 16_000),
-        ...(input.coordinates !== undefined ? { coordinates: input.coordinates } : {}),
-        settings: {
-          collaborationMode: "default",
-          model: model.id,
-          ...(typeof effort === "string" ? { reasoningEffort: effort } : {}),
-        },
-      });
-      return { url: `/workers?proposal=${proposal.id}` };
+      }
     }
-    throw new KanbanError("invalid_request", "Unknown worker tool", 400);
+    let effort: string | null | undefined;
+    if (input.reasoningEffort !== undefined) {
+      if (input.reasoningEffort === null) {
+        effort = null;
+      } else if (typeof input.reasoningEffort === "string" && input.reasoningEffort.trim()) {
+        effort = input.reasoningEffort;
+      } else {
+        throw new KanbanError(
+          "invalid_worker",
+          "Select an available model and level of reasoning",
+          400,
+        );
+      }
+    }
+    if (modelOption === null && typeof effort === "string")
+      throw new KanbanError(
+        "invalid_worker",
+        "Cannot set reasoningEffort when clearing model",
+        400,
+      );
+    return {
+      project,
+      projectKey,
+      workerId: targetId,
+      name,
+      role,
+      instructions,
+      coordinates,
+      revision,
+      modelOption,
+      effort,
+    };
+  }
+
+  private resolveUpdatedProviderSettings(
+    current: SessionSettings | undefined,
+    modelOption: ModelOption | null | undefined,
+    effort: string | null | undefined,
+  ): { value: SessionSettings | null } | undefined {
+    if (modelOption === undefined && effort === undefined) return undefined;
+    if (modelOption === null) {
+      if (typeof effort === "string")
+        throw new KanbanError(
+          "invalid_worker",
+          "Cannot set reasoningEffort when clearing model",
+          400,
+        );
+      return { value: null };
+    }
+    if (modelOption !== undefined) {
+      const next: SessionSettings = {
+        ...(current ?? { collaborationMode: "default" }),
+        model: modelOption.id,
+      };
+      if (effort === null) {
+        delete next.reasoningEffort;
+      } else if (typeof effort === "string") {
+        if (!modelOption.reasoningEfforts.some(({ value }) => value === effort))
+          throw new KanbanError(
+            "invalid_worker",
+            "Select an available model and level of reasoning",
+            400,
+          );
+        next.reasoningEffort = effort;
+      } else if (
+        modelOption.id !== current?.model &&
+        next.reasoningEffort !== undefined &&
+        !modelOption.reasoningEfforts.some(({ value }) => value === next.reasoningEffort)
+      ) {
+        delete next.reasoningEffort;
+      }
+      return { value: next };
+    }
+    if (effort === null) {
+      if (!current) return undefined;
+      const next: SessionSettings = { ...current };
+      delete next.reasoningEffort;
+      return { value: next };
+    }
+    const effectiveModelId = current?.model;
+    if (!effectiveModelId)
+      throw new KanbanError("invalid_worker", "Select a model before setting reasoningEffort", 400);
+    const effectiveModel = this.options.adapter
+      .models?.()
+      .find((option) => option.id === effectiveModelId);
+    if (!effectiveModel || !effectiveModel.reasoningEfforts.some(({ value }) => value === effort))
+      throw new KanbanError(
+        "invalid_worker",
+        "Select an available model and level of reasoning",
+        400,
+      );
+    return {
+      value: {
+        ...current!,
+        reasoningEffort: effort,
+      },
+    };
+  }
+
+  private async applyDirectWorkerUpdate(
+    parsed: ReturnType<KanbanService["parseUpdateWorkerInput"]>,
+  ) {
+    const profile = await this.workers.patch(
+      parsed.workerId,
+      parsed.projectKey,
+      (current) => {
+        const providerSettings = this.resolveUpdatedProviderSettings(
+          current.settings[this.options.provider],
+          parsed.modelOption,
+          parsed.effort,
+        );
+        return {
+          ...(parsed.name !== undefined ? { name: parsed.name } : {}),
+          ...(parsed.role !== undefined ? { role: parsed.role } : {}),
+          ...(parsed.instructions !== undefined ? { instructions: parsed.instructions } : {}),
+          ...(parsed.coordinates !== undefined ? { coordinates: parsed.coordinates } : {}),
+          ...(providerSettings !== undefined
+            ? {
+                providerSettings: {
+                  provider: this.options.provider,
+                  value: providerSettings.value,
+                },
+              }
+            : {}),
+        };
+      },
+      parsed.revision,
+    );
+    return { updated: true, worker: profile, url: "/workers" };
   }
 
   private async requireAssignableWorker(id: string, projectPath: string) {

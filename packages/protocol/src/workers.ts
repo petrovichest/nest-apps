@@ -414,7 +414,15 @@ export type WorkerProposal = {
   instructions: string;
   settings: SessionSettings;
   coordinates?: boolean;
-  target?: { id: string; revision: number; previousInstructions: string };
+  target?: {
+    id: string;
+    revision: number;
+    previousInstructions: string;
+    /** Apply proposal.settings to settings[proposal.provider] on approval (or clear it when clearSettings is true). */
+    updateSettings?: boolean;
+    /** Delete settings[proposal.provider] on approval when updateSettings is true. */
+    clearSettings?: boolean;
+  };
 };
 
 /** Identity and ancestry of a session launched through the worker registry. */

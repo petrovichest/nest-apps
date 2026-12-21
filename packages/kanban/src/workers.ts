@@ -4,6 +4,8 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import {
   WORKER_ARCHITECT_ID,
+  type KanbanProvider,
+  type SessionSettings,
   type WorkerMemoryEntry,
   type WorkerProfile,
   type WorkerProposal,
@@ -60,6 +62,19 @@ function profileFields(fields: ProfileFields): ProfileFields {
     ...(fields.coordinates !== undefined ? { coordinates: fields.coordinates } : {}),
     settings: fields.settings,
   };
+}
+
+function sameSessionSettings(a?: SessionSettings, b?: SessionSettings): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.collaborationMode === b.collaborationMode &&
+    a.model === b.model &&
+    a.openRouterEndpoint === b.openRouterEndpoint &&
+    a.reasoningEffort === b.reasoningEffort &&
+    a.serviceTier === b.serviceTier &&
+    a.personality === b.personality
+  );
 }
 
 function visible(profile: WorkerProfile, projectKey: string | null): boolean {
@@ -123,43 +138,73 @@ export class WorkerStore {
 
   async approveProposal(proposal: WorkerProposal): Promise<WorkerProfile> {
     requireProposalProject(proposal);
-    return this.update((data) => {
-      if (proposal.target) {
-        const { id, revision } = proposal.target;
-        const worker = this.require(data, id, proposal.projectKey);
-        if (retired(worker.profile))
-          throw new KanbanError("worker_not_found", "Worker not found in this project", 404);
-        if (
-          worker.profile.instructions === proposal.instructions &&
-          (proposal.coordinates === undefined ||
-            worker.profile.coordinates === proposal.coordinates)
-        )
-          return worker.profile;
-        if (worker.profile.revision !== revision)
-          throw new KanbanError("worker_changed", "Worker profile changed; request a new proposal");
-        worker.profile.instructions = proposal.instructions.trim();
-        if (proposal.coordinates !== undefined && id !== WORKER_ARCHITECT_ID) {
-          worker.profile.coordinates = proposal.coordinates;
+    const result = await this.update(
+      (data) => {
+        if (proposal.target) {
+          const { id, revision, updateSettings, clearSettings } = proposal.target;
+          const worker = this.require(data, id, proposal.projectKey);
+          if (retired(worker.profile))
+            throw new KanbanError("worker_not_found", "Worker not found in this project", 404);
+          const isArchitect = id === WORKER_ARCHITECT_ID;
+          const nextName = isArchitect ? worker.profile.name : text(proposal.name, "name", 120);
+          const nextRole = isArchitect ? worker.profile.role : text(proposal.role, "role", 500);
+          const nextInstructions = text(proposal.instructions, "instructions", 16_000, true);
+          const nextCoordinates =
+            !isArchitect && proposal.coordinates !== undefined
+              ? proposal.coordinates
+              : worker.profile.coordinates;
+          const currentProviderSettings = worker.profile.settings[proposal.provider];
+          const shouldUpdateSettings = !isArchitect && Boolean(updateSettings);
+          const nextProviderSettings = shouldUpdateSettings
+            ? clearSettings
+              ? undefined
+              : proposal.settings
+            : currentProviderSettings;
+          const settingsSame =
+            !shouldUpdateSettings ||
+            sameSessionSettings(currentProviderSettings, nextProviderSettings);
+          const unchanged =
+            worker.profile.name === nextName &&
+            worker.profile.role === nextRole &&
+            worker.profile.instructions === nextInstructions &&
+            worker.profile.coordinates === nextCoordinates &&
+            settingsSame;
+          if (unchanged) return { profile: worker.profile, changed: false };
+          if (worker.profile.revision !== revision)
+            throw new KanbanError(
+              "worker_changed",
+              "Worker profile changed; request a new proposal",
+            );
+          worker.profile.name = nextName;
+          worker.profile.role = nextRole;
+          worker.profile.instructions = nextInstructions;
+          if (nextCoordinates !== undefined) worker.profile.coordinates = nextCoordinates;
+          if (shouldUpdateSettings) {
+            if (clearSettings) delete worker.profile.settings[proposal.provider];
+            else worker.profile.settings[proposal.provider] = { ...proposal.settings };
+          }
+          worker.profile.revision++;
+          data[id] = worker;
+          return { profile: worker.profile, changed: true };
         }
-        worker.profile.revision++;
-        data[id] = worker;
-        return worker.profile;
-      }
-      const prior = data[proposal.id];
-      if (prior) {
-        if (retired(prior.profile))
-          throw new KanbanError("worker_not_found", "Worker not found in this project", 404);
-        return prior.profile;
-      }
-      const profile = {
-        ...profileFields({ ...proposal, settings: { [proposal.provider]: proposal.settings } }),
-        id: proposal.id,
-        projectKey: proposal.projectKey,
-        revision: 1,
-      };
-      data[profile.id] = { profile, memory: [] };
-      return profile;
-    });
+        const prior = data[proposal.id];
+        if (prior) {
+          if (retired(prior.profile))
+            throw new KanbanError("worker_not_found", "Worker not found in this project", 404);
+          return { profile: prior.profile, changed: false };
+        }
+        const profile = {
+          ...profileFields({ ...proposal, settings: { [proposal.provider]: proposal.settings } }),
+          id: proposal.id,
+          projectKey: proposal.projectKey,
+          revision: 1,
+        };
+        data[profile.id] = { profile, memory: [] };
+        return { profile, changed: true };
+      },
+      ({ changed }) => changed,
+    );
+    return result.profile;
   }
 
   async configure(
@@ -310,18 +355,113 @@ export class WorkerStore {
     };
   }
 
-  async create(fields: ProfileFields, projectKey: string): Promise<WorkerProfile> {
+  async create(fields: ProfileFields, projectKey: string, id?: string): Promise<WorkerProfile> {
     if (!projectKey)
       throw new KanbanError(
         "worker_project_required",
         "Choose a project to create the worker",
         400,
       );
-    const profile = { ...profileFields(fields), id: randomUUID(), projectKey, revision: 1 };
-    return this.update((data) => {
-      data[profile.id] = { profile, memory: [] };
-      return profile;
-    });
+    if (id === WORKER_ARCHITECT_ID)
+      throw new KanbanError("conflict", "Worker identifier is reserved");
+    const validated = profileFields(fields);
+    const workerId = id ?? randomUUID();
+    const result = await this.update(
+      (data) => {
+        if (id !== undefined && Object.hasOwn(data, id)) {
+          const existing = data[id]!;
+          if (retired(existing.profile) || existing.profile.projectKey !== projectKey)
+            throw new KanbanError("conflict", "Worker identifier was reused");
+          return { profile: existing.profile, created: false };
+        }
+        const profile: WorkerProfile = { ...validated, id: workerId, projectKey, revision: 1 };
+        data[profile.id] = { profile, memory: [] };
+        return { profile, created: true };
+      },
+      ({ created }) => created,
+    );
+    return result.profile;
+  }
+
+  async patch(
+    id: string,
+    projectKey: string,
+    mutate: (profile: WorkerProfile) => {
+      name?: string;
+      role?: string;
+      instructions?: string;
+      coordinates?: boolean;
+      providerSettings?: { provider: KanbanProvider; value: SessionSettings | null };
+    },
+    expectedRevision?: number,
+  ): Promise<WorkerProfile> {
+    if (!projectKey)
+      throw new KanbanError(
+        "worker_project_required",
+        "Choose a project to update the worker",
+        400,
+      );
+    if (id === WORKER_ARCHITECT_ID)
+      throw new KanbanError(
+        "invalid_worker",
+        "The system Architect cannot be modified with this tool",
+        400,
+      );
+    const result = await this.update(
+      (data) => {
+        const worker = this.require(data, id, projectKey);
+        if (retired(worker.profile))
+          throw new KanbanError("worker_not_found", "Worker not found in this project", 404);
+        if (expectedRevision !== undefined && worker.profile.revision !== expectedRevision)
+          throw new KanbanError("worker_changed", "Worker profile changed; reload before saving");
+        const changes = mutate(structuredClone(worker.profile));
+        const nextName =
+          changes.name !== undefined ? text(changes.name, "name", 120) : worker.profile.name;
+        const nextRole =
+          changes.role !== undefined ? text(changes.role, "role", 500) : worker.profile.role;
+        const nextInstructions =
+          changes.instructions !== undefined
+            ? text(changes.instructions, "instructions", 16_000)
+            : worker.profile.instructions;
+        const nextCoordinates =
+          changes.coordinates !== undefined ? changes.coordinates : worker.profile.coordinates;
+        let settingsChanged = false;
+        const nextSettings = { ...worker.profile.settings };
+        if (changes.providerSettings) {
+          const { provider, value } = changes.providerSettings;
+          const current = worker.profile.settings[provider];
+          if (value === null) {
+            if (current !== undefined) {
+              delete nextSettings[provider];
+              settingsChanged = true;
+            }
+          } else if (!sameSessionSettings(current, value)) {
+            nextSettings[provider] = { ...value };
+            settingsChanged = true;
+          }
+        }
+        const changed =
+          worker.profile.name !== nextName ||
+          worker.profile.role !== nextRole ||
+          worker.profile.instructions !== nextInstructions ||
+          worker.profile.coordinates !== nextCoordinates ||
+          settingsChanged;
+        if (!changed) return { profile: worker.profile, changed: false };
+        worker.profile = {
+          ...worker.profile,
+          name: nextName,
+          role: nextRole,
+          instructions: nextInstructions,
+          ...(nextCoordinates !== undefined ? { coordinates: nextCoordinates } : {}),
+          settings: nextSettings,
+          revision: worker.profile.revision + 1,
+        };
+        data[id] = worker;
+        return { profile: worker.profile, changed: true };
+      },
+      ({ changed }) => changed,
+    );
+    return result.profile;
   }
 
   async edit(
