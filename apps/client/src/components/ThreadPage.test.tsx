@@ -37,6 +37,9 @@ import {
 
 const connection = vi.hoisted(() => vi.fn());
 const loadLocalDraft = vi.hoisted(() => vi.fn().mockResolvedValue(null));
+const loadNewSessionDraft = vi.hoisted(() => vi.fn().mockResolvedValue(null));
+const saveNewSessionDraft = vi.hoisted(() => vi.fn().mockResolvedValue(true));
+const deleteNewSessionDraft = vi.hoisted(() => vi.fn().mockResolvedValue(undefined));
 const openDownloadUrl = vi.hoisted(() => vi.fn());
 const deleteLocalDraft = vi.hoisted(() =>
   vi.fn<(settings: unknown, threadId: string) => Promise<void>>(() => Promise.resolve()),
@@ -60,8 +63,11 @@ vi.mock("../push", () => ({ acknowledgePendingThread, releaseActiveThread }));
 vi.mock("../offline-store", async (importOriginal) => ({
   ...(await importOriginal<Record<string, unknown>>()),
   deleteLocalDraft,
+  deleteNewSessionDraft,
   saveLocalDraft,
+  saveNewSessionDraft,
   loadLocalDraft,
+  loadNewSessionDraft,
 }));
 
 const summary: ThreadSummary = {
@@ -87,6 +93,9 @@ const summary: ThreadSummary = {
 beforeEach(() => {
   vi.clearAllMocks();
   loadLocalDraft.mockReset().mockResolvedValue(null);
+  loadNewSessionDraft.mockReset().mockResolvedValue(null);
+  saveNewSessionDraft.mockReset().mockResolvedValue(true);
+  deleteNewSessionDraft.mockReset().mockResolvedValue(undefined);
   localStorage.clear();
   vi.stubGlobal("matchMedia", vi.fn().mockReturnValue({ matches: false }));
 });
@@ -8613,6 +8622,7 @@ describe("Activity", () => {
       const scroll = view.container.querySelector(".conversation-scroll") as HTMLDivElement;
       const timeline = view.container.querySelector(".timeline") as HTMLElement;
       expect(observed).toContain(timeline);
+      expect(observed).toContain(scroll);
 
       const scrollTo = vi.fn();
       Object.defineProperties(scroll, {
@@ -8746,6 +8756,601 @@ describe("Activity", () => {
       screen.getByRole("button", { name: "Прокрутить к последнему сообщению" }),
     ).toBeInTheDocument();
     expect(scrollTo).not.toHaveBeenCalled();
+  });
+
+  it("uses auto scroll and hides scroll-to-bottom immediately under prefers-reduced-motion: reduce", () => {
+    const previousMatchMedia = window.matchMedia;
+    window.matchMedia = vi.fn().mockImplementation((query: string) => ({
+      matches: query === "(prefers-reduced-motion: reduce)",
+      media: query,
+      onchange: null,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+      dispatchEvent: vi.fn(),
+    }));
+    try {
+      mockThreadConnection(threadApi(), summary);
+      const view = renderThread();
+      const scroll = view.container.querySelector(".conversation-scroll") as HTMLDivElement;
+      const scrollTo = vi.fn();
+      Object.defineProperties(scroll, {
+        scrollHeight: { configurable: true, value: 1_000 },
+        clientHeight: { configurable: true, value: 500 },
+        scrollTo: { configurable: true, value: scrollTo },
+      });
+      scroll.scrollTop = 500;
+      fireEvent.scroll(scroll);
+
+      fireEvent.wheel(scroll, { deltaY: -30 });
+      scroll.scrollTop = 200;
+      fireEvent.scroll(scroll);
+      scrollTo.mockClear();
+
+      fireEvent.click(screen.getByRole("button", { name: "Прокрутить к последнему сообщению" }));
+      expect(scrollTo).toHaveBeenCalledWith({ top: 1_000, behavior: "auto" });
+      expect(
+        screen.queryByRole("button", { name: "Прокрутить к последнему сообщению" }),
+      ).toBeNull();
+    } finally {
+      window.matchMedia = previousMatchMedia;
+    }
+  });
+
+  it("settles smooth scroll via the 250ms fallback timer when scrollend never fires", () => {
+    vi.useFakeTimers();
+    try {
+      mockThreadConnection(threadApi(), summary);
+      const view = renderThread();
+      const scroll = view.container.querySelector(".conversation-scroll") as HTMLDivElement;
+      const scrollTo = vi.fn();
+      let scrollHeight = 1_000;
+      Object.defineProperties(scroll, {
+        scrollHeight: { configurable: true, get: () => scrollHeight },
+        clientHeight: { configurable: true, value: 500 },
+        scrollTo: { configurable: true, value: scrollTo },
+      });
+      scroll.scrollTop = 500;
+      fireEvent.scroll(scroll);
+
+      fireEvent.wheel(scroll, { deltaY: -30 });
+      scroll.scrollTop = 200;
+      fireEvent.scroll(scroll);
+      scrollTo.mockClear();
+
+      fireEvent.click(screen.getByRole("button", { name: "Прокрутить к последнему сообщению" }));
+      expect(scrollTo).toHaveBeenCalledWith({ top: 1_000, behavior: "smooth" });
+      scroll.scrollTop = 420;
+      scrollHeight = 1_120;
+      fireEvent.scroll(scroll);
+      expect(
+        screen.getByRole("button", { name: "Прокрутить к последнему сообщению" }),
+      ).toBeInTheDocument();
+
+      act(() => {
+        vi.advanceTimersByTime(250);
+      });
+      expect(scrollTo).toHaveBeenLastCalledWith({ top: 1_120, behavior: "auto" });
+      expect(
+        screen.queryByRole("button", { name: "Прокрутить к последнему сообщению" }),
+      ).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not falsely pause on streaming growth during scrollbar/tab intents and recovers when native scrollbar swallows pointerup", () => {
+    vi.useFakeTimers();
+    try {
+      const running = { ...summary, state: "running" as const, currentTurnId: "turn" };
+      const item = {
+        type: "agentMessage" as const,
+        id: "streaming-intent",
+        status: "inProgress" as const,
+        text: "Ответ со [ссылкой](https://example.com)",
+        images: [],
+        timestamp: 1,
+        phase: "commentary" as const,
+      };
+      const context = mockThreadConnection(threadApi(), running, {
+        turns: [
+          {
+            id: "turn",
+            status: "inProgress",
+            startedAt: 1,
+            completedAt: null,
+            durationMs: null,
+            progress: progress(),
+            items: [item],
+          },
+        ],
+      });
+      const view = renderThread();
+      const scroll = view.container.querySelector(".conversation-scroll") as HTMLDivElement;
+      const scrollTo = vi.fn();
+      let scrollHeight = 1_000;
+      Object.defineProperties(scroll, {
+        scrollHeight: { configurable: true, get: () => scrollHeight },
+        clientHeight: { configurable: true, value: 500 },
+        clientWidth: { configurable: true, value: 1_096 },
+        offsetWidth: { configurable: true, value: 1_108 },
+        clientLeft: { configurable: true, value: 0 },
+        scrollTo: { configurable: true, value: scrollTo },
+      });
+      scroll.getBoundingClientRect = () =>
+        ({
+          left: 332,
+          right: 1_440,
+          width: 1_108,
+          top: 0,
+          bottom: 500,
+          height: 500,
+          x: 332,
+          y: 0,
+          toJSON: () => ({}),
+        }) as DOMRect;
+      scroll.scrollTop = 500;
+      fireEvent.scroll(scroll);
+
+      const appendText = () => {
+        scrollHeight += 120;
+        context.state.details.thread = {
+          ...context.state.details.thread,
+          turns: [
+            {
+              ...context.state.details.thread.turns[0]!,
+              items: [{ ...item, text: `${item.text} ${scrollHeight}` }],
+            },
+          ],
+        };
+        view.rerender(threadRoute());
+      };
+
+      // 1. Streaming grows scrollHeight while scrollbar intent is active and scroll fires without decreasing scrollTop:
+      // must NOT pause; catches up after pointerup + 150ms grace window.
+      scrollTo.mockClear();
+      fireEvent.pointerDown(scroll, {
+        pointerType: "mouse",
+        button: 0,
+        clientX: 1_435,
+        clientY: 450,
+      });
+      appendText();
+      fireEvent.scroll(scroll);
+      expect(
+        screen.queryByRole("button", { name: "Прокрутить к последнему сообщению" }),
+      ).toBeNull();
+      window.dispatchEvent(new Event("pointerup"));
+      act(() => {
+        vi.advanceTimersByTime(150);
+      });
+      expect(scrollTo).toHaveBeenLastCalledWith({ top: scrollHeight, behavior: "auto" });
+
+      // 2. Native scrollbar swallows pointerup: pointermove with buttons === 0 releases intent and catches up.
+      scrollTo.mockClear();
+      scroll.scrollTop = scrollHeight - 500;
+      fireEvent.pointerDown(scroll, {
+        pointerType: "mouse",
+        button: 0,
+        clientX: 1_435,
+        clientY: 450,
+      });
+      appendText();
+      window.dispatchEvent(new MouseEvent("pointermove", { buttons: 0 }));
+      expect(scrollTo).toHaveBeenLastCalledWith({ top: scrollHeight, behavior: "auto" });
+
+      // 3. Native scrollbar swallows pointerup: window blur releases intent and catches up.
+      scrollTo.mockClear();
+      scroll.scrollTop = scrollHeight - 500;
+      fireEvent.pointerDown(scroll, {
+        pointerType: "mouse",
+        button: 0,
+        clientX: 1_435,
+        clientY: 450,
+      });
+      appendText();
+      window.dispatchEvent(new Event("blur"));
+      expect(scrollTo).toHaveBeenLastCalledWith({ top: scrollHeight, behavior: "auto" });
+
+      // 4. Tab intent catches up immediately on blur into composer if a streaming chunk arrived before blur.
+      scrollTo.mockClear();
+      scroll.scrollTop = scrollHeight - 500;
+      const link = screen.getByRole("link", { name: "ссылкой" });
+      const composer = view.container.querySelector(".composer textarea") as HTMLTextAreaElement;
+      link.focus();
+      fireEvent.keyDown(link, { key: "Tab" });
+      appendText();
+      fireEvent.blur(scroll, { relatedTarget: composer });
+      expect(scrollTo).toHaveBeenLastCalledWith({ top: scrollHeight, behavior: "auto" });
+
+      // 5. Tab or scrollbar click without dragging up during smoothTailScroll does NOT cancel smooth return.
+      scroll.scrollTop = scrollHeight - 500;
+      fireEvent.wheel(scroll, { deltaY: -30 });
+      scroll.scrollTop = 100;
+      fireEvent.scroll(scroll);
+      scrollTo.mockClear();
+      fireEvent.click(screen.getByRole("button", { name: "Прокрутить к последнему сообщению" }));
+      scroll.scrollTop = 300;
+      fireEvent.scroll(scroll);
+      fireEvent.keyDown(link, { key: "Tab" });
+      fireEvent.blur(scroll, { relatedTarget: composer });
+      fireEvent.pointerDown(scroll, {
+        pointerType: "mouse",
+        button: 0,
+        clientX: 1_435,
+        clientY: 450,
+      });
+      scroll.scrollTop = 450;
+      fireEvent.scroll(scroll);
+      window.dispatchEvent(new MouseEvent("pointermove", { buttons: 0 }));
+      scroll.scrollTop = scrollHeight - 500;
+      fireEvent.scroll(scroll);
+      expect(
+        screen.queryByRole("button", { name: "Прокрутить к последнему сообщению" }),
+      ).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("tracks direction reversals within a single continuous touch gesture", () => {
+    const running = { ...summary, state: "running" as const, currentTurnId: "turn" };
+    const item = {
+      type: "agentMessage" as const,
+      id: "streaming-touch-reversal",
+      status: "inProgress" as const,
+      text: "Мобильный ответ",
+      images: [],
+      timestamp: 1,
+      phase: "commentary" as const,
+    };
+    const context = mockThreadConnection(threadApi(), running, {
+      turns: [
+        {
+          id: "turn",
+          status: "inProgress",
+          startedAt: 1,
+          completedAt: null,
+          durationMs: null,
+          progress: progress(),
+          items: [item],
+        },
+      ],
+    });
+    const view = renderThread();
+    const scroll = view.container.querySelector(".conversation-scroll") as HTMLDivElement;
+    const scrollTo = vi.fn();
+    let scrollHeight = 1_000;
+    Object.defineProperties(scroll, {
+      scrollHeight: { configurable: true, get: () => scrollHeight },
+      clientHeight: { configurable: true, value: 500 },
+      scrollTo: { configurable: true, value: scrollTo },
+    });
+    scroll.scrollTop = 500;
+    fireEvent.scroll(scroll);
+
+    const appendText = () => {
+      scrollHeight += 100;
+      context.state.details.thread = {
+        ...context.state.details.thread,
+        turns: [
+          {
+            ...context.state.details.thread.turns[0]!,
+            items: [{ ...item, text: `${item.text} ${scrollHeight}` }],
+          },
+        ],
+      };
+      view.rerender(threadRoute());
+    };
+
+    // Pull past the bottom (finger moves up y: 200 -> 140), then reverse to scroll chat up (y: 140 -> 180) in one touch.
+    scrollTo.mockClear();
+    fireEvent.touchStart(scroll, { touches: [{ clientX: 100, clientY: 200 }] });
+    fireEvent.touchMove(scroll, { touches: [{ clientX: 100, clientY: 140 }] });
+    fireEvent.touchMove(scroll, { touches: [{ clientX: 100, clientY: 180 }] });
+    scroll.scrollTop = 440;
+    fireEvent.scroll(scroll);
+    expect(
+      screen.getByRole("button", { name: "Прокрутить к последнему сообщению" }),
+    ).toBeInTheDocument();
+    appendText();
+    expect(scrollTo).not.toHaveBeenCalled();
+
+    // Reverse back toward the bottom (finger moves up y: 180 -> 80) in the same touch: resumes following without re-arming upward intent.
+    fireEvent.touchMove(scroll, { touches: [{ clientX: 100, clientY: 80 }] });
+    scroll.scrollTop = scrollHeight - 500;
+    fireEvent.scroll(scroll);
+    fireEvent.touchEnd(scroll);
+    expect(screen.queryByRole("button", { name: "Прокрутить к последнему сообщению" })).toBeNull();
+    appendText();
+    expect(scrollTo).toHaveBeenLastCalledWith({ top: scrollHeight, behavior: "auto" });
+  });
+
+  it("ignores zoom wheel, horizontal wheel, scrollable textarea, overscroll-behavior-y contain, and non-edge overlay scrollbar clicks", () => {
+    const running = { ...summary, state: "running" as const, currentTurnId: "turn" };
+    const item = {
+      type: "agentMessage" as const,
+      id: "streaming-nested",
+      status: "inProgress" as const,
+      text: "```txt\nстрока 1\nстрока 2\n```",
+      images: [],
+      timestamp: 1,
+      phase: "commentary" as const,
+    };
+    const context = mockThreadConnection(threadApi(), running, {
+      turns: [
+        {
+          id: "turn",
+          status: "inProgress",
+          startedAt: 1,
+          completedAt: null,
+          durationMs: null,
+          progress: progress(),
+          items: [item],
+        },
+      ],
+    });
+    const view = renderThread();
+    const scroll = view.container.querySelector(".conversation-scroll") as HTMLDivElement;
+    const pre = view.container.querySelector("pre") as HTMLPreElement;
+    const scrollTo = vi.fn();
+    let scrollHeight = 1_000;
+    Object.defineProperties(scroll, {
+      scrollHeight: { configurable: true, get: () => scrollHeight },
+      clientHeight: { configurable: true, value: 500 },
+      clientWidth: { configurable: true, value: 1_108 },
+      offsetWidth: { configurable: true, value: 1_108 },
+      clientLeft: { configurable: true, value: 0 },
+      scrollTo: { configurable: true, value: scrollTo },
+    });
+    scroll.getBoundingClientRect = () =>
+      ({
+        left: 332,
+        right: 1_440,
+        width: 1_108,
+        top: 0,
+        bottom: 500,
+        height: 500,
+        x: 332,
+        y: 0,
+        toJSON: () => ({}),
+      }) as DOMRect;
+    scroll.scrollTop = 500;
+    fireEvent.scroll(scroll);
+
+    const appendText = () => {
+      scrollHeight += 100;
+      context.state.details.thread = {
+        ...context.state.details.thread,
+        turns: [
+          {
+            ...context.state.details.thread.turns[0]!,
+            items: [{ ...item, text: `${item.text}\n${scrollHeight}` }],
+          },
+        ],
+      };
+      view.rerender(threadRoute());
+    };
+
+    // Ctrl+Wheel / Meta+Wheel (browser zoom) and horizontal wheel (|deltaX| > |deltaY|) must not arm pause.
+    scrollTo.mockClear();
+    fireEvent.wheel(scroll, { deltaY: -40, ctrlKey: true });
+    fireEvent.wheel(scroll, { deltaY: -40, metaKey: true });
+    fireEvent.wheel(scroll, { deltaX: -80, deltaY: -10 });
+    appendText();
+    expect(scrollTo).toHaveBeenLastCalledWith({ top: scrollHeight, behavior: "auto" });
+
+    // Nested overscroll-behavior-y: contain at scrollTop === 0 must not pause outer chat.
+    scrollTo.mockClear();
+    scroll.scrollTop = scrollHeight - 500;
+    Object.defineProperties(pre, {
+      scrollHeight: { configurable: true, value: 400 },
+      clientHeight: { configurable: true, value: 120 },
+    });
+    pre.style.overflowY = "auto";
+    pre.style.overscrollBehaviorY = "contain";
+    pre.scrollTop = 0;
+    fireEvent.wheel(pre, { deltaY: -30 });
+    appendText();
+    expect(scrollTo).toHaveBeenLastCalledWith({ top: scrollHeight, behavior: "auto" });
+
+    // Nested scrollable <textarea> inside `.timeline` with scrollTop > 0 must not pause outer chat.
+    scrollTo.mockClear();
+    scroll.scrollTop = scrollHeight - 500;
+    const nestedTextarea = document.createElement("textarea");
+    Object.defineProperties(nestedTextarea, {
+      scrollHeight: { configurable: true, value: 240 },
+      clientHeight: { configurable: true, value: 80 },
+    });
+    nestedTextarea.style.overflowY = "auto";
+    nestedTextarea.scrollTop = 40;
+    view.container.querySelector(".timeline")!.appendChild(nestedTextarea);
+    fireEvent.wheel(nestedTextarea, { deltaY: -30 });
+    appendText();
+    expect(scrollTo).toHaveBeenLastCalledWith({ top: scrollHeight, behavior: "auto" });
+
+    // Overlay scrollbar (offsetWidth === clientWidth): gutter click away from edge is ignored; edge drag pauses.
+    scrollTo.mockClear();
+    scroll.scrollTop = scrollHeight - 500;
+    fireEvent.pointerDown(scroll, {
+      pointerType: "mouse",
+      button: 0,
+      clientX: 1_400,
+      clientY: 200,
+    });
+    appendText();
+    expect(scrollTo).toHaveBeenLastCalledWith({ top: scrollHeight, behavior: "auto" });
+
+    scrollTo.mockClear();
+    scroll.scrollTop = scrollHeight - 500;
+    fireEvent.pointerDown(scroll, {
+      pointerType: "mouse",
+      button: 0,
+      clientX: 1_434,
+      clientY: 200,
+    });
+    scroll.scrollTop = 200;
+    fireEvent.scroll(scroll);
+    expect(
+      screen.getByRole("button", { name: "Прокрутить к последнему сообщению" }),
+    ).toBeInTheDocument();
+    appendText();
+    expect(scrollTo).not.toHaveBeenCalled();
+  });
+
+  it("cleans up scrollbar window listeners when hasConversationView drops to false or on unmount", () => {
+    const addSpy = vi.spyOn(window, "addEventListener");
+    const removeSpy = vi.spyOn(window, "removeEventListener");
+    try {
+      const context = mockThreadConnection(threadApi(), summary);
+      const savedDetail = context.state.details.thread;
+      const view = renderThread();
+      const scroll = view.container.querySelector(".conversation-scroll") as HTMLDivElement;
+      Object.defineProperties(scroll, {
+        scrollHeight: { configurable: true, value: 1_000 },
+        clientHeight: { configurable: true, value: 500 },
+      });
+      scroll.scrollTop = 500;
+
+      addSpy.mockClear();
+      removeSpy.mockClear();
+      fireEvent.pointerDown(scroll, { pointerType: "mouse", button: 0 });
+      expect(addSpy).toHaveBeenCalledWith("pointermove", expect.any(Function));
+      expect(addSpy).toHaveBeenCalledWith("blur", expect.any(Function), { once: true });
+
+      // Transition hasConversationView: true -> false without changing threadId.
+      context.state.snapshot.threads = [];
+      delete (context.state.details as Record<string, ThreadDetail>).thread;
+      view.rerender(threadRoute());
+      expect(removeSpy).toHaveBeenCalledWith("pointermove", expect.any(Function));
+      expect(removeSpy).toHaveBeenCalledWith("blur", expect.any(Function));
+
+      // Restore view, arm again, and verify unmount cleanup.
+      context.state.snapshot.threads = [summary];
+      context.state.details.thread = savedDetail;
+      view.rerender(threadRoute());
+      const remountedScroll = view.container.querySelector(
+        ".conversation-scroll",
+      ) as HTMLDivElement;
+      Object.defineProperties(remountedScroll, {
+        scrollHeight: { configurable: true, value: 1_000 },
+        clientHeight: { configurable: true, value: 500 },
+      });
+      remountedScroll.scrollTop = 500;
+      removeSpy.mockClear();
+      fireEvent.pointerDown(remountedScroll, { pointerType: "mouse", button: 0 });
+      view.unmount();
+      expect(removeSpy).toHaveBeenCalledWith("pointermove", expect.any(Function));
+      expect(removeSpy).toHaveBeenCalledWith("blur", expect.any(Function));
+    } finally {
+      addSpy.mockRestore();
+      removeSpy.mockRestore();
+    }
+  });
+
+  it("keeps auto-scroll active across the /new to /threads/:id transition", async () => {
+    const created: ThreadSummary = {
+      ...summary,
+      id: "created-thread",
+      state: "running",
+      currentTurnId: "turn-1",
+    };
+    const api = {
+      ...threadApi(),
+      readProjectDraft: vi.fn().mockResolvedValue(null),
+      updateProjectDraft: vi.fn().mockImplementation(async (_projectId, draft) => ({
+        input: "",
+        images: [],
+        goalMode: false,
+        annotations: [],
+        ...draft,
+        updatedAt: 1,
+      })),
+      workerCatalogue: vi.fn().mockResolvedValue({ projects: [] }),
+      createProjectThread: vi.fn().mockResolvedValue({ thread: created }),
+      createKanbanCard: vi.fn().mockResolvedValue({}),
+      updateThreadSettings: vi.fn().mockResolvedValue({ thread: created }),
+    };
+    const context = mockThreadConnection(api, summary);
+    context.sendReliable.mockImplementation(async (_threadId, _request, onAccepted) => {
+      onAccepted?.();
+      return "delivered";
+    });
+    const newRoute = () => (
+      <MemoryRouter
+        initialEntries={[
+          {
+            pathname: "/new",
+            search: "?projectId=project",
+            state: { newSessionProjectId: "project", newSessionWorkspaceId: "ws-autoscroll" },
+          },
+        ]}
+      >
+        <Routes>
+          <Route
+            path="*"
+            element={
+              <ThreadPage
+                projects={context.state.snapshot.projects}
+                onOpenNavigation={() => undefined}
+              />
+            }
+          />
+        </Routes>
+      </MemoryRouter>
+    );
+    const view = render(newRoute());
+    const textbox = await screen.findByRole("textbox", { name: "Сообщение для Codex" });
+    const scroll = view.container.querySelector(".conversation-scroll") as HTMLDivElement;
+    const scrollTo = vi.fn();
+    let scrollHeight = 300;
+    Object.defineProperties(scroll, {
+      scrollHeight: { configurable: true, get: () => scrollHeight },
+      clientHeight: { configurable: true, value: 500 },
+      scrollTo: { configurable: true, value: scrollTo },
+    });
+
+    // Gesture on the short /new screen must not disable auto-scroll once the session starts.
+    fireEvent.wheel(scroll, { deltaY: -40 });
+    fireEvent.change(textbox, { target: { value: "Первое сообщение" } });
+    fireEvent.click(screen.getByRole("button", { name: "Отправить" }));
+
+    await waitFor(() => expect(api.createProjectThread).toHaveBeenCalledOnce());
+    await waitFor(() => expect(context.sendReliable).toHaveBeenCalledOnce());
+
+    scrollTo.mockClear();
+    scrollHeight = 1_300;
+    context.state.snapshot.threads = [summary, created];
+    (context.state.details as Record<string, ThreadDetail>)["created-thread"] = {
+      summary: created,
+      olderTurnsCursor: null,
+      queuedMessages: [],
+      draft: null,
+      turns: [
+        {
+          id: "turn-1",
+          status: "inProgress",
+          startedAt: 1,
+          completedAt: null,
+          durationMs: null,
+          progress: progress(),
+          items: [
+            {
+              type: "agentMessage",
+              id: "first-reply",
+              status: "inProgress",
+              text: "Ответ в новом чате",
+              images: [],
+              timestamp: 1,
+              phase: "commentary",
+            },
+          ],
+        },
+      ],
+    };
+    view.rerender(newRoute());
+    expect(scrollTo).toHaveBeenLastCalledWith({ top: 1_300, behavior: "auto" });
   });
 
   it("reloads the open chat after a reconnect snapshot without duplicating the initial read", async () => {

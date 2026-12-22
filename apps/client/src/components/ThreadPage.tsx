@@ -641,6 +641,7 @@ const OVERLAY_SCROLLBAR_EDGE_PX = 16;
 const MANUAL_SCROLL_INTENT_MS = 400;
 const TAB_SCROLL_INTENT_MS = 100;
 const SCROLLBAR_RELEASE_GRACE_MS = 150;
+const SCROLLBAR_IDLE_FALLBACK_MS = 1_500;
 const SMOOTH_TAIL_SETTLE_MS = 250;
 const DRAFT_SAVE_DELAY_MS = 500;
 // A ClaudeNest session arrives with its whole history. Drawing hundreds of turns at once froze
@@ -1039,12 +1040,16 @@ export function ThreadPage({
   const manualScrollIntent = useRef<{
     kind: "scrollbar" | "tab" | "gesture";
     pointerActive: boolean;
+    referenceScrollTop: number;
     timer: number | null;
     cleanupPointerListeners: (() => void) | null;
   } | null>(null);
-  const scrollTouchOrigin = useRef<{
-    x: number;
-    y: number;
+  const scrollTouchState = useRef<{
+    anchorX: number;
+    anchorY: number;
+    lastX: number;
+    lastY: number;
+    direction: -1 | 0 | 1;
     target: EventTarget | null;
   } | null>(null);
   const locationNoticeHandled = useRef<string | null>(null);
@@ -3528,23 +3533,28 @@ export function ThreadPage({
     if (searchTarget) return;
     const node = scrollRef.current;
     if (!node || !isScrollableVertically(node)) return;
-    cancelTailCorrection();
-    clearSmoothTailScroll();
     if (!followsTail.current) return;
-    if (!isAtTail(node)) {
-      followsTail.current = false;
-      setShowScrollToBottom(true);
-      clearManualScrollIntent();
-      return;
+    if (kind === "gesture") {
+      cancelTailCorrection();
+      clearSmoothTailScroll();
+      if (!isAtTail(node)) {
+        followsTail.current = false;
+        setShowScrollToBottom(true);
+        clearManualScrollIntent();
+        return;
+      }
+    } else if (!smoothTailScroll.current) {
+      cancelTailCorrection();
     }
     clearManualScrollIntent();
     const expireIntent = () => {
       const current = manualScrollIntent.current;
       if (!current) return;
+      if (current.timer !== null) window.clearTimeout(current.timer);
       current.cleanupPointerListeners?.();
       manualScrollIntent.current = null;
       const scroller = scrollRef.current;
-      if (followsTail.current && scroller && !isAtTail(scroller)) {
+      if (followsTail.current && !smoothTailScroll.current && scroller && !isAtTail(scroller)) {
         scrollToEnd(scroller, "auto");
       }
     };
@@ -3558,15 +3568,27 @@ export function ThreadPage({
         if (current.timer !== null) window.clearTimeout(current.timer);
         current.timer = window.setTimeout(expireIntent, SCROLLBAR_RELEASE_GRACE_MS);
       };
+      const handlePointerMove = (event: PointerEvent) => {
+        // Native scrollbars often swallow pointerup/pointercancel; if the primary
+        // button is no longer held on subsequent movement, release the intent.
+        if (typeof event.buttons === "number" && (event.buttons & 1) === 0) {
+          expireIntent();
+        }
+      };
       window.addEventListener("pointerup", handlePointerEnd, { once: true });
       window.addEventListener("pointercancel", handlePointerEnd, { once: true });
+      window.addEventListener("pointermove", handlePointerMove);
+      window.addEventListener("blur", expireIntent, { once: true });
       manualScrollIntent.current = {
         kind: "scrollbar",
         pointerActive: true,
-        timer: null,
+        referenceScrollTop: node.scrollTop,
+        timer: window.setTimeout(expireIntent, SCROLLBAR_IDLE_FALLBACK_MS),
         cleanupPointerListeners: () => {
           window.removeEventListener("pointerup", handlePointerEnd);
           window.removeEventListener("pointercancel", handlePointerEnd);
+          window.removeEventListener("pointermove", handlePointerMove);
+          window.removeEventListener("blur", expireIntent);
         },
       };
       return;
@@ -3575,6 +3597,7 @@ export function ThreadPage({
     manualScrollIntent.current = {
       kind,
       pointerActive: false,
+      referenceScrollTop: node.scrollTop,
       timer: window.setTimeout(expireIntent, timeoutMs),
       cleanupPointerListeners: null,
     };
@@ -3582,12 +3605,21 @@ export function ThreadPage({
 
   function handleManualScrollDown(node: HTMLDivElement) {
     if (searchTarget) return;
+    const hadIntent = manualScrollIntent.current !== null;
     clearManualScrollIntent();
     if (!followsTail.current && isAtTail(node)) {
       cancelTailCorrection();
       clearSmoothTailScroll();
       followsTail.current = true;
       setShowScrollToBottom(false);
+    } else if (
+      hadIntent &&
+      followsTail.current &&
+      !smoothTailScroll.current &&
+      scrollRef.current === node &&
+      !isAtTail(node)
+    ) {
+      scrollToEnd(node, "auto");
     }
   }
 
@@ -3597,7 +3629,7 @@ export function ThreadPage({
       smoothTailSettleTimer.current = null;
       if (!smoothTailScroll.current) return;
       smoothTailScroll.current = false;
-      if (!followsTail.current) return;
+      if (!followsTail.current || scrollRef.current !== node) return;
       if (!isAtTail(node)) {
         scrollToEnd(node, "auto");
       }
@@ -3673,7 +3705,7 @@ export function ThreadPage({
       clearSmoothTailScroll();
       clearManualScrollIntent();
     };
-  }, [searchTarget, threadId]);
+  }, [hasConversationView, searchTarget, threadId]);
 
   const handleComposerLayoutChange = useCallback(() => {
     followTailToEnd(scrollRef.current);
@@ -3686,7 +3718,7 @@ export function ThreadPage({
     const handleScrollEnd = () => {
       if (!smoothTailScroll.current) return;
       clearSmoothTailScroll();
-      if (!followsTail.current) return;
+      if (!followsTail.current || scrollRef.current !== node) return;
       if (!isAtTail(node)) {
         scrollToEnd(node, "auto");
       }
@@ -3697,21 +3729,26 @@ export function ThreadPage({
   }, [hasConversationView, searchTarget, threadId]);
 
   useEffect(() => {
-    const timeline = scrollRef.current?.querySelector(".timeline");
+    const scroller = scrollRef.current;
+    const timeline = scroller?.querySelector(".timeline");
     if (
       !hasConversationView ||
+      !scroller ||
       !timeline ||
       searchTarget ||
       typeof ResizeObserver === "undefined"
     ) {
       return;
     }
-    // Images can finish loading without a new thread event. Keep following the
-    // tail in that case; native scroll anchoring preserves the reader above it.
+    // Images can finish loading without a new thread event, and viewport/keyboard
+    // resizes can shrink `.conversation-scroll` (including read-only subagent views
+    // without a Composer). Keep following the tail in those cases; native scroll
+    // anchoring preserves the reader above it.
     const observer = new ResizeObserver(() => {
       followTailToEnd(scrollRef.current);
     });
     observer.observe(timeline);
+    observer.observe(scroller);
     return () => observer.disconnect();
   }, [detail?.summary.id, hasConversationView, searchTarget, threadId]);
 
@@ -5689,8 +5726,10 @@ export function ThreadPage({
           className="conversation-scroll"
           ref={scrollRef}
           onWheel={(event) => {
+            if (event.ctrlKey || event.metaKey) return;
+            if (Math.abs(event.deltaX) > Math.abs(event.deltaY)) return;
             if (event.deltaY < 0) {
-              if (!canNestedElementScrollVertically(event.target, event.currentTarget, "up")) {
+              if (!canNestedElementScrollUp(event.target, event.currentTarget)) {
                 armManualScrollIntent("gesture");
               }
             } else if (event.deltaY > 0) {
@@ -5716,7 +5755,7 @@ export function ThreadPage({
               ["ArrowUp", "PageUp", "Home"].includes(event.key) ||
               (event.key === " " && event.shiftKey)
             ) {
-              if (!canNestedElementScrollVertically(target, event.currentTarget, "up")) {
+              if (!canNestedElementScrollUp(target, event.currentTarget)) {
                 armManualScrollIntent("gesture");
               }
               return;
@@ -5744,22 +5783,55 @@ export function ThreadPage({
                 !event.currentTarget.contains(event.relatedTarget))
             ) {
               clearManualScrollIntent();
+              const node = event.currentTarget;
+              if (
+                followsTail.current &&
+                !smoothTailScroll.current &&
+                scrollRef.current === node &&
+                !isAtTail(node)
+              ) {
+                scrollToEnd(node, "auto");
+              }
             }
           }}
           onTouchStart={(event) => {
             const touch = event.touches[0];
-            scrollTouchOrigin.current = touch
-              ? { x: touch.clientX, y: touch.clientY, target: event.target }
+            scrollTouchState.current = touch
+              ? {
+                  anchorX: touch.clientX,
+                  anchorY: touch.clientY,
+                  lastX: touch.clientX,
+                  lastY: touch.clientY,
+                  direction: 0,
+                  target: event.target,
+                }
               : null;
           }}
           onTouchMove={(event) => {
-            const origin = scrollTouchOrigin.current;
+            const touchState = scrollTouchState.current;
             const touch = event.touches[0];
-            if (!origin || !touch) return;
-            const deltaX = touch.clientX - origin.x;
-            const deltaY = touch.clientY - origin.y;
+            if (!touchState || !touch) return;
+            const stepY = touch.clientY - touchState.lastY;
+            const stepDirection: -1 | 0 | 1 = stepY > 0 ? 1 : stepY < 0 ? -1 : 0;
+            // Move the gesture anchor on vertical reversal within a single touch so
+            // pull-then-scroll-up and scroll-up-then-return-to-bottom both register.
+            if (
+              stepDirection !== 0 &&
+              touchState.direction !== 0 &&
+              stepDirection !== touchState.direction
+            ) {
+              touchState.anchorX = touchState.lastX;
+              touchState.anchorY = touchState.lastY;
+            }
+            if (stepDirection !== 0) {
+              touchState.direction = stepDirection;
+            }
+            touchState.lastX = touch.clientX;
+            touchState.lastY = touch.clientY;
+            const deltaX = touch.clientX - touchState.anchorX;
+            const deltaY = touch.clientY - touchState.anchorY;
             if (deltaY > SCROLL_GESTURE_THRESHOLD_PX && deltaY > Math.abs(deltaX)) {
-              if (!canNestedElementScrollVertically(origin.target, event.currentTarget, "up")) {
+              if (!canNestedElementScrollUp(touchState.target, event.currentTarget)) {
                 armManualScrollIntent("gesture");
               }
             } else if (deltaY < -SCROLL_GESTURE_THRESHOLD_PX && -deltaY > Math.abs(deltaX)) {
@@ -5767,10 +5839,10 @@ export function ThreadPage({
             }
           }}
           onTouchEnd={() => {
-            scrollTouchOrigin.current = null;
+            scrollTouchState.current = null;
           }}
           onTouchCancel={() => {
-            scrollTouchOrigin.current = null;
+            scrollTouchState.current = null;
           }}
           onScroll={(event) => {
             if (searchTarget) return;
@@ -5778,17 +5850,33 @@ export function ThreadPage({
             if (isAtTail(node)) {
               // Keep an armed manual-scroll intent alive across a queued scroll event
               // still at the old bottom so the real upward movement right after pauses.
+              if (manualScrollIntent.current) {
+                manualScrollIntent.current.referenceScrollTop = Math.max(
+                  manualScrollIntent.current.referenceScrollTop,
+                  node.scrollTop,
+                );
+              }
               cancelTailCorrection();
               clearSmoothTailScroll();
               followsTail.current = true;
               setShowScrollToBottom(false);
             } else if (followsTail.current && manualScrollIntent.current) {
-              clearManualScrollIntent();
-              cancelTailCorrection();
-              clearSmoothTailScroll();
-              followsTail.current = false;
-              setShowScrollToBottom(true);
-              if (node.scrollTop < 160) void loadOlder();
+              if (node.scrollTop < manualScrollIntent.current.referenceScrollTop - 0.5) {
+                clearManualScrollIntent();
+                cancelTailCorrection();
+                clearSmoothTailScroll();
+                followsTail.current = false;
+                setShowScrollToBottom(true);
+                if (node.scrollTop < 160) void loadOlder();
+              } else {
+                manualScrollIntent.current.referenceScrollTop = Math.max(
+                  manualScrollIntent.current.referenceScrollTop,
+                  node.scrollTop,
+                );
+                if (smoothTailScroll.current) {
+                  scheduleSmoothTailSettle(node);
+                }
+              }
             } else if (followsTail.current) {
               if (smoothTailScroll.current) {
                 scheduleSmoothTailSettle(node);
@@ -5799,6 +5887,7 @@ export function ThreadPage({
                   tailCorrectionFrame.current = null;
                   if (
                     followsTail.current &&
+                    scrollRef.current === node &&
                     !manualScrollIntent.current &&
                     !smoothTailScroll.current &&
                     !isAtTail(node)
@@ -9901,11 +9990,7 @@ function isScrollbarPointerDown(
     : event.clientX >= rect.right - OVERLAY_SCROLLBAR_EDGE_PX;
 }
 
-function canNestedElementScrollVertically(
-  target: EventTarget | null,
-  boundary: HTMLElement,
-  direction: "up" | "down",
-): boolean {
+function canNestedElementScrollUp(target: EventTarget | null, boundary: HTMLElement): boolean {
   if (!(target instanceof Node)) return false;
   let current: HTMLElement | null = target instanceof HTMLElement ? target : target.parentElement;
   while (current && current !== boundary) {
@@ -9917,8 +10002,10 @@ function canNestedElementScrollVertically(
         style.overflowY === "scroll" ||
         style.overflowY === "overlay"
       ) {
-        if (direction === "up" && current.scrollTop > 0) return true;
-        if (direction === "down" && current.scrollTop < maxScroll - 1) return true;
+        const overscrollY =
+          style.overscrollBehaviorY || style.overscrollBehavior?.trim().split(/\s+/).at(-1) || "";
+        if (overscrollY === "contain" || overscrollY === "none") return true;
+        if (current.scrollTop > 0) return true;
       }
     }
     current = current.parentElement;
