@@ -17,6 +17,7 @@ import type {
   TurnProgress,
   UpdateThreadDraftRequest,
   VoiceTranscriptionJob,
+  WorkerProcess,
 } from "@codexnest/protocol";
 
 import { annotationStorageKey, type PendingAnnotation } from "../annotations";
@@ -8088,6 +8089,664 @@ describe("Activity", () => {
       expect(scrollTo).not.toHaveBeenCalled();
     },
   );
+
+  it("ignores clicks in empty gutters beside the timeline and scrollbar clicks without dragging up", () => {
+    vi.useFakeTimers();
+    try {
+      const running = { ...summary, state: "running" as const, currentTurnId: "turn" };
+      const item = {
+        type: "agentMessage" as const,
+        id: "streaming-gutter",
+        status: "inProgress" as const,
+        text: "Начало ответа",
+        images: [],
+        timestamp: 1,
+        phase: "commentary" as const,
+      };
+      const context = mockThreadConnection(threadApi(), running, {
+        turns: [
+          {
+            id: "turn",
+            status: "inProgress",
+            startedAt: 1,
+            completedAt: null,
+            durationMs: null,
+            progress: progress(),
+            items: [item],
+          },
+        ],
+      });
+      const view = renderThread();
+      const scroll = view.container.querySelector(".conversation-scroll") as HTMLDivElement;
+      const scrollTo = vi.fn();
+      let scrollHeight = 1_000;
+      Object.defineProperties(scroll, {
+        scrollHeight: { configurable: true, get: () => scrollHeight },
+        clientHeight: { configurable: true, value: 500 },
+        clientWidth: { configurable: true, value: 1_096 },
+        offsetWidth: { configurable: true, value: 1_108 },
+        clientLeft: { configurable: true, value: 0 },
+        scrollTo: { configurable: true, value: scrollTo },
+      });
+      scroll.getBoundingClientRect = () =>
+        ({
+          left: 332,
+          right: 1_440,
+          width: 1_108,
+          top: 0,
+          bottom: 500,
+          height: 500,
+          x: 332,
+          y: 0,
+          toJSON: () => ({}),
+        }) as DOMRect;
+      scroll.scrollTop = 500;
+      fireEvent.scroll(scroll);
+      scrollTo.mockClear();
+
+      const appendText = () => {
+        scrollHeight += 100;
+        context.state.details.thread = {
+          ...context.state.details.thread,
+          turns: [
+            {
+              ...context.state.details.thread.turns[0]!,
+              items: [{ ...item, text: `${item.text} ${scrollHeight}` }],
+            },
+          ],
+        };
+        view.rerender(threadRoute());
+      };
+
+      // Clicking the empty margins left or right of `.timeline` must not disable auto-scroll.
+      fireEvent.pointerDown(scroll, {
+        pointerType: "mouse",
+        button: 0,
+        clientX: 360,
+        clientY: 200,
+      });
+      fireEvent.pointerDown(scroll, {
+        pointerType: "mouse",
+        button: 0,
+        clientX: 1_390,
+        clientY: 200,
+      });
+      expect(
+        screen.queryByRole("button", { name: "Прокрутить к последнему сообщению" }),
+      ).toBeNull();
+      appendText();
+      expect(scrollTo).toHaveBeenLastCalledWith({ top: scrollHeight, behavior: "auto" });
+
+      // Clicking the scrollbar without actually dragging up must not stick auto-scroll off.
+      scrollTo.mockClear();
+      scroll.scrollTop = scrollHeight - 500;
+      fireEvent.pointerDown(scroll, {
+        pointerType: "mouse",
+        button: 0,
+        clientX: 1_435,
+        clientY: 450,
+      });
+      window.dispatchEvent(new Event("pointerup"));
+      expect(
+        screen.queryByRole("button", { name: "Прокрутить к последнему сообщению" }),
+      ).toBeNull();
+      act(() => {
+        vi.advanceTimersByTime(200);
+      });
+      appendText();
+      expect(scrollTo).toHaveBeenLastCalledWith({ top: scrollHeight, behavior: "auto" });
+
+      // Dragging the actual scrollbar up pauses tail following.
+      scrollTo.mockClear();
+      scroll.scrollTop = scrollHeight - 500;
+      fireEvent.pointerDown(scroll, {
+        pointerType: "mouse",
+        button: 0,
+        clientX: 1_435,
+        clientY: 450,
+      });
+      scroll.scrollTop = 200;
+      fireEvent.scroll(scroll);
+      expect(
+        screen.getByRole("button", { name: "Прокрутить к последнему сообщению" }),
+      ).toBeInTheDocument();
+      appendText();
+      expect(scrollTo).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps tail following active in a short non-scrollable chat when gestures happen before overflow", () => {
+    const running = { ...summary, state: "running" as const, currentTurnId: "turn" };
+    const item = {
+      type: "agentMessage" as const,
+      id: "streaming-short",
+      status: "inProgress" as const,
+      text: "Короткое начало",
+      images: [],
+      timestamp: 1,
+      phase: "commentary" as const,
+    };
+    const context = mockThreadConnection(threadApi(), running, {
+      turns: [
+        {
+          id: "turn",
+          status: "inProgress",
+          startedAt: 1,
+          completedAt: null,
+          durationMs: null,
+          progress: progress(),
+          items: [item],
+        },
+      ],
+    });
+    const view = renderThread();
+    const scroll = view.container.querySelector(".conversation-scroll") as HTMLDivElement;
+    const scrollTo = vi.fn();
+    let scrollHeight = 360;
+    Object.defineProperties(scroll, {
+      scrollHeight: { configurable: true, get: () => scrollHeight },
+      clientHeight: { configurable: true, value: 500 },
+      scrollTo: { configurable: true, value: scrollTo },
+    });
+    scroll.scrollTop = 0;
+    scrollTo.mockClear();
+
+    fireEvent.wheel(scroll, { deltaY: -40 });
+    fireEvent.pointerDown(scroll, { pointerType: "mouse", button: 0 });
+    fireEvent.keyDown(scroll, { key: "PageUp" });
+    fireEvent.touchStart(scroll, { touches: [{ clientX: 100, clientY: 200 }] });
+    fireEvent.touchMove(scroll, { touches: [{ clientX: 100, clientY: 260 }] });
+    fireEvent.touchEnd(scroll);
+
+    expect(screen.queryByRole("button", { name: "Прокрутить к последнему сообщению" })).toBeNull();
+
+    scrollHeight = 1_100;
+    context.state.details.thread = {
+      ...context.state.details.thread,
+      turns: [
+        {
+          ...context.state.details.thread.turns[0]!,
+          items: [{ ...item, text: "Длинный потоковый ответ, переросший экран" }],
+        },
+      ],
+    };
+    view.rerender(threadRoute());
+    expect(scrollTo).toHaveBeenLastCalledWith({ top: 1_100, behavior: "auto" });
+  });
+
+  it("does not pause tail following when Tab moves out of the timeline at the bottom, but pauses when Tab reveals history", () => {
+    const running = { ...summary, state: "running" as const, currentTurnId: "turn" };
+    const item = {
+      type: "agentMessage" as const,
+      id: "streaming-tab",
+      status: "inProgress" as const,
+      text: "Ответ со [ссылкой](https://example.com)",
+      images: [],
+      timestamp: 1,
+      phase: "commentary" as const,
+    };
+    const context = mockThreadConnection(threadApi(), running, {
+      turns: [
+        {
+          id: "turn",
+          status: "inProgress",
+          startedAt: 1,
+          completedAt: null,
+          durationMs: null,
+          progress: progress(),
+          items: [item],
+        },
+      ],
+    });
+    const view = renderThread();
+    const scroll = view.container.querySelector(".conversation-scroll") as HTMLDivElement;
+    const scrollTo = vi.fn();
+    let scrollHeight = 1_000;
+    Object.defineProperties(scroll, {
+      scrollHeight: { configurable: true, get: () => scrollHeight },
+      clientHeight: { configurable: true, value: 500 },
+      scrollTo: { configurable: true, value: scrollTo },
+    });
+    scroll.scrollTop = 500;
+    fireEvent.scroll(scroll);
+    scrollTo.mockClear();
+
+    const link = screen.getByRole("link", { name: "ссылкой" });
+    const composer = view.container.querySelector(".composer textarea") as HTMLTextAreaElement;
+    expect(composer).not.toBeNull();
+    link.focus();
+    fireEvent.keyDown(link, { key: "Tab" });
+    fireEvent.blur(scroll, { relatedTarget: composer });
+
+    expect(screen.queryByRole("button", { name: "Прокрутить к последнему сообщению" })).toBeNull();
+
+    scrollHeight = 1_200;
+    context.state.details.thread = {
+      ...context.state.details.thread,
+      turns: [
+        {
+          ...context.state.details.thread.turns[0]!,
+          items: [{ ...item, text: `${item.text} продолжение` }],
+        },
+      ],
+    };
+    view.rerender(threadRoute());
+    expect(scrollTo).toHaveBeenLastCalledWith({ top: 1_200, behavior: "auto" });
+
+    // Shift+Tab moving viewport up inside history pauses tail following.
+    scrollTo.mockClear();
+    scroll.scrollTop = 700;
+    fireEvent.keyDown(link, { key: "Tab", shiftKey: true });
+    scroll.scrollTop = 200;
+    fireEvent.scroll(scroll);
+    expect(
+      screen.getByRole("button", { name: "Прокрутить к последнему сообщению" }),
+    ).toBeInTheDocument();
+  });
+
+  it.each([1.25, 1.5, 2.625, 2.75])(
+    "recognizes subpixel bottom clamping at devicePixelRatio=%s and resumes tail following",
+    (dpr) => {
+      const previousDpr = Object.getOwnPropertyDescriptor(window, "devicePixelRatio");
+      Object.defineProperty(window, "devicePixelRatio", { configurable: true, value: dpr });
+      try {
+        const running = { ...summary, state: "running" as const, currentTurnId: "turn" };
+        const item = {
+          type: "agentMessage" as const,
+          id: "streaming-dpr",
+          status: "inProgress" as const,
+          text: "Ответ при дробном DPR",
+          images: [],
+          timestamp: 1,
+          phase: "commentary" as const,
+        };
+        const context = mockThreadConnection(threadApi(), running, {
+          turns: [
+            {
+              id: "turn",
+              status: "inProgress",
+              startedAt: 1,
+              completedAt: null,
+              durationMs: null,
+              progress: progress(),
+              items: [item],
+            },
+          ],
+        });
+        const view = renderThread();
+        const scroll = view.container.querySelector(".conversation-scroll") as HTMLDivElement;
+        const scrollTo = vi.fn();
+        let scrollHeight = 1_000;
+        Object.defineProperties(scroll, {
+          scrollHeight: { configurable: true, get: () => scrollHeight },
+          clientHeight: { configurable: true, value: 500 },
+          scrollTo: { configurable: true, value: scrollTo },
+        });
+        scroll.scrollTop = 500;
+        fireEvent.scroll(scroll);
+
+        fireEvent.wheel(scroll, { deltaY: -30 });
+        scroll.scrollTop = 200;
+        fireEvent.scroll(scroll);
+        expect(
+          screen.getByRole("button", { name: "Прокрутить к последнему сообщению" }),
+        ).toBeInTheDocument();
+
+        // Browser clamps scrollTop 1.8px short of integer scrollHeight - clientHeight.
+        scrollTo.mockClear();
+        scroll.scrollTop = scrollHeight - scroll.clientHeight - 1.8;
+        fireEvent.scroll(scroll);
+        expect(
+          screen.queryByRole("button", { name: "Прокрутить к последнему сообщению" }),
+        ).toBeNull();
+
+        scrollHeight = 1_250;
+        context.state.details.thread = {
+          ...context.state.details.thread,
+          turns: [
+            {
+              ...context.state.details.thread.turns[0]!,
+              items: [{ ...item, text: `${item.text} ещё текст` }],
+            },
+          ],
+        };
+        view.rerender(threadRoute());
+        expect(scrollTo).toHaveBeenLastCalledWith({ top: 1_250, behavior: "auto" });
+      } finally {
+        if (previousDpr) {
+          Object.defineProperty(window, "devicePixelRatio", previousDpr);
+        } else {
+          delete (window as unknown as { devicePixelRatio?: number }).devicePixelRatio;
+        }
+      }
+    },
+  );
+
+  it("finishes scroll-to-bottom cleanly during streaming, on scrollend short of the new bottom, and when interrupted", () => {
+    const running = { ...summary, state: "running" as const, currentTurnId: "turn" };
+    const item = {
+      type: "agentMessage" as const,
+      id: "streaming-button",
+      status: "inProgress" as const,
+      text: "Первая строка",
+      images: [],
+      timestamp: 1,
+      phase: "commentary" as const,
+    };
+    const context = mockThreadConnection(threadApi(), running, {
+      turns: [
+        {
+          id: "turn",
+          status: "inProgress",
+          startedAt: 1,
+          completedAt: null,
+          durationMs: null,
+          progress: progress(),
+          items: [item],
+        },
+      ],
+    });
+    const view = renderThread();
+    const scroll = view.container.querySelector(".conversation-scroll") as HTMLDivElement;
+    const scrollTo = vi.fn();
+    let scrollHeight = 1_000;
+    Object.defineProperties(scroll, {
+      scrollHeight: { configurable: true, get: () => scrollHeight },
+      clientHeight: { configurable: true, value: 500 },
+      scrollTo: { configurable: true, value: scrollTo },
+    });
+    scroll.scrollTop = 500;
+    fireEvent.scroll(scroll);
+
+    const appendText = () => {
+      scrollHeight += 150;
+      context.state.details.thread = {
+        ...context.state.details.thread,
+        turns: [
+          {
+            ...context.state.details.thread.turns[0]!,
+            items: [{ ...item, text: `${item.text} ${scrollHeight}` }],
+          },
+        ],
+      };
+      view.rerender(threadRoute());
+    };
+
+    // 1. Streaming content arrives mid-smooth-scroll: snaps to the live tail and hides the button.
+    fireEvent.wheel(scroll, { deltaY: -30 });
+    scroll.scrollTop = 200;
+    fireEvent.scroll(scroll);
+    scrollTo.mockClear();
+    fireEvent.click(screen.getByRole("button", { name: "Прокрутить к последнему сообщению" }));
+    expect(scrollTo).toHaveBeenCalledWith({ top: 1_000, behavior: "smooth" });
+    scroll.scrollTop = 350;
+    fireEvent.scroll(scroll);
+    expect(
+      screen.getByRole("button", { name: "Прокрутить к последнему сообщению" }),
+    ).toBeInTheDocument();
+    appendText();
+    expect(scrollTo).toHaveBeenLastCalledWith({ top: 1_150, behavior: "auto" });
+    expect(screen.queryByRole("button", { name: "Прокрутить к последнему сообщению" })).toBeNull();
+
+    // 2. Smooth scroll finishes short of the updated bottom: scrollend snaps to the tail and hides the button.
+    scroll.scrollTop = scrollHeight - 500;
+    fireEvent.wheel(scroll, { deltaY: -30 });
+    scroll.scrollTop = 200;
+    fireEvent.scroll(scroll);
+    scrollTo.mockClear();
+    fireEvent.click(screen.getByRole("button", { name: "Прокрутить к последнему сообщению" }));
+    scrollHeight = 1_300;
+    scroll.scrollTop = 650;
+    fireEvent(scroll, new Event("scrollend"));
+    expect(scrollTo).toHaveBeenLastCalledWith({ top: 1_300, behavior: "auto" });
+    expect(screen.queryByRole("button", { name: "Прокрутить к последнему сообщению" })).toBeNull();
+
+    // 3. Upward wheel mid-smooth-scroll cancels it and stays paused.
+    scroll.scrollTop = scrollHeight - 500;
+    fireEvent.wheel(scroll, { deltaY: -30 });
+    scroll.scrollTop = 200;
+    fireEvent.scroll(scroll);
+    scrollTo.mockClear();
+    fireEvent.click(screen.getByRole("button", { name: "Прокрутить к последнему сообщению" }));
+    scroll.scrollTop = 450;
+    fireEvent.scroll(scroll);
+    scrollTo.mockClear();
+    fireEvent.wheel(scroll, { deltaY: -20 });
+    expect(
+      screen.getByRole("button", { name: "Прокрутить к последнему сообщению" }),
+    ).toBeInTheDocument();
+    appendText();
+    expect(scrollTo).not.toHaveBeenCalled();
+  });
+
+  it("ignores upward wheel events consumed by a nested scrollable container", () => {
+    const running = { ...summary, state: "running" as const, currentTurnId: "turn" };
+    const item = {
+      type: "agentMessage" as const,
+      id: "streaming-code",
+      status: "inProgress" as const,
+      text: "```txt\nстрока 1\nстрока 2\n```",
+      images: [],
+      timestamp: 1,
+      phase: "commentary" as const,
+    };
+    const context = mockThreadConnection(threadApi(), running, {
+      turns: [
+        {
+          id: "turn",
+          status: "inProgress",
+          startedAt: 1,
+          completedAt: null,
+          durationMs: null,
+          progress: progress(),
+          items: [item],
+        },
+      ],
+    });
+    const view = renderThread();
+    const scroll = view.container.querySelector(".conversation-scroll") as HTMLDivElement;
+    const pre = view.container.querySelector("pre") as HTMLPreElement;
+    const scrollTo = vi.fn();
+    let scrollHeight = 1_000;
+    Object.defineProperties(scroll, {
+      scrollHeight: { configurable: true, get: () => scrollHeight },
+      clientHeight: { configurable: true, value: 500 },
+      scrollTo: { configurable: true, value: scrollTo },
+    });
+    Object.defineProperties(pre, {
+      scrollHeight: { configurable: true, value: 400 },
+      clientHeight: { configurable: true, value: 120 },
+    });
+    pre.style.overflowY = "auto";
+    pre.scrollTop = 60;
+    scroll.scrollTop = 500;
+    fireEvent.scroll(scroll);
+    scrollTo.mockClear();
+
+    fireEvent.wheel(pre, { deltaY: -30 });
+    expect(screen.queryByRole("button", { name: "Прокрутить к последнему сообщению" })).toBeNull();
+
+    scrollHeight = 1_200;
+    context.state.details.thread = {
+      ...context.state.details.thread,
+      turns: [
+        {
+          ...context.state.details.thread.turns[0]!,
+          items: [{ ...item, text: `${item.text}\n\nЕщё строка` }],
+        },
+      ],
+    };
+    view.rerender(threadRoute());
+    expect(scrollTo).toHaveBeenLastCalledWith({ top: 1_200, behavior: "auto" });
+  });
+
+  it("attaches the timeline ResizeObserver after a cold load when summary arrives late", () => {
+    const callbacks: ResizeObserverCallback[] = [];
+    const observed: Element[] = [];
+    const previousResizeObserver = globalThis.ResizeObserver;
+    class MockResizeObserver {
+      constructor(callback: ResizeObserverCallback) {
+        callbacks.push(callback);
+      }
+      observe(target: Element) {
+        observed.push(target);
+      }
+      unobserve() {}
+      disconnect() {}
+    }
+    globalThis.ResizeObserver = MockResizeObserver as unknown as typeof ResizeObserver;
+    try {
+      const context = mockThreadConnection(threadApi(), summary);
+      const savedDetail = context.state.details.thread;
+      context.state.snapshot.threads = [];
+      delete (context.state.details as Record<string, ThreadDetail>).thread;
+
+      const view = renderThread();
+      expect(view.container.querySelector(".timeline")).toBeNull();
+
+      context.state.snapshot.threads = [summary];
+      context.state.details.thread = savedDetail;
+      view.rerender(threadRoute());
+
+      const scroll = view.container.querySelector(".conversation-scroll") as HTMLDivElement;
+      const timeline = view.container.querySelector(".timeline") as HTMLElement;
+      expect(observed).toContain(timeline);
+
+      const scrollTo = vi.fn();
+      Object.defineProperties(scroll, {
+        scrollHeight: { configurable: true, value: 1_400 },
+        clientHeight: { configurable: true, value: 500 },
+        scrollTo: { configurable: true, value: scrollTo },
+      });
+      scrollTo.mockClear();
+
+      for (const callback of callbacks) {
+        callback([], {} as ResizeObserver);
+      }
+      expect(scrollTo).toHaveBeenCalledWith({ top: 1_400, behavior: "auto" });
+    } finally {
+      globalThis.ResizeObserver = previousResizeObserver;
+    }
+  });
+
+  it("auto-scrolls when a worker handoff reply arrives and pauses when the user expands a long report", async () => {
+    let resolveProcesses!: (value: WorkerProcess[]) => void;
+    const api = {
+      ...threadApi(),
+      workerProcesses: vi.fn().mockImplementation(
+        () =>
+          new Promise<WorkerProcess[]>((resolve) => {
+            resolveProcesses = resolve;
+          }),
+      ),
+    };
+    const workerParent: ThreadSummary = {
+      ...summary,
+      state: "running",
+      currentTurnId: "turn",
+      workerSession: {
+        name: "Тимлид",
+        workerId: "lead",
+        processId: "proc-1",
+        sessionId: "sess-parent",
+        projectKey: "proj",
+      },
+    };
+    mockThreadConnection(api, workerParent, {
+      turns: [
+        {
+          id: "turn",
+          status: "inProgress",
+          startedAt: 100,
+          completedAt: null,
+          durationMs: null,
+          progress: progress(),
+          items: [
+            {
+              type: "agentMessage",
+              id: "lead-msg",
+              status: "inProgress",
+              text: "Жду ответ коллеги",
+              images: [],
+              timestamp: 100,
+              phase: "commentary",
+            },
+          ],
+        },
+      ],
+    });
+    const view = renderThread();
+    const scroll = view.container.querySelector(".conversation-scroll") as HTMLDivElement;
+    const scrollTo = vi.fn();
+    let scrollHeight = 1_000;
+    Object.defineProperties(scroll, {
+      scrollHeight: { configurable: true, get: () => scrollHeight },
+      clientHeight: { configurable: true, value: 500 },
+      scrollTo: { configurable: true, value: scrollTo },
+    });
+    scroll.scrollTop = 500;
+    fireEvent.scroll(scroll);
+    scrollTo.mockClear();
+
+    scrollHeight = 1_150;
+    await act(async () => {
+      resolveProcesses([
+        {
+          id: "proc-1",
+          projectKey: "proj",
+          projectName: "Проект",
+          sessions: [
+            {
+              id: "sess-parent",
+              parentId: null,
+              kind: "session",
+              workerId: "lead",
+              workerName: "Тимлид",
+              provider: "codex",
+              threadId: "thread",
+              title: "Главная",
+              status: "running",
+              createdAt: 100,
+              updatedAt: 200,
+              waitingFor: [],
+            },
+            {
+              id: "sess-child",
+              parentId: "sess-parent",
+              kind: "assignment",
+              workerId: "frontend",
+              workerName: "Фронтенд",
+              provider: "codex",
+              threadId: "child-thread",
+              title: "Проверка скролла",
+              status: "completed",
+              createdAt: 120,
+              updatedAt: 180,
+              result: "Подробный отчёт о выполненной работе",
+              waitingFor: [],
+            },
+          ],
+        },
+      ]);
+    });
+
+    const replySummary = await screen.findByText("Результат от «Фронтенд»");
+    expect(scrollTo).toHaveBeenLastCalledWith({ top: 1_150, behavior: "auto" });
+
+    // Expanding a long worker report extends scrollHeight beyond current scrollTop and pauses tail-following.
+    scrollTo.mockClear();
+    scroll.scrollTop = 650;
+    scrollHeight = 1_700;
+    const details = replySummary.closest("details") as HTMLDetailsElement;
+    details.open = true;
+    fireEvent(details, new Event("toggle"));
+    expect(
+      screen.getByRole("button", { name: "Прокрутить к последнему сообщению" }),
+    ).toBeInTheDocument();
+    expect(scrollTo).not.toHaveBeenCalled();
+  });
 
   it("reloads the open chat after a reconnect snapshot without duplicating the initial read", async () => {
     const api = threadApi();
