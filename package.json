@@ -18,7 +18,9 @@
       "tar": "8.0.5"
     },
     "cross-spawn": "7.1.2",
+    "parse5": "8.1.1",
     "picomatch": "https://codeload.github.com/micromatch/picomatch/tar.gz/d705935d4ece5f406df01213330f1a04adad3fe0",
+    "plist": "5.0.1",
     "tsup": {
       "esbuild": "0.28.1"
     },
