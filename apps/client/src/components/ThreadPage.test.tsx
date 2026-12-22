@@ -2639,6 +2639,11 @@ describe("Activity", () => {
   it.each([
     ["/work/project/artifacts/chart.png", "/work/project/artifacts/chart.png"],
     ["/tmp/chart.png", "/tmp/chart.png"],
+    ["file:///tmp/chart%20%281%29.png", "/tmp/chart (1).png"],
+    [
+      "file:///var/lib/gemininest-root/native/gemininest/brain/session-1/chart.png",
+      "/var/lib/gemininest-root/native/gemininest/brain/session-1/chart.png",
+    ],
     ["artifacts/chart.png", "/work/project/artifacts/chart.png"],
     ["./artifacts/chart.png", "/work/project/artifacts/chart.png"],
   ])(
@@ -2721,6 +2726,169 @@ describe("Activity", () => {
       expect(revokeObjectURL).toHaveBeenCalledWith("blob:https://codex.home.arpa/chart");
     },
   );
+
+  it("rejects empty local image downloads without caching and reloads on retry", async () => {
+    const api = threadApi();
+    api.createDownload
+      .mockResolvedValueOnce({
+        downloadUrl: "/downloads/ticket/empty.png",
+        expiresAt: 61_000,
+        fileName: "empty.png",
+        size: 0,
+      })
+      .mockResolvedValueOnce({
+        downloadUrl: "/downloads/ticket/ready.png",
+        expiresAt: 61_000,
+        fileName: "ready.png",
+        size: 3,
+      });
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(new Response(new Uint8Array([]), { status: 200 }))
+      .mockResolvedValueOnce(new Response(new Uint8Array([1, 2, 3]), { status: 200 }));
+    vi.stubGlobal("fetch", fetchMock);
+    const createObjectURL = vi.fn(() => "blob:https://codex.home.arpa/recovered");
+    const revokeObjectURL = vi.fn();
+    const ObjectUrl = class extends URL {};
+    Object.defineProperties(ObjectUrl, {
+      createObjectURL: { value: createObjectURL },
+      revokeObjectURL: { value: revokeObjectURL },
+    });
+    vi.stubGlobal("URL", ObjectUrl);
+    mockThreadConnection(api, summary, {
+      turns: [
+        {
+          id: "turn",
+          status: "completed",
+          startedAt: 1,
+          completedAt: 2,
+          durationMs: 1,
+          progress: progress(),
+          items: [
+            {
+              type: "agentMessage",
+              id: "agent",
+              status: "completed",
+              text: "![Скрин](/tmp/shot.png)",
+              images: [],
+              timestamp: 2,
+              phase: "final_answer",
+            },
+          ],
+        },
+      ],
+    });
+
+    const view = renderThread();
+
+    const retryButton = await within(screen.getByRole("group", { name: "Изображения" })).findByRole(
+      "button",
+      { name: "Скрин: Не удалось загрузить изображение. Повторить" },
+    );
+    expect(api.createDownload).toHaveBeenCalledTimes(1);
+    expect(createObjectURL).not.toHaveBeenCalled();
+
+    fireEvent.click(retryButton);
+    await waitFor(() => expect(api.createDownload).toHaveBeenCalledTimes(2));
+    await waitFor(() =>
+      expect(screen.getByRole("img", { name: "Скрин" })).toHaveAttribute(
+        "src",
+        "blob:https://codex.home.arpa/recovered",
+      ),
+    );
+    view.unmount();
+    expect(revokeObjectURL).toHaveBeenCalledWith("blob:https://codex.home.arpa/recovered");
+  });
+
+  it("bypasses the local image cache on retry after an img decode error", async () => {
+    const api = threadApi();
+    api.createDownload
+      .mockResolvedValueOnce({
+        downloadUrl: "/downloads/ticket/partial.png",
+        expiresAt: 61_000,
+        fileName: "partial.png",
+        size: 3,
+      })
+      .mockResolvedValueOnce({
+        downloadUrl: "/downloads/ticket/complete.png",
+        expiresAt: 61_000,
+        fileName: "complete.png",
+        size: 4,
+      });
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(new Response(new Uint8Array([1, 2, 3]), { status: 200 }))
+      .mockResolvedValueOnce(new Response(new Uint8Array([1, 2, 3, 4]), { status: 200 }));
+    vi.stubGlobal("fetch", fetchMock);
+    const createObjectURL = vi
+      .fn()
+      .mockReturnValueOnce("blob:https://codex.home.arpa/partial")
+      .mockReturnValueOnce("blob:https://codex.home.arpa/complete");
+    const revokeObjectURL = vi.fn();
+    const ObjectUrl = class extends URL {};
+    Object.defineProperties(ObjectUrl, {
+      createObjectURL: { value: createObjectURL },
+      revokeObjectURL: { value: revokeObjectURL },
+    });
+    vi.stubGlobal("URL", ObjectUrl);
+    mockThreadConnection(api, summary, {
+      turns: [
+        {
+          id: "turn",
+          status: "completed",
+          startedAt: 1,
+          completedAt: 2,
+          durationMs: 1,
+          progress: progress(),
+          items: [
+            {
+              type: "agentMessage",
+              id: "agent",
+              status: "completed",
+              text: "![Скрин](file:///tmp/shot%20%281%29.png)",
+              images: [],
+              timestamp: 2,
+              phase: "final_answer",
+            },
+          ],
+        },
+      ],
+    });
+
+    const view = renderThread();
+
+    const gallery = screen.getByRole("group", { name: "Изображения" });
+    const img = await within(gallery).findByRole("img", { name: "Скрин" });
+    expect(img).toHaveAttribute("src", "blob:https://codex.home.arpa/partial");
+    expect(api.createDownload).toHaveBeenCalledTimes(1);
+    expect(api.createDownload).toHaveBeenNthCalledWith(1, "thread", "/tmp/shot (1).png");
+
+    fireEvent.error(img);
+    const retryButton = await within(gallery).findByRole("button", {
+      name: "Скрин: Не удалось загрузить изображение. Повторить",
+    });
+    fireEvent.click(retryButton);
+
+    await waitFor(() => expect(api.createDownload).toHaveBeenCalledTimes(2));
+    expect(api.createDownload).toHaveBeenNthCalledWith(2, "thread", "/tmp/shot (1).png");
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(String(fetchMock.mock.calls[1]![0])).toBe(
+      "https://codex.home.arpa/downloads/ticket/complete.png",
+    );
+    await waitFor(() =>
+      expect(within(gallery).getByRole("img", { name: "Скрин" })).toHaveAttribute(
+        "src",
+        "blob:https://codex.home.arpa/complete",
+      ),
+    );
+    fireEvent.load(within(gallery).getByRole("img", { name: "Скрин" }));
+    expect(
+      within(gallery).getByRole("button", { name: "Открыть изображение Скрин" }),
+    ).toBeEnabled();
+    view.unmount();
+    expect(revokeObjectURL).toHaveBeenCalledWith("blob:https://codex.home.arpa/partial");
+    expect(revokeObjectURL).toHaveBeenCalledWith("blob:https://codex.home.arpa/complete");
+  });
 
   it("shows a retryable error when a file ticket cannot be issued", async () => {
     const api = threadApi();

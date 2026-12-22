@@ -14,6 +14,7 @@ export type StoredArtifactRecord = {
 };
 
 const IGNORED_BRAIN_DIRS = new Set([".system_generated", ".user_uploaded", "scratch"]);
+export const ROOT_ACP_BRAIN_BASE = "/var/lib/gemininest-root/native/gemininest/brain";
 
 function pathContains(root: string, target: string): boolean {
   const rel = relative(root, target);
@@ -24,8 +25,36 @@ export function brainDirectory(
   nativeDir: string,
   nativeId: string | null | undefined,
 ): string | null {
-  if (!nativeId || !/^[a-zA-Z0-9._-]+$/.test(nativeId)) return null;
+  if (!nativeId || nativeId === "." || nativeId === ".." || !/^[a-zA-Z0-9._-]+$/.test(nativeId))
+    return null;
   return join(nativeDir, "gemininest", "brain", nativeId);
+}
+
+export function mapRootBrainArtifactPath(
+  nativeDir: string,
+  nativeId: string | null | undefined,
+  requestedPath: string,
+  rootBrainBase = ROOT_ACP_BRAIN_BASE,
+): string | null {
+  const brainDir = brainDirectory(nativeDir, nativeId);
+  if (!brainDir || !nativeId) return null;
+  if (!isAbsolute(requestedPath) || requestedPath.includes("\0") || requestedPath.includes("\\")) {
+    return null;
+  }
+  const normalizedBase = rootBrainBase.replace(/\/+$/, "");
+  const expectedPrefix = `${normalizedBase}/${nativeId}/`;
+  if (!requestedPath.startsWith(expectedPrefix)) return null;
+  const rawRel = requestedPath.slice(expectedPrefix.length);
+  const segments = rawRel.split("/");
+  if (
+    !segments.length ||
+    segments.some((segment) => !segment || segment.startsWith(".")) ||
+    IGNORED_BRAIN_DIRS.has(segments[0]!)
+  ) {
+    return null;
+  }
+  if (segments.at(-1)!.endsWith(".metadata.json")) return null;
+  return join(brainDir, ...segments);
 }
 
 export async function isAuthorizedBrainArtifactPath(

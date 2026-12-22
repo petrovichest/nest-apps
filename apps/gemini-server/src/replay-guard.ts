@@ -1,3 +1,4 @@
+import { fileURLToPath } from "node:url";
 import type { ActivityItem, TurnView } from "@codexnest/protocol";
 
 export type SyncedReplayItem =
@@ -66,6 +67,175 @@ type CarryoverBoundary = {
 
 const PASSIVE_REASONING_MIN_LEN = 20;
 const PASSIVE_MESSAGE_MIN_LEN = 80;
+const IMAGE_PATH_EXT = /\.(?:avif|gif|jpe?g|png|webp)$/i;
+const IMAGE_PATH_IN_TEXT =
+  /(?:file:\/\/)?\/[^\s"'`<>()[\]{}]+?\.(?:avif|gif|jpe?g|png|webp)(?=$|[\s"'`<>()[\]{},;:])/gi;
+const FILE_READ_WRITE_TOOLS = new Set([
+  "read_file",
+  "write_file",
+  "view_file",
+  "view_image",
+  "read",
+  "write",
+]);
+const STRUCTURED_IMAGE_PATH_KEYS = new Set([
+  "path",
+  "paths",
+  "file_path",
+  "filepath",
+  "absolutepath",
+  "targetfile",
+  "savedpath",
+  "saved_path",
+  "imagepath",
+  "image_path",
+  "imagepaths",
+  "image_paths",
+  "outputpath",
+  "output_path",
+  "files",
+  "images",
+]);
+
+function normalizeLocalImagePath(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  let candidate = raw.trim();
+  if (!candidate) return null;
+  if (candidate.startsWith("file://")) {
+    try {
+      candidate = fileURLToPath(candidate);
+    } catch {
+      return null;
+    }
+  }
+  if (
+    !candidate.startsWith("/") ||
+    candidate.includes("\0") ||
+    candidate.includes("\n") ||
+    candidate.includes("\r") ||
+    /(?:^|\/)\.\.(?:\/|$)/.test(candidate) ||
+    !IMAGE_PATH_EXT.test(candidate)
+  ) {
+    return null;
+  }
+  return candidate;
+}
+
+function collectStructuredImagePaths(value: unknown, out: Set<string>, depth = 0): void {
+  if (!value || depth > 3) return;
+  if (typeof value === "string") {
+    const normalized = normalizeLocalImagePath(value);
+    if (normalized) out.add(normalized);
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      if (typeof item === "string") {
+        const normalized = normalizeLocalImagePath(item);
+        if (normalized) out.add(normalized);
+      } else if (item && typeof item === "object") {
+        collectStructuredImagePaths(item, out, depth + 1);
+      }
+    }
+    return;
+  }
+  if (typeof value === "object") {
+    for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+      const normalizedKey = key.toLowerCase();
+      if (STRUCTURED_IMAGE_PATH_KEYS.has(normalizedKey)) {
+        collectStructuredImagePaths(entry, out, depth + 1);
+      } else if (depth < 2 && entry && typeof entry === "object") {
+        collectStructuredImagePaths(entry, out, depth + 1);
+      }
+    }
+  }
+}
+
+function collectTextImagePaths(text: string, out: Set<string>): void {
+  if (!text) return;
+  for (const match of text.matchAll(IMAGE_PATH_IN_TEXT)) {
+    const normalized = normalizeLocalImagePath(match[0]);
+    if (normalized) out.add(normalized);
+  }
+}
+
+function collectOutputStringsForImageScan(value: unknown, out: string[], depth = 0): void {
+  if (!value || depth > 2) return;
+  if (typeof value === "string") {
+    out.push(value);
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) collectOutputStringsForImageScan(item, out, depth + 1);
+    return;
+  }
+  if (typeof value === "object") {
+    for (const entry of Object.values(value as Record<string, unknown>)) {
+      collectOutputStringsForImageScan(entry, out, depth + 1);
+    }
+  }
+}
+
+export function extractToolImages(tool: any): string[] {
+  if (!tool || tool.status !== "completed") return [];
+  const toolName = typeof tool.name === "string" ? tool.name.toLowerCase() : "";
+  const toolKind = typeof tool.kind === "string" ? tool.kind.toLowerCase() : "";
+  const toolTitle = typeof tool.title === "string" ? tool.title.toLowerCase() : "";
+  const subagentType =
+    tool.rawInput && typeof tool.rawInput === "object"
+      ? String(tool.rawInput.TypeName ?? tool.rawInput.typeName ?? "").toLowerCase()
+      : "";
+
+  const isFileReadWriteTool =
+    FILE_READ_WRITE_TOOLS.has(toolName) ||
+    toolKind === "read" ||
+    (!toolName && /^(?:read_file|write_file|view_file|view_image)\b/.test(toolTitle));
+  const isImageTool =
+    toolName.includes("image") ||
+    toolName.includes("screenshot") ||
+    (toolName === "invoke_subagent" && subagentType === "image-generator") ||
+    (!toolName && (toolTitle.includes("image") || toolTitle.includes("screenshot")));
+
+  if (!isFileReadWriteTool && !isImageTool) return [];
+
+  const paths = new Set<string>();
+  const addPath = (raw: unknown) => {
+    const normalized = normalizeLocalImagePath(raw);
+    if (normalized) paths.add(normalized);
+  };
+
+  if (tool.rawInput && typeof tool.rawInput === "object") {
+    collectStructuredImagePaths(tool.rawInput, paths);
+  }
+  if (Array.isArray(tool.locations)) {
+    for (const loc of tool.locations) {
+      if (loc && typeof loc === "object") addPath(loc.path);
+    }
+  }
+  if (Array.isArray(tool.content)) {
+    for (const block of tool.content) {
+      if (!block || typeof block !== "object") continue;
+      if (block.type === "diff") {
+        addPath(block.path);
+      } else if (block.type === "content" && block.content && typeof block.content === "object") {
+        addPath(block.content.uri);
+        addPath(block.content.path);
+      }
+    }
+  }
+  if (tool.rawOutput !== undefined) {
+    collectStructuredImagePaths(tool.rawOutput, paths);
+  }
+  if (isImageTool) {
+    collectTextImagePaths(extractToolContent(tool), paths);
+    if (tool.rawOutput !== undefined) {
+      const texts: string[] = [];
+      collectOutputStringsForImageScan(tool.rawOutput, texts);
+      for (const t of texts) collectTextImagePaths(t, paths);
+    }
+  }
+  return [...paths];
+}
 
 export function extractToolContent(tool: any): string {
   return (tool.content ?? [])
@@ -85,6 +255,7 @@ export function formatToolDetail(tool: any): string {
 }
 
 export function toToolActivityItem(tool: any): Extract<ActivityItem, { type: "tool" }> {
+  const images = extractToolImages(tool);
   return {
     type: "tool",
     id: tool.toolCallId,
@@ -96,6 +267,7 @@ export function toToolActivityItem(tool: any): Extract<ActivityItem, { type: "to
           : "inProgress",
     title: tool.title || tool.kind || "Инструмент",
     detail: formatToolDetail(tool),
+    ...(images.length ? { images } : {}),
   };
 }
 

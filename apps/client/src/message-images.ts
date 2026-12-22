@@ -22,6 +22,7 @@ export function messageImage(
     if (!localPath) return null;
     src = markdownFileUrl({ path: localPath });
   }
+  if (!localPath && !/^(?:https?:\/\/|data:image\/|blob:)/i.test(src)) return null;
   let fileName = localPath ?? src;
   let url: URL | undefined;
   if (/^https?:\/\//i.test(src)) {

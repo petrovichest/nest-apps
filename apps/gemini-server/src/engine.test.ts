@@ -3120,4 +3120,102 @@ describe("GeminiNest worker memory sync", () => {
     fake.pending.shift()!.resolve({ stopReason: "end_turn" });
     await vi.waitFor(() => expect(engine.summary(thread.id).state).toBe("completed"));
   });
+
+  it("includes IMAGE_DELIVERY_CONTEXT in new-turn prompts and authorizes completed tool image paths only", async () => {
+    const { engine, fake, thread } = await setup();
+    await engine.send(thread.id, { input: "Show an image", clientMessageId: "img-ctx-1" });
+    const promptParts = fake.calls.filter((c) => c.method === "session/prompt")[0]!.params.prompt;
+    expect(promptParts[0].text).toBe("Show an image");
+    expect(
+      promptParts.some(
+        (part: any) =>
+          part.type === "text" &&
+          part.text.includes("In GeminiNest, images returned by tools") &&
+          part.text.includes("read_file") &&
+          !part.text.includes("rootWorkingAcp"),
+      ),
+    ).toBe(true);
+
+    // In-progress read_file must not authorize image path yet.
+    fake.update({
+      sessionUpdate: "tool_call",
+      toolCallId: "read-img-1",
+      name: "read_file",
+      title: "read_file",
+      status: "in_progress",
+      rawInput: { Path: "/tmp/external-shot.png" },
+    });
+    expect(engine.hasToolImagePath(thread.id, "/tmp/external-shot.png")).toBe(false);
+
+    // Failed read_file must not authorize image path.
+    fake.update({
+      sessionUpdate: "tool_call",
+      toolCallId: "read-img-failed",
+      name: "read_file",
+      title: "read_file",
+      status: "failed",
+      rawInput: { Path: "/tmp/failed-shot.png" },
+    });
+    expect(engine.hasToolImagePath(thread.id, "/tmp/failed-shot.png")).toBe(false);
+
+    // Non-image tool (run_command) printing an image path must not authorize it.
+    fake.update({
+      sessionUpdate: "tool_call",
+      toolCallId: "cmd-img",
+      name: "run_command",
+      title: "run_command",
+      status: "completed",
+      content: [{ type: "content", content: { type: "text", text: "/tmp/from-shell.png" } }],
+    });
+    expect(engine.hasToolImagePath(thread.id, "/tmp/from-shell.png")).toBe(false);
+
+    // Completed read_file authorizes the exact image path.
+    fake.update({
+      sessionUpdate: "tool_call_update",
+      toolCallId: "read-img-1",
+      status: "completed",
+      content: [{ type: "content", content: { type: "text", text: "Image loaded" } }],
+    });
+    expect(engine.hasToolImagePath(thread.id, "/tmp/external-shot.png")).toBe(true);
+    expect(engine.hasToolImagePath(thread.id, "/tmp/other.png")).toBe(false);
+    expect(engine.hasToolImagePath("unknown-thread", "/tmp/external-shot.png")).toBe(false);
+
+    // Completed image-generator subagent authorizes generated image path from content.
+    fake.update({
+      sessionUpdate: "tool_call",
+      toolCallId: "gen-img-1",
+      name: "invoke_subagent",
+      title: "invoke_subagent",
+      status: "completed",
+      rawInput: { TypeName: "image-generator", Prompt: "Draw a cat" },
+      content: [
+        {
+          type: "content",
+          content: {
+            type: "text",
+            text: "Subagent completed. Saved generated image to /tmp/generated-cat.webp",
+          },
+        },
+      ],
+    });
+    expect(engine.hasToolImagePath(thread.id, "/tmp/generated-cat.webp")).toBe(true);
+
+    // Non-image read_file does not populate images.
+    fake.update({
+      sessionUpdate: "tool_call",
+      toolCallId: "read-txt-1",
+      name: "read_file",
+      title: "read_file",
+      status: "completed",
+      rawInput: { Path: "/tmp/notes.txt" },
+    });
+    expect(engine.hasToolImagePath(thread.id, "/tmp/notes.txt")).toBe(false);
+
+    fake.update({
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: "Here are the images." },
+    });
+    fake.pending.shift()!.resolve({ stopReason: "end_turn" });
+    await vi.waitFor(() => expect(engine.summary(thread.id).state).toBe("completed"));
+  });
 });

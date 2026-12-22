@@ -155,7 +155,6 @@ describe("message image collection", () => {
       },
     ]);
     for (const href of [
-      "file:///else/shot.png",
       "file://remote/work/shot.png",
       "file:////remote/work/shot.png",
       "file:///work/%2e%2e/shot.png",
@@ -163,6 +162,63 @@ describe("message image collection", () => {
     ]) {
       expect(messageImage(href, "/work")).toBeNull();
     }
+  });
+  it("resolves and deduplicates external file:// and brain paths with encoded parentheses", () => {
+    const brainPath = "/var/lib/gemininest-root/native/gemininest/brain/session-1/img (2).jpg";
+    const result = collectMessageImages(
+      [
+        "![Внешний](file:///tmp/shot%20%281%29.png)",
+        "[Дубликат](/tmp/shot%20%281%29.png)",
+        "[Brain](file:///var/lib/gemininest-root/native/gemininest/brain/session-1/img%20%282%29.jpg)",
+        `[Brain 2](${encodeURI(brainPath)})`,
+      ].join("\n\n"),
+      [],
+      "/work",
+    );
+    expect(result).toEqual([
+      {
+        key: "/tmp/shot (1).png",
+        src: "/tmp/shot%20(1).png",
+        localPath: "/tmp/shot (1).png",
+        label: "Внешний",
+      },
+      {
+        key: brainPath,
+        src: "/var/lib/gemininest-root/native/gemininest/brain/session-1/img%20(2).jpg",
+        localPath: brainPath,
+        label: "Brain",
+      },
+    ]);
+    expect(messageImage("file:///else/shot.png", "/work")).toEqual({
+      key: "/else/shot.png",
+      src: "/else/shot.png",
+      localPath: "/else/shot.png",
+      label: "shot.png",
+    });
+  });
+  it("ignores incomplete streamed or unsupported non-HTTP explicit Markdown images", () => {
+    for (const src of [
+      "/work/car.j",
+      "/work/doc.pdf",
+      "../secret.png",
+      "//host/a.png",
+      "file:///tmp/doc.pdf",
+      "apps/client/car.j",
+    ]) {
+      expect(messageImage(src, "/work", true), src).toBeNull();
+    }
+    expect(messageImage("/work/a.png", undefined, true)).toBeNull();
+    expect(
+      collectMessageImages("![Машина](/work/car.j)\n\n![Документ](/work/doc.pdf)", [], "/work"),
+    ).toEqual([]);
+    expect(collectMessageImages("![Машина](/work/car.jpg)", [], "/work")).toEqual([
+      {
+        key: "/work/car.jpg",
+        src: "/work/car.jpg",
+        localPath: "/work/car.jpg",
+        label: "Машина",
+      },
+    ]);
   });
   it("never resolves unsafe, non-image, remote or scheme paths to localPath", () => {
     for (const src of [

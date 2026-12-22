@@ -168,6 +168,7 @@ import {
 import { ImageViewer } from "./ImageViewer";
 import {
   GalleryImageLink,
+  type LocalImageLoader,
   MessageImageGallery,
   MessageImageProvider,
   useMessageImageGallery,
@@ -195,7 +196,6 @@ type VoiceRecordingContext = {
   mode: VoiceTranscriptionMode;
 };
 
-type LocalImageLoader = (path: string) => Promise<Blob>;
 type LocalArtifactOpener = (artifact: ArtifactDescriptor, opener: HTMLElement | null) => void;
 
 const ORCHESTRATION_CHANGED_PATH_LIMIT = 20;
@@ -1530,14 +1530,19 @@ export function ThreadPage({
     localImageLoadsRef.current = { threadId, values: new Map() };
   }
   const loadLocalImage = useCallback<LocalImageLoader>(
-    (path) => {
-      const cached = localImageLoadsRef.current.values.get(path);
-      if (cached) return cached;
+    (path, options) => {
+      if (options?.bypassCache) {
+        localImageLoadsRef.current.values.delete(path);
+      } else {
+        const cached = localImageLoadsRef.current.values.get(path);
+        if (cached) return cached;
+      }
       const request = (async () => {
         const descriptor = artifactDescriptor(path);
         if (descriptor?.kind !== "image") throw new Error("Unsupported local image format");
         const result = await loadArtifact(descriptor);
         if (result.state !== "ready") throw new Error("Local image is too large");
+        if (result.data.byteLength === 0) throw new Error("Local image is empty");
         return new Blob([result.data], { type: localImageMimeType(path) });
       })();
       localImageLoadsRef.current.values.set(path, request);
@@ -6642,6 +6647,7 @@ function MarkdownContent({
   onLoadImage?: LocalImageLoader;
   linkInlineFiles?: boolean;
 }) {
+  const hasGallery = useMessageImageGallery() !== null;
   const remarkFileLinks = useMemo(
     () => (cwd && onOpenArtifact && linkInlineFiles ? inlineFileLinks(cwd) : undefined),
     [cwd, linkInlineFiles, onOpenArtifact],
@@ -6651,14 +6657,21 @@ function MarkdownContent({
       const safeUrl = defaultUrlTransform(url);
       if (safeUrl || !cwd) return safeUrl;
       if (key === "src" && onLoadImage) {
-        const path = localImagePath(url, cwd);
+        const path = localImagePath(url, cwd, { allowExternal: true });
         return path ? markdownFileUrl({ path }) : safeUrl;
       }
-      if (key !== "href" || (!onOpenArtifact && !onDownload)) return safeUrl;
-      const file = localFileReference(url, cwd, { allowGeminiBrain: application.isGemini });
-      return file ? markdownFileUrl(file) : safeUrl;
+      if (key !== "href") return safeUrl;
+      if (onOpenArtifact || onDownload) {
+        const file = localFileReference(url, cwd, { allowGeminiBrain: application.isGemini });
+        if (file) return markdownFileUrl(file);
+      }
+      if (hasGallery && onLoadImage) {
+        const path = localImagePath(url, cwd, { allowExternal: true });
+        if (path) return markdownFileUrl({ path });
+      }
+      return safeUrl;
     },
-    [cwd, onDownload, onLoadImage, onOpenArtifact],
+    [cwd, hasGallery, onDownload, onLoadImage, onOpenArtifact],
   );
   const components = useMemo<MarkdownComponents>(
     () => ({
@@ -6672,9 +6685,7 @@ function MarkdownContent({
             cwd={cwd}
             onDownload={onDownload}
             onOpenArtifact={onOpenArtifact}
-            containsImage={node?.children.some(
-              (child) => child.type === "element" && child.tagName === "img",
-            )}
+            containsImage={hastContainsImage(node)}
           >
             {children}
           </MarkdownLink>
@@ -6727,6 +6738,20 @@ function inlineFileLinks(cwd: string) {
   };
 }
 
+function hastContainsImage(node?: { children?: readonly unknown[] }): boolean {
+  return Boolean(
+    node?.children?.some(
+      (child) =>
+        typeof child === "object" &&
+        child !== null &&
+        "type" in child &&
+        child.type === "element" &&
+        (("tagName" in child && child.tagName === "img") ||
+          hastContainsImage(child as { children?: readonly unknown[] })),
+    ),
+  );
+}
+
 function MarkdownLink({
   href,
   children,
@@ -6745,7 +6770,7 @@ function MarkdownLink({
   onOpenArtifact?: LocalArtifactOpener;
 }) {
   const gallery = useMessageImageGallery();
-  if (gallery && containsImage) return <>{children}</>;
+  if (containsImage) return <>{children}</>;
   if (!href) return <span title={title}>{children}</span>;
   const image = gallery?.find(href);
   if (image) {
@@ -6850,7 +6875,10 @@ function MarkdownImage({
   onLoadImage?: LocalImageLoader;
 }) {
   const { t } = useI18n();
-  const localPath = localImagePath(src, cwd);
+  const localPath = localImagePath(src, cwd, { allowExternal: true });
+  const canLoadLocal = Boolean(localPath && onLoadImage);
+  const isDirectImageUrl = Boolean(src && /^(?:https?:\/\/|data:image\/|blob:)/i.test(src));
+  const unsupported = !canLoadLocal && !isDirectImageUrl;
   const descriptor = localPath ? artifactDescriptor(localPath) : null;
   const [attempt, setAttempt] = useState(0);
   const [loaded, setLoaded] = useState(false);
@@ -6861,6 +6889,7 @@ function MarkdownImage({
 
   useEffect(() => {
     setLoaded(false);
+    if (unsupported) return;
     if (!localPath || !onLoadImage) {
       setState({ status: "ready", source: src ?? "" });
       return;
@@ -6868,7 +6897,7 @@ function MarkdownImage({
     let active = true;
     let source: string | null = null;
     setState({ status: "loading" });
-    void onLoadImage(localPath)
+    void onLoadImage(localPath, { bypassCache: attempt > 0 })
       .then((blob) => {
         source = URL.createObjectURL(blob);
         if (active) setState({ status: "ready", source });
@@ -6881,7 +6910,11 @@ function MarkdownImage({
       active = false;
       if (source) URL.revokeObjectURL(source);
     };
-  }, [attempt, localPath, onLoadImage, src]);
+  }, [attempt, localPath, onLoadImage, src, unsupported]);
+
+  if (unsupported) {
+    return <span>{alt}</span>;
+  }
 
   if (state.status === "loading") {
     return (

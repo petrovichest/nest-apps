@@ -1,7 +1,17 @@
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import { createServer } from "node:http";
-import { mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
+import {
+  chmod,
+  mkdir,
+  mkdtemp,
+  readFile,
+  rm,
+  stat,
+  symlink,
+  unlink,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { WebSocket } from "ws";
@@ -217,6 +227,67 @@ describe("common OpenNest features", () => {
     expect(download.headers["content-type"]).toBe("application/octet-stream");
     expect(download.body).toContain("# Result");
     expect((await app.inject({ url: "/api/v1/downloads/not-a-ticket" })).statusCode).toBe(404);
+
+    // Missing file inside cwd returns 404, missing traversal returns 403, too-long returns 400.
+    const missingInside = await app.inject({
+      method: "POST",
+      url: `/api/v1/threads/${thread.id}/downloads`,
+      headers,
+      payload: { path: "does-not-exist.png" },
+    });
+    expect(missingInside.statusCode).toBe(404);
+    expect(missingInside.json()).toMatchObject({ error: { code: "not_found" } });
+
+    const missingEscape = await app.inject({
+      method: "POST",
+      url: `/api/v1/threads/${thread.id}/downloads`,
+      headers,
+      payload: { path: "../does-not-exist.png" },
+    });
+    expect(missingEscape.statusCode).toBe(403);
+    expect(missingEscape.json()).toMatchObject({ error: { code: "forbidden" } });
+
+    const tooLong = await app.inject({
+      method: "POST",
+      url: `/api/v1/threads/${thread.id}/downloads`,
+      headers,
+      payload: { path: "a".repeat(300) },
+    });
+    expect(tooLong.statusCode).toBe(400);
+    expect(tooLong.json()).toMatchObject({ error: { code: "validation_failed" } });
+
+    if (process.getuid?.() !== 0) {
+      const unreadable = join(project.path, "locked.png");
+      await writeFile(unreadable, "secret");
+      await chmod(unreadable, 0o000);
+      try {
+        const deniedRead = await app.inject({
+          method: "POST",
+          url: `/api/v1/threads/${thread.id}/downloads`,
+          headers,
+          payload: { path: "locked.png" },
+        });
+        expect(deniedRead.statusCode).toBe(403);
+        expect(deniedRead.json()).toMatchObject({ error: { code: "forbidden" } });
+      } finally {
+        await chmod(unreadable, 0o600);
+      }
+    }
+
+    // Deleting file after ticket creation returns 404 on GET (not 500).
+    const vanishing = join(project.path, "vanish.png");
+    await writeFile(vanishing, "temp");
+    const vanishTicket = await app.inject({
+      method: "POST",
+      url: `/api/v1/threads/${thread.id}/downloads`,
+      headers,
+      payload: { path: "vanish.png" },
+    });
+    expect(vanishTicket.statusCode).toBe(200);
+    await unlink(vanishing);
+    const vanished = await app.inject({ url: vanishTicket.json().downloadUrl });
+    expect(vanished.statusCode).toBe(404);
+    expect(vanished.json()).toMatchObject({ error: { code: "not_found" } });
   });
   it("uses native skill discovery and scoped denial, then expands the enabled skill without altering displayed user text", async () => {
     const { app, engine, native, project, thread, headers } = await api();

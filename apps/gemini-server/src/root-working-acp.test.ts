@@ -185,9 +185,17 @@ createInterface({ input: process.stdin }).on("line", (line) => {
           },
         })),
       );
+      const firstPrompt = frames.find((frame) => frame.method === "session/prompt").params.prompt;
+      expect(firstPrompt[0].text).toContain(root);
       expect(
-        frames.find((frame) => frame.method === "session/prompt").params.prompt[0].text,
-      ).toContain(root);
+        firstPrompt.some(
+          (part: any) =>
+            part.type === "text" &&
+            part.text.includes("rootWorkingAcp") &&
+            part.text.includes("/var/lib/gemininest-root/") &&
+            part.text.includes("chmod a+r"),
+        ),
+      ).toBe(true);
       const scopes = frames.find((frame) => frame.method === "session/new").params.mcpServers;
       for (const { url, headers } of scopes) {
         const pathname = new URL(url).pathname;
@@ -529,6 +537,214 @@ it("auto-detects session/resume support in the host launcher safely (fail-closed
   } finally {
     await rm(root, { recursive: true, force: true });
   }
+});
+
+it("the host launcher sets child umask 0022, tracks active_session_id, and safely mirrors brain images", () => {
+  const path = resolve(import.meta.dirname, "../../../deploy/gemininest/gemininest-working-acp");
+  execFileSync("/usr/bin/python3", [
+    "-I",
+    "-c",
+    `
+from contextlib import contextmanager
+import inspect
+import json
+import os
+from pathlib import Path
+import runpy
+import stat
+import sys
+import tempfile
+from types import SimpleNamespace
+
+mod = runpy.run_path(sys.argv[1])
+parse_acp_frame = mod["parse_acp_frame"]
+BrainArtifactSyncer = mod["BrainArtifactSyncer"]
+private_app_mount = mod["private_app_mount"]
+
+# 1. Child mount resets umask to 0022 after bind mounts and before PR_SET_NO_NEW_PRIVS.
+mount_src = inspect.getsource(private_app_mount)
+bind_pos = mount_src.rfind("bind shared subdirectory")
+umask_pos = mount_src.find("os.umask(0o022)")
+prctl_pos = mount_src.find("PR_SET_NO_NEW_PRIVS")
+assert 0 < bind_pos < umask_pos < prctl_pos, (bind_pos, umask_pos, prctl_pos)
+
+# 2. parse_acp_frame extracts active_session_id from session/load, session/resume, and session/prompt.
+thread = "00000000-0000-0000-0000-000000000001"
+for method in ("session/load", "session/resume"):
+    encoded, sid = parse_acp_frame(json.dumps({
+        "jsonrpc": "2.0", "id": 1, "method": method,
+        "params": {"sessionId": "sess-123", "cwd": "/tmp", "_meta": {"threadId": thread}, "mcpServers": []},
+    }), 4314)
+    assert sid == "sess-123", (method, sid)
+    assert json.loads(encoded)["params"]["sessionId"] == "sess-123"
+
+encoded, sid = parse_acp_frame(json.dumps({
+    "jsonrpc": "2.0", "id": 2, "method": "session/prompt",
+    "params": {"sessionId": "sess.prompt_42", "prompt": [{"type": "text", "text": "hi"}]},
+}), 4314)
+assert sid == "sess.prompt_42", sid
+
+for bad_sid in ("..", ".", "../escape", "a/b", "a" * 129, 123):
+    _, sid = parse_acp_frame(json.dumps({
+        "jsonrpc": "2.0", "id": 3, "method": "session/prompt",
+        "params": {"sessionId": bad_sid, "prompt": []},
+    }), 4314)
+    assert sid is None, (bad_sid, sid)
+
+# 3. BrainArtifactSyncer safely mirrors only regular non-hidden image files under owner context.
+uid = os.getuid() if os.getuid() > 0 else 1000
+gid = os.getgid() if os.getuid() > 0 else 1000
+owner_calls = []
+
+@contextmanager
+def fake_owner(target_uid):
+    owner_calls.append(target_uid)
+    if os.getuid() == 0:
+        os.seteuid(target_uid)
+        try:
+            yield
+        finally:
+            os.seteuid(0)
+    else:
+        yield
+
+def fake_getpwuid(req_uid):
+    if req_uid != uid:
+        raise KeyError(req_uid)
+    return SimpleNamespace(pw_name="owner", pw_uid=uid, pw_gid=gid, pw_dir="/home/owner")
+
+def fake_getgrgid(req_gid):
+    if req_gid != gid:
+        raise KeyError(req_gid)
+    return SimpleNamespace(gr_gid=gid, gr_mem=[])
+
+def fake_getpwall():
+    return [fake_getpwuid(uid)]
+
+def make_dir(target, mode, *, own_as_owner=True):
+    target.mkdir(parents=False, exist_ok=True)
+    if os.getuid() == 0:
+        os.chown(target, uid if own_as_owner else 0, gid if own_as_owner else 0)
+    os.chmod(target, mode)
+    return target
+
+with tempfile.TemporaryDirectory(prefix="gemini-brain-sync-", dir="/tmp") as tmp:
+    root = Path(tmp).resolve()
+    os.chmod(root, 0o755)
+    shared_app = make_dir(root / "shared_app", 0o700, own_as_owner=False)
+    shared_brain = make_dir(shared_app / "brain", 0o700, own_as_owner=False)
+    sess_dir = make_dir(shared_brain / "sess-1", 0o700, own_as_owner=False)
+    other_sess_dir = make_dir(shared_brain / "other-sess", 0o700, own_as_owner=False)
+    nested_dir = make_dir(sess_dir / "shots", 0o700, own_as_owner=False)
+    scratch_dir = make_dir(sess_dir / "scratch", 0o700, own_as_owner=False)
+    sys_dir = make_dir(sess_dir / ".system_generated", 0o700, own_as_owner=False)
+    upl_dir = make_dir(sess_dir / ".user_uploaded", 0o700, own_as_owner=False)
+
+    (sess_dir / "hero.png").write_bytes(b"png-v1")
+    (nested_dir / "detail.webp").write_bytes(b"webp-v1")
+    (sess_dir / "notes.md").write_text("not an image")
+    (sess_dir / "hero.png.metadata.json").write_text("{}")
+    (sess_dir / ".hidden.png").write_bytes(b"hidden")
+    (scratch_dir / "temp.png").write_bytes(b"scratch")
+    (sys_dir / "internal.png").write_bytes(b"sys")
+    (upl_dir / "upload.png").write_bytes(b"upl")
+    (other_sess_dir / "untracked.png").write_bytes(b"other")
+    outside_secret = root / "secret.png"
+    outside_secret.write_bytes(b"secret")
+    (sess_dir / "link.png").symlink_to(outside_secret)
+    sym_dir_target = make_dir(root / "sym_target", 0o700, own_as_owner=False)
+    (sym_dir_target / "escaped.png").write_bytes(b"escaped")
+    (sess_dir / "symdir").symlink_to(sym_dir_target)
+
+    # Oversized file (> MAX_BRAIN_IMAGE_BYTES) is skipped; test via patching constant temporarily.
+    orig_max = mod["MAX_BRAIN_IMAGE_BYTES"]
+    (sess_dir / "huge.jpg").write_bytes(b"x" * 2048)
+
+    owner_parent = make_dir(root / "owner_home", 0o750, own_as_owner=True)
+    user_native = make_dir(owner_parent / "native", 0o700, own_as_owner=True)
+
+    syncer = BrainArtifactSyncer(
+        shared_app,
+        user_native,
+        uid,
+        owner_context=fake_owner,
+        getpwuid=fake_getpwuid,
+        getgrgid=fake_getgrgid,
+        getpwall=fake_getpwall,
+        root=root,
+        expected_src_uid=os.getuid(),
+    )
+
+    # No active session yet -> no writes and no owner_context transition.
+    assert syncer.sync_once() == 0
+    assert owner_calls == []
+
+    # Invalid session ID is ignored.
+    assert syncer.set_active_session("../bad") is False
+    assert syncer.active_session_id is None
+
+    assert syncer.set_active_session("sess-1") is True
+    assert syncer.active_session_id == "sess-1"
+
+    # Patch MAX_BRAIN_IMAGE_BYTES in syncer's globals to 1024 to verify size cap without allocating 25MB.
+    syncer._collect_dir.__globals__["MAX_BRAIN_IMAGE_BYTES"] = 1024
+    try:
+        mirrored = syncer.sync_once()
+        assert mirrored == 2, mirrored
+        assert owner_calls == [uid]
+
+        dst_root = user_native / "gemininest" / "brain" / "sess-1"
+        hero_dst = dst_root / "hero.png"
+        detail_dst = dst_root / "shots" / "detail.webp"
+        assert hero_dst.read_bytes() == b"png-v1"
+        assert detail_dst.read_bytes() == b"webp-v1"
+        assert stat.S_IMODE(hero_dst.lstat().st_mode) == 0o600
+        assert stat.S_IMODE(detail_dst.lstat().st_mode) == 0o600
+        assert not (dst_root / "notes.md").exists()
+        assert not (dst_root / "hero.png.metadata.json").exists()
+        assert not (dst_root / ".hidden.png").exists()
+        assert not (dst_root / "scratch").exists()
+        assert not (dst_root / ".system_generated").exists()
+        assert not (dst_root / ".user_uploaded").exists()
+        assert not (dst_root / "link.png").exists()
+        assert not (dst_root / "symdir").exists()
+        assert not (dst_root / "huge.jpg").exists()
+        assert not (user_native / "gemininest" / "brain" / "other-sess").exists()
+
+        # Re-running with unchanged (size, mtime_ns) is a no-op and does not even enter owner_context.
+        owner_calls.clear()
+        assert syncer.sync_once() == 0
+        assert owner_calls == []
+
+        # Modifying hero.png triggers an atomic update.
+        (sess_dir / "hero.png").write_bytes(b"png-v2-updated")
+        assert syncer.sync_once() == 1
+        assert hero_dst.read_bytes() == b"png-v2-updated"
+        assert owner_calls == [uid]
+
+        # Replacing destination with a symlink prevents overwrite.
+        target_victim = root / "victim.png"
+        target_victim.write_bytes(b"untouched")
+        hero_dst.unlink()
+        hero_dst.symlink_to(target_victim)
+        (sess_dir / "hero.png").write_bytes(b"png-v3-attempt")
+        assert syncer.sync_once() == 0
+        assert target_victim.read_bytes() == b"untouched"
+        hero_dst.unlink()
+
+        # World-writable user_native is rejected by validate_owner_dir.
+        os.chmod(user_native, 0o777)
+        (sess_dir / "fresh.gif").write_bytes(b"gif-data")
+        assert syncer.sync_once() == 0
+        assert not (dst_root / "fresh.gif").exists()
+        os.chmod(user_native, 0o700)
+        assert syncer.sync_once() == 2  # fresh.gif + hero.png (unlinked above)
+        assert (dst_root / "fresh.gif").read_bytes() == b"gif-data"
+    finally:
+        syncer._collect_dir.__globals__["MAX_BRAIN_IMAGE_BYTES"] = orig_max
+`,
+    path,
+  ]);
 });
 
 it.skipIf(!bwrapSupport().mount)(

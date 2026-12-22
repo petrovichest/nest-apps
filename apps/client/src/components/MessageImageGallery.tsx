@@ -18,6 +18,9 @@ import { ImageIcon } from "./Icons";
 import { ImageViewer } from "./ImageViewer";
 import { InlineFileButton } from "./InlineFileButton";
 
+export type LocalImageLoadOptions = { bypassCache?: boolean };
+export type LocalImageLoader = (path: string, options?: LocalImageLoadOptions) => Promise<Blob>;
+
 type ImageState = { src: string; status: "loading" | "ready" | "failed" };
 type Gallery = {
   images: MessageImage[];
@@ -27,7 +30,7 @@ type Gallery = {
   open(key: string, opener: HTMLElement): void;
   retry(key: string): void;
   update(key: string, state: ImageState): void;
-  onLoadImage?: (path: string) => Promise<Blob>;
+  onLoadImage?: LocalImageLoader;
 };
 const GalleryContext = createContext<Gallery | null>(null);
 export const useMessageImageGallery = () => useContext(GalleryContext);
@@ -46,7 +49,7 @@ export function MessageImageProvider({
   images?: string[];
   toolImages?: boolean;
   cwd?: string;
-  onLoadImage?: (path: string) => Promise<Blob>;
+  onLoadImage?: LocalImageLoader;
   onDownload?: (path: string) => Promise<void>;
   children: ReactNode;
 }) {
@@ -216,7 +219,7 @@ function GalleryThumbnail({ image, index }: { image: MessageImage; index: number
     let objectUrl: string | undefined;
     update(image.key, { status: "loading", src: image.localPath && onLoadImage ? "" : image.src });
     if (image.localPath && onLoadImage) {
-      void onLoadImage(image.localPath)
+      void onLoadImage(image.localPath, { bypassCache: attempt > 0 })
         .then((blob) => {
           if (!active) return;
           objectUrl = URL.createObjectURL(blob);

@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, symlink, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
@@ -641,6 +641,192 @@ it("resolves relative and absolute thread download paths within cwd and rejects 
   });
   expect(missing.statusCode).toBe(404);
   expect(missing.json()).toMatchObject({ error: { code: "not_found" } });
+
+  const tooLong = await app.inject({
+    method: "POST",
+    url: `/api/v1/threads/${thread.id}/downloads`,
+    headers,
+    payload: { path: "a".repeat(300) },
+  });
+  expect(tooLong.statusCode).toBe(400);
+  expect(tooLong.json()).toMatchObject({ error: { code: "invalid_request" } });
+
+  // External image is denied until authorized by a completed tool call with exact realpath.
+  const externalDenied = await app.inject({
+    method: "POST",
+    url: `/api/v1/threads/${thread.id}/downloads`,
+    headers,
+    payload: { path: outsideFile },
+  });
+  expect(externalDenied.statusCode).toBe(403);
+
+  const outsideLink = join(root, "outside-link.png");
+  await symlink(outsideFile, outsideLink);
+  const outsideTxt = join(root, "outside.txt");
+  await writeFile(outsideTxt, "not-an-image");
+  engine.thread(thread.id).detail.turns.push({
+    id: "turn-tool-img",
+    status: "completed",
+    startedAt: Date.now(),
+    completedAt: Date.now(),
+    progress: { steps: [] },
+    items: [
+      {
+        type: "tool",
+        id: "tool-read-img",
+        status: "completed",
+        title: "read_file",
+        detail: "",
+        images: [outsideFile, outsideTxt],
+      },
+    ],
+  });
+  const externalAllowed = await app.inject({
+    method: "POST",
+    url: `/api/v1/threads/${thread.id}/downloads`,
+    headers,
+    payload: { path: outsideFile },
+  });
+  expect(externalAllowed.statusCode).toBe(200);
+  expect((await app.inject({ url: externalAllowed.json().downloadUrl })).body).toBe(
+    "secret-outside",
+  );
+
+  // Symlink pointing to an authorized external image is still rejected.
+  const symlinkDenied = await app.inject({
+    method: "POST",
+    url: `/api/v1/threads/${thread.id}/downloads`,
+    headers,
+    payload: { path: outsideLink },
+  });
+  expect(symlinkDenied.statusCode).toBe(403);
+
+  // Non-image external path is rejected even if present in item.images.
+  const nonImageDenied = await app.inject({
+    method: "POST",
+    url: `/api/v1/threads/${thread.id}/downloads`,
+    headers,
+    payload: { path: outsideTxt },
+  });
+  expect(nonImageDenied.statusCode).toBe(403);
+
+  // Unreadable file returns 403 before issuing a ticket (non-root Linux permissions check).
+  if (process.getuid?.() !== 0) {
+    const unreadable = join(subDir, "secret.png");
+    await writeFile(unreadable, "locked");
+    await chmod(unreadable, 0o000);
+    try {
+      const deniedRead = await app.inject({
+        method: "POST",
+        url: `/api/v1/threads/${thread.id}/downloads`,
+        headers,
+        payload: { path: unreadable },
+      });
+      expect(deniedRead.statusCode).toBe(403);
+      expect(deniedRead.json()).toMatchObject({ error: { code: "forbidden" } });
+    } finally {
+      await chmod(unreadable, 0o600);
+    }
+  }
+
+  // Deleting a file after ticket creation returns 404 (not 500) on GET /api/v1/downloads/:ticket.
+  const tempFile = join(subDir, "vanishing.png");
+  await writeFile(tempFile, "temp-bytes");
+  const tempTicket = await app.inject({
+    method: "POST",
+    url: `/api/v1/threads/${thread.id}/downloads`,
+    headers,
+    payload: { path: tempFile },
+  });
+  expect(tempTicket.statusCode).toBe(200);
+  await unlink(tempFile);
+  const vanished = await app.inject({ url: tempTicket.json().downloadUrl });
+  expect(vanished.statusCode).toBe(404);
+  expect(vanished.json()).toMatchObject({ error: { code: "not_found" } });
+});
+
+it("resolves mirrored rootWorkingAcp brain artifact paths and rejects unsafe root brain paths", async () => {
+  const root = await mkdtemp(join(tmpdir(), "gemininest-root-brain-dl-"));
+  cleanups.push(() => rm(root, { recursive: true, force: true }));
+  const projectDir = join(root, "project");
+  await mkdir(projectDir, { recursive: true });
+  const config = {
+    ...paths({
+      GEMININEST_CONFIG_DIR: join(root, "config"),
+      GEMININEST_STATE_DIR: join(root, "state"),
+      GEMININEST_RUNTIME_DIR: join(root, "runtime"),
+      GEMININEST_AGY_BIN: "/bin/true",
+      GEMININEST_ROOT_WORKING_ACP: "1",
+    }),
+    token: "t".repeat(48),
+  };
+  const engine = new Engine(config);
+  await engine.initialize();
+  cleanups.push(() => engine.close());
+  const app = await buildApp(engine);
+  cleanups.push(() => app.close());
+
+  const headers = { authorization: `Bearer ${config.token}`, "content-type": "application/json" };
+  const project = await engine.addProject(projectDir);
+  const { thread } = await engine.createThread(project.id, "root-brain-thread");
+  const nativeId = "native-root-session-1";
+  engine.thread(thread.id).nativeId = nativeId;
+
+  const mirroredDir = join(config.nativeDir, "gemininest", "brain", nativeId);
+  await mkdir(join(mirroredDir, "nested"), { recursive: true });
+  await writeFile(join(mirroredDir, "generated.png"), "mirrored-png");
+  await writeFile(join(mirroredDir, "nested", "chart.webp"), "mirrored-webp");
+
+  const okRoot = await app.inject({
+    method: "POST",
+    url: `/api/v1/threads/${thread.id}/downloads`,
+    headers,
+    payload: {
+      path: `/var/lib/gemininest-root/native/gemininest/brain/${nativeId}/generated.png`,
+    },
+  });
+  expect(okRoot.statusCode).toBe(200);
+  expect((await app.inject({ url: okRoot.json().downloadUrl })).body).toBe("mirrored-png");
+
+  const okNested = await app.inject({
+    method: "POST",
+    url: `/api/v1/threads/${thread.id}/downloads`,
+    headers,
+    payload: {
+      path: `/var/lib/gemininest-root/native/gemininest/brain/${nativeId}/nested/chart.webp`,
+    },
+  });
+  expect(okNested.statusCode).toBe(200);
+  expect((await app.inject({ url: okNested.json().downloadUrl })).body).toBe("mirrored-webp");
+
+  // Missing mirrored image returns clean 404 (not 500).
+  const missingMirror = await app.inject({
+    method: "POST",
+    url: `/api/v1/threads/${thread.id}/downloads`,
+    headers,
+    payload: {
+      path: `/var/lib/gemininest-root/native/gemininest/brain/${nativeId}/not-synced-yet.png`,
+    },
+  });
+  expect(missingMirror.statusCode).toBe(404);
+  expect(missingMirror.json()).toMatchObject({ error: { code: "not_found" } });
+
+  // Disallowed segments (traversal, hidden, scratch, metadata, other session) are never served.
+  for (const unsafePath of [
+    `/var/lib/gemininest-root/native/gemininest/brain/${nativeId}/../other/generated.png`,
+    `/var/lib/gemininest-root/native/gemininest/brain/${nativeId}/.system_generated/logs/transcript.jsonl`,
+    `/var/lib/gemininest-root/native/gemininest/brain/${nativeId}/scratch/tmp.png`,
+    `/var/lib/gemininest-root/native/gemininest/brain/${nativeId}/generated.png.metadata.json`,
+    `/var/lib/gemininest-root/native/gemininest/brain/other-session/generated.png`,
+  ]) {
+    const res = await app.inject({
+      method: "POST",
+      url: `/api/v1/threads/${thread.id}/downloads`,
+      headers,
+      payload: { path: unsafePath },
+    });
+    expect([403, 404]).toContain(res.statusCode);
+  }
 });
 
 it("starts cleanly and serves health and Kanban routes when fs.watch fails with EMFILE", async () => {

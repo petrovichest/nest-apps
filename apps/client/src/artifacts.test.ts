@@ -175,6 +175,30 @@ describe("localImagePath", () => {
     expect(localImagePath("/work/apps/client/a.png", "/work")).toBe("/work/apps/client/a.png");
     expect(localImagePath("/tmp/shot.png", "/work")).toBeNull();
     expect(localImagePath("/tmp/shot.png", "/work", { allowExternal: true })).toBe("/tmp/shot.png");
+    expect(localImagePath("file:///tmp/shot.png", "/work")).toBeNull();
+    expect(localImagePath("file:///tmp/shot.png", "/work", { allowExternal: true })).toBe(
+      "/tmp/shot.png",
+    );
+    expect(
+      localImagePath("FILE:///tmp/shot%20%281%29%5B2%5D.png", "/work", { allowExternal: true }),
+    ).toBe("/tmp/shot (1)[2].png");
+    expect(localImagePath("/tmp/shot%20%281%29%5B2%5D.png", "/work", { allowExternal: true })).toBe(
+      "/tmp/shot (1)[2].png",
+    );
+    expect(
+      localImagePath(
+        "file:///var/lib/gemininest-root/native/gemininest/brain/session-1/img.jpg",
+        "/work",
+        { allowExternal: true },
+      ),
+    ).toBe("/var/lib/gemininest-root/native/gemininest/brain/session-1/img.jpg");
+    expect(
+      localImagePath(
+        "file:///home/hon/.local/state/gemininest/native/gemininest/brain/session-1/img%20%282%29.jpg",
+        "/work",
+        { allowExternal: true },
+      ),
+    ).toBe("/home/hon/.local/state/gemininest/native/gemininest/brain/session-1/img (2).jpg");
 
     for (const invalid of [
       "",
@@ -196,6 +220,19 @@ describe("localImagePath", () => {
       "https://example.test/a.png",
       "//host/a.png",
       "apps/%E0%A4%A.png",
+      "file://host/tmp/shot.png",
+      "file:////host/tmp/shot.png",
+      "file:///tmp/%2e%2e/secret.png",
+      "file:///tmp/a%2fb.png",
+      "file:///tmp/a%5cb.png",
+      "file:///tmp/a%00.png",
+      "file:///tmp/%E0%A4%A.png",
+      "file:///tmp/doc.pdf",
+      "file:///tmp/shot.png?v=1",
+      "file:///tmp/shot.png#top",
+      "/tmp/a//b.png",
+      "/tmp/a/./b.png",
+      " /tmp/shot.png",
     ]) {
       expect(localImagePath(invalid, "/work", { allowExternal: true }), invalid).toBeNull();
     }

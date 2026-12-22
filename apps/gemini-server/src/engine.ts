@@ -146,6 +146,19 @@ const BACKGROUND_FOLLOW_UP_TTL_MS = 10 * 60_000;
 const BACKGROUND_IDLE_SETTLE_MS = 1_500;
 const DEFAULT_ROOT_IDLE_RELEASE_MS = 120_000;
 
+export const IMAGE_DELIVERY_CONTEXT = [
+  "In GeminiNest, images returned by tools (including image viewing and generation) appear only in expandable technical details, not in the main conversation.",
+  "To show an image to the user, explicitly include a Markdown image or a labeled image-file link in your commentary, plan, or final message, using an absolute local path or an HTTPS image URL.",
+  "Prefer files in the thread's working directory. Before linking a local image outside that directory, open it with read_file in this session, then link its exact path.",
+  "Do not claim to have shown an image unless you have included it in a user-facing message.",
+].join(" ");
+
+export const ROOT_ACP_IMAGE_DELIVERY_CONTEXT = [
+  IMAGE_DELIVERY_CONTEXT,
+  "In rootWorkingAcp mode, the GeminiNest UI server runs as an unprivileged user and cannot read files inside /var/lib/gemininest-root/... (unless mirrored by an updated host launcher) or root-only 0600 files.",
+  "Before showing generated (including image-generator) or root-created images, save or copy them into the requested project directory (or another readable path opened with read_file) with read permissions (chmod a+r and traversable parent directories).",
+].join(" ");
+
 export const capabilities: AppCapabilities = {
   codexManagement: false,
   rateLimits: true,
@@ -1077,6 +1090,19 @@ export class Engine extends EventEmitter {
     const result = this.data.threads[id];
     if (!result) throw new AppError("Сессия не найдена.", 404, "not_found");
     return result;
+  }
+
+  hasToolImagePath(threadId: string, path: string): boolean {
+    const thread = this.data.threads[threadId];
+    if (!thread) return false;
+    return thread.detail.turns.some((turn) =>
+      turn.items.some(
+        (item) =>
+          item.type === "tool" &&
+          item.status === "completed" &&
+          Boolean(item.images?.includes(path)),
+      ),
+    );
   }
 
   summary(id: string): ThreadSummary {
@@ -3760,6 +3786,12 @@ export class Engine extends EventEmitter {
     ];
     if (newTurn && (!thread.commandWait || commandWait) && !detail.summary.archived) {
       prompt.push({ type: "text", text: commandWaitHint(this.config.stateDir, turn.id) });
+    }
+    if (newTurn && !detail.summary.archived) {
+      prompt.push({
+        type: "text",
+        text: this.config.rootWorkingAcp ? ROOT_ACP_IMAGE_DELIVERY_CONTEXT : IMAGE_DELIVERY_CONTEXT,
+      });
     }
     for (const image of message.images ?? []) {
       const [, mimeType, data] = /^data:([^;]+);base64,(.*)$/.exec(image)!;

@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import pwd
 import re
+import secrets
 import shutil
 import signal
 import stat
@@ -42,8 +43,16 @@ SHARED_SUBDIRS = (
 )
 MAX_TOKEN_BYTES = 1024 * 1024
 MAX_COPY_BYTES = 64 * 1024 * 1024
+MAX_BRAIN_IMAGE_BYTES = 25 * 1024 * 1024
+MAX_BRAIN_SYNC_DEPTH = 8
+MAX_BRAIN_SYNC_FILES = 256
+MAX_TRACKED_SESSIONS = 32
 SYNC_INTERVAL_S = 0.25
 BASE_PATH = "/usr/local/bin:/usr/bin:/bin"
+SESSION_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+BRAIN_IMAGE_EXTENSIONS = frozenset({".avif", ".gif", ".jpeg", ".jpg", ".png", ".webp"})
+IGNORED_BRAIN_DIRS = frozenset({".system_generated", ".user_uploaded", "scratch"})
+_euid_lock = threading.Lock()
 
 # Only the operations GeminiNest uses for an interactive working session.
 METHODS = {
@@ -110,11 +119,24 @@ def approved_mcp(params, port):
     return list(approved.values())
 
 
+def valid_session_id(value):
+    return (
+        isinstance(value, str)
+        and value not in (".", "..")
+        and bool(SESSION_ID_RE.fullmatch(value))
+    )
+
+
 def acp_frame(raw, gateway_port):
+    return parse_acp_frame(raw, gateway_port)[0]
+
+
+def parse_acp_frame(raw, gateway_port):
     frame = json.loads(raw)
     if not isinstance(frame, dict) or frame.get("jsonrpc") != "2.0":
         raise ValueError("invalid ACP frame")
     method = frame.get("method")
+    active_session_id = None
     if method is None:
         if "id" not in frame or ("result" not in frame and "error" not in frame):
             raise ValueError("invalid ACP response")
@@ -128,14 +150,21 @@ def acp_frame(raw, gateway_port):
             if not isinstance(session, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", session):
                 raise ValueError("invalid native session ID")
             workspace["sessionId"] = session
+            active_session_id = session
         frame["params"] = workspace
+    elif method == "session/prompt":
+        params = frame.get("params")
+        if isinstance(params, dict):
+            candidate = params.get("sessionId")
+            if valid_session_id(candidate):
+                active_session_id = candidate
     result = json.dumps(frame, separators=(",", ":"), ensure_ascii=True).encode() + b"\n"
     if len(result) > MAX_FRAME:
         raise ValueError("ACP frame too large")
-    return result
+    return result, active_session_id
 
 
-def relay(child, gateway_port):
+def relay(child, gateway_port, on_session_id=None):
     try:
         pending = bytearray()
         while chunk := os.read(0, 65536):
@@ -143,7 +172,10 @@ def relay(child, gateway_port):
             while (end := pending.find(b"\n")) != -1:
                 if end >= MAX_FRAME:
                     return
-                child.stdin.write(acp_frame(pending[:end], gateway_port))
+                encoded, session_id = parse_acp_frame(pending[:end], gateway_port)
+                if session_id is not None and on_session_id is not None:
+                    on_session_id(session_id)
+                child.stdin.write(encoded)
                 child.stdin.flush()
                 del pending[:end + 1]
             if len(pending) >= MAX_FRAME:
@@ -160,10 +192,11 @@ def relay(child, gateway_port):
 
 
 def stop_group(child, signum):
-    try:
-        os.killpg(child.pid, signum)
-    except ProcessLookupError:
-        pass
+    with _euid_lock:
+        try:
+            os.killpg(child.pid, signum)
+        except ProcessLookupError:
+            pass
 
 
 def acquire_lock(lock):
@@ -180,11 +213,12 @@ def acquire_lock(lock):
 
 @contextmanager
 def as_owner(uid):
-    os.seteuid(uid)
-    try:
-        yield
-    finally:
-        os.seteuid(0)
+    with _euid_lock:
+        os.seteuid(uid)
+        try:
+            yield
+        finally:
+            os.seteuid(0)
 
 
 def open_owned_file(path, uid, flags):
@@ -359,6 +393,330 @@ class CredentialSyncer:
                 pass
 
 
+class BrainArtifactSyncer:
+    """Safely mirrors regular image files from root brain/<sessionId>/ into user_native."""
+
+    def __init__(
+        self,
+        shared_app,
+        user_native,
+        uid,
+        *,
+        owner_context=as_owner,
+        getpwuid=pwd.getpwuid,
+        getgrgid=grp.getgrgid,
+        getpwall=pwd.getpwall,
+        root=Path("/"),
+        expected_src_uid=None,
+    ):
+        self.shared_app = Path(shared_app)
+        self.user_native = Path(user_native)
+        self.uid = uid
+        self._owner_context = owner_context
+        self._getpwuid = getpwuid
+        self._getgrgid = getgrgid
+        self._getpwall = getpwall
+        self._root = Path(root)
+        self._expected_src_uid = os.getuid() if expected_src_uid is None else expected_src_uid
+        self._session_lock = threading.Lock()
+        self._sync_lock = threading.Lock()
+        self._active_session_id = None
+        self._sessions = []
+        self._synced = {}
+
+    @property
+    def active_session_id(self):
+        with self._session_lock:
+            return self._active_session_id
+
+    def set_active_session(self, session_id):
+        if not valid_session_id(session_id):
+            return False
+        with self._session_lock:
+            self._active_session_id = session_id
+            if session_id in self._sessions:
+                self._sessions.remove(session_id)
+            self._sessions.append(session_id)
+            if len(self._sessions) > MAX_TRACKED_SESSIONS:
+                del self._sessions[:-MAX_TRACKED_SESSIONS]
+        return True
+
+    def _owner_group_info(self):
+        if type(self.uid) is not int or self.uid <= 0:
+            return None
+        try:
+            entry = self._getpwuid(self.uid)
+        except (KeyError, OSError):
+            return None
+        pw_uid = getattr(entry, "pw_uid", None)
+        pw_gid = getattr(entry, "pw_gid", None)
+        pw_name = getattr(entry, "pw_name", None)
+        if (
+            pw_uid != self.uid
+            or type(pw_gid) is not int
+            or not isinstance(pw_name, str)
+            or not pw_name
+        ):
+            return None
+        private_group = is_private_owner_group(
+            self.uid, pw_gid, pw_name, getgrgid=self._getgrgid, getpwall=self._getpwall,
+        )
+        return pw_gid, private_group
+
+    def _read_regular_at(self, dir_fd, name):
+        try:
+            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+        except OSError:
+            return None
+        try:
+            info = os.fstat(fd)
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or info.st_uid != self._expected_src_uid
+                or info.st_size > MAX_BRAIN_IMAGE_BYTES
+            ):
+                return None
+            chunks = []
+            total = 0
+            while True:
+                chunk = os.read(fd, 65536)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > MAX_BRAIN_IMAGE_BYTES:
+                    return None
+                chunks.append(chunk)
+            return b"".join(chunks), info.st_mtime_ns, info.st_atime_ns
+        finally:
+            os.close(fd)
+
+    def _collect_dir(self, session_id, dir_fd, prefix, depth, pending, counter):
+        if depth > MAX_BRAIN_SYNC_DEPTH or counter[0] >= MAX_BRAIN_SYNC_FILES:
+            return
+        try:
+            names = sorted(os.listdir(dir_fd))
+        except OSError:
+            return
+        for name in names:
+            if counter[0] >= MAX_BRAIN_SYNC_FILES:
+                return
+            if not name or name.startswith(".") or name in IGNORED_BRAIN_DIRS:
+                continue
+            if name.endswith(".metadata.json"):
+                continue
+            try:
+                info = os.lstat(name, dir_fd=dir_fd)
+            except OSError:
+                continue
+            if stat.S_ISLNK(info.st_mode):
+                continue
+            if stat.S_ISDIR(info.st_mode):
+                if info.st_uid != self._expected_src_uid or depth >= MAX_BRAIN_SYNC_DEPTH:
+                    continue
+                try:
+                    child_fd = os.open(
+                        name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd,
+                    )
+                except OSError:
+                    continue
+                try:
+                    child_info = os.fstat(child_fd)
+                    if stat.S_ISDIR(child_info.st_mode) and child_info.st_uid == self._expected_src_uid:
+                        self._collect_dir(
+                            session_id, child_fd, prefix + (name,), depth + 1, pending, counter,
+                        )
+                finally:
+                    os.close(child_fd)
+                continue
+            if not stat.S_ISREG(info.st_mode):
+                continue
+            if info.st_uid != self._expected_src_uid or info.st_size > MAX_BRAIN_IMAGE_BYTES:
+                continue
+            if Path(name).suffix.lower() not in BRAIN_IMAGE_EXTENSIONS:
+                continue
+            counter[0] += 1
+            rel_parts = prefix + (name,)
+            key = (session_id, rel_parts)
+            if self._synced.get(key) == (info.st_size, info.st_mtime_ns):
+                continue
+            loaded = self._read_regular_at(dir_fd, name)
+            if loaded is None:
+                continue
+            data, mtime_ns, atime_ns = loaded
+            pending.append((session_id, rel_parts, data, len(data), mtime_ns, atime_ns))
+
+    def _collect_session_images(self, session_id):
+        brain_root = self.shared_app / "brain"
+        try:
+            brain_fd = os.open(brain_root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        except OSError:
+            return []
+        try:
+            brain_info = os.fstat(brain_fd)
+            if (
+                not stat.S_ISDIR(brain_info.st_mode)
+                or brain_info.st_uid != self._expected_src_uid
+                or brain_info.st_mode & 0o022
+            ):
+                return []
+            try:
+                session_fd = os.open(
+                    session_id, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=brain_fd,
+                )
+            except OSError:
+                return []
+            try:
+                session_info = os.fstat(session_fd)
+                if (
+                    not stat.S_ISDIR(session_info.st_mode)
+                    or session_info.st_uid != self._expected_src_uid
+                ):
+                    return []
+                pending = []
+                self._collect_dir(session_id, session_fd, (), 0, pending, [0])
+                return pending
+            finally:
+                os.close(session_fd)
+        finally:
+            os.close(brain_fd)
+
+    def _open_or_create_owner_subdir(self, base_fd, parts):
+        current_fd = os.dup(base_fd)
+        try:
+            for part in parts:
+                try:
+                    next_fd = os.open(
+                        part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=current_fd,
+                    )
+                except FileNotFoundError:
+                    try:
+                        os.mkdir(part, 0o700, dir_fd=current_fd)
+                    except FileExistsError:
+                        pass
+                    next_fd = os.open(
+                        part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=current_fd,
+                    )
+                os.close(current_fd)
+                current_fd = next_fd
+                info = os.fstat(current_fd)
+                if not stat.S_ISDIR(info.st_mode) or info.st_uid != self.uid:
+                    raise OSError("untrusted destination brain directory")
+            return current_fd
+        except BaseException:
+            os.close(current_fd)
+            raise
+
+    def _write_mirrored_images(self, pending):
+        if not pending:
+            return 0
+        group_info = self._owner_group_info()
+        if group_info is None:
+            return 0
+        pw_gid, private_group = group_info
+        mirrored = 0
+        with self._owner_context(self.uid):
+            if not validate_owner_dir(
+                self.user_native,
+                self.uid,
+                pw_gid,
+                allow_private_group_write=True,
+                private_group=private_group,
+                root=self._root,
+            ):
+                return 0
+            try:
+                native_fd = os.open(self.user_native, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            except OSError:
+                return 0
+            try:
+                native_info = os.fstat(native_fd)
+                if not stat.S_ISDIR(native_info.st_mode) or native_info.st_uid != self.uid:
+                    return 0
+                for session_id, rel_parts, data, size, mtime_ns, atime_ns in pending:
+                    dir_parts = ("gemininest", "brain", session_id) + rel_parts[:-1]
+                    filename = rel_parts[-1]
+                    try:
+                        target_dir_fd = self._open_or_create_owner_subdir(native_fd, dir_parts)
+                    except OSError:
+                        continue
+                    try:
+                        try:
+                            dst_info = os.lstat(filename, dir_fd=target_dir_fd)
+                        except FileNotFoundError:
+                            dst_info = None
+                        if dst_info is not None:
+                            if not stat.S_ISREG(dst_info.st_mode) or dst_info.st_uid != self.uid:
+                                continue
+                            if (dst_info.st_size, dst_info.st_mtime_ns) == (size, mtime_ns):
+                                self._synced[(session_id, rel_parts)] = (size, mtime_ns)
+                                continue
+                        tmp_name = f".gemininest-sync-{os.getpid()}-{secrets.token_hex(8)}.tmp"
+                        tmp_fd = os.open(
+                            tmp_name,
+                            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                            0o600,
+                            dir_fd=target_dir_fd,
+                        )
+                        try:
+                            os.fchmod(tmp_fd, 0o600)
+                            view = memoryview(data)
+                            written = 0
+                            while written < len(data):
+                                count = os.write(tmp_fd, view[written:])
+                                if count <= 0:
+                                    raise OSError("short write mirroring brain image")
+                                written += count
+                            os.utime(tmp_fd, ns=(atime_ns, mtime_ns))
+                        except BaseException:
+                            os.close(tmp_fd)
+                            try:
+                                os.unlink(tmp_name, dir_fd=target_dir_fd)
+                            except OSError:
+                                pass
+                            continue
+                        os.close(tmp_fd)
+                        try:
+                            try:
+                                check_info = os.lstat(filename, dir_fd=target_dir_fd)
+                            except FileNotFoundError:
+                                check_info = None
+                            if check_info is not None and (
+                                not stat.S_ISREG(check_info.st_mode) or check_info.st_uid != self.uid
+                            ):
+                                os.unlink(tmp_name, dir_fd=target_dir_fd)
+                                continue
+                            os.replace(
+                                tmp_name, filename,
+                                src_dir_fd=target_dir_fd, dst_dir_fd=target_dir_fd,
+                            )
+                        except OSError:
+                            try:
+                                os.unlink(tmp_name, dir_fd=target_dir_fd)
+                            except OSError:
+                                pass
+                            continue
+                        self._synced[(session_id, rel_parts)] = (size, mtime_ns)
+                        mirrored += 1
+                    finally:
+                        os.close(target_dir_fd)
+            finally:
+                os.close(native_fd)
+        return mirrored
+
+    def sync_once(self):
+        with self._sync_lock:
+            with self._session_lock:
+                session_ids = list(self._sessions)
+            if not session_ids:
+                return 0
+            pending = []
+            for session_id in session_ids:
+                pending.extend(self._collect_session_images(session_id))
+            if not pending:
+                return 0
+            return self._write_mirrored_images(pending)
+
+
 def prepare_private_app_dir(shared_app, tmp_parent, initial_token):
     for name in SHARED_SUBDIRS:
         subdir = shared_app / name
@@ -457,6 +815,7 @@ def private_app_mount(shared_app, priv_app, priv_shared, mount_subdirs, supervis
     for name in mount_subdirs:
         if mount(os.fsencode(priv_shared / name), os.fsencode(shared_app / name), None, ms_bind, None):
             raise OSError(ctypes.get_errno(), f"bind shared subdirectory {name}")
+    os.umask(0o022)
     if prctl(38, 1, 0, 0, 0):  # PR_SET_NO_NEW_PRIVS, also used by bubblewrap.
         raise OSError(ctypes.get_errno(), "disable privilege gain on exec")
 
@@ -695,12 +1054,25 @@ def main(account_id, generation, device, inode, port):
             shared_app, home / "tmp", initial_token,
         )
         syncer = CredentialSyncer(file, priv_app / TOKEN_NAME, initial_token)
+        brain_syncer = BrainArtifactSyncer(shared_app, user_native, uid)
         command = [str(AGY), "acp", "--disable-telemetry", "--gemini-dir",
                    str(native), "--app-data-dir", "gemininest"]
         # There are no threads until after Popen. The canonical credential FD
         # stays closed-on-exec in the supervisor and is never inherited by agy.
         supervisor = os.getpid()
         sync_thread = None
+
+        def run_sync_loop():
+            while not syncer.stop_event.wait(SYNC_INTERVAL_S):
+                try:
+                    syncer.sync_once(force=False)
+                except OSError:
+                    pass
+                try:
+                    brain_syncer.sync_once()
+                except (OSError, ValueError):
+                    pass
+
         try:
             with subprocess.Popen(
                 command, env=environment, stdin=subprocess.PIPE,
@@ -709,8 +1081,10 @@ def main(account_id, generation, device, inode, port):
                     shared_app, priv_app, priv_shared, mount_subdirs, supervisor,
                 ),
             ) as child:
-                threading.Thread(target=relay, args=(child, gateway), daemon=True).start()
-                sync_thread = threading.Thread(target=syncer.run_loop, daemon=True)
+                threading.Thread(
+                    target=relay, args=(child, gateway, brain_syncer.set_active_session), daemon=True,
+                ).start()
+                sync_thread = threading.Thread(target=run_sync_loop, daemon=True)
                 sync_thread.start()
                 try:
                     return child.wait()
@@ -735,6 +1109,10 @@ def main(account_id, generation, device, inode, port):
             try:
                 syncer.sync_once(force=True)
             except OSError:
+                pass
+            try:
+                brain_syncer.sync_once()
+            except (OSError, ValueError):
                 pass
             persist_installation_id(priv_app, shared_app)
             shutil.rmtree(priv_root, ignore_errors=True)

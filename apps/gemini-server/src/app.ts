@@ -1,8 +1,8 @@
 import { SESSION_MCP_NAME } from "@codexnest/protocol";
 import { KanbanError, registerSessionMessaging, SESSION_MCP_PATH } from "@nest-apps/kanban";
 import { randomUUID, timingSafeEqual } from "node:crypto";
-import { createReadStream } from "node:fs";
-import { mkdir, readdir, realpath, stat } from "node:fs/promises";
+import { constants, createReadStream, type Stats } from "node:fs";
+import { access, mkdir, readdir, realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { Readable } from "node:stream";
@@ -39,7 +39,11 @@ import { registerVoiceStreamRoute } from "../../claude-server/src/voice-stream";
 import { AppManager } from "./app-management";
 import { GeminiCliManager } from "./cli-management";
 import { isInternalContinuationMessageId } from "./command-wait";
-import { isAuthorizedBrainArtifactPath, resolveGeminiSessionArtifacts } from "./artifacts";
+import {
+  isAuthorizedBrainArtifactPath,
+  mapRootBrainArtifactPath,
+  resolveGeminiSessionArtifacts,
+} from "./artifacts";
 import {
   BrowserExtensionError,
   BrowserExtensionServer,
@@ -986,52 +990,98 @@ export async function buildApp(engine: Engine, options: BuildAppOptions = {}) {
       return { deleted: true };
     },
   );
+  const IMAGE_DOWNLOAD_EXT = /\.(?:avif|gif|jpe?g|png|webp)$/i;
+  const isInside = (root: string, target: string) => {
+    const nested = relative(root, target);
+    return (
+      nested === "" || (nested !== ".." && !nested.startsWith(`..${sep}`) && !isAbsolute(nested))
+    );
+  };
+  function throwDownloadFilesystemError(error: unknown): never {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENOTDIR")
+      throw new AppError("not_found", "Файл не найден.", 404);
+    if (code === "EACCES" || code === "EPERM")
+      throw new AppError("forbidden", "Нет доступа к файлу.", 403);
+    if (code === "EINVAL" || code === "ENAMETOOLONG")
+      throw new AppError("invalid_request", "Некорректный путь к файлу.", 400);
+    throw error;
+  }
   app.post<{ Params: { id: string } }>("/api/v1/threads/:id/downloads", async (req) => {
     const thread = engine.thread(req.params.id);
-    const cwd = await realpath(thread.detail.summary.cwd);
+    const cwd = await realpath(thread.detail.summary.cwd).catch(throwDownloadFilesystemError);
     const requested = text(object(req.body).path, "path", 4096);
-    if (requested.includes("\0")) throw new AppError("Некорректный путь к файлу.");
-    const candidate = resolve(cwd, requested);
-    const isOutside = (target: string) => {
-      const nested = relative(cwd, target);
-      return nested === ".." || nested.startsWith(`..${sep}`) || isAbsolute(nested);
-    };
+    if (requested.includes("\0"))
+      throw new AppError("invalid_request", "Некорректный путь к файлу.", 400);
+    const mirroredRootBrain = config.rootWorkingAcp
+      ? mapRootBrainArtifactPath(config.nativeDir, thread.nativeId, requested)
+      : null;
+    const candidate = mirroredRootBrain ?? resolve(cwd, requested);
+    const isOutside = (target: string) => !isInside(cwd, target);
     let path: string;
     try {
       path = await realpath(candidate);
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code;
-      if (code === "ENOENT" || code === "ENOTDIR") {
-        if (!isAbsolute(requested) && isOutside(candidate))
-          throw new AppError("Файл находится вне каталога задачи.", 403, "forbidden");
-        throw new AppError("Файл не найден.", 404, "not_found");
+      if (
+        (code === "ENOENT" || code === "ENOTDIR") &&
+        !mirroredRootBrain &&
+        !isAbsolute(requested) &&
+        isOutside(candidate)
+      ) {
+        throw new AppError("forbidden", "Файл находится вне каталога задачи.", 403);
       }
-      throw error;
+      throwDownloadFilesystemError(error);
     }
-    const attachment = await engine.attachments.resolveDownload(req.params.id, path);
-    const brainArtifact = await isAuthorizedBrainArtifactPath(
-      config.nativeDir,
-      thread.nativeId,
-      path,
-    );
-    if (!attachment && !brainArtifact && isOutside(path))
-      throw new AppError("Файл находится вне каталога задачи.", 403, "forbidden");
-    let info;
+    if (mirroredRootBrain) {
+      const brainArtifact = await isAuthorizedBrainArtifactPath(
+        config.nativeDir,
+        thread.nativeId,
+        path,
+      );
+      if (!brainArtifact)
+        throw new AppError("forbidden", "Файл находится вне каталога задачи.", 403);
+    } else {
+      const attachment = await engine.attachments.resolveDownload(req.params.id, path);
+      const brainArtifact = await isAuthorizedBrainArtifactPath(
+        config.nativeDir,
+        thread.nativeId,
+        path,
+      );
+      const privateAttachmentRoot = await realpath(engine.attachments.root).catch(
+        () => engine.attachments.root,
+      );
+      if (
+        !attachment &&
+        (isInside(privateAttachmentRoot, path) || isInside(engine.attachments.root, candidate))
+      ) {
+        throw new AppError("not_found", "Файл не найден.", 404);
+      }
+      if (!attachment && !brainArtifact && isOutside(path)) {
+        const authorizedToolImage =
+          isAbsolute(requested) &&
+          path === requested &&
+          path === candidate &&
+          IMAGE_DOWNLOAD_EXT.test(path) &&
+          engine.hasToolImagePath(req.params.id, path);
+        if (!authorizedToolImage)
+          throw new AppError("forbidden", "Файл находится вне каталога задачи.", 403);
+      }
+    }
+    let info: Stats;
     try {
-      info = await stat(path);
+      [info] = await Promise.all([stat(path), access(path, constants.R_OK)]);
     } catch (error) {
-      const code = (error as NodeJS.ErrnoException).code;
-      if (code === "ENOENT" || code === "ENOTDIR")
-        throw new AppError("Файл не найден.", 404, "not_found");
-      throw error;
+      throwDownloadFilesystemError(error);
     }
     if (!info.isFile()) throw new AppError("Выберите файл.");
     const ticket = randomUUID();
-    downloads.set(ticket, { path, name: basename(path), expires: Date.now() + 60_000 });
+    const expiresAt = Date.now() + 60_000;
+    downloads.set(ticket, { path, name: basename(path), expires: expiresAt });
     for (const [id, item] of downloads) if (item.expires < Date.now()) downloads.delete(id);
     return {
       downloadUrl: `/api/v1/downloads/${ticket}`,
-      expiresAt: Date.now() + 60_000,
+      expiresAt,
       fileName: basename(path),
       size: info.size,
     };
@@ -1039,16 +1089,30 @@ export async function buildApp(engine: Engine, options: BuildAppOptions = {}) {
   app.get<{ Params: { ticket: string } }>("/api/v1/downloads/:ticket", async (req, reply) => {
     const file = downloads.get(req.params.ticket);
     if (!file || file.expires < Date.now()) throw new AppError("Ссылка истекла.", 404, "not_found");
-    if ((await realpath(file.path)) !== file.path)
+    let currentPath: string;
+    try {
+      currentPath = await realpath(file.path);
+    } catch (error) {
+      throwDownloadFilesystemError(error);
+    }
+    if (currentPath !== file.path)
       throw new AppError("Файл изменился. Запросите новую ссылку.", 409, "conflict");
+    let info: Stats;
+    try {
+      [info] = await Promise.all([stat(currentPath), access(currentPath, constants.R_OK)]);
+    } catch (error) {
+      throwDownloadFilesystemError(error);
+    }
+    if (!info.isFile()) throw new AppError("not_found", "Файл не найден.", 404);
     return reply
       .header(
         "Content-Disposition",
         `attachment; filename*=UTF-8''${encodeURIComponent(file.name)}`,
       )
       .header("Cache-Control", "no-store")
+      .header("Content-Length", info.size)
       .type("application/octet-stream")
-      .send(createReadStream(file.path));
+      .send(createReadStream(currentPath));
   });
   app.get("/api/v1/ui/events", { websocket: true }, (socket) => {
     let authenticated = false;

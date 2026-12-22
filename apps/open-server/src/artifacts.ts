@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { open, realpath, stat } from "node:fs/promises";
+import { constants, type Stats } from "node:fs";
+import { access, open, realpath, stat } from "node:fs/promises";
 import { basename, isAbsolute, relative, resolve, sep } from "node:path";
 import type { FastifyInstance } from "fastify";
 import type { SessionArtifact } from "@codexnest/protocol";
@@ -9,6 +10,16 @@ import { nativeFilePath } from "./projection";
 function inside(root: string, path: string) {
   const nested = relative(root, path);
   return nested !== ".." && !nested.startsWith(`..${sep}`) && !isAbsolute(nested);
+}
+function throwDownloadFilesystemError(error: unknown): never {
+  const code = (error as NodeJS.ErrnoException).code;
+  if (code === "ENOENT" || code === "ENOTDIR")
+    throw new AppError("not_found", "File does not exist", 404);
+  if (code === "EACCES" || code === "EPERM")
+    throw new AppError("forbidden", "File is not accessible", 403);
+  if (code === "EINVAL" || code === "ENAMETOOLONG")
+    throw new AppError("validation_failed", "Invalid file path", 400);
+  throw error;
 }
 export async function publishArtifact(
   engine: Engine,
@@ -61,9 +72,24 @@ export function registerArtifactRoutes(app: FastifyInstance, engine: Engine) {
     return { capability: "explicit", artifacts };
   });
   app.post<{ Params: { id: string } }>("/api/v1/threads/:id/downloads", async (request) => {
-    const id = request.params.id,
-      cwd = await realpath(engine.thread(id).summary.cwd);
-    const path = await realpath(resolve(cwd, text(object(request.body).path, "path", 4096)));
+    const id = request.params.id;
+    const cwd = await realpath(engine.thread(id).summary.cwd).catch(throwDownloadFilesystemError);
+    const requested = text(object(request.body).path, "path", 4096);
+    if (requested.includes("\0")) throw new AppError("validation_failed", "Invalid file path", 400);
+    const candidate = resolve(cwd, requested);
+    let path: string;
+    try {
+      path = await realpath(candidate);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (
+        (code === "ENOENT" || code === "ENOTDIR") &&
+        !isAbsolute(requested) &&
+        !inside(cwd, candidate)
+      )
+        throw new AppError("forbidden", "The file is outside this task directory", 403);
+      throwDownloadFilesystemError(error);
+    }
     let attachment = await engine.attachments.resolveDownload(id, path);
     let ancestor = engine.thread(id).summary.relation;
     const visited = new Set<string>([id]);
@@ -90,7 +116,12 @@ export function registerArtifactRoutes(app: FastifyInstance, engine: Engine) {
       );
     if (!inside(cwd, path) && !attachment && !nativeAttachment)
       throw new AppError("forbidden", "The file is outside this task directory", 403);
-    const info = await stat(path);
+    let info: Stats;
+    try {
+      [info] = await Promise.all([stat(path), access(path, constants.R_OK)]);
+    } catch (error) {
+      throwDownloadFilesystemError(error);
+    }
     if (!info.isFile()) throw new AppError("validation_failed", "Choose a regular file");
     const token = randomUUID(),
       expiresAt = Date.now() + 60_000;
@@ -107,7 +138,12 @@ export function registerArtifactRoutes(app: FastifyInstance, engine: Engine) {
     const ticket = tickets.get(request.params.ticket);
     if (!ticket || ticket.expiresAt <= Date.now())
       throw new AppError("not_found", "Download link expired", 404);
-    const handle = await open(ticket.path, "r");
+    let handle;
+    try {
+      handle = await open(ticket.path, "r");
+    } catch (error) {
+      throwDownloadFilesystemError(error);
+    }
     try {
       const info = await handle.stat();
       if (
@@ -127,7 +163,8 @@ export function registerArtifactRoutes(app: FastifyInstance, engine: Engine) {
         .send(handle.createReadStream());
     } catch (error) {
       await handle.close();
-      throw error;
+      if (error instanceof AppError) throw error;
+      throwDownloadFilesystemError(error);
     }
   });
 }

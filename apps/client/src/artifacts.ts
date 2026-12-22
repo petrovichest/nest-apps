@@ -203,19 +203,42 @@ export function localDownloadPath(href: string | undefined, cwd: string): string
   return null;
 }
 
+function externalImagePath(src: string): string | null {
+  if (src !== src.trim() || src.startsWith("//")) return null;
+  const rawPath = src.replace(/^file:\/\/(?=\/)/i, "");
+  if (!rawPath.startsWith("/") || rawPath.startsWith("//")) return null;
+  const segments = rawPath.slice(1).split("/");
+  try {
+    for (const [index, segment] of segments.entries()) {
+      segments[index] = decodeURIComponent(segment);
+    }
+  } catch {
+    return null;
+  }
+  if (
+    segments.some(
+      (segment) =>
+        !segment ||
+        segment === "." ||
+        segment === ".." ||
+        /[/\\]/u.test(segment) ||
+        [...segment].some((char) => char.charCodeAt(0) < 32),
+    )
+  ) {
+    return null;
+  }
+  return `/${segments.join("/")}`;
+}
+
 export function localImagePath(
   src: string | undefined,
   cwd: string | undefined,
   options?: { allowExternal?: boolean },
 ): string | null {
-  if (!src || !cwd || /[?#]/u.test(src)) return null;
+  if (!src || !cwd?.startsWith("/") || /[?#]/u.test(src)) return null;
   const confined = localFileReference(src, cwd);
   if (confined?.lines) return null;
-  // Preserve the existing tool-image path handling for plain absolute paths only.
-  const external =
-    !confined && options?.allowExternal && src.startsWith("/") && !src.startsWith("//")
-      ? localDownloadPath(src, "/")
-      : null;
+  const external = !confined && options?.allowExternal ? externalImagePath(src) : null;
   const path = confined?.path ?? external;
   return path && artifactDescriptor(path)?.kind === "image" ? path : null;
 }

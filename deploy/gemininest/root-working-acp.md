@@ -34,8 +34,20 @@ rotated OAuth JSON back in-place (`lseek` + write + `ftruncate` + `fsync`) both
 periodically during the session and on shutdown before releasing the lock. This
 preserves the canonical file's inode and permissions for both in-place writes
 (Antigravity 1.5.9) and atomic temp-file renames (Antigravity 1.5.29+). The
-child retains its existing host capabilities and applies `PR_SET_PDEATHSIG` and
-`PR_SET_NO_NEW_PRIVS` before executing the pinned CLI.
+child retains its existing host capabilities, resets its child `umask` to `0022`
+after bind-mounting the private app directory (while the supervisor keeps `0077`
+and `/var/lib/gemininest-root` remains `0700 root:root`), and applies
+`PR_SET_PDEATHSIG` and `PR_SET_NO_NEW_PRIVS` before executing the pinned CLI.
+During the session and on shutdown, the supervisor also mirrors regular,
+non-hidden image artifacts (`.avif`, `.gif`, `.jpeg`, `.jpg`, `.png`, `.webp`,
+up to 25 MB, skipping symlinks, dotfiles, `scratch`, `.system_generated`,
+`.user_uploaded`, and `*.metadata.json`) for active session IDs observed in ACP
+frames (`session/load`, `session/resume`, `session/prompt`) from
+`/var/lib/gemininest-root/native/gemininest/brain/<sessionId>/` into
+`<nativeDir>/gemininest/brain/<sessionId>/` under `as_owner(uid)` with
+`validate_owner_dir`, `O_NOFOLLOW`, atomic temp+replace, and mode `0600` so the
+unprivileged GeminiNest server can deliver generated images without widening
+access to `/var/lib/gemininest-root`.
 
 Drain and stop the user services to prepare the separate native working
 history. Record the configured GeminiNest directory, native state directory
