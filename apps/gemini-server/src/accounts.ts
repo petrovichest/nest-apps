@@ -224,6 +224,25 @@ export type GeminiWarningFailure = {
   resetAt?: number;
 };
 
+export type GeminiTransientWarning = {
+  reason: "transient";
+  summary: string;
+};
+
+const PERMANENT_GEMINI_ERROR_PATTERN =
+  /context\s+(?:window|length|limit)|invalid[_\s]argument|permission[_\s]denied|model\s+(?:is\s+)?not\s+(?:available|supported)|not\s+(?:available|included)\s+(?:on|in)\s+(?:your|this)\s+plan/i;
+
+const TRANSIENT_GEMINI_ERROR_PATTERN =
+  /\bNOT_FOUND\s*\(\s*code\s+404\s*\)|\brequested\s+entity\s+was\s+not\s+found\b|\bINTERNAL\s*\(\s*code\s+500\s*\)|\bUNAVAILABLE\s*\(\s*code\s+503\s*\)|\bDEADLINE_EXCEEDED(?:\s*\(\s*code\s+504\s*\))?|\bBAD_GATEWAY(?:\s*\(\s*code\s+502\s*\))?|\b(?:http|status|code)\s+50[0234]\b|\bservice\s+unavailable\b|\btemporarily\s+unavailable\b|\btemporarily\s+overloaded\b|\binternal\s+error\s+encountered\b|\bbad\s+gateway\b/i;
+
+export function isGeminiTransientTurnError(error: unknown): boolean {
+  if (classifyGeminiTurnFailure(error) !== null) return false;
+  const message = error instanceof Error ? error.message : String(error ?? "");
+  if (!message.trim()) return false;
+  if (PERMANENT_GEMINI_ERROR_PATTERN.test(message)) return false;
+  return TRANSIENT_GEMINI_ERROR_PATTERN.test(message);
+}
+
 /** Parses durations like `Resets in 132h10m0s`, `Resets in 4h12m`, or `Resets in 30m5s`. */
 export function parseGeminiResetDurationMs(text: string): number | undefined {
   const match =
@@ -298,6 +317,30 @@ export function classifyGeminiWarningMessage(
   }
 
   return null;
+}
+
+/**
+ * Strictly matches standalone Antigravity CLI transient backend warning messages
+ * returned as normal `agentMessage` text on `end_turn`
+ * (e.g. `⚠ NOT_FOUND (code 404): Requested entity was not found.`).
+ * Permanent errors, auth/quota notices, and ordinary assistant answers return null.
+ */
+export function classifyGeminiTransientWarningMessage(text: string): GeminiTransientWarning | null {
+  const trimmed = text.trim();
+  if (!trimmed || trimmed.length > 500 || trimmed.includes("```") || /\n\s*\n/.test(trimmed)) {
+    return null;
+  }
+  const nonEmptyLines = trimmed.split(/\r?\n/).filter((line) => line.trim().length > 0);
+  if (nonEmptyLines.length > 2) return null;
+  const prefix = /^⚠\uFE0F?\s+/.exec(trimmed);
+  if (!prefix) return null;
+  const body = trimmed.slice(prefix[0].length).trim();
+  if (!body || /^note\s*:/i.test(body)) return null;
+  if (classifyGeminiWarningMessage(trimmed) !== null) return null;
+  if (isGeminiAuthError(body) || isGeminiQuotaError(body)) return null;
+  if (PERMANENT_GEMINI_ERROR_PATTERN.test(body)) return null;
+  if (!TRANSIENT_GEMINI_ERROR_PATTERN.test(body)) return null;
+  return { reason: "transient", summary: body };
 }
 
 /**

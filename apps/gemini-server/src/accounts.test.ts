@@ -13,12 +13,14 @@ import {
   QUOTA_CONTINUATION_MESSAGE,
 } from "../../claude-server/src/quota-recovery";
 import {
+  classifyGeminiTransientWarningMessage,
   classifyGeminiTurnFailure,
   classifyGeminiWarningMessage,
   effectiveFiveHourReset,
   FIVE_HOURS_MS,
   GeminiAccounts,
   isFiveHourWindowIdle,
+  isGeminiTransientTurnError,
   parseGeminiResetDurationMs,
   WARM_SLOT_TOLERANCE_MS,
 } from "./accounts";
@@ -195,6 +197,128 @@ describe("Gemini multi-account helpers", () => {
     expect(
       classifyGeminiWarningMessage("⚠ Model is temporarily overloaded. Please retry.", now),
     ).toBeNull();
+  });
+
+  it("classifies standalone transient warnings and transient turn errors without matching permanent, auth, or quota failures", () => {
+    expect(
+      classifyGeminiTransientWarningMessage(
+        "⚠ NOT_FOUND (code 404): Requested entity was not found.",
+      ),
+    ).toEqual({
+      reason: "transient",
+      summary: "NOT_FOUND (code 404): Requested entity was not found.",
+    });
+    expect(classifyGeminiTransientWarningMessage("⚠️ Requested entity was not found.")).toEqual({
+      reason: "transient",
+      summary: "Requested entity was not found.",
+    });
+    expect(
+      classifyGeminiTransientWarningMessage("⚠ INTERNAL (code 500): Internal error encountered."),
+    ).toEqual({
+      reason: "transient",
+      summary: "INTERNAL (code 500): Internal error encountered.",
+    });
+    expect(
+      classifyGeminiTransientWarningMessage("⚠ UNAVAILABLE (code 503): Service unavailable."),
+    ).toEqual({
+      reason: "transient",
+      summary: "UNAVAILABLE (code 503): Service unavailable.",
+    });
+    expect(
+      classifyGeminiTransientWarningMessage("⚠ DEADLINE_EXCEEDED (code 504): Request timed out."),
+    ).toEqual({
+      reason: "transient",
+      summary: "DEADLINE_EXCEEDED (code 504): Request timed out.",
+    });
+    expect(classifyGeminiTransientWarningMessage("⚠ BAD_GATEWAY (code 502): Bad gateway.")).toEqual(
+      {
+        reason: "transient",
+        summary: "BAD_GATEWAY (code 502): Bad gateway.",
+      },
+    );
+    expect(
+      classifyGeminiTransientWarningMessage("⚠ Model is temporarily overloaded. Please retry."),
+    ).toEqual({
+      reason: "transient",
+      summary: "Model is temporarily overloaded. Please retry.",
+    });
+    expect(classifyGeminiTransientWarningMessage("⚠ Service is temporarily unavailable.")).toEqual({
+      reason: "transient",
+      summary: "Service is temporarily unavailable.",
+    });
+
+    // Existing auth/quota warning classifier still returns null for transient errors.
+    expect(
+      classifyGeminiWarningMessage("⚠ NOT_FOUND (code 404): Requested entity was not found."),
+    ).toBeNull();
+
+    // Permanent errors, auth/quota warnings, and ordinary answers must NOT match.
+    expect(classifyGeminiTransientWarningMessage("⚠ Context window limit exceeded.")).toBeNull();
+    expect(
+      classifyGeminiTransientWarningMessage("⚠ INVALID_ARGUMENT (code 400): Invalid request."),
+    ).toBeNull();
+    expect(
+      classifyGeminiTransientWarningMessage("⚠ PERMISSION_DENIED (code 403): Access denied."),
+    ).toBeNull();
+    expect(
+      classifyGeminiTransientWarningMessage("⚠ Model is not available on your plan."),
+    ).toBeNull();
+    expect(classifyGeminiTransientWarningMessage("⚠ Model is not supported.")).toBeNull();
+    expect(
+      classifyGeminiTransientWarningMessage("⚠ Individual quota reached. Resets in 4h."),
+    ).toBeNull();
+    expect(
+      classifyGeminiTransientWarningMessage("⚠ OAuth token has expired. Please re-authenticate."),
+    ).toBeNull();
+    expect(classifyGeminiTransientWarningMessage("⚠ File not found: /tmp/foo.txt")).toBeNull();
+    expect(
+      classifyGeminiTransientWarningMessage(
+        'The CLI printed "⚠ NOT_FOUND (code 404): Requested entity was not found."',
+      ),
+    ).toBeNull();
+    expect(
+      classifyGeminiTransientWarningMessage(
+        "⚠ Note: NOT_FOUND (code 404) happens when an entity disappears.",
+      ),
+    ).toBeNull();
+    expect(
+      classifyGeminiTransientWarningMessage(
+        "⚠ NOT_FOUND (code 404)\n\nHere is a multi-paragraph explanation.",
+      ),
+    ).toBeNull();
+    expect(classifyGeminiTransientWarningMessage("⚠ ```\nNOT_FOUND (code 404)\n```")).toBeNull();
+
+    // Rejected session/prompt errors.
+    expect(
+      isGeminiTransientTurnError(
+        new Error("NOT_FOUND (code 404): Requested entity was not found."),
+      ),
+    ).toBe(true);
+    expect(isGeminiTransientTurnError(new Error("INTERNAL (code 500)"))).toBe(true);
+    expect(
+      isGeminiTransientTurnError(new Error("UNAVAILABLE (code 503): Service unavailable")),
+    ).toBe(true);
+    expect(isGeminiTransientTurnError(new Error("DEADLINE_EXCEEDED (code 504)"))).toBe(true);
+    expect(isGeminiTransientTurnError(new Error("BAD_GATEWAY (code 502)"))).toBe(true);
+    expect(isGeminiTransientTurnError(new Error("Model is temporarily overloaded"))).toBe(true);
+    expect(isGeminiTransientTurnError(new Error("Service is temporarily unavailable"))).toBe(true);
+    expect(isGeminiTransientTurnError(new Error("Internal error encountered"))).toBe(true);
+
+    expect(isGeminiTransientTurnError(new Error("Context window limit exceeded"))).toBe(false);
+    expect(isGeminiTransientTurnError(new Error("INVALID_ARGUMENT: bad parameter"))).toBe(false);
+    expect(isGeminiTransientTurnError(new Error("PERMISSION_DENIED: forbidden"))).toBe(false);
+    expect(isGeminiTransientTurnError(new Error("Model is not available on your plan"))).toBe(
+      false,
+    );
+    expect(isGeminiTransientTurnError(new Error("RESOURCE_EXHAUSTED: 5-hour quota exceeded"))).toBe(
+      false,
+    );
+    expect(isGeminiTransientTurnError(new Error("UNAUTHENTICATED: invalid_grant"))).toBe(false);
+    expect(
+      isGeminiTransientTurnError(
+        new Error("Antigravity CLI disconnected; the request was not replayed"),
+      ),
+    ).toBe(false);
   });
 
   it("parses both Gemini and 3p model quota groups", () => {

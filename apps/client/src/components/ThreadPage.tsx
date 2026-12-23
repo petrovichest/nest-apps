@@ -46,6 +46,7 @@ import {
 } from "@codexnest/protocol";
 import type {
   ActivityItem,
+  AttentionRequest,
   GitChangesSummary,
   ModelOption,
   Project,
@@ -114,7 +115,15 @@ import {
   type NewSessionVoiceSubmission,
 } from "../offline-store";
 import { acknowledgePendingThread, releaseActiveThread } from "../push";
-import type { OptimisticMessage } from "../state";
+import {
+  hasBlockingPendingVoiceError,
+  hasMaterializedVoiceMessage,
+  reconcileSteeringAttentionDismissals,
+  reconcileVoiceAttentionDismissals,
+  type OptimisticMessage,
+  type SteeringAttentionDismissal,
+  type VoiceAttentionDismissal,
+} from "../state";
 import { threadStatusClasses } from "../thread-status";
 import { workerMessagePresentation } from "../worker-message";
 import {
@@ -357,6 +366,40 @@ type VoiceUploadState = {
   startedAt: number;
   dismissUserInput?: QueuedMessage["dismissUserInput"];
 };
+
+function isBlockingApprovalAttention(request: AttentionRequest): boolean {
+  return (
+    request.kind === "commandApproval" ||
+    request.kind === "fileChangeApproval" ||
+    request.kind === "permissionApproval"
+  );
+}
+
+function blockingUserInputAttentionIds(
+  attention: readonly AttentionRequest[] | undefined,
+  targetThreadId: string,
+): string[] {
+  if (!attention?.length) return [];
+  return attention
+    .filter(
+      (request) =>
+        request.threadId === targetThreadId &&
+        request.kind === "userInput" &&
+        request.isBlocking !== false,
+    )
+    .map((request) => request.id);
+}
+
+function hasBlockingApprovalAttention(
+  attention: readonly AttentionRequest[] | undefined,
+  targetThreadId: string,
+): boolean {
+  return Boolean(
+    attention?.some(
+      (request) => request.threadId === targetThreadId && isBlockingApprovalAttention(request),
+    ),
+  );
+}
 
 type VoiceProgress = {
   status: "uploading" | Exclude<VoiceTranscriptionStatus, "failed">;
@@ -774,9 +817,16 @@ export function ThreadPage({
     isVoiceRecordingPersisted,
     pendingVoiceRecordingErrors = {},
     pendingVoiceInputDismissals = {},
+    steeringAttentionDismissals: connectionSteeringAttentionDismissals,
+    voiceAttentionDismissals: connectionVoiceAttentionDismissals,
+    setSteeringAttentionDismissals: connectionSetSteeringAttentionDismissals,
+    setVoiceAttentionDismissals: connectionSetVoiceAttentionDismissals,
+    managesAttentionDismissals = false,
     retryPendingVoiceRecording = async () => undefined,
     discardPendingVoiceRecording = async () => undefined,
   } = useConnection();
+  const latestStateRef = useRef(state);
+  latestStateRef.current = state;
   const activeThreadIdRef = useRef(threadId);
   activeThreadIdRef.current = threadId;
   const viewedThreadVersionRef = useRef<string | null>(null);
@@ -1013,6 +1063,49 @@ export function ThreadPage({
   const currentTurnIdRef = useRef(summary?.currentTurnId ?? null);
   currentTurnIdRef.current = summary?.currentTurnId ?? null;
   const [voiceUploads, setVoiceUploads] = useState<Record<string, VoiceUploadState>>({});
+  const [fallbackSteeringAttentionDismissals, setFallbackSteeringAttentionDismissals] = useState<
+    SteeringAttentionDismissal[]
+  >([]);
+  const [fallbackVoiceAttentionDismissals, setFallbackVoiceAttentionDismissals] = useState<
+    Record<string, VoiceAttentionDismissal>
+  >({});
+  const [, setDismissalTick] = useState(0);
+  const steeringAttentionDismissals =
+    connectionSteeringAttentionDismissals ?? fallbackSteeringAttentionDismissals;
+  const voiceAttentionDismissals =
+    connectionVoiceAttentionDismissals ?? fallbackVoiceAttentionDismissals;
+  const updateSteeringAttentionDismissals = useCallback(
+    (
+      updater:
+        | SteeringAttentionDismissal[]
+        | ((current: SteeringAttentionDismissal[]) => SteeringAttentionDismissal[]),
+    ) => {
+      if (connectionSetSteeringAttentionDismissals) {
+        connectionSetSteeringAttentionDismissals(updater);
+        if (!managesAttentionDismissals) setDismissalTick((value) => value + 1);
+      } else {
+        setFallbackSteeringAttentionDismissals(updater);
+      }
+    },
+    [connectionSetSteeringAttentionDismissals, managesAttentionDismissals],
+  );
+  const updateVoiceAttentionDismissals = useCallback(
+    (
+      updater:
+        | Record<string, VoiceAttentionDismissal>
+        | ((
+            current: Record<string, VoiceAttentionDismissal>,
+          ) => Record<string, VoiceAttentionDismissal>),
+    ) => {
+      if (connectionSetVoiceAttentionDismissals) {
+        connectionSetVoiceAttentionDismissals(updater);
+        if (!managesAttentionDismissals) setDismissalTick((value) => value + 1);
+      } else {
+        setFallbackVoiceAttentionDismissals(updater);
+      }
+    },
+    [connectionSetVoiceAttentionDismissals, managesAttentionDismissals],
+  );
   const localVoiceJobIdsRef = useRef(new Set<string>());
   const [voiceCancellationPending, setVoiceCancellationPending] = useState(false);
   const [voiceRecoveryPending, setVoiceRecoveryPending] = useState(false);
@@ -1253,14 +1346,103 @@ export function ThreadPage({
       : undefined,
     pendingVoiceInputDismissals[threadId],
   ];
+  const hiddenSteeringAttentionIds = new Set<string>();
+  if (application.supportsSteering) {
+    const materializedUserMessageIds = new Set<string>();
+    for (const turn of detail?.turns ?? []) {
+      for (const item of turn.items) {
+        if (item.type === "userMessage") materializedUserMessageIds.add(item.id);
+      }
+    }
+    const trackedMessagesById = new Map<
+      string,
+      { deliveryError?: QueuedMessage["deliveryError"] }
+    >();
+    for (const message of detail?.queuedMessages ?? []) {
+      trackedMessagesById.set(message.id, message);
+    }
+    for (const message of optimisticTurnMessages) {
+      trackedMessagesById.set(message.id, message);
+    }
+    for (const message of optimisticTurnMessages) {
+      if (message.deliveryError?.retryable === false) continue;
+      for (const id of message.dismissedAttentionIds ?? []) {
+        hiddenSteeringAttentionIds.add(id);
+      }
+    }
+    for (const dismissal of steeringAttentionDismissals) {
+      if (dismissal.threadId !== threadId) continue;
+      const trackedMessage = trackedMessagesById.get(dismissal.messageId);
+      const deliveredExpired =
+        dismissal.status === "delivered" &&
+        Boolean(
+          (dismissal.tracksOptimistic && dismissal.seenInTrackedMessages) ||
+          (dismissal.deliveredAtSnapshotEpoch !== undefined &&
+            state.snapshotEpoch > dismissal.deliveredAtSnapshotEpoch) ||
+          (dismissal.deliveredAtDetailSequence !== undefined &&
+            dismissal.deliveredAtDetailSequence !== null &&
+            (detail?.version?.sequence ?? 0) > dismissal.deliveredAtDetailSequence),
+        );
+      const active =
+        !dismissal.tracksOptimistic && dismissal.status === "inFlight"
+          ? true
+          : trackedMessage
+            ? trackedMessage.deliveryError?.retryable !== false
+            : materializedUserMessageIds.has(dismissal.messageId) ||
+              dismissal.status === "inFlight" ||
+              (dismissal.status === "delivered" && !deliveredExpired);
+      if (!active) continue;
+      for (const id of dismissal.attentionIds) {
+        hiddenSteeringAttentionIds.add(id);
+      }
+    }
+    const voiceDismissal = voiceAttentionDismissals[threadId];
+    if (
+      voiceDismissal &&
+      !hasBlockingPendingVoiceError(voiceDismissal, pendingVoiceRecordingErrors[threadId])
+    ) {
+      const relevantVoiceRemoval =
+        voiceRemoval &&
+        (voiceDismissal.jobId !== null
+          ? voiceRemoval.jobId === voiceDismissal.jobId
+          : voiceRemoval.jobId !== voiceDismissal.previousVoiceRemovalJobId)
+          ? voiceRemoval
+          : undefined;
+      let voiceActive: boolean;
+      if (voiceDismissal.uploading) {
+        voiceActive = voiceUpload?.mode !== "draft";
+      } else if (voiceJob) {
+        voiceActive = voiceJob.status !== "failed" && voiceJob.mode !== "draft" && !voiceJob.error;
+      } else if (
+        relevantVoiceRemoval?.outcome === "cancelled" ||
+        relevantVoiceRemoval?.outcome === "draft"
+      ) {
+        voiceActive = false;
+      } else if (relevantVoiceRemoval?.outcome === "send") {
+        voiceActive = true;
+      } else if (voiceDismissal.jobId !== null) {
+        voiceActive = hasMaterializedVoiceMessage(detail, optimisticMessages, voiceDismissal.jobId);
+      } else {
+        voiceActive = voiceDismissal.awaitingJob;
+      }
+      if (voiceActive) {
+        for (const id of voiceDismissal.attentionIds) {
+          hiddenSteeringAttentionIds.add(id);
+        }
+      }
+    }
+  }
   const hiddenAttentionIds = attention
     .filter(
       (request) =>
         request.kind === "userInput" &&
-        dismissalReferences.some(
-          (reference) =>
-            reference && reference.turnId === request.turnId && reference.itemId === request.itemId,
-        ),
+        ((request.isBlocking !== false && hiddenSteeringAttentionIds.has(request.id)) ||
+          dismissalReferences.some(
+            (reference) =>
+              reference &&
+              reference.turnId === request.turnId &&
+              reference.itemId === request.itemId,
+          )),
     )
     .map((request) => request.id);
   const activeMessageFingerprints = new Set<string>();
@@ -2687,11 +2869,31 @@ export function ThreadPage({
     }
     const dismissUserInput =
       uploadMode !== "draft" ? userInputToDismiss(targetThreadId) : undefined;
+    const voiceDismissedAttentionIds =
+      application.supportsSteering &&
+      uploadMode !== "draft" &&
+      !hasBlockingApprovalAttention(state.snapshot?.attention, targetThreadId)
+        ? blockingUserInputAttentionIds(state.snapshot?.attention, targetThreadId)
+        : [];
+    const uploadId = recording.id;
+    if (voiceDismissedAttentionIds.length > 0) {
+      updateVoiceAttentionDismissals((current) => ({
+        ...current,
+        [targetThreadId]: {
+          uploadId,
+          jobId: null,
+          previousVoiceRemovalJobId:
+            latestStateRef.current.voiceRemovals?.[targetThreadId]?.jobId ?? null,
+          attentionIds: voiceDismissedAttentionIds,
+          uploading: true,
+          awaitingJob: false,
+        },
+      }));
+    }
     setVoiceUploads((current) => ({
       ...current,
       [targetThreadId]: { mode: uploadMode, startedAt: Date.now(), dismissUserInput },
     }));
-    const uploadId = recording.id;
     localVoiceJobIdsRef.current.add(uploadId);
     try {
       const draft = context?.draft ?? structuredClone(currentComposerDraft());
@@ -2712,8 +2914,26 @@ export function ThreadPage({
         draftUpdatedAt: expectedDraftUpdatedAt,
         draft,
       });
+      if (voiceDismissedAttentionIds.length > 0) {
+        updateVoiceAttentionDismissals((current) => {
+          const existing = current[targetThreadId];
+          if (!existing || existing.uploadId !== uploadId) return current;
+          return {
+            ...current,
+            [targetThreadId]: { ...existing, uploading: false, awaitingJob: true },
+          };
+        });
+      }
     } catch (error) {
       localVoiceJobIdsRef.current.delete(uploadId);
+      if (voiceDismissedAttentionIds.length > 0) {
+        updateVoiceAttentionDismissals((current) => {
+          if (current[targetThreadId]?.uploadId !== uploadId) return current;
+          const next = { ...current };
+          delete next[targetThreadId];
+          return next;
+        });
+      }
       throw error;
     } finally {
       setVoiceUploads((current) => {
@@ -2730,6 +2950,12 @@ export function ThreadPage({
     setError(null);
     try {
       await api.cancelVoiceTranscription(threadId);
+      updateVoiceAttentionDismissals((current) => {
+        if (!current[threadId]) return current;
+        const next = { ...current };
+        delete next[threadId];
+        return next;
+      });
     } catch (caught) {
       setError(
         caught instanceof Error
@@ -3253,6 +3479,44 @@ export function ThreadPage({
     hydratedDraftSourcesRef.current.delete(threadId);
     void refreshDetail(threadId, { force: true }).catch(() => undefined);
   }, [api.settings, refreshDetail, threadId, voiceRemoval]);
+
+  useEffect(() => {
+    if (managesAttentionDismissals) return;
+    if (steeringAttentionDismissals.length) {
+      const next = reconcileSteeringAttentionDismissals(steeringAttentionDismissals, state);
+      if (next !== steeringAttentionDismissals) {
+        updateSteeringAttentionDismissals(() => next);
+      }
+    }
+    if (Object.keys(voiceAttentionDismissals).length) {
+      const next = reconcileVoiceAttentionDismissals(
+        voiceAttentionDismissals,
+        state,
+        pendingVoiceRecordingErrors,
+      );
+      if (next !== voiceAttentionDismissals) {
+        updateVoiceAttentionDismissals(() => next);
+      }
+    }
+  }, [
+    detail?.queuedMessages,
+    detail?.turns,
+    detail?.version?.sequence,
+    managesAttentionDismissals,
+    optimisticTurnMessages,
+    pendingVoiceRecordingErrors,
+    state,
+    state.details,
+    state.optimisticMessages,
+    state.snapshot?.attention,
+    state.snapshot?.voiceTranscriptions,
+    state.snapshotEpoch,
+    state.voiceRemovals,
+    steeringAttentionDismissals,
+    updateSteeringAttentionDismissals,
+    updateVoiceAttentionDismissals,
+    voiceAttentionDismissals,
+  ]);
 
   useEffect(() => {
     if (!threadId || navigationOpen) return;
@@ -4158,7 +4422,16 @@ export function ThreadPage({
     const submittedEditRevision = composerEditRevisionRef.current;
     const clientMessageId = createClientMessageId();
     const dismissUserInput = userInputToDismiss(targetThreadId);
-    const steering = application.supportsSteering && intent === "immediate";
+    const blockingUserInputIds = application.supportsSteering
+      ? blockingUserInputAttentionIds(state.snapshot?.attention, targetThreadId)
+      : [];
+    const hasBlockingApproval =
+      application.supportsSteering &&
+      hasBlockingApprovalAttention(state.snapshot?.attention, targetThreadId);
+    const steering =
+      application.supportsSteering &&
+      (intent === "immediate" || (blockingUserInputIds.length > 0 && !hasBlockingApproval));
+    const steerDismissedAttentionIds = steering ? blockingUserInputIds : [];
     const steerTurnId = steering ? currentTurnIdRef.current : null;
     const submittedIdentity: SubmittedMessageIdentity = {
       text: submittedInput,
@@ -4181,6 +4454,9 @@ export function ThreadPage({
       destination: steering ? "turn" : "queue",
       turnId: steerTurnId,
       ...(dismissUserInput ? { dismissUserInput } : {}),
+      ...(steerDismissedAttentionIds.length
+        ? { dismissedAttentionIds: steerDismissedAttentionIds }
+        : {}),
     };
     let deliveryCommitted = false;
     let clearedEditRevision = submittedEditRevision;
@@ -4188,6 +4464,18 @@ export function ThreadPage({
       if (deliveryCommitted) return;
       deliveryCommitted = true;
       dispatch({ type: "optimistic.add", message: optimisticMessage });
+      if (steerDismissedAttentionIds.length > 0) {
+        updateSteeringAttentionDismissals((current) => [
+          ...current.filter((entry) => entry.messageId !== clientMessageId),
+          {
+            threadId: targetThreadId,
+            messageId: clientMessageId,
+            attentionIds: steerDismissedAttentionIds,
+            status: "inFlight",
+            tracksOptimistic: true,
+          },
+        ]);
+      }
       if (activeThreadIdRef.current === targetThreadId) {
         draftTouchedThreadsRef.current.add(targetThreadId);
         const remaining =
@@ -4251,6 +4539,26 @@ export function ThreadPage({
         { draft: submittedDraft },
       );
       commitDelivery();
+      if (steerDismissedAttentionIds.length > 0) {
+        const latestState = latestStateRef.current;
+        updateSteeringAttentionDismissals((current) =>
+          current.map((entry) =>
+            entry.messageId === clientMessageId
+              ? {
+                  ...entry,
+                  status: delivery,
+                  ...(delivery === "delivered"
+                    ? {
+                        deliveredAtSnapshotEpoch: latestState.snapshotEpoch,
+                        deliveredAtDetailSequence:
+                          latestState.details[targetThreadId]?.version?.sequence ?? null,
+                      }
+                    : {}),
+                }
+              : entry,
+          ),
+        );
+      }
       sendAccepted = true;
       if (sentDraftUpdatedAt !== null) {
         markSupersededDraftUpdatedAt(api, threadDraftScopeKey(targetThreadId), sentDraftUpdatedAt);
@@ -4269,6 +4577,11 @@ export function ThreadPage({
       }
     } catch (caught) {
       releaseSubmittedMessageClaim(messageClaimKey, clientMessageId);
+      if (steerDismissedAttentionIds.length > 0) {
+        updateSteeringAttentionDismissals((current) =>
+          current.filter((entry) => entry.messageId !== clientMessageId),
+        );
+      }
       if (deliveryCommitted) {
         dispatch({
           type: "optimistic.remove",
@@ -4835,22 +5148,56 @@ export function ThreadPage({
 
   async function sendQueuedNow(messageId: string): Promise<boolean> {
     if (inputUnavailable || settingsBusy) return false;
+    const targetThreadId = threadId;
+    const queuedDismissedAttentionIds =
+      application.supportsSteering &&
+      !hasBlockingApprovalAttention(state.snapshot?.attention, targetThreadId)
+        ? blockingUserInputAttentionIds(state.snapshot?.attention, targetThreadId)
+        : [];
     setQueueAction({ messageId, kind: "send" });
     setError(null);
+    if (queuedDismissedAttentionIds.length > 0) {
+      updateSteeringAttentionDismissals((current) => [
+        ...current.filter((entry) => entry.messageId !== messageId),
+        {
+          threadId: targetThreadId,
+          messageId,
+          attentionIds: queuedDismissedAttentionIds,
+          status: "inFlight",
+          tracksOptimistic: false,
+        },
+      ]);
+    }
     try {
       const editRevision = composerEditRevisionRef.current;
       const message = queuedMessages.find((item) => item.id === messageId);
       const retryUnconfirmed = message?.status === "dispatching" && Boolean(message.deliveryError);
       const result = await (retryUnconfirmed
-        ? api.sendQueuedNow(threadId, messageId, true)
-        : api.sendQueuedNow(threadId, messageId));
-      if (result?.thread && result.thread.id !== threadId) {
+        ? api.sendQueuedNow(targetThreadId, messageId, true)
+        : api.sendQueuedNow(targetThreadId, messageId));
+      if (queuedDismissedAttentionIds.length > 0) {
+        const latestState = latestStateRef.current;
+        updateSteeringAttentionDismissals((current) =>
+          current.map((entry) =>
+            entry.messageId === messageId
+              ? {
+                  ...entry,
+                  status: "delivered",
+                  deliveredAtSnapshotEpoch: latestState.snapshotEpoch,
+                  deliveredAtDetailSequence:
+                    latestState.details[targetThreadId]?.version?.sequence ?? null,
+                }
+              : entry,
+          ),
+        );
+      }
+      if (result?.thread && result.thread.id !== targetThreadId) {
         dispatch({ type: "thread", thread: result.thread });
-        if (preparationAliveRef.current && activeThreadIdRef.current === threadId) {
+        if (preparationAliveRef.current && activeThreadIdRef.current === targetThreadId) {
           const currentDraft = currentComposerDraft();
           if (
             composerEditRevisionRef.current !== editRevision ||
-            (pendingDraftsRef.current.has(threadId) && composerDraftHasContent(currentDraft))
+            (pendingDraftsRef.current.has(targetThreadId) && composerDraftHasContent(currentDraft))
           ) {
             persistDraftAfterAcceptedSend(result.thread.id, structuredClone(currentDraft));
           }
@@ -4861,6 +5208,11 @@ export function ThreadPage({
       }
       return true;
     } catch (caught) {
+      if (queuedDismissedAttentionIds.length > 0) {
+        updateSteeringAttentionDismissals((current) =>
+          current.filter((entry) => entry.messageId !== messageId),
+        );
+      }
       setError(
         caught instanceof Error
           ? localizeKnownServerText(language, caught.message)
@@ -5419,12 +5771,58 @@ export function ThreadPage({
 
   async function retryRecoveredVoiceRecording(): Promise<void> {
     if (!backgroundVoiceContext || voiceRecoveryPending || voiceDiscardPending) return;
+    const targetThreadId = threadId;
+    const voiceDismissedAttentionIds =
+      application.supportsSteering &&
+      backgroundVoiceContext.mode !== "draft" &&
+      !hasBlockingApprovalAttention(state.snapshot?.attention, targetThreadId)
+        ? blockingUserInputAttentionIds(state.snapshot?.attention, targetThreadId)
+        : [];
+    const retryUploadId = `retry:${Date.now()}`;
+    if (voiceDismissedAttentionIds.length > 0) {
+      updateVoiceAttentionDismissals((current) => ({
+        ...current,
+        [targetThreadId]: {
+          uploadId: retryUploadId,
+          jobId: null,
+          previousVoiceRemovalJobId:
+            latestStateRef.current.voiceRemovals?.[targetThreadId]?.jobId ?? null,
+          previousPendingError: pendingVoiceRecordingErrors[targetThreadId] ?? null,
+          attentionIds: voiceDismissedAttentionIds,
+          uploading: true,
+          awaitingJob: false,
+        },
+      }));
+    }
     setVoiceRecoveryPending(true);
     setError(null);
     setVoiceRecoveryError(null);
     try {
-      await retryPendingVoiceRecording({ threadId, ...backgroundVoiceContext });
+      await retryPendingVoiceRecording({ threadId: targetThreadId, ...backgroundVoiceContext });
+      if (voiceDismissedAttentionIds.length > 0) {
+        updateVoiceAttentionDismissals((current) => {
+          const existing = current[targetThreadId];
+          if (!existing || existing.uploadId !== retryUploadId) return current;
+          return {
+            ...current,
+            [targetThreadId]: {
+              ...existing,
+              uploading: false,
+              awaitingJob: true,
+              previousPendingError: null,
+            },
+          };
+        });
+      }
     } catch (caught) {
+      if (voiceDismissedAttentionIds.length > 0) {
+        updateVoiceAttentionDismissals((current) => {
+          if (current[targetThreadId]?.uploadId !== retryUploadId) return current;
+          const next = { ...current };
+          delete next[targetThreadId];
+          return next;
+        });
+      }
       setVoiceRecoveryError(
         caught instanceof Error && caught.message.trim()
           ? caught.message
@@ -5437,11 +5835,18 @@ export function ThreadPage({
 
   async function discardRecoveredVoiceRecording(): Promise<void> {
     if (!backgroundVoiceContext || voiceRecoveryPending || voiceDiscardPending) return;
+    const targetThreadId = threadId;
     setVoiceDiscardPending(true);
     setError(null);
     setVoiceRecoveryError(null);
     try {
-      await discardPendingVoiceRecording(threadId);
+      await discardPendingVoiceRecording(targetThreadId);
+      updateVoiceAttentionDismissals((current) => {
+        if (!current[targetThreadId]) return current;
+        const next = { ...current };
+        delete next[targetThreadId];
+        return next;
+      });
     } catch (caught) {
       setVoiceRecoveryError(
         caught instanceof Error && caught.message.trim()
@@ -6469,6 +6874,12 @@ export function ThreadPage({
             }
             busy={busy || (preparationRef.current.active && pendingOptimisticMessage !== null)}
             running={sessionIsRunning(workspaceSummary)}
+            steerOnSubmit={
+              application.supportsSteering &&
+              !preparationRef.current.active &&
+              !hasBlockingApprovalAttention(state.snapshot?.attention, threadId) &&
+              blockingUserInputAttentionIds(state.snapshot?.attention, threadId).length > 0
+            }
             settings={preparationRef.current.active ? pendingSettings : workspaceSummary.settings}
             defaultOpenRouterEndpoint={state.snapshot?.taskDefaults?.openRouterEndpoint}
             onSettingsChange={(patch) => void updateSettings(patch)}
@@ -6889,20 +7300,6 @@ function formatVoiceTranscriptionTimer(
     return `≈${formatVoiceClock(Math.max(0, estimatedTotalSeconds - elapsedSeconds))}`;
   }
   return `+${formatVoiceClock(elapsedSeconds - estimatedTotalSeconds)}`;
-}
-
-function hasMaterializedVoiceMessage(
-  detail: ThreadDetail | undefined,
-  optimisticMessages: OptimisticMessage[],
-  voiceJobId: string,
-): boolean {
-  return Boolean(
-    detail?.queuedMessages.some((message) => message.id === voiceJobId) ||
-    optimisticMessages.some((message) => message.id === voiceJobId) ||
-    detail?.turns.some((turn) =>
-      turn.items.some((item) => item.type === "userMessage" && item.id === voiceJobId),
-    ),
-  );
 }
 
 function optimisticActivity(message: OptimisticMessage): ActivityItem {

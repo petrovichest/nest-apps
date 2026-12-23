@@ -2168,6 +2168,31 @@ describe("Composer", () => {
       expect(screen.getByRole("textbox", { name: "Сообщение для Codex" })).toHaveValue("Готово"),
     );
   });
+
+  it("uses the immediate send label on the submit button when steerOnSubmit is active while running", () => {
+    const view = render(
+      <Composer
+        {...composerCards({
+          running: true,
+          steerOnSubmit: true,
+          input: "Новое указание",
+        })}
+      />,
+    );
+    expect(screen.getByRole("button", { name: "Отправить" })).toBeEnabled();
+    expect(screen.queryByRole("button", { name: "Добавить в очередь" })).toBeNull();
+
+    view.rerender(
+      <Composer
+        {...composerCards({
+          running: true,
+          steerOnSubmit: false,
+          input: "Новое указание",
+        })}
+      />,
+    );
+    expect(screen.getByRole("button", { name: "Добавить в очередь" })).toBeEnabled();
+  });
 });
 
 function installRealtimeSpeechEnv() {

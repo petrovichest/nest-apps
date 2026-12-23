@@ -1886,6 +1886,103 @@ describe("Claude UI durable session facade", () => {
     expect(service.thread(id).queue.map((message) => message.id)).toEqual([queued.id]);
   });
 
+  it("skips userQuestion requests regardless of toolName on steer, voice steer, and send-now while preserving toolApproval", async () => {
+    const { manager, start, reserve, directory } = await fixture();
+    const service = await start("manual"),
+      id = await reserve(service);
+    const owner = snapshot(id, directory, [
+      {
+        requestId: "question-by-name",
+        toolName: "AskUserQuestion",
+        input: { questions: [] },
+      },
+      {
+        requestId: "question-by-kind",
+        toolName: "mcp__custom__ask",
+        kind: "userQuestion",
+        input: { questions: [] },
+      },
+      {
+        requestId: "bash-approval",
+        toolName: "Bash",
+        kind: "toolApproval",
+        input: { command: "pwd" },
+      },
+    ]);
+    owner.permissionMode = "manual";
+    manager.owners.set(id, owner);
+    await service.attach(id);
+    manager.accepting = true;
+
+    // 1. Direct steer skips both AskUserQuestion and kind=userQuestion, keeping toolApproval.
+    const steerId = randomUUID();
+    await service.steer(id, { input: "Continue without questions", clientMessageId: steerId });
+    await expect.poll(() => service.thread(id).deliveries[steerId]?.accepted).toBe(true);
+    expect(
+      manager.commands.map((command) => [command.method, command.params.targetRequestId]),
+    ).toEqual([
+      ["respond", "question-by-name"],
+      ["respond", "question-by-kind"],
+    ]);
+    expect(service.attention().map((item) => item.id)).toEqual([`${id}:bash-approval`]);
+
+    // 2. Voice steer (enqueue with deliveryMode="steer") skips a newly arrived userQuestion, keeping toolApproval.
+    manager.commands.length = 0;
+    const voiceQuestion = {
+      requestId: "voice-question",
+      toolName: "AskUserQuestion",
+      kind: "userQuestion" as const,
+      input: { questions: [] },
+    };
+    owner.pendingRequests.push(voiceQuestion);
+    manager.emit(id, "request", voiceQuestion);
+    await expect
+      .poll(() => service.attention().map((item) => item.id))
+      .toEqual([`${id}:bash-approval`, `${id}:voice-question`]);
+    const voiceId = `voice:${randomUUID()}`;
+    await service.enqueue(id, {
+      input: "Voice steer message",
+      clientMessageId: voiceId,
+      deliveryMode: "steer",
+    });
+    await expect.poll(() => service.thread(id).deliveries[voiceId]?.accepted).toBe(true);
+    expect(
+      manager.commands.map((command) => [command.method, command.params.targetRequestId]),
+    ).toEqual([["respond", "voice-question"]]);
+    expect(service.attention().map((item) => item.id)).toEqual([`${id}:bash-approval`]);
+
+    // 3. Promoting a queued message to steer (send-now / sendQueued flow) skips kind=userQuestion, keeping toolApproval.
+    manager.commands.length = 0;
+    const queuedQuestion = {
+      requestId: "queued-question",
+      toolName: "mcp__custom__ask",
+      kind: "userQuestion" as const,
+      input: { questions: [] },
+    };
+    owner.pendingRequests.push(queuedQuestion);
+    manager.emit(id, "request", queuedQuestion);
+    await expect
+      .poll(() => service.attention().map((item) => item.id))
+      .toEqual([`${id}:bash-approval`, `${id}:queued-question`]);
+    const queuedId = randomUUID();
+    const queued = await service.enqueue(id, {
+      input: "Promoted queued message",
+      clientMessageId: queuedId,
+      deliveryMode: "queue",
+    });
+    expect(manager.commands).toEqual([]);
+    await service.store.update((data) => {
+      const entry = data.threads[id]!.queue.find((item) => item.id === queued.id)!;
+      entry.deliveryMode = "steer";
+    });
+    service.schedule(id);
+    await expect.poll(() => service.thread(id).deliveries[queuedId]?.accepted).toBe(true);
+    expect(
+      manager.commands.map((command) => [command.method, command.params.targetRequestId]),
+    ).toEqual([["respond", "queued-question"]]);
+    expect(service.attention().map((item) => item.id)).toEqual([`${id}:bash-approval`]);
+  });
+
   it("keeps acknowledged steering in the timeline before later replies and preserves its send time", async () => {
     const { manager, start, reserve, directory } = await fixture();
     const service = await start(),

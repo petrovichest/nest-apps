@@ -143,10 +143,15 @@ export class NativeFixture {
       path === "/instance/dispose" ||
       path.endsWith("/abort") ||
       path.endsWith("/reply") ||
+      path.endsWith("/reject") ||
       method === "PATCH"
-    )
+    ) {
+      if (path.startsWith("/question/") && path.endsWith("/reject")) {
+        const nativeId = decodeURIComponent(path.slice("/question/".length, -"/reject".length));
+        this.questions = this.questions.filter((q) => q.id !== nativeId);
+      }
       result = true;
-    else throw new Error(`Unimplemented fixture route ${method} ${path}`);
+    } else throw new Error(`Unimplemented fixture route ${method} ${path}`);
     return structuredClone(result) as T;
   }
   client() {

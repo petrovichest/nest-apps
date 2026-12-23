@@ -143,4 +143,173 @@ describe("ProjectDialog", () => {
     fireEvent.keyDown(document, { key: "Escape" });
     expect(onClose).toHaveBeenCalledOnce();
   });
+
+  it("focuses the folder search field on open and filters directories by trimmed case-insensitive query with showHidden", async () => {
+    const richRoot: DirectoryListing = {
+      rootPath: "/home/pi",
+      path: "/home/pi",
+      parentPath: null,
+      directories: [
+        { name: ".SecretApp", path: "/home/pi/.SecretApp" },
+        { name: "Alpha-App", path: "/home/pi/Alpha-App" },
+        { name: "Beta-Tool", path: "/home/pi/Beta-Tool" },
+      ],
+    };
+    const listDirectories = vi.fn().mockResolvedValue(richRoot);
+    connection.mockReturnValue({
+      api: { listDirectories, createDirectory: vi.fn(), createProject: vi.fn() },
+    });
+
+    render(<ProjectDialog onClose={() => undefined} />);
+
+    const search = screen.getByRole("searchbox", { name: "Найти папку" });
+    expect(search).toHaveFocus();
+    expect(search).toHaveAttribute("autocomplete", "off");
+    expect(search).toHaveAttribute("autocapitalize", "none");
+    expect(search).toHaveAttribute("spellcheck", "false");
+
+    await screen.findByRole("button", { name: "Alpha-App" });
+    expect(search).toHaveFocus();
+
+    const listId = search.getAttribute("aria-controls");
+    expect(listId).toBeTruthy();
+    const list = document.getElementById(listId!) as HTMLDivElement;
+    expect(list).toHaveClass("project-directory-list");
+    list.scrollTop = 120;
+
+    // Case-insensitive + trimmed filtering resets scrollTop and hides non-matches.
+    fireEvent.change(search, { target: { value: "  alpha " } });
+    expect(list.scrollTop).toBe(0);
+    expect(screen.getByRole("button", { name: "Alpha-App" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Beta-Tool" })).not.toBeInTheDocument();
+
+    // Respects showHidden: hidden folder only appears when showHidden is enabled.
+    fireEvent.change(search, { target: { value: "secret" } });
+    expect(screen.getByRole("status")).toHaveTextContent("Совпадений нет");
+    expect(screen.queryByText("Скрытые папки не показаны")).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByLabelText("Показывать скрытые"));
+    expect(screen.getByRole("button", { name: ".SecretApp" })).toBeInTheDocument();
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
+
+    // Clearing restores the full visible list.
+    fireEvent.change(search, { target: { value: "" } });
+    expect(screen.getByRole("button", { name: ".SecretApp" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Alpha-App" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Beta-Tool" })).toBeInTheDocument();
+  });
+
+  it("opens the single matching folder on Enter, ignores Enter on multiple matches or IME, and resets search on navigation", async () => {
+    const richRoot: DirectoryListing = {
+      rootPath: "/home/pi",
+      path: "/home/pi",
+      parentPath: null,
+      directories: [
+        { name: "app-one", path: "/home/pi/app-one" },
+        { name: "app-two", path: "/home/pi/app-two" },
+      ],
+    };
+    const appOne: DirectoryListing = {
+      rootPath: "/home/pi",
+      path: "/home/pi/app-one",
+      parentPath: "/home/pi",
+      directories: [{ name: "sub", path: "/home/pi/app-one/sub" }],
+    };
+    const listDirectories = vi.fn((path?: string) =>
+      Promise.resolve(path === "/home/pi/app-one" ? appOne : richRoot),
+    );
+    connection.mockReturnValue({
+      api: { listDirectories, createDirectory: vi.fn(), createProject: vi.fn() },
+    });
+
+    render(<ProjectDialog onClose={() => undefined} />);
+    await screen.findByRole("button", { name: "app-one" });
+    const search = screen.getByRole("searchbox", { name: "Найти папку" });
+
+    // Multiple matches: Enter does not navigate.
+    fireEvent.change(search, { target: { value: "app" } });
+    fireEvent.keyDown(search, { key: "Enter" });
+    expect(listDirectories).toHaveBeenCalledTimes(1);
+
+    // Single match during IME composition: Enter does not navigate.
+    fireEvent.change(search, { target: { value: "one" } });
+    const composingEnter = new KeyboardEvent("keydown", {
+      key: "Enter",
+      bubbles: true,
+      cancelable: true,
+    });
+    Object.defineProperty(composingEnter, "isComposing", { value: true });
+    search.dispatchEvent(composingEnter);
+    expect(listDirectories).toHaveBeenCalledTimes(1);
+
+    // Single match without IME: Enter opens the directory and resets search + scroll.
+    const list = document.getElementById(search.getAttribute("aria-controls")!) as HTMLDivElement;
+    list.scrollTop = 80;
+    fireEvent.keyDown(search, { key: "Enter" });
+    await waitFor(() => expect(listDirectories).toHaveBeenCalledWith("/home/pi/app-one"));
+    await screen.findByRole("button", { name: "sub" });
+    expect(search).toHaveValue("");
+    expect(list.scrollTop).toBe(0);
+    expect(search).toHaveFocus();
+
+    // Navigating via breadcrumb resets search.
+    fireEvent.change(search, { target: { value: "sub" } });
+    fireEvent.click(screen.getByRole("button", { name: "Домашняя" }));
+    await waitFor(() => expect(listDirectories).toHaveBeenCalledWith("/home/pi"));
+    await screen.findByRole("button", { name: "app-two" });
+    expect(search).toHaveValue("");
+    expect(search).toHaveFocus();
+
+    // Navigating via Up resets search.
+    fireEvent.click(screen.getByRole("button", { name: "app-one" }));
+    await screen.findByRole("button", { name: "sub" });
+    fireEvent.change(search, { target: { value: "sub" } });
+    fireEvent.click(screen.getByLabelText("На уровень выше"));
+    await waitFor(() => expect(listDirectories).toHaveBeenCalledTimes(5));
+    await screen.findByRole("button", { name: "app-one" });
+    expect(search).toHaveValue("");
+    expect(search).toHaveFocus();
+  });
+
+  it("preserves focus in the New Folder form, returns focus to search on cancel, and resets search after creating a folder", async () => {
+    const listDirectories = vi.fn().mockResolvedValue(root);
+    const created: DirectoryListing = {
+      rootPath: "/home/pi",
+      path: "/home/pi/fresh",
+      parentPath: "/home/pi",
+      directories: [],
+    };
+    const createDirectory = vi.fn().mockResolvedValue(created);
+    connection.mockReturnValue({
+      api: { listDirectories, createDirectory, createProject: vi.fn() },
+    });
+
+    render(<ProjectDialog onClose={() => undefined} />);
+    await screen.findByRole("button", { name: "projects" });
+    const search = screen.getByRole("searchbox", { name: "Найти папку" });
+    fireEvent.change(search, { target: { value: "proj" } });
+
+    // Opening New Folder focuses its input without search stealing focus.
+    fireEvent.click(screen.getByRole("button", { name: /Новая папка/ }));
+    const nameInput = screen.getByLabelText("Название новой папки");
+    expect(nameInput).toHaveFocus();
+
+    // Cancelling New Folder returns focus to the search input.
+    fireEvent.click(screen.getAllByRole("button", { name: "Отмена" })[0]!);
+    expect(search).toHaveFocus();
+    expect(search).toHaveValue("proj");
+
+    // Creating a folder resets search and returns focus to search.
+    fireEvent.click(screen.getByRole("button", { name: /Новая папка/ }));
+    const reopenedNameInput = screen.getByLabelText("Название новой папки");
+    expect(reopenedNameInput).toHaveFocus();
+    fireEvent.change(reopenedNameInput, { target: { value: "fresh" } });
+    fireEvent.click(screen.getByRole("button", { name: "Создать" }));
+
+    await waitFor(() =>
+      expect(createDirectory).toHaveBeenCalledWith({ parentPath: "/home/pi", name: "fresh" }),
+    );
+    await waitFor(() => expect(search).toHaveValue(""));
+    expect(search).toHaveFocus();
+  });
 });

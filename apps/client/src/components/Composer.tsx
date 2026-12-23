@@ -156,6 +156,7 @@ export function Composer({
   contextCompacting = false,
   onCompactContext,
   running = false,
+  steerOnSubmit = false,
   queueOnly = false,
   settings,
   defaultOpenRouterEndpoint,
@@ -228,6 +229,8 @@ export function Composer({
   contextCompacting?: boolean;
   onCompactContext?(): void;
   running?: boolean;
+  /** True when plain submit sends immediately as steering (e.g. over a blocking question). */
+  steerOnSubmit?: boolean;
   queueOnly?: boolean;
   settings: SessionSettings;
   /** Provider inherited by threads without an explicit choice. */
@@ -2375,7 +2378,7 @@ export function Composer({
               ) : (
                 <button
                   aria-label={
-                    running
+                    running && !steerOnSubmit
                       ? t("Добавить в очередь")
                       : goalMode
                         ? t("Запустить цель")

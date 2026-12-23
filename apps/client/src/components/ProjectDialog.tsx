@@ -1,12 +1,12 @@
 import { ActionLabel } from "./ActionLabel";
-import { type FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { type FormEvent, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 
 import type { DirectoryListing } from "@codexnest/protocol";
 
 import { useConnection } from "../connection";
 import { localizeKnownServerText, useI18n, type Translate } from "../i18n";
 import { Dialog } from "./Dialog";
-import { ArrowLeftIcon, ChevronRightIcon, FolderIcon, PlusIcon, XIcon } from "./Icons";
+import { ArrowLeftIcon, ChevronRightIcon, FolderIcon, PlusIcon, SearchIcon, XIcon } from "./Icons";
 
 type Operation = "loading" | "creating" | "selecting" | null;
 
@@ -15,12 +15,19 @@ export function ProjectDialog({ onClose }: { onClose(): void }) {
   const { language, t } = useI18n();
   const localizationRef = useRef({ language, t });
   localizationRef.current = { language, t };
+  const listId = useId();
+  const searchInputRef = useRef<HTMLInputElement>(null);
+  const listRef = useRef<HTMLDivElement>(null);
+  const hasListingRef = useRef(false);
+  const listingPathRef = useRef<string | null>(null);
   const [listing, setListing] = useState<DirectoryListing | null>(null);
   const [operation, setOperation] = useState<Operation>("loading");
   const [error, setError] = useState<string | null>(null);
   const [showHidden, setShowHidden] = useState(false);
   const [showCreate, setShowCreate] = useState(false);
+  const previousShowCreateRef = useRef(false);
   const [directoryName, setDirectoryName] = useState("");
+  const [query, setQuery] = useState("");
   const busy = operation !== null;
 
   const openDirectory = useCallback(
@@ -31,6 +38,9 @@ export function ProjectDialog({ onClose }: { onClose(): void }) {
         setListing(await api.listDirectories(path));
         setShowCreate(false);
         setDirectoryName("");
+        if (hasListingRef.current) setQuery("");
+        hasListingRef.current = true;
+        if (listRef.current) listRef.current.scrollTop = 0;
       } catch (caught) {
         const localization = localizationRef.current;
         setError(
@@ -47,9 +57,29 @@ export function ProjectDialog({ onClose }: { onClose(): void }) {
     void openDirectory();
   }, [openDirectory]);
 
+  useEffect(() => {
+    if (busy) return;
+    const wasShowingCreate = previousShowCreateRef.current;
+    previousShowCreateRef.current = showCreate;
+    const nextPath = listing?.path ?? null;
+    const listingChanged = nextPath !== null && nextPath !== listingPathRef.current;
+    if (nextPath !== null) listingPathRef.current = nextPath;
+    if (!showCreate && (listingChanged || wasShowingCreate)) {
+      searchInputRef.current?.focus({ preventScroll: true });
+    }
+  }, [busy, listing?.path, showCreate]);
+
   const visibleDirectories = useMemo(
     () => listing?.directories.filter((entry) => showHidden || !entry.name.startsWith(".")) ?? [],
     [listing, showHidden],
+  );
+  const searchTerm = query.trim().toLowerCase();
+  const filteredDirectories = useMemo(
+    () =>
+      searchTerm
+        ? visibleDirectories.filter((entry) => entry.name.toLowerCase().includes(searchTerm))
+        : visibleDirectories,
+    [searchTerm, visibleDirectories],
   );
 
   async function createNewDirectory(event: FormEvent) {
@@ -65,6 +95,8 @@ export function ProjectDialog({ onClose }: { onClose(): void }) {
       setListing(created);
       setShowCreate(false);
       setDirectoryName("");
+      setQuery("");
+      if (listRef.current) listRef.current.scrollTop = 0;
     } catch (caught) {
       setError(messageFor(caught, t("Не удалось создать папку"), language));
     } finally {
@@ -90,6 +122,7 @@ export function ProjectDialog({ onClose }: { onClose(): void }) {
       titleId="project-dialog-title"
       className="project-browser-modal"
       backdropClassName="project-browser-backdrop"
+      initialFocusRef={searchInputRef}
       closeOnBackdrop={!busy}
       closeOnEscape={!busy}
       onClose={onClose}
@@ -207,24 +240,58 @@ export function ProjectDialog({ onClose }: { onClose(): void }) {
         </div>
       )}
 
-      <div className="project-directory-list" aria-label={t("Папки")}>
+      <div className="project-browser-search">
+        <SearchIcon />
+        <input
+          ref={searchInputRef}
+          type="search"
+          aria-label={t("Найти папку")}
+          aria-controls={listId}
+          placeholder={t("Найти папку")}
+          autoComplete="off"
+          autoCapitalize="none"
+          spellCheck={false}
+          disabled={operation === "creating" || operation === "selecting"}
+          value={query}
+          onChange={(event) => {
+            setQuery(event.currentTarget.value);
+            if (listRef.current) listRef.current.scrollTop = 0;
+          }}
+          onKeyDown={(event) => {
+            if (
+              event.key === "Enter" &&
+              !event.nativeEvent.isComposing &&
+              !busy &&
+              searchTerm &&
+              filteredDirectories.length === 1
+            ) {
+              event.preventDefault();
+              void openDirectory(filteredDirectories[0]!.path);
+            }
+          }}
+        />
+      </div>
+
+      <div ref={listRef} id={listId} className="project-directory-list" aria-label={t("Папки")}>
         {!listing && operation === "loading" && (
           <div className="project-directory-empty">
             <div className="spinner" />
             <span className="working-text">{t("Получаем папки с сервера…")}</span>
           </div>
         )}
-        {listing && visibleDirectories.length === 0 && (
-          <div className="project-directory-empty">
-            <FolderIcon />
+        {listing && filteredDirectories.length === 0 && (
+          <div className="project-directory-empty" role={searchTerm ? "status" : undefined}>
+            {!searchTerm && <FolderIcon />}
             <span>
-              {listing.directories.length > 0
-                ? t("Скрытые папки не показаны")
-                : t("В этой папке нет других папок")}
+              {searchTerm
+                ? t("Совпадений нет")
+                : listing.directories.length > 0
+                  ? t("Скрытые папки не показаны")
+                  : t("В этой папке нет других папок")}
             </span>
           </div>
         )}
-        {visibleDirectories.map((entry) => (
+        {filteredDirectories.map((entry) => (
           <button
             type="button"
             className="project-directory-entry"

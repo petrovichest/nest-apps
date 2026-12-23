@@ -28,6 +28,7 @@ export const commandWaitDurationMs = 24 * 60 * 60_000;
 const uuidPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const messagePrefix = "gemini-command-exit:";
 const backgroundFollowUpPrefix = "gemini-bg-followup:";
+const transientRetryPrefix = "gemini-transient-retry:";
 export const waitMessageId = (wait: CommandWait) => messagePrefix + wait.turnId;
 export const isWaitMessageId = (id: string) =>
   id.startsWith(messagePrefix) && uuidPattern.test(id.slice(messagePrefix.length));
@@ -37,8 +38,12 @@ export const isBackgroundFollowUpMessageId = (id: string) =>
   id.startsWith(backgroundFollowUpPrefix) &&
   uuidPattern.test(id.slice(backgroundFollowUpPrefix.length));
 
+export const transientRetryMessageId = (id: string) => transientRetryPrefix + id;
+export const isTransientRetryMessageId = (id: string) =>
+  id.startsWith(transientRetryPrefix) && uuidPattern.test(id.slice(transientRetryPrefix.length));
+
 export const isInternalContinuationMessageId = (id: string) =>
-  isWaitMessageId(id) || isBackgroundFollowUpMessageId(id);
+  isWaitMessageId(id) || isBackgroundFollowUpMessageId(id) || isTransientRetryMessageId(id);
 
 export const waitOriginTurnId = (id: string) =>
   isWaitMessageId(id) ? id.slice(messagePrefix.length) : undefined;

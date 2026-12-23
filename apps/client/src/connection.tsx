@@ -6,6 +6,7 @@ import {
   createContext,
   type Dispatch,
   type PropsWithChildren,
+  type SetStateAction,
   useCallback,
   useContext,
   useEffect,
@@ -56,7 +57,16 @@ import {
   type MessageDraftSource,
   type PendingVoiceRecording,
 } from "./offline-store";
-import { clientReducer, initialState, type ClientAction, type ClientState } from "./state";
+import {
+  clientReducer,
+  initialState,
+  reconcileSteeringAttentionDismissals,
+  reconcileVoiceAttentionDismissals,
+  type ClientAction,
+  type ClientState,
+  type SteeringAttentionDismissal,
+  type VoiceAttentionDismissal,
+} from "./state";
 import type { ConnectionSettings } from "./storage";
 
 const HEARTBEAT_IDLE_MS = 15_000;
@@ -136,6 +146,11 @@ interface ConnectionContextValue {
   pendingVoiceInputDismissals: Readonly<
     Record<string, NonNullable<QueueMessageRequest["dismissUserInput"]>>
   >;
+  steeringAttentionDismissals?: readonly SteeringAttentionDismissal[];
+  voiceAttentionDismissals?: Readonly<Record<string, VoiceAttentionDismissal>>;
+  setSteeringAttentionDismissals?: Dispatch<SetStateAction<SteeringAttentionDismissal[]>>;
+  setVoiceAttentionDismissals?: Dispatch<SetStateAction<Record<string, VoiceAttentionDismissal>>>;
+  managesAttentionDismissals?: boolean;
   retryPendingVoiceRecording(recording: VoiceRecordingRecovery): Promise<void>;
   discardPendingVoiceRecording(threadId: string): Promise<void>;
   updateUserInputDraft(
@@ -184,6 +199,13 @@ export function ConnectionProvider({
   const [pendingVoiceInputDismissals, setPendingVoiceInputDismissals] = useState<
     Record<string, NonNullable<QueueMessageRequest["dismissUserInput"]>>
   >({});
+  const [steeringAttentionDismissals, setSteeringAttentionDismissals] = useState<
+    SteeringAttentionDismissal[]
+  >([]);
+  const [voiceAttentionDismissals, setVoiceAttentionDismissals] = useState<
+    Record<string, VoiceAttentionDismissal>
+  >({});
+  const dismissalInstanceIdRef = useRef<string | null | undefined>(undefined);
   const [appActive, setAppActive] = useState(() => document.visibilityState === "visible");
   const generationRef = useRef(0);
   const connectionEpoch = useRef(0);
@@ -1194,7 +1216,30 @@ export function ConnectionProvider({
 
   const retryPendingVoiceRecording = useCallback(
     async (input: VoiceRecordingRecovery): Promise<void> => {
-      const recordings = await listPendingVoiceRecordings(settings);
+      const clearedErrors: Array<[string, string]> = [];
+      for (const candidate of pendingVoiceRecordings.current.values()) {
+        if (candidate.threadId !== input.threadId || candidate.userInput || !candidate.lastError) {
+          continue;
+        }
+        clearedErrors.push([candidate.id, candidate.lastError]);
+        pendingVoiceRecordings.current.set(candidate.id, { ...candidate, lastError: null });
+      }
+      if (clearedErrors.length > 0) publishPendingVoiceRecordingThreads();
+
+      let recordings: PendingVoiceRecording[];
+      try {
+        recordings = await listPendingVoiceRecordings(settings);
+      } catch (error) {
+        let restored = false;
+        for (const [id, lastError] of clearedErrors) {
+          const candidate = pendingVoiceRecordings.current.get(id);
+          if (!candidate || candidate.lastError) continue;
+          pendingVoiceRecordings.current.set(id, { ...candidate, lastError });
+          restored = true;
+        }
+        if (restored) publishPendingVoiceRecordingThreads();
+        throw error;
+      }
       const recording = recordings
         .filter((candidate) => candidate.threadId === input.threadId && !candidate.userInput)
         .sort((left, right) => left.createdAt - right.createdAt)[0];
@@ -1545,8 +1590,35 @@ export function ConnectionProvider({
       discardedVoiceRecordingIds.current.clear();
       pendingVoiceRecordings.current.clear();
       publishPendingVoiceRecordingThreads();
+      setSteeringAttentionDismissals([]);
+      setVoiceAttentionDismissals({});
     };
   }, [drainRecoveredVoiceRecordings, publishPendingVoiceRecordingThreads, settings]);
+
+  useEffect(() => {
+    const nextInstanceId = state.snapshot?.instanceId ?? null;
+    if (
+      dismissalInstanceIdRef.current !== undefined &&
+      dismissalInstanceIdRef.current !== nextInstanceId
+    ) {
+      setSteeringAttentionDismissals([]);
+      setVoiceAttentionDismissals({});
+    }
+    dismissalInstanceIdRef.current = nextInstanceId;
+  }, [state.snapshot?.instanceId]);
+
+  useEffect(() => {
+    if (steeringAttentionDismissals.length) {
+      setSteeringAttentionDismissals((current) =>
+        reconcileSteeringAttentionDismissals(current, state),
+      );
+    }
+    if (Object.keys(voiceAttentionDismissals).length) {
+      setVoiceAttentionDismissals((current) =>
+        reconcileVoiceAttentionDismissals(current, state, pendingVoiceRecordingErrors),
+      );
+    }
+  }, [pendingVoiceRecordingErrors, state, steeringAttentionDismissals, voiceAttentionDismissals]);
 
   useEffect(() => {
     let stopped = false;
@@ -1758,6 +1830,11 @@ export function ConnectionProvider({
       isVoiceRecordingPersisted,
       pendingVoiceRecordingErrors,
       pendingVoiceInputDismissals,
+      steeringAttentionDismissals,
+      voiceAttentionDismissals,
+      setSteeringAttentionDismissals,
+      setVoiceAttentionDismissals,
+      managesAttentionDismissals: true,
       retryPendingVoiceRecording,
       discardPendingVoiceRecording,
       updateUserInputDraft,
@@ -1788,6 +1865,8 @@ export function ConnectionProvider({
       isVoiceRecordingPersisted,
       pendingVoiceRecordingErrors,
       pendingVoiceInputDismissals,
+      steeringAttentionDismissals,
+      voiceAttentionDismissals,
       retryPendingVoiceRecording,
       discardPendingVoiceRecording,
       updateUserInputDraft,

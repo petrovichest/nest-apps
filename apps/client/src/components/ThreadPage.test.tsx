@@ -25,7 +25,11 @@ import { ApiClientError } from "../api";
 import { application } from "../application";
 import { I18nProvider } from "../i18n";
 import type { ForkOperationSummary } from "../forks";
-import type { OptimisticMessage } from "../state";
+import type {
+  OptimisticMessage,
+  SteeringAttentionDismissal,
+  VoiceAttentionDismissal,
+} from "../state";
 import {
   Activity,
   ThreadPage,
@@ -7186,6 +7190,327 @@ describe("Activity", () => {
     expect(screen.getAllByRole("textbox", { name: "Свой ответ" })).toHaveLength(2);
   });
 
+  it.each(["button", "enter"] as const)(
+    "steers on %s submit during blocking userInput in supportsSteering, hides the question, and restores its draft on non-retryable failure",
+    async (trigger) => {
+      const originalSteering = application.supportsSteering;
+      application.supportsSteering = true;
+      try {
+        const api = threadApi();
+        const request = pendingInputRequest();
+        const running = { ...summary, state: "needsAttention" as const, currentTurnId: "turn" };
+        const context = mockThreadConnection(api, running, { attention: [request] });
+        context.dispatch.mockImplementation((action) => {
+          if (action.type === "optimistic.add") {
+            context.state.optimisticMessages.thread = [action.message];
+          }
+        });
+        const view = renderThread();
+        fireEvent.click(screen.getByRole("button", { name: /Вопрос 2 из 2:/ }));
+        fireEvent.change(screen.getByRole("textbox", { name: "Свой ответ" }), {
+          target: { value: "Сохранить мой ответ" },
+        });
+        const composerInput = screen.getByRole("textbox", { name: "Направить текущую задачу" });
+        fireEvent.change(composerInput, {
+          target: { value: "Новое указание" },
+        });
+        expect(screen.getByRole("region", { name: "Требуется внимание" })).toBeVisible();
+
+        if (trigger === "button") {
+          expect(screen.queryByRole("button", { name: "Добавить в очередь" })).toBeNull();
+          fireEvent.click(screen.getByRole("button", { name: "Отправить" }));
+        } else {
+          expect(screen.getByRole("button", { name: "Отправить" })).toBeEnabled();
+          fireEvent.keyDown(composerInput, { key: "Enter" });
+        }
+
+        await waitFor(() =>
+          expect(api.enqueue).toHaveBeenCalledWith(
+            "thread",
+            expect.objectContaining({
+              input: "Новое указание",
+              deliveryMode: "steer",
+            }),
+          ),
+        );
+        expect(api.enqueue.mock.calls[0]?.[1]).not.toHaveProperty("dismissUserInput");
+        await waitFor(() =>
+          expect(screen.queryByRole("region", { name: "Требуется внимание" })).toBeNull(),
+        );
+        expect(view.container.querySelector(".attention-stack")).toHaveAttribute("hidden");
+
+        // Retryable delivery error keeps the question hidden while retry is in flight.
+        context.state.optimisticMessages.thread![0]!.deliveryError = {
+          message: "Нет связи — повторим отправку",
+          retryable: true,
+        };
+        view.rerender(threadRoute());
+        expect(screen.queryByRole("region", { name: "Требуется внимание" })).toBeNull();
+
+        // Non-retryable delivery error restores the form with its draft and active step intact.
+        context.state.optimisticMessages.thread![0]!.deliveryError = {
+          message: "Не удалось доставить",
+          retryable: false,
+        };
+        view.rerender(threadRoute());
+        expect(screen.getByRole("textbox", { name: "Свой ответ" })).toHaveValue(
+          "Сохранить мой ответ",
+        );
+        expect(screen.getByRole("button", { name: /Вопрос 2 из 2:/ })).toHaveAttribute(
+          "aria-current",
+          "step",
+        );
+      } finally {
+        application.supportsSteering = originalSteering;
+      }
+    },
+  );
+
+  it("hides only the attention IDs open at steer time and shows a new userInput question in the same turn", async () => {
+    const originalSteering = application.supportsSteering;
+    application.supportsSteering = true;
+    try {
+      const api = threadApi();
+      const firstQuestion = pendingInputRequest("question-1");
+      const running = { ...summary, state: "needsAttention" as const, currentTurnId: "turn" };
+      const context = mockThreadConnection(api, running, { attention: [firstQuestion] });
+      context.dispatch.mockImplementation((action) => {
+        if (action.type === "optimistic.add") {
+          context.state.optimisticMessages.thread = [action.message];
+        }
+      });
+      const view = renderThread();
+      const composerInput = screen.getByRole("textbox", { name: "Направить текущую задачу" });
+      fireEvent.change(composerInput, { target: { value: "Делай сразу без вопросов" } });
+      fireEvent.keyDown(composerInput, { key: "Enter" });
+
+      await waitFor(() =>
+        expect(screen.queryByRole("region", { name: "Требуется внимание" })).toBeNull(),
+      );
+
+      // A new question in the same turnId with a new attention.id must be shown.
+      const secondQuestion: AttentionRequest = {
+        ...pendingInputRequest("question-2"),
+        id: "attention-2",
+        questions: [
+          {
+            id: "q2",
+            header: "Второй вопрос",
+            question: "Какой новый вариант выбрать?",
+            isOther: true,
+            isSecret: false,
+            options: [{ label: "Вариант Б", description: "Второй" }],
+          },
+        ],
+      };
+      context.state.snapshot.attention = [firstQuestion, secondQuestion];
+      view.rerender(threadRoute());
+
+      expect(view.container.querySelectorAll(".attention-card[hidden]")).toHaveLength(1);
+      expect(view.container.querySelectorAll(".attention-card:not([hidden])")).toHaveLength(1);
+      expect(screen.getByText("Какой новый вариант выбрать?")).toBeVisible();
+    } finally {
+      application.supportsSteering = originalSteering;
+    }
+  });
+
+  it.each(["commandApproval", "fileChangeApproval", "permissionApproval"] as const)(
+    "keeps plain Enter queued and keeps %s visible in supportsSteering",
+    async (approvalKind) => {
+      const originalSteering = application.supportsSteering;
+      application.supportsSteering = true;
+      try {
+        const api = threadApi();
+        const approval: AttentionRequest =
+          approvalKind === "commandApproval"
+            ? {
+                id: "approval-1",
+                kind: "commandApproval",
+                threadId: "thread",
+                turnId: "turn",
+                itemId: "cmd",
+                createdAt: 2,
+                command: "npm test",
+                cwd: "/tmp/project",
+                reason: "Run tests",
+                networkHost: null,
+                canAcceptForSession: true,
+                proposedPolicyChanges: [],
+              }
+            : approvalKind === "fileChangeApproval"
+              ? {
+                  id: "approval-1",
+                  kind: "fileChangeApproval",
+                  threadId: "thread",
+                  turnId: "turn",
+                  itemId: "files",
+                  createdAt: 2,
+                  reason: null,
+                  grantRoot: null,
+                  canAcceptForSession: true,
+                }
+              : {
+                  id: "approval-1",
+                  kind: "permissionApproval",
+                  threadId: "thread",
+                  turnId: "turn",
+                  itemId: "perm",
+                  createdAt: 2,
+                  cwd: "/tmp/project",
+                  reason: "Need permissions",
+                  permissions: { fileSystem: { write: ["/tmp/project"] } },
+                };
+        const question = pendingInputRequest();
+        const running = { ...summary, state: "needsAttention" as const, currentTurnId: "turn" };
+        const context = mockThreadConnection(api, running, { attention: [approval, question] });
+        context.dispatch.mockImplementation((action) => {
+          if (action.type === "optimistic.add") {
+            context.state.optimisticMessages.thread = [action.message];
+          }
+        });
+        const view = renderThread();
+        const composerInput = screen.getByRole("textbox", { name: "Направить текущую задачу" });
+        fireEvent.change(composerInput, { target: { value: "Подожди после подтверждения" } });
+        expect(screen.getByRole("button", { name: "Добавить в очередь" })).toBeEnabled();
+        fireEvent.keyDown(composerInput, { key: "Enter" });
+
+        await waitFor(() =>
+          expect(api.enqueue).toHaveBeenCalledWith(
+            "thread",
+            expect.objectContaining({
+              input: "Подожди после подтверждения",
+              deliveryMode: "queue",
+            }),
+          ),
+        );
+        expect(api.enqueue.mock.calls[0]?.[1]).not.toHaveProperty("dismissUserInput");
+        expect(view.container.querySelectorAll(".attention-card[hidden]")).toHaveLength(0);
+        expect(view.container.querySelectorAll(".attention-card:not([hidden])")).toHaveLength(2);
+      } finally {
+        application.supportsSteering = originalSteering;
+      }
+    },
+  );
+
+  it("keeps plain Enter queued for non-blocking userInput in supportsSteering", async () => {
+    const originalSteering = application.supportsSteering;
+    application.supportsSteering = true;
+    try {
+      const api = threadApi();
+      const nonBlockingQuestion: AttentionRequest = {
+        ...pendingInputRequest(),
+        isBlocking: false,
+      };
+      const running = { ...summary, state: "running" as const, currentTurnId: "turn" };
+      const context = mockThreadConnection(api, running, { attention: [nonBlockingQuestion] });
+      context.dispatch.mockImplementation((action) => {
+        if (action.type === "optimistic.add") {
+          context.state.optimisticMessages.thread = [action.message];
+        }
+      });
+      const view = renderThread();
+      const composerInput = screen.getByRole("textbox", { name: "Направить текущую задачу" });
+      fireEvent.change(composerInput, { target: { value: "Сообщение в очередь" } });
+      fireEvent.keyDown(composerInput, { key: "Enter" });
+
+      await waitFor(() =>
+        expect(api.enqueue).toHaveBeenCalledWith(
+          "thread",
+          expect.objectContaining({
+            input: "Сообщение в очередь",
+            deliveryMode: "queue",
+          }),
+        ),
+      );
+      expect(view.container.querySelectorAll(".attention-card[hidden]")).toHaveLength(0);
+    } finally {
+      application.supportsSteering = originalSteering;
+    }
+  });
+
+  it("keeps blocking userInput hidden across ThreadPage unmount/remount during steer and clears dropped deliveries without sticking", async () => {
+    const originalSteering = application.supportsSteering;
+    application.supportsSteering = true;
+    try {
+      const api = threadApi();
+      const request = pendingInputRequest();
+      const running = { ...summary, state: "needsAttention" as const, currentTurnId: "turn" };
+      const context = mockThreadConnection(api, running, { attention: [request] });
+      context.dispatch.mockImplementation((action) => {
+        if (action.type === "optimistic.add") {
+          context.state.optimisticMessages.thread = [action.message];
+        }
+      });
+      const view = renderThread();
+      const composerInput = screen.getByRole("textbox", { name: "Направить текущую задачу" });
+      fireEvent.change(composerInput, { target: { value: "Переключаюсь на другой тред" } });
+      fireEvent.keyDown(composerInput, { key: "Enter" });
+
+      await waitFor(() =>
+        expect(screen.queryByRole("region", { name: "Требуется внимание" })).toBeNull(),
+      );
+
+      // Unmount and remount ThreadPage (simulates navigating away and back with key="thread:${pathname}").
+      view.unmount();
+      const reopened = renderThread();
+      expect(screen.queryByRole("region", { name: "Требуется внимание" })).toBeNull();
+      expect(reopened.container.querySelector(".attention-stack")).toHaveAttribute("hidden");
+
+      // If the optimistic steer message vanishes without materializing in turns, do not stick hidden forever.
+      context.state.optimisticMessages.thread = [];
+      reopened.rerender(threadRoute());
+      await waitFor(() =>
+        expect(screen.getByRole("region", { name: "Требуется внимание" })).toBeVisible(),
+      );
+    } finally {
+      application.supportsSteering = originalSteering;
+    }
+  });
+
+  it("optimistically hides blocking userInput during sendQueuedNow in supportsSteering and restores on failure", async () => {
+    const originalSteering = application.supportsSteering;
+    application.supportsSteering = true;
+    try {
+      const api = threadApi();
+      let rejectSendNow!: (error: Error) => void;
+      api.sendQueuedNow.mockImplementationOnce(
+        () =>
+          new Promise((_resolve, reject) => {
+            rejectSendNow = reject;
+          }),
+      );
+      const request = pendingInputRequest();
+      const running = { ...summary, state: "needsAttention" as const, currentTurnId: "turn" };
+      mockThreadConnection(api, running, {
+        attention: [request],
+        queuedMessages: [
+          {
+            id: "queued-1",
+            threadId: "thread",
+            text: "Отправить из очереди",
+            createdAt: 3,
+            status: "queued",
+          },
+        ],
+      });
+      const view = renderThread();
+      fireEvent.change(screen.getByRole("textbox", { name: "Свой ответ" }), {
+        target: { value: "Сохранить ответ" },
+      });
+      expect(screen.getByRole("region", { name: "Требуется внимание" })).toBeVisible();
+
+      fireEvent.click(screen.getByRole("button", { name: "Отправить сейчас" }));
+      await waitFor(() => expect(api.sendQueuedNow).toHaveBeenCalledWith("thread", "queued-1"));
+      expect(screen.queryByRole("region", { name: "Требуется внимание" })).toBeNull();
+      expect(view.container.querySelector(".attention-stack")).toHaveAttribute("hidden");
+
+      await act(async () => rejectSendNow(new Error("Failed to dispatch")));
+      expect(screen.getByRole("textbox", { name: "Свой ответ" })).toHaveValue("Сохранить ответ");
+    } finally {
+      application.supportsSteering = originalSteering;
+    }
+  });
+
   it("keeps an async answer inside its question card without a second user message", () => {
     const api = threadApi();
     const running = { ...summary, state: "running" as const, currentTurnId: "turn" };
@@ -10068,6 +10393,358 @@ describe("Activity", () => {
     expect(screen.getByRole("region", { name: "Требуется внимание" })).toBeVisible();
   });
 
+  it("hides blocking userInput without sending dismissUserInput during voice upload in supportsSteering and restores on upload error", async () => {
+    const originalSteering = application.supportsSteering;
+    application.supportsSteering = true;
+    try {
+      installMediaRecorder(
+        async () => ({ getTracks: () => [{ stop: vi.fn() }] }) as unknown as MediaStream,
+      );
+      const api = threadApi();
+      let rejectUpload!: (error: Error) => void;
+      api.createVoiceTranscription.mockImplementation(
+        () =>
+          new Promise((_resolve, reject) => {
+            rejectUpload = reject;
+          }),
+      );
+      const context = mockThreadConnection(
+        api,
+        { ...summary, state: "needsAttention", currentTurnId: "turn" },
+        {
+          attention: [pendingInputRequest()],
+        },
+      );
+      const view = render(voiceThreadRoute());
+      fireEvent.change(screen.getByRole("textbox", { name: "Свой ответ" }), {
+        target: { value: "Черновик ответа" },
+      });
+      const composer = within(view.container.querySelector(".composer")! as HTMLElement);
+      fireEvent.click(composer.getByRole("button", { name: "Начать запись" }));
+      await composer.findByRole("button", { name: "Остановить запись" });
+      expect(screen.getByRole("region", { name: "Требуется внимание" })).toBeVisible();
+      fireEvent.click(composer.getByRole("button", { name: "Остановить запись" }));
+
+      await waitFor(() => expect(context.queueVoiceRecording).toHaveBeenCalledOnce());
+      expect(context.queueVoiceRecording.mock.calls[0]?.[0]).not.toHaveProperty("dismissUserInput");
+      expect(context.queueVoiceRecording.mock.calls[0]?.[0]?.mode).toBe("steer");
+      expect(screen.queryByRole("region", { name: "Требуется внимание" })).toBeNull();
+
+      await act(async () => rejectUpload(new Error("Upload failed")));
+      expect(screen.getByRole("textbox", { name: "Свой ответ" })).toHaveValue("Черновик ответа");
+    } finally {
+      application.supportsSteering = originalSteering;
+    }
+  });
+
+  it.each(["failed", "cancelled", "draft"] as const)(
+    "keeps blocking userInput hidden during voice transcription in supportsSteering and restores on %s outcome",
+    async (outcome) => {
+      const originalSteering = application.supportsSteering;
+      application.supportsSteering = true;
+      try {
+        installMediaRecorder(
+          async () => ({ getTracks: () => [{ stop: vi.fn() }] }) as unknown as MediaStream,
+        );
+        const api = threadApi();
+        const job: VoiceTranscriptionJob = {
+          id: "voice-steer-1",
+          threadId: "thread",
+          mode: "steer",
+          status: "transcribing",
+          createdAt: 2,
+          startedAt: 2,
+          audioDurationMs: 1000,
+          estimatedTotalSeconds: null,
+          error: null,
+        };
+        const firstQuestion = pendingInputRequest("question-1");
+        const context = mockThreadConnection(
+          api,
+          { ...summary, state: "needsAttention", currentTurnId: "turn" },
+          { attention: [firstQuestion] },
+        );
+        context.queueVoiceRecording.mockImplementation(async () => {
+          context.state.snapshot.voiceTranscriptions = [job];
+        });
+        const view = render(voiceThreadRoute());
+        fireEvent.change(screen.getByRole("textbox", { name: "Свой ответ" }), {
+          target: { value: "Сохранённый черновик" },
+        });
+        const composer = within(view.container.querySelector(".composer")! as HTMLElement);
+        fireEvent.click(composer.getByRole("button", { name: "Начать запись" }));
+        await composer.findByRole("button", { name: "Остановить запись" });
+        fireEvent.click(composer.getByRole("button", { name: "Остановить запись" }));
+
+        await waitFor(() => expect(context.queueVoiceRecording).toHaveBeenCalledOnce());
+        expect(context.queueVoiceRecording.mock.calls[0]?.[0]).not.toHaveProperty(
+          "dismissUserInput",
+        );
+        view.rerender(voiceThreadRoute());
+        expect(screen.queryByRole("region", { name: "Требуется внимание" })).toBeNull();
+
+        // A new question arriving in the same turnId while voice is transcribing must be visible.
+        const secondQuestion: AttentionRequest = {
+          ...pendingInputRequest("question-2"),
+          id: "attention-voice-2",
+        };
+        context.state.snapshot.attention = [firstQuestion, secondQuestion];
+        view.rerender(voiceThreadRoute());
+        expect(view.container.querySelectorAll(".attention-card[hidden]")).toHaveLength(1);
+        expect(view.container.querySelectorAll(".attention-card:not([hidden])")).toHaveLength(1);
+
+        // Removing the second question and failing/cancelling/drafting the voice job restores the first form.
+        context.state.snapshot.attention = [firstQuestion];
+        context.state.snapshot.voiceTranscriptions =
+          outcome === "cancelled"
+            ? []
+            : [
+                {
+                  ...job,
+                  ...(outcome === "failed"
+                    ? { status: "failed" as const, error: "No speech" }
+                    : { mode: "draft" as const }),
+                },
+              ];
+        view.rerender(voiceThreadRoute());
+        expect(screen.getByRole("textbox", { name: "Свой ответ" })).toHaveValue(
+          "Сохранённый черновик",
+        );
+      } finally {
+        application.supportsSteering = originalSteering;
+      }
+    },
+  );
+
+  it("keeps blocking userInput hidden across ThreadPage unmount/remount during voice upload and transcribing, and keeps hidden when voice:<jobId> materializes without voiceRemoval", async () => {
+    const originalSteering = application.supportsSteering;
+    application.supportsSteering = true;
+    try {
+      installMediaRecorder(
+        async () => ({ getTracks: () => [{ stop: vi.fn() }] }) as unknown as MediaStream,
+      );
+      const api = threadApi();
+      let resolveUpload!: () => void;
+      const job: VoiceTranscriptionJob = {
+        id: "voice-remount-1",
+        threadId: "thread",
+        mode: "steer",
+        status: "transcribing",
+        createdAt: 2,
+        startedAt: 2,
+        audioDurationMs: 1000,
+        estimatedTotalSeconds: null,
+        error: null,
+      };
+      const context = mockThreadConnection(
+        api,
+        { ...summary, state: "needsAttention", currentTurnId: "turn" },
+        {
+          attention: [pendingInputRequest()],
+          turns: [
+            {
+              id: "turn",
+              status: "inProgress",
+              startedAt: 1,
+              completedAt: null,
+              durationMs: null,
+              progress: progress(),
+              items: [],
+            },
+          ],
+        },
+      );
+      context.queueVoiceRecording.mockImplementation(
+        () =>
+          new Promise<void>((resolve) => {
+            resolveUpload = () => {
+              context.state.snapshot.voiceTranscriptions = [job];
+              resolve();
+            };
+          }),
+      );
+
+      const view = render(voiceThreadRoute());
+      const composer = within(view.container.querySelector(".composer")! as HTMLElement);
+      fireEvent.click(composer.getByRole("button", { name: "Начать запись" }));
+      await composer.findByRole("button", { name: "Остановить запись" });
+      fireEvent.click(composer.getByRole("button", { name: "Остановить запись" }));
+
+      await waitFor(() => expect(context.queueVoiceRecording).toHaveBeenCalledOnce());
+      expect(screen.queryByRole("region", { name: "Требуется внимание" })).toBeNull();
+
+      // Remount during in-flight voice upload: question stays hidden.
+      view.unmount();
+      const duringUpload = render(voiceThreadRoute());
+      expect(screen.queryByRole("region", { name: "Требуется внимание" })).toBeNull();
+
+      // Upload resolves and voice job starts transcribing; remount again: question stays hidden.
+      await act(async () => resolveUpload());
+      duringUpload.rerender(voiceThreadRoute());
+      duringUpload.unmount();
+      const duringTranscribing = render(voiceThreadRoute());
+      expect(screen.queryByRole("region", { name: "Требуется внимание" })).toBeNull();
+
+      // Voice job disappears without voiceRemoval, while server materialized voice:<jobId> in turns.
+      context.state.snapshot.voiceTranscriptions = [];
+      context.state.details.thread.turns[0]!.items.push({
+        type: "userMessage",
+        id: `voice:${job.id}`,
+        status: "completed",
+        text: "Голосовое указание",
+        images: [],
+        timestamp: 3,
+        phase: null,
+      });
+      duringTranscribing.rerender(voiceThreadRoute());
+      expect(screen.queryByRole("region", { name: "Требуется внимание" })).toBeNull();
+    } finally {
+      application.supportsSteering = originalSteering;
+    }
+  });
+
+  it("does not hide blocking userInput during voice upload or retry when a blocking approval is open in supportsSteering", async () => {
+    const originalSteering = application.supportsSteering;
+    application.supportsSteering = true;
+    try {
+      installMediaRecorder(
+        async () => ({ getTracks: () => [{ stop: vi.fn() }] }) as unknown as MediaStream,
+      );
+      const api = threadApi();
+      api.createVoiceTranscription.mockImplementation(() => new Promise(() => undefined));
+      const approval: AttentionRequest = {
+        id: "approval-voice",
+        kind: "commandApproval",
+        threadId: "thread",
+        turnId: "turn",
+        itemId: "cmd",
+        createdAt: 2,
+        command: "npm test",
+        cwd: "/work/project",
+        reason: "Run tests",
+        networkHost: null,
+        canAcceptForSession: true,
+        proposedPolicyChanges: [],
+      };
+      const context = mockThreadConnection(
+        api,
+        { ...summary, state: "needsAttention", currentTurnId: "turn" },
+        { attention: [approval, pendingInputRequest()] },
+      );
+      const view = render(voiceThreadRoute());
+      const composer = within(view.container.querySelector(".composer")! as HTMLElement);
+      fireEvent.click(composer.getByRole("button", { name: "Начать запись" }));
+      await composer.findByRole("button", { name: "Остановить запись" });
+      fireEvent.click(composer.getByRole("button", { name: "Остановить запись" }));
+
+      await waitFor(() => expect(context.queueVoiceRecording).toHaveBeenCalledOnce());
+      expect(view.container.querySelectorAll(".attention-card[hidden]")).toHaveLength(0);
+      expect(view.container.querySelectorAll(".attention-card:not([hidden])")).toHaveLength(2);
+
+      // Same for retrying a recovered pending voice recording while approval is open.
+      context.pendingVoiceRecordingThreadIds = ["thread"];
+      context.retryPendingVoiceRecording.mockImplementation(() => new Promise(() => undefined));
+      view.unmount();
+      const retryView = render(voiceThreadRoute());
+      fireEvent.click(screen.getByRole("button", { name: "Повторить сохранённую запись" }));
+      await waitFor(() => expect(context.retryPendingVoiceRecording).toHaveBeenCalledOnce());
+      expect(retryView.container.querySelectorAll(".attention-card[hidden]")).toHaveLength(0);
+      expect(retryView.container.querySelectorAll(".attention-card:not([hidden])")).toHaveLength(2);
+    } finally {
+      application.supportsSteering = originalSteering;
+    }
+  });
+
+  it("restores blocking userInput when pendingVoiceRecordingErrors reports a voice upload error in supportsSteering", async () => {
+    const originalSteering = application.supportsSteering;
+    application.supportsSteering = true;
+    try {
+      installMediaRecorder(
+        async () => ({ getTracks: () => [{ stop: vi.fn() }] }) as unknown as MediaStream,
+      );
+      const api = threadApi();
+      const context = mockThreadConnection(
+        api,
+        { ...summary, state: "needsAttention", currentTurnId: "turn" },
+        { attention: [pendingInputRequest()] },
+      );
+      context.queueVoiceRecording.mockImplementation(() => new Promise(() => undefined));
+      const view = render(voiceThreadRoute());
+      const composer = within(view.container.querySelector(".composer")! as HTMLElement);
+      fireEvent.click(composer.getByRole("button", { name: "Начать запись" }));
+      await composer.findByRole("button", { name: "Остановить запись" });
+      fireEvent.click(composer.getByRole("button", { name: "Остановить запись" }));
+
+      await waitFor(() => expect(context.queueVoiceRecording).toHaveBeenCalledOnce());
+      expect(screen.queryByRole("region", { name: "Требуется внимание" })).toBeNull();
+
+      context.pendingVoiceRecordingErrors = { thread: "Network error" };
+      view.rerender(voiceThreadRoute());
+      await waitFor(() =>
+        expect(screen.getByRole("region", { name: "Требуется внимание" })).toBeVisible(),
+      );
+    } finally {
+      application.supportsSteering = originalSteering;
+    }
+  });
+
+  it("keeps blocking userInput hidden across retryRecoveredVoiceRecording when pendingVoiceRecordingErrors had a stale error, then stays hidden while transcribing", async () => {
+    const originalSteering = application.supportsSteering;
+    application.supportsSteering = true;
+    try {
+      const api = threadApi();
+      const job: VoiceTranscriptionJob = {
+        id: "voice-retry-1",
+        threadId: "thread",
+        mode: "steer",
+        status: "transcribing",
+        createdAt: 2,
+        startedAt: 2,
+        audioDurationMs: 1000,
+        estimatedTotalSeconds: null,
+        error: null,
+      };
+      const context = mockThreadConnection(
+        api,
+        { ...summary, state: "needsAttention", currentTurnId: "turn" },
+        { attention: [pendingInputRequest()] },
+      );
+      context.pendingVoiceRecordingThreadIds = ["thread"];
+      context.pendingVoiceRecordingErrors = { thread: "Upload failed" };
+
+      let resolveRetry!: () => void;
+      context.retryPendingVoiceRecording.mockImplementation(
+        () =>
+          new Promise<void>((resolve) => {
+            resolveRetry = () => {
+              context.pendingVoiceRecordingThreadIds = [];
+              context.pendingVoiceRecordingErrors = {};
+              context.state.snapshot.voiceTranscriptions = [job];
+              resolve();
+            };
+          }),
+      );
+
+      const view = render(voiceThreadRoute());
+      expect(screen.getByRole("region", { name: "Требуется внимание" })).toBeVisible();
+
+      fireEvent.click(screen.getByRole("button", { name: "Повторить сохранённую запись" }));
+      await waitFor(() => expect(context.retryPendingVoiceRecording).toHaveBeenCalledOnce());
+
+      // Even while stale pendingVoiceRecordingErrors.thread has not cleared yet, question stays hidden during retry upload.
+      expect(screen.queryByRole("region", { name: "Требуется внимание" })).toBeNull();
+      expect(view.container.querySelector(".attention-stack")).toHaveAttribute("hidden");
+
+      // After retry succeeds and voice job starts transcribing, question stays hidden.
+      await act(async () => resolveRetry());
+      view.rerender(voiceThreadRoute());
+      expect(screen.queryByRole("region", { name: "Требуется внимание" })).toBeNull();
+      expect(view.container.querySelector(".attention-stack")).toHaveAttribute("hidden");
+    } finally {
+      application.supportsSteering = originalSteering;
+    }
+  });
+
   it("blocks for a remote voice job without presenting it as a local recording", async () => {
     const context = mockThreadConnection(threadApi(), summary, {
       draft: {
@@ -11055,6 +11732,16 @@ function mockThreadConnection(
     pendingVoiceRecordingIds: [] as string[],
     isVoiceRecordingPersisted: vi.fn(() => false),
     pendingVoiceRecordingErrors: {} as Record<string, string>,
+    steeringAttentionDismissals: [] as SteeringAttentionDismissal[],
+    voiceAttentionDismissals: {} as Record<string, VoiceAttentionDismissal>,
+    setSteeringAttentionDismissals: vi.fn((update) => {
+      value.steeringAttentionDismissals =
+        typeof update === "function" ? update(value.steeringAttentionDismissals) : update;
+    }),
+    setVoiceAttentionDismissals: vi.fn((update) => {
+      value.voiceAttentionDismissals =
+        typeof update === "function" ? update(value.voiceAttentionDismissals) : update;
+    }),
     retryPendingVoiceRecording: vi.fn().mockResolvedValue(undefined),
     discardPendingVoiceRecording: vi.fn().mockResolvedValue(undefined),
     dispatch: vi.fn(),

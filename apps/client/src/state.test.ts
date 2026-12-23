@@ -8,7 +8,14 @@ import type {
   ThreadSummary,
 } from "@codexnest/protocol";
 
-import { clientReducer, initialState, sortThreads } from "./state";
+import {
+  clientReducer,
+  hasMaterializedVoiceMessage,
+  initialState,
+  reconcileSteeringAttentionDismissals,
+  reconcileVoiceAttentionDismissals,
+  sortThreads,
+} from "./state";
 import { forkOperationsFromSnapshot, type ForkOperationSummary } from "./forks";
 
 const baseThread: ThreadSummary = {
@@ -107,6 +114,199 @@ describe("clientReducer", () => {
     expect(state.optimisticMessages.one).toBeUndefined();
     expect(state.details.one?.queuedMessages).toEqual([]);
     expect(state.details.one?.turns[0]?.items.map((item) => item.id)).toContain("steered");
+  });
+
+  it("preserves dismissedAttentionIds when optimistic.add refreshes a steer message", () => {
+    const message = {
+      id: "steered",
+      threadId: "one",
+      text: "Уточнение",
+      images: [],
+      createdAt: 10,
+      destination: "turn" as const,
+      turnId: "turn",
+    };
+    let state = clientReducer(initialState, { type: "snapshot", snapshot });
+    state = clientReducer(state, {
+      type: "optimistic.add",
+      message: { ...message, dismissedAttentionIds: ["q1"] },
+    });
+    state = clientReducer(state, {
+      type: "optimistic.add",
+      message: { ...message, serverAccepted: true },
+    });
+    expect(state.optimisticMessages.one?.[0]).toMatchObject({
+      id: "steered",
+      serverAccepted: true,
+      dismissedAttentionIds: ["q1"],
+    });
+  });
+
+  it("detects materialized voice messages by both raw jobId and voice:<jobId>", () => {
+    const detail: ThreadDetail = {
+      summary: baseThread,
+      turns: [
+        {
+          ...turn("turn"),
+          items: [
+            {
+              type: "userMessage",
+              id: "voice:job-1",
+              status: "completed",
+              text: "Голосовое сообщение",
+              images: [],
+              timestamp: 10,
+              phase: null,
+            },
+          ],
+        },
+      ],
+      queuedMessages: [],
+      olderTurnsCursor: null,
+    };
+    expect(hasMaterializedVoiceMessage(detail, [], "job-1")).toBe(true);
+    expect(hasMaterializedVoiceMessage(detail, [], "job-2")).toBe(false);
+    expect(
+      hasMaterializedVoiceMessage(
+        undefined,
+        [
+          {
+            id: "voice:job-3",
+            threadId: "one",
+            text: "Голос",
+            images: [],
+            createdAt: 1,
+            destination: "turn",
+            turnId: "turn",
+          },
+        ],
+        "job-3",
+      ),
+    ).toBe(true);
+  });
+
+  it("reconciles steering and voice attention dismissals across threads without sticking on dropped deliveries", () => {
+    const attention = [
+      {
+        id: "q-one",
+        threadId: "one",
+        turnId: "turn",
+        itemId: "item-1",
+        createdAt: 1,
+        kind: "userInput" as const,
+        questions: [],
+        autoResolutionMs: null,
+      },
+      {
+        id: "q-two",
+        threadId: "two",
+        turnId: "turn-2",
+        itemId: "item-2",
+        createdAt: 2,
+        kind: "userInput" as const,
+        questions: [],
+        autoResolutionMs: null,
+      },
+    ];
+    const baseState = {
+      snapshot: { ...snapshot, attention },
+      details: {
+        one: {
+          summary: baseThread,
+          turns: [turn("turn")],
+          queuedMessages: [],
+          olderTurnsCursor: null,
+          version: { instanceId: "legacy", sequence: 10 },
+        },
+        two: {
+          summary: { ...baseThread, id: "two" },
+          turns: [turn("turn-2")],
+          queuedMessages: [],
+          olderTurnsCursor: null,
+          version: { instanceId: "legacy", sequence: 20 },
+        },
+      },
+      optimisticMessages: {},
+      voiceRemovals: {},
+      snapshotEpoch: 2,
+    };
+
+    const steering = reconcileSteeringAttentionDismissals(
+      [
+        {
+          threadId: "one",
+          messageId: "m-dropped",
+          attentionIds: ["q-one"],
+          status: "delivered",
+          tracksOptimistic: true,
+          seenInTrackedMessages: true,
+          deliveredAtSnapshotEpoch: 2,
+          deliveredAtDetailSequence: 10,
+        },
+        {
+          threadId: "two",
+          messageId: "m-expired-epoch",
+          attentionIds: ["q-two"],
+          status: "delivered",
+          tracksOptimistic: false,
+          deliveredAtSnapshotEpoch: 1,
+          deliveredAtDetailSequence: 19,
+        },
+      ],
+      baseState,
+    );
+    expect(steering).toEqual([]);
+
+    const voice = reconcileVoiceAttentionDismissals(
+      {
+        one: {
+          uploadId: "u-1",
+          jobId: null,
+          previousVoiceRemovalJobId: null,
+          attentionIds: ["q-one"],
+          uploading: true,
+          awaitingJob: false,
+        },
+        two: {
+          uploadId: "u-2",
+          jobId: "job-2",
+          previousVoiceRemovalJobId: null,
+          attentionIds: ["q-two"],
+          uploading: false,
+          awaitingJob: false,
+        },
+      },
+      baseState,
+      { one: "Upload failed" },
+    );
+    expect(voice).toEqual({});
+
+    // A fresh retry carrying the stale previousPendingError must survive while uploading,
+    // clear previousPendingError once pending errors clear, and drop if a new error arrives later.
+    const duringStaleError = reconcileVoiceAttentionDismissals(
+      {
+        one: {
+          uploadId: "retry-1",
+          jobId: null,
+          previousVoiceRemovalJobId: null,
+          previousPendingError: "Upload failed",
+          attentionIds: ["q-one"],
+          uploading: true,
+          awaitingJob: false,
+        },
+      },
+      baseState,
+      { one: "Upload failed" },
+    );
+    expect(duringStaleError.one?.attentionIds).toEqual(["q-one"]);
+
+    const afterErrorCleared = reconcileVoiceAttentionDismissals(duringStaleError, baseState, {});
+    expect(afterErrorCleared.one?.previousPendingError).toBeNull();
+
+    const afterNewFailure = reconcileVoiceAttentionDismissals(afterErrorCleared, baseState, {
+      one: "Upload failed",
+    });
+    expect(afterNewFailure).toEqual({});
   });
 
   it("merges transcripts into dirty question answers once, including after a late save acknowledgement", () => {

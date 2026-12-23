@@ -48,10 +48,12 @@ import {
   QUOTA_CONTINUATION_MESSAGE,
 } from "../../claude-server/src/quota-recovery";
 import {
+  classifyGeminiTransientWarningMessage,
   classifyGeminiTurnFailure,
   classifyGeminiWarningMessage,
   GeminiAccountError,
   GeminiAccounts,
+  isGeminiTransientTurnError,
   isTerminalGeminiOAuthError,
   type AccountNativeConnection,
   type GeminiAccountsOptions,
@@ -67,6 +69,7 @@ import {
   createCommandMarkerDirectory,
   isBackgroundFollowUpMessageId,
   isInternalContinuationMessageId,
+  isTransientRetryMessageId,
   isWaitCommand,
   isWaitMessageId,
   publicQueue,
@@ -74,6 +77,7 @@ import {
   readCommandExit,
   readCommandExitSync,
   removeCommandMarkerSync,
+  transientRetryMessageId,
   waitMessageId,
   waitOriginTurnId,
   type CommandWait,
@@ -144,6 +148,7 @@ const TRANSCRIPT_WATCH_BACKGROUND_MS = 60 * 60_000;
 const BACKGROUND_FOLLOW_UP_DELAYS_MS = [15_000, 30_000, 60_000];
 const BACKGROUND_FOLLOW_UP_TTL_MS = 10 * 60_000;
 const BACKGROUND_IDLE_SETTLE_MS = 1_500;
+const TRANSIENT_RETRY_DELAYS_MS = [2_000, 5_000, 10_000];
 const DEFAULT_ROOT_IDLE_RELEASE_MS = 120_000;
 
 export const IMAGE_DELIVERY_CONTEXT = [
@@ -362,6 +367,7 @@ export interface EngineOptions {
   backgroundFollowUpDelaysMs?: number[];
   backgroundFollowUpTtlMs?: number;
   backgroundIdleSettleMs?: number;
+  transientRetryDelaysMs?: number[];
   rootIdleReleaseMs?: number;
   rootWorkingAcpSupportsResume?: boolean | (() => boolean);
 }
@@ -394,6 +400,15 @@ type BackgroundFollowUpChain = {
   startedAt: number;
   expiresAt: number;
   accountId: string;
+};
+
+type TransientRetry = {
+  originTurnId: string;
+  accountId: string;
+  attempt: number;
+  errorDetail: string;
+  timer?: NodeJS.Timeout;
+  dispatching?: boolean;
 };
 
 type AccountClientEntry = {
@@ -462,6 +477,9 @@ export class Engine extends EventEmitter {
   private readonly backgroundFollowUpDelaysMs: number[];
   private readonly backgroundFollowUpTtlMs: number;
   private readonly backgroundIdleSettleMs: number;
+  private readonly transientRetries = new Map<string, TransientRetry>();
+  private readonly transientRetryAttempts = new Map<string, number>();
+  private readonly transientRetryDelaysMs: number[];
   private readonly declinedToolCalls = new Map<string, Set<string>>();
   private readonly journalPrompts = new Map<string, Set<QueuedMessage>>();
   private readonly deliverySnapshot = new DeliverySnapshot();
@@ -489,7 +507,12 @@ export class Engine extends EventEmitter {
   private closing = false;
   private outcomes = new Map<
     string,
-    { status: "failed" | "interrupted"; error?: string; recovery?: TurnQuotaRecovery }
+    {
+      status: "failed" | "interrupted";
+      error?: string;
+      recovery?: TurnQuotaRecovery;
+      transientError?: string;
+    }
   >();
   private replaying = new Set<string>();
   private readonly replayGuards = new Map<string, SessionReplayGuard>();
@@ -543,6 +566,9 @@ export class Engine extends EventEmitter {
       : [...BACKGROUND_FOLLOW_UP_DELAYS_MS];
     this.backgroundFollowUpTtlMs = options.backgroundFollowUpTtlMs ?? BACKGROUND_FOLLOW_UP_TTL_MS;
     this.backgroundIdleSettleMs = options.backgroundIdleSettleMs ?? BACKGROUND_IDLE_SETTLE_MS;
+    this.transientRetryDelaysMs = options.transientRetryDelaysMs
+      ? [...options.transientRetryDelaysMs]
+      : [...TRANSIENT_RETRY_DELAYS_MS];
     this.rootIdleReleaseMs = Math.max(0, options.rootIdleReleaseMs ?? DEFAULT_ROOT_IDLE_RELEASE_MS);
     this.rootWorkingAcpResumeCheck =
       typeof options.rootWorkingAcpSupportsResume === "function"
@@ -644,6 +670,7 @@ export class Engine extends EventEmitter {
               this.settingThreads.has(id) ||
               thread.commandWait ||
               this.backgroundFollowUps.has(id) ||
+              this.transientRetries.has(id) ||
               current.id === recovery.failedAccountId
             ) {
               continue;
@@ -660,7 +687,8 @@ export class Engine extends EventEmitter {
             !thread.detail.summary.archived &&
             !this.active.has(id) &&
             !thread.commandWait &&
-            !this.backgroundFollowUps.has(id)
+            !this.backgroundFollowUps.has(id) &&
+            !this.transientRetries.has(id)
           ) {
             this.recoverQuota(id);
           }
@@ -704,6 +732,9 @@ export class Engine extends EventEmitter {
     }
     for (const followUp of this.backgroundFollowUps.values()) {
       if (followUp.accountId === accountId) return true;
+    }
+    for (const retry of this.transientRetries.values()) {
+      if (retry.accountId === accountId) return true;
     }
     return this.changingAccounts.has(accountId);
   }
@@ -929,6 +960,10 @@ export class Engine extends EventEmitter {
     return this.backgroundFollowUps.size !== 0;
   }
 
+  get hasPendingTransientRetries() {
+    return this.transientRetries.size !== 0;
+  }
+
   hasActiveRuns(projectId?: string): boolean {
     for (const [id, thread] of Object.entries(this.data.threads)) {
       if (projectId !== undefined && thread.detail.summary.projectId !== projectId) continue;
@@ -936,6 +971,7 @@ export class Engine extends EventEmitter {
         thread.detail.summary.currentTurnId ||
         thread.commandWait ||
         this.backgroundFollowUps.has(id) ||
+        this.transientRetries.has(id) ||
         this.backgroundDispatches.has(id)
       ) {
         return true;
@@ -1065,7 +1101,8 @@ export class Engine extends EventEmitter {
       this.discardCommandWait(id, { state: "cancelled", reason: "archived" });
     const cancelledFollowUp =
       Boolean(patch.archived) && this.discardBackgroundFollowUp(id, "interrupted");
-    if (cancelledWait || cancelledFollowUp) this.accountActivityChanged();
+    const cancelledRetry = Boolean(patch.archived) && this.discardTransientRetry(id, "interrupted");
+    if (cancelledWait || cancelledFollowUp || cancelledRetry) this.accountActivityChanged();
     if (patch.projectId !== undefined) {
       if (patch.projectId !== null) this.project(patch.projectId);
       summary.projectId = patch.projectId;
@@ -1081,7 +1118,8 @@ export class Engine extends EventEmitter {
       this.activeCount ||
       this.requests.size ||
       this.hasPendingCommandWaits ||
-      this.hasPendingBackgroundFollowUps
+      this.hasPendingBackgroundFollowUps ||
+      this.hasPendingTransientRetries
     )
       throw new AppError("Сначала дождитесь завершения задач.", 409, "conflict");
   }
@@ -1117,7 +1155,9 @@ export class Engine extends EventEmitter {
     // The composer needs a turn reference to offer Stop. Keep the reference in
     // the projection so ACP and journal dispatch still start a separate turn.
     const pendingTurnId =
-      thread.commandWait?.turnId ?? this.backgroundFollowUps.get(id)?.originTurnId;
+      thread.commandWait?.turnId ??
+      this.backgroundFollowUps.get(id)?.originTurnId ??
+      this.transientRetries.get(id)?.originTurnId;
     if (summary.state === "running" && !summary.currentTurnId && pendingTurnId)
       return {
         ...summary,
@@ -1868,6 +1908,13 @@ export class Engine extends EventEmitter {
     for (const [id, followUp] of [...this.backgroundFollowUps]) {
       if (followUp.accountId === accountId) {
         this.discardBackgroundFollowUp(id, "interrupted");
+        this.changed(id);
+        void this.saveThread(id).catch(() => this.emit("storageError"));
+      }
+    }
+    for (const [id, retry] of [...this.transientRetries]) {
+      if (retry.accountId === accountId) {
+        this.discardTransientRetry(id, "interrupted");
         this.changed(id);
         void this.saveThread(id).catch(() => this.emit("storageError"));
       }
@@ -2768,6 +2815,210 @@ export class Engine extends EventEmitter {
     }
   }
 
+  private clearTransientRetryTimer(retry: TransientRetry) {
+    if (retry.timer) {
+      clearTimeout(retry.timer);
+      retry.timer = undefined;
+    }
+  }
+
+  private discardTransientRetry(id: string, finalState?: "failed" | "interrupted"): boolean {
+    const retry = this.transientRetries.get(id);
+    this.transientRetryAttempts.delete(id);
+    if (!retry) return false;
+    this.clearTransientRetryTimer(retry);
+    this.transientRetries.delete(id);
+    const thread = this.data.threads[id];
+    if (!thread) return true;
+    const detail = thread.detail;
+    if (
+      detail.queuedMessages.some(
+        (message) => isTransientRetryMessageId(message.id) && message.status === "queued",
+      )
+    ) {
+      detail.queuedMessages = detail.queuedMessages.filter(
+        (message) => !(isTransientRetryMessageId(message.id) && message.status === "queued"),
+      );
+      detail.summary.queuedMessageCount = detail.queuedMessages.filter(
+        (message) =>
+          message.deliveryMode !== "steer" && !isInternalContinuationMessageId(message.id),
+      ).length;
+    }
+    if (
+      finalState &&
+      !detail.summary.currentTurnId &&
+      !thread.commandWait &&
+      !this.backgroundFollowUps.has(id)
+    ) {
+      detail.summary.state = finalState;
+      detail.summary.currentTurnId = null;
+      detail.summary.updatedAt = Date.now();
+      detail.summary.unread = true;
+      detail.summary.unseen = true;
+    }
+    return true;
+  }
+
+  private transientFailureMessage(detail: string): string {
+    const trimmed = detail.trim();
+    const suffix = trimmed ? ` (${trimmed})` : "";
+    return this.transientRetryDelaysMs.length > 0
+      ? `Временная ошибка API Gemini не исчезла после автоматических повторов${suffix}. Отправьте сообщение, чтобы продолжить.`
+      : `Запрос прерван временной ошибкой API Gemini${suffix}. Отправьте сообщение, чтобы продолжить.`;
+  }
+
+  private transientRetryPrompt(errorDetail: string, attempt: number, maxAttempts: number): string {
+    return (
+      `[GeminiNest] The previous turn was interrupted by a transient backend error (${errorDetail}). ` +
+      `Continue the task from where you stopped without repeating already completed work ` +
+      `(automatic retry ${attempt}/${maxAttempts}).`
+    );
+  }
+
+  private failTransientRetry(id: string, retry: TransientRetry): Promise<void> | undefined {
+    const thread = this.data.threads[id];
+    const errorMessage = this.transientFailureMessage(retry.errorDetail);
+    if (this.transientRetries.get(id) === retry) {
+      this.clearTransientRetryTimer(retry);
+      this.transientRetries.delete(id);
+    }
+    this.transientRetryAttempts.delete(id);
+    if (
+      !thread ||
+      this.closing ||
+      this.active.has(id) ||
+      thread.commandWait ||
+      this.backgroundFollowUps.has(id) ||
+      this.transientRetries.has(id)
+    ) {
+      return undefined;
+    }
+    const detail = thread.detail;
+    const originIndex = detail.turns.findIndex((candidate) => candidate.id === retry.originTurnId);
+    let completionTurn: TurnView | undefined;
+    if (originIndex >= 0) {
+      const origin = detail.turns[originIndex]!;
+      const updatedTurn: TurnView = {
+        ...origin,
+        status: "failed",
+        completedAt: origin.completedAt ?? Date.now(),
+        items: [
+          ...origin.items,
+          { type: "error", id: randomUUID(), status: "failed", message: errorMessage },
+        ],
+      };
+      detail.turns[originIndex] = updatedTurn;
+      completionTurn = updatedTurn;
+      if (originIndex !== detail.turns.length - 1) {
+        this.publish({ type: "turn.replaced", threadId: id, turn: publicTurn(updatedTurn) });
+      }
+    }
+    if (!detail.summary.currentTurnId) {
+      detail.summary.state = "failed";
+      detail.summary.currentTurnId = null;
+      detail.summary.updatedAt = Date.now();
+      detail.summary.unread = true;
+      detail.summary.unseen = true;
+    }
+    this.accountActivityChanged();
+    if (this.workerSummaryProvider?.(id).workerCompletionNotification === undefined) {
+      return undefined;
+    }
+    const targetId = completionTurn?.id ?? retry.originTurnId;
+    const completedAt = completionTurn?.completedAt ?? Date.now();
+    const inputIds =
+      completionTurn?.items.filter((item) => item.type === "userMessage").map(({ id }) => id) ?? [];
+    return this.onWorkerCompletion?.(id, {
+      id: targetId,
+      completedAt,
+      completed: false,
+      inputIds: inputIds.length ? inputIds : [targetId],
+    });
+  }
+
+  private scheduleTransientRetry(
+    id: string,
+    originTurnId: string,
+    accountId: string,
+    errorDetail: string,
+  ): boolean {
+    const maxAttempts = this.transientRetryDelaysMs.length;
+    const attempt = this.transientRetryAttempts.get(id) ?? 0;
+    if (maxAttempts === 0 || attempt >= maxAttempts) return false;
+    const delayMs = Math.max(0, this.transientRetryDelaysMs[attempt]!);
+    const retry: TransientRetry = {
+      originTurnId,
+      accountId,
+      attempt,
+      errorDetail,
+    };
+    const existing = this.transientRetries.get(id);
+    if (existing) this.clearTransientRetryTimer(existing);
+    retry.timer = setTimeout(() => {
+      retry.timer = undefined;
+      void this.runTransientRetry(id, retry);
+    }, delayMs);
+    retry.timer.unref?.();
+    this.transientRetries.set(id, retry);
+    return true;
+  }
+
+  private async runTransientRetry(id: string, retry: TransientRetry) {
+    const thread = this.data.threads[id];
+    if (this.transientRetries.get(id) !== retry || retry.dispatching) return;
+    if (this.closedOrStopping || !thread || thread.detail.summary.archived || thread.commandWait) {
+      if (thread && !this.closing && !thread.commandWait && !thread.detail.summary.archived) {
+        const completion = this.failTransientRetry(id, retry);
+        this.changed(id);
+        await (completion ? completion.then(() => this.saveThread(id)) : this.saveThread(id)).catch(
+          () => this.emit("storageError"),
+        );
+      } else {
+        this.discardTransientRetry(id);
+      }
+      return;
+    }
+    if (this.active.has(id) || this.admissions.has(id) || this.settingThreads.has(id)) {
+      retry.timer = setTimeout(() => {
+        retry.timer = undefined;
+        void this.runTransientRetry(id, retry);
+      }, 100);
+      retry.timer.unref?.();
+      return;
+    }
+
+    const maxAttempts = this.transientRetryDelaysMs.length;
+    const nextAttempt = retry.attempt + 1;
+    retry.dispatching = true;
+    const prompt = this.transientRetryPrompt(retry.errorDetail, nextAttempt, maxAttempts);
+    const clientMessageId = transientRetryMessageId(randomUUID());
+    try {
+      await this.admission(id, async () => {
+        if (
+          this.closedOrStopping ||
+          this.transientRetries.get(id) !== retry ||
+          this.active.has(id) ||
+          thread.commandWait ||
+          thread.detail.summary.archived
+        ) {
+          return;
+        }
+        this.transientRetryAttempts.set(id, nextAttempt);
+        await this.admit(id, { clientMessageId, input: prompt }, true, {
+          forcedAccountId: retry.accountId,
+          isContinuation: true,
+          transientRetry: true,
+        });
+      });
+    } catch {
+      const completion = this.failTransientRetry(id, retry);
+      this.changed(id);
+      await (completion ? completion.then(() => this.saveThread(id)) : this.saveThread(id)).catch(
+        () => this.emit("storageError"),
+      );
+    }
+  }
+
   private resolveTargetAccountId(thread: StoredThread, forcedAccountId?: string): string {
     if (forcedAccountId) return forcedAccountId;
     const threadId = thread.detail.summary.id;
@@ -3326,6 +3577,7 @@ export class Engine extends EventEmitter {
       isContinuation?: boolean;
       commandWait?: { wait: CommandWait; exitCode?: number };
       backgroundFollowUp?: boolean;
+      transientRetry?: boolean;
       timing?: SendTiming;
       nonBlocking?: boolean;
     } = {},
@@ -3337,7 +3589,8 @@ export class Engine extends EventEmitter {
     text(clientId, "clientMessageId", 200);
     if (
       (!options.commandWait && isWaitMessageId(clientId)) ||
-      (!options.backgroundFollowUp && isBackgroundFollowUpMessageId(clientId))
+      (!options.backgroundFollowUp && isBackgroundFollowUpMessageId(clientId)) ||
+      (!options.transientRetry && isTransientRetryMessageId(clientId))
     )
       throw new AppError("Reserved client message ID");
     if (
@@ -3395,7 +3648,10 @@ export class Engine extends EventEmitter {
     let quotaRecoveryCancelled = false;
     if (!options.isContinuation) {
       this.accounts.markUserWork();
-      if (this.discardBackgroundFollowUp(id)) {
+      const discardedFollowUp = this.discardBackgroundFollowUp(id);
+      const discardedRetry = this.discardTransientRetry(id);
+      this.transientRetryAttempts.delete(id);
+      if (discardedFollowUp || discardedRetry) {
         cancelledFollowUpForUser = true;
         if (
           !thread.detail.summary.currentTurnId &&
@@ -3663,6 +3919,9 @@ export class Engine extends EventEmitter {
         updatedAt,
         current,
       );
+      if ([...this.requests.values()].some((request) => request.attention.threadId === id)) {
+        detail.summary.state = "needsAttention";
+      }
       if (journaled) {
         if (receipt) {
           receipt.message.status = "dispatching";
@@ -3678,6 +3937,11 @@ export class Engine extends EventEmitter {
       if (pendingFollowUp) {
         this.clearBackgroundFollowUpTimer(pendingFollowUp);
         this.backgroundFollowUps.delete(id);
+      }
+      const pendingRetry = this.transientRetries.get(id);
+      if (pendingRetry) {
+        this.clearTransientRetryTimer(pendingRetry);
+        this.transientRetries.delete(id);
       }
       this.clearRootIdleTimer(entry.accountId);
       this.activeAccount.set(id, entry.accountId);
@@ -3810,6 +4074,9 @@ export class Engine extends EventEmitter {
       { sessionId: thread.nativeId, prompt },
       0,
     );
+    if (!commandWait && !isInternalContinuationMessageId(message.id)) {
+      this.dismissPendingQuestions(id);
+    }
     if (deliveredWorkerMemoryHash !== undefined)
       this.pendingWorkerMemoryHashes.set(id, deliveredWorkerMemoryHash);
     if (continuation) {
@@ -3866,6 +4133,16 @@ export class Engine extends EventEmitter {
           !this.closing &&
           !thread.detail.summary.archived &&
           this.outcomes.get(id)?.status !== "interrupted";
+        const transientError =
+          !commandWait &&
+          failure === null &&
+          !this.closing &&
+          !thread.detail.summary.archived &&
+          this.outcomes.get(id)?.status !== "interrupted" &&
+          isGeminiTransientTurnError(error)
+            ? (error instanceof Error ? error.message : String(error)).trim() ||
+              "Temporary Gemini API error"
+            : undefined;
         this.completePrompt(
           id,
           turnId,
@@ -3874,7 +4151,9 @@ export class Engine extends EventEmitter {
             ? undefined
             : shouldRecover
               ? this.quotaFailureMessage(failure, autoSwitch)
-              : "Gemini не завершил запрос. Проверьте вход, прокси и доступ к модели. Запрос автоматически не повторялся.",
+              : transientError
+                ? undefined
+                : "Gemini не завершил запрос. Проверьте вход, прокси и доступ к модели. Запрос автоматически не повторялся.",
           shouldRecover
             ? {
                 failedAccountId,
@@ -3885,6 +4164,9 @@ export class Engine extends EventEmitter {
                   : {}),
               }
             : undefined,
+          false,
+          false,
+          transientError,
         );
       },
     );
@@ -3924,6 +4206,7 @@ export class Engine extends EventEmitter {
     recovery?: TurnQuotaRecovery,
     endedNormally = false,
     clearInitialWorkerContext = false,
+    transientError?: string,
   ) {
     if (!this.active.has(id) || this.thread(id).detail.summary.currentTurnId !== turnId) return;
     if (status !== "completed") {
@@ -3933,6 +4216,11 @@ export class Engine extends EventEmitter {
           status,
           error,
           ...(recovery ? { recovery } : existing?.recovery ? { recovery: existing.recovery } : {}),
+          ...(transientError
+            ? { transientError }
+            : existing?.transientError
+              ? { transientError: existing.transientError }
+              : {}),
         });
       }
     }
@@ -3944,6 +4232,10 @@ export class Engine extends EventEmitter {
       const effectiveError = outcome?.error ?? error;
       const effectiveRecovery =
         effectiveStatus === "failed" ? (outcome?.recovery ?? recovery) : undefined;
+      const effectiveTransientError =
+        effectiveStatus === "failed" && !effectiveRecovery
+          ? (outcome?.transientError ?? transientError)
+          : undefined;
       this.finish(
         id,
         effectiveStatus,
@@ -3951,6 +4243,7 @@ export class Engine extends EventEmitter {
         endedNormally,
         effectiveRecovery,
         clearInitialWorkerContext,
+        effectiveTransientError,
       );
     }
   }
@@ -4065,6 +4358,7 @@ export class Engine extends EventEmitter {
       thread.detail.summary.archived ||
       thread.commandWait ||
       this.backgroundFollowUps.has(id) ||
+      this.transientRetries.has(id) ||
       thread.quotaRecovery?.continuationId !== recovery.continuationId ||
       recovery.state !== "resuming"
     ) {
@@ -4120,6 +4414,7 @@ export class Engine extends EventEmitter {
       this.active.has(id) ||
       thread.commandWait ||
       this.backgroundFollowUps.has(id) ||
+      this.transientRetries.has(id) ||
       targetAccountId === recovery.failedAccountId
     ) {
       return;
@@ -4160,6 +4455,7 @@ export class Engine extends EventEmitter {
       this.active.has(id) ||
       thread.commandWait ||
       this.backgroundFollowUps.has(id) ||
+      this.transientRetries.has(id) ||
       !["pending", "waiting", "resuming"].includes(recovery.state)
     ) {
       return;
@@ -4188,6 +4484,7 @@ export class Engine extends EventEmitter {
       !thread.detail.summary.archived &&
       !thread.commandWait &&
       !this.backgroundFollowUps.has(id) &&
+      !this.transientRetries.has(id) &&
       !this.manualRecoveries.has(id) &&
       this.data.threads[id]?.quotaRecovery?.continuationId === recovery.continuationId &&
       ["pending", "waiting", "resuming"].includes(this.data.threads[id]!.quotaRecovery!.state);
@@ -4342,6 +4639,7 @@ export class Engine extends EventEmitter {
     endedNormally = false,
     recovery?: TurnQuotaRecovery,
     clearInitialWorkerContext = false,
+    transientError?: string,
   ) {
     this.active.delete(id);
     this.commandWaitPrompts.delete(id);
@@ -4418,6 +4716,8 @@ export class Engine extends EventEmitter {
     }
     const commandWaiting = thread.commandWait?.expiresAt !== undefined;
     let waitingWarning: TurnQuotaRecovery | undefined;
+    let transientErrorDetail: string | undefined =
+      status === "failed" && !recovery ? transientError : undefined;
     if (
       status === "completed" &&
       endedNormally &&
@@ -4453,7 +4753,44 @@ export class Engine extends EventEmitter {
           error = this.quotaFailureMessage(warning.reason, this.accounts.status().autoSwitch);
           recovery = warningInfo;
         }
+      } else if (lastAgent && lastAgent.type === "agentMessage") {
+        const transientWarning = classifyGeminiTransientWarningMessage(lastAgent.text);
+        if (transientWarning) {
+          transientErrorDetail = transientWarning.summary;
+        }
       }
+    }
+    if (
+      transientErrorDetail &&
+      !this.closedOrStopping &&
+      !detail.summary.archived &&
+      !commandWaiting &&
+      !waitingWarning &&
+      !recovery &&
+      turn &&
+      ownerAccountId
+    ) {
+      const scheduled = this.scheduleTransientRetry(
+        id,
+        turn.id,
+        ownerAccountId,
+        transientErrorDetail,
+      );
+      if (!scheduled) {
+        this.transientRetryAttempts.delete(id);
+        status = "failed";
+        error = this.transientFailureMessage(transientErrorDetail);
+      }
+    } else if (transientErrorDetail) {
+      this.transientRetryAttempts.delete(id);
+      if (!commandWaiting && status === "completed") {
+        status = "failed";
+        error = this.transientFailureMessage(transientErrorDetail);
+      } else if (status === "failed" && !error) {
+        error = this.transientFailureMessage(transientErrorDetail);
+      }
+    } else if (status === "completed" && endedNormally && !waitingWarning && !recovery) {
+      this.transientRetryAttempts.delete(id);
     }
     const hasQueuedUserMessages = detail.queuedMessages.some(
       (m) => m.status === "queued" && !m.deliveryError && !isInternalContinuationMessageId(m.id),
@@ -4466,6 +4803,7 @@ export class Engine extends EventEmitter {
       !thread.commandWait &&
       !waitingWarning &&
       !recovery &&
+      !transientErrorDetail &&
       !hasQueuedUserMessages &&
       turn &&
       ownerAccountId &&
@@ -4487,7 +4825,8 @@ export class Engine extends EventEmitter {
         );
       }
     }
-    const waiting = commandWaiting || this.backgroundFollowUps.has(id);
+    const transientRetrying = this.transientRetries.has(id);
+    const waiting = commandWaiting || this.backgroundFollowUps.has(id) || transientRetrying;
     if (clearInitialWorkerContext && status === "completed") {
       thread.initialWorkerContext = null;
     }
@@ -4550,6 +4889,7 @@ export class Engine extends EventEmitter {
       status === "completed" &&
       endedNormally &&
       !this.closing &&
+      !transientRetrying &&
       turn &&
       thread.nativeId &&
       !thread.commandWait &&
@@ -4588,6 +4928,7 @@ export class Engine extends EventEmitter {
       );
     }
     const completion =
+      !transientRetrying &&
       turn?.completedAt != null &&
       this.workerSummaryProvider?.(id).workerCompletionNotification !== undefined
         ? this.onWorkerCompletion?.(id, {
@@ -4601,7 +4942,7 @@ export class Engine extends EventEmitter {
     const afterAccount = waitingAccountTask ? saved.then(() => waitingAccountTask) : saved;
     void afterAccount
       .then(async () => {
-        if (status !== "completed" || this.closing) return;
+        if (status !== "completed" || transientRetrying || this.closing) return;
         const next = detail.queuedMessages.find(
           (m) =>
             m.status === "queued" && !m.deliveryError && !isInternalContinuationMessageId(m.id),
@@ -5374,6 +5715,34 @@ export class Engine extends EventEmitter {
     if (saveThreadNeeded) void this.saveThread(threadId).catch(() => this.emit("storageError"));
   }
 
+  private dismissPendingQuestions(id: string) {
+    let dismissed = false;
+    for (const [key, request] of [...this.requests.entries()]) {
+      if (request.attention.threadId !== id) continue;
+      if (
+        request.attention.kind !== "userInput" &&
+        !(request.attention.kind === "elicitation" && request.attention.mode === "form")
+      ) {
+        continue;
+      }
+      request.resolve({ action: "decline", content: null });
+      this.requests.delete(key);
+      this.clearUserInputDraft(key);
+      this.publish({ type: "attention.removed", attentionId: key });
+      dismissed = true;
+    }
+    if (dismissed) {
+      const thread = this.data.threads[id];
+      if (thread && thread.detail.summary.state === "needsAttention") {
+        thread.detail.summary.state = [...this.requests.values()].some(
+          (r) => r.attention.threadId === id,
+        )
+          ? "needsAttention"
+          : "running";
+      }
+    }
+  }
+
   private clearRequests(id: string) {
     for (const [key, request] of [...this.requests.entries()])
       if (request.attention.threadId === id) {
@@ -5402,7 +5771,8 @@ export class Engine extends EventEmitter {
     }
     const cancelledWait = this.discardCommandWait(id, { state: "cancelled", reason: "stopped" });
     const cancelledFollowUp = this.discardBackgroundFollowUp(id, "interrupted");
-    if (cancelledWait || cancelledFollowUp) {
+    const cancelledRetry = this.discardTransientRetry(id, "interrupted");
+    if (cancelledWait || cancelledFollowUp || cancelledRetry) {
       this.changed(id);
       this.accountActivityChanged();
     }
@@ -5413,7 +5783,7 @@ export class Engine extends EventEmitter {
       const entry = ownerId ? this.clients.get(ownerId) : undefined;
       entry?.client.notify("session/cancel", { sessionId: thread.nativeId });
     }
-    if (cancelledWait || cancelledFollowUp) await this.saveThread(id);
+    if (cancelledWait || cancelledFollowUp || cancelledRetry) await this.saveThread(id);
   }
 
   sendQueued(id: string, messageId: string, onlyWhenIdle = false, timing?: SendTiming) {
@@ -5433,7 +5803,10 @@ export class Engine extends EventEmitter {
         );
       let cancelledFollowUpForUser = false;
       if (!onlyWhenIdle) {
-        if (this.discardBackgroundFollowUp(id)) {
+        const discardedFollowUp = this.discardBackgroundFollowUp(id);
+        const discardedRetry = this.discardTransientRetry(id);
+        this.transientRetryAttempts.delete(id);
+        if (discardedFollowUp || discardedRetry) {
           cancelledFollowUpForUser = true;
           if (
             !thread.detail.summary.currentTurnId &&
@@ -5483,6 +5856,10 @@ export class Engine extends EventEmitter {
       this.discardBackgroundFollowUp(id, "interrupted");
     }
     this.backgroundFollowUpChains.clear();
+    for (const id of [...this.transientRetries.keys()]) {
+      this.discardTransientRetry(id, "interrupted");
+    }
+    this.transientRetryAttempts.clear();
     this.declinedToolCalls.clear();
     if (this.transcriptWatchTimer) clearTimeout(this.transcriptWatchTimer);
     this.transcriptWatchTimer = undefined;

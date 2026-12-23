@@ -2479,6 +2479,7 @@ export class UiService extends EventEmitter {
       if (snapshot) this.owners.set(id, snapshot);
       const receipt = snapshot?.commands.find((item) => item.requestId === message.id);
       if (receipt && receipt.status !== "unknown") {
+        if (message.deliveryMode === "steer") await this.skipQuestions(id);
         if (receipt.status === "completed" || message.deliveryMode !== "steer")
           await this.accepted(id, message.id);
         await this.attach(id).catch(() => undefined);
@@ -2513,8 +2514,11 @@ export class UiService extends EventEmitter {
    */
   private async skipQuestions(id: string): Promise<void> {
     const questions =
-      this.owners.get(id)?.pendingRequests.filter((item) => item.toolName === "AskUserQuestion") ??
-      [];
+      this.owners
+        .get(id)
+        ?.pendingRequests.filter(
+          (item) => item.toolName === "AskUserQuestion" || item.kind === "userQuestion",
+        ) ?? [];
     for (const request of questions) {
       try {
         await this.manager.command(id, "respond", {

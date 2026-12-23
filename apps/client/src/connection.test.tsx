@@ -2291,6 +2291,262 @@ describe("ConnectionProvider", () => {
     expect(screen.getByRole("status")).toHaveTextContent("ok");
     view.unmount();
   });
+
+  it("preserves steering and voice attention dismissals across child remounts and clears them on instance reset or settings change", async () => {
+    const attention = [
+      {
+        id: "q-1",
+        threadId: "thread",
+        turnId: "turn",
+        itemId: "question",
+        createdAt: 1,
+        kind: "userInput" as const,
+        questions: [],
+        autoResolutionMs: null,
+      },
+    ];
+    let currentSnapshot: AppSnapshot = { ...snapshot(1), attention };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response(JSON.stringify(currentSnapshot))),
+    );
+    vi.stubGlobal("WebSocket", FakeWebSocket);
+
+    let latest: ReturnType<typeof useConnection> | undefined;
+    function DismissalProbe({
+      onConnection,
+    }: {
+      onConnection(value: ReturnType<typeof useConnection>): void;
+    }) {
+      const conn = useConnection();
+      onConnection(conn);
+      return (
+        <div>
+          <span data-testid="steering-count">{conn.steeringAttentionDismissals?.length ?? 0}</span>
+          <span data-testid="voice-count">
+            {Object.keys(conn.voiceAttentionDismissals ?? {}).length}
+          </span>
+        </div>
+      );
+    }
+
+    const settingsA = { baseUrl: "https://codexnest.example", token: "token-a" };
+    const settingsB = { baseUrl: "https://codexnest.example", token: "token-b" };
+    const renderTree = (settings: typeof settingsA, showChild: boolean) => (
+      <ConnectionProvider settings={settings}>
+        {showChild && <DismissalProbe onConnection={(value) => (latest = value)} />}
+      </ConnectionProvider>
+    );
+
+    const view = render(renderTree(settingsA, true));
+    act(() => {
+      const socket = FakeWebSocket.instances.at(-1)!;
+      socket.open();
+      socket.receive({ type: "snapshot", snapshot: currentSnapshot });
+    });
+    await waitFor(() => expect(latest?.state.snapshot?.attention).toHaveLength(1));
+
+    act(() => {
+      latest!.setSteeringAttentionDismissals!([
+        {
+          threadId: "thread",
+          messageId: "m-1",
+          attentionIds: ["q-1"],
+          status: "inFlight",
+          tracksOptimistic: true,
+        },
+      ]);
+      latest!.setVoiceAttentionDismissals!({
+        thread: {
+          uploadId: "v-1",
+          jobId: null,
+          previousVoiceRemovalJobId: null,
+          attentionIds: ["q-1"],
+          uploading: true,
+          awaitingJob: false,
+        },
+      });
+    });
+    expect(screen.getByTestId("steering-count")).toHaveTextContent("1");
+    expect(screen.getByTestId("voice-count")).toHaveTextContent("1");
+
+    // Unmount and remount child consumer (simulates ThreadPage route key change).
+    view.rerender(renderTree(settingsA, false));
+    view.rerender(renderTree(settingsA, true));
+    expect(screen.getByTestId("steering-count")).toHaveTextContent("1");
+    expect(screen.getByTestId("voice-count")).toHaveTextContent("1");
+
+    // Switching connection settings resets dismissals.
+    currentSnapshot = { ...snapshot(2), instanceId: "server-instance-2", attention };
+    view.rerender(renderTree(settingsB, true));
+    act(() => {
+      const socket = FakeWebSocket.instances.at(-1)!;
+      socket.open();
+      socket.receive({ type: "snapshot", snapshot: currentSnapshot });
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId("steering-count")).toHaveTextContent("0");
+      expect(screen.getByTestId("voice-count")).toHaveTextContent("0");
+    });
+    view.unmount();
+  });
+
+  it("clears stale pendingVoiceRecordingErrors synchronously on retry so voiceAttentionDismissals survive listPendingVoiceRecordings", async () => {
+    const attention = [
+      {
+        id: "q-retry",
+        threadId: "thread",
+        turnId: "turn",
+        itemId: "question",
+        createdAt: 1,
+        kind: "userInput" as const,
+        questions: [],
+        autoResolutionMs: null,
+      },
+    ];
+    const failedRecording: PendingVoiceRecording = {
+      id: "rec-retry",
+      connectionKey: "https://codexnest.example|token",
+      threadId: "thread",
+      audio: new Blob(["audio"], { type: "audio/webm" }),
+      durationMs: 1200,
+      mode: "steer",
+      selectionStart: 0,
+      selectionEnd: 0,
+      draftUpdatedAt: null,
+      localDraftUpdatedAt: 1,
+      draft: { input: "", images: [], goalMode: false, annotations: [] },
+      createdAt: 1,
+      attempts: 1,
+      lastError: "Upload failed",
+    };
+    const pendingList = deferred<PendingVoiceRecording[]>();
+    let interceptRetryList = false;
+    listPendingVoiceRecordings.mockImplementation(() =>
+      interceptRetryList ? pendingList.promise : Promise.resolve([failedRecording]),
+    );
+    const voiceJob = {
+      id: "rec-retry",
+      threadId: "thread",
+      mode: "steer" as const,
+      status: "transcribing" as const,
+      createdAt: 2,
+      startedAt: 2,
+      audioDurationMs: 1200,
+      estimatedTotalSeconds: null,
+      error: null,
+    };
+    let rejectInitialRecovery = true;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = new URL(typeof input === "string" ? input : input.toString());
+        if (rejectInitialRecovery) {
+          return new Response(JSON.stringify({ error: { message: "Upload failed" } }), {
+            status: 500,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        if (url.pathname.endsWith("/draft")) {
+          return new Response(JSON.stringify({ updatedAt: 10 }), {
+            headers: { "content-type": "application/json" },
+          });
+        }
+        if (url.pathname.endsWith("/voice-transcriptions")) {
+          return new Response(JSON.stringify({ job: voiceJob }), {
+            headers: { "content-type": "application/json" },
+          });
+        }
+        return new Response(JSON.stringify({ ...snapshot(1), attention }), {
+          headers: { "content-type": "application/json" },
+        });
+      }),
+    );
+    vi.stubGlobal("WebSocket", FakeWebSocket);
+
+    let latest: ReturnType<typeof useConnection> | undefined;
+    function RetryProbe({
+      onConnection,
+    }: {
+      onConnection(value: ReturnType<typeof useConnection>): void;
+    }) {
+      const conn = useConnection();
+      onConnection(conn);
+      return (
+        <div>
+          <span data-testid="voice-dismissals">
+            {Object.keys(conn.voiceAttentionDismissals ?? {}).length}
+          </span>
+          <span data-testid="voice-error">{conn.pendingVoiceRecordingErrors.thread ?? ""}</span>
+        </div>
+      );
+    }
+
+    const view = render(
+      <ConnectionProvider settings={{ baseUrl: "https://codexnest.example", token: "token" }}>
+        <RetryProbe onConnection={(value) => (latest = value)} />
+      </ConnectionProvider>,
+    );
+    act(() => {
+      const socket = FakeWebSocket.instances.at(-1)!;
+      socket.open();
+      socket.receive({ type: "snapshot", snapshot: { ...snapshot(1), attention } });
+    });
+    await waitFor(() =>
+      expect(screen.getByTestId("voice-error")).toHaveTextContent("Upload failed"),
+    );
+
+    rejectInitialRecovery = false;
+    interceptRetryList = true;
+    let retryPromise!: Promise<void>;
+    act(() => {
+      latest!.setVoiceAttentionDismissals!({
+        thread: {
+          uploadId: "retry:1",
+          jobId: null,
+          previousVoiceRemovalJobId: null,
+          previousPendingError: latest!.pendingVoiceRecordingErrors.thread ?? null,
+          attentionIds: ["q-retry"],
+          uploading: true,
+          awaitingJob: false,
+        },
+      });
+      retryPromise = latest!.retryPendingVoiceRecording({
+        threadId: "thread",
+        mode: "steer",
+        draft: { input: "", images: [], goalMode: false, annotations: [] },
+        draftUpdatedAt: null,
+      });
+    });
+
+    // While listPendingVoiceRecordings is still pending, stale error is cleared and dismissal stays alive.
+    expect(screen.getByTestId("voice-error")).toHaveTextContent("");
+    expect(screen.getByTestId("voice-dismissals")).toHaveTextContent("1");
+
+    await act(async () => {
+      pendingList.resolve([failedRecording]);
+      await retryPromise;
+      latest!.setVoiceAttentionDismissals!((current) => {
+        const existing = current.thread;
+        if (!existing) return current;
+        return {
+          ...current,
+          thread: { ...existing, uploading: false, awaitingJob: true, previousPendingError: null },
+        };
+      });
+    });
+
+    // After acceptance into voiceJob (transcribing), dismissal remains bound and active.
+    await waitFor(() =>
+      expect(latest!.voiceAttentionDismissals?.thread).toMatchObject({
+        jobId: "rec-retry",
+        uploading: false,
+        awaitingJob: false,
+      }),
+    );
+    expect(screen.getByTestId("voice-dismissals")).toHaveTextContent("1");
+    view.unmount();
+  });
 });
 
 function snapshot(sequence: number, threads: ThreadSummary[] = [summary]): AppSnapshot {

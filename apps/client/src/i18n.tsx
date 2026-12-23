@@ -1306,6 +1306,7 @@ const ENGLISH: Record<string, string> = {
   "Создаём…": "Creating…",
   Создать: "Create",
   Отмена: "Cancel",
+  "Найти папку": "Find a folder",
   Папки: "Folders",
   "Получаем папки с сервера…": "Loading folders from the server…",
   "Скрытые папки не показаны": "Hidden folders are not shown",

@@ -59,7 +59,203 @@ export type OptimisticMessage = PastedText & {
   deliveryError?: QueuedMessage["deliveryError"];
   serverAccepted?: boolean;
   dismissUserInput?: QueuedMessage["dismissUserInput"];
+  dismissedAttentionIds?: string[];
 };
+
+export type SteeringAttentionDismissal = {
+  threadId: string;
+  messageId: string;
+  attentionIds: string[];
+  status: "inFlight" | "delivered" | "pending";
+  /** True for submit() where an optimistic turn message is added; false for sendQueuedNow(). */
+  tracksOptimistic?: boolean;
+  seenInTrackedMessages?: boolean;
+  deliveredAtSnapshotEpoch?: number;
+  deliveredAtDetailSequence?: number | null;
+};
+
+export type VoiceAttentionDismissal = {
+  uploadId: string;
+  jobId: string | null;
+  previousVoiceRemovalJobId: string | null;
+  previousPendingError?: string | null;
+  attentionIds: string[];
+  uploading: boolean;
+  awaitingJob: boolean;
+};
+
+export function hasBlockingPendingVoiceError(
+  entry: VoiceAttentionDismissal,
+  pendingError: string | undefined,
+): boolean {
+  if (!pendingError) return false;
+  return !(
+    entry.uploading &&
+    entry.previousPendingError &&
+    pendingError === entry.previousPendingError
+  );
+}
+
+export function isVoiceMessageId(messageId: string, voiceJobId: string): boolean {
+  return messageId === voiceJobId || messageId === `voice:${voiceJobId}`;
+}
+
+export function hasMaterializedVoiceMessage(
+  detail: ThreadDetail | undefined,
+  optimisticMessages: readonly OptimisticMessage[],
+  voiceJobId: string,
+): boolean {
+  return Boolean(
+    detail?.queuedMessages.some((message) => isVoiceMessageId(message.id, voiceJobId)) ||
+    optimisticMessages.some((message) => isVoiceMessageId(message.id, voiceJobId)) ||
+    detail?.turns.some((turn) =>
+      turn.items.some(
+        (item) => item.type === "userMessage" && isVoiceMessageId(item.id, voiceJobId),
+      ),
+    ),
+  );
+}
+
+export function reconcileSteeringAttentionDismissals(
+  current: readonly SteeringAttentionDismissal[],
+  state: Pick<ClientState, "snapshot" | "details" | "optimisticMessages" | "snapshotEpoch">,
+): SteeringAttentionDismissal[] {
+  if (!current.length) return current as SteeringAttentionDismissal[];
+  const existingAttentionIds = new Set(
+    (state.snapshot?.attention ?? []).map((request) => request.id),
+  );
+  let changed = false;
+  const next: SteeringAttentionDismissal[] = [];
+  for (const entry of current) {
+    const remainingIds = entry.attentionIds.filter((id) => existingAttentionIds.has(id));
+    if (remainingIds.length !== entry.attentionIds.length) changed = true;
+    if (!remainingIds.length) {
+      changed = true;
+      continue;
+    }
+    const entryDetail = state.details?.[entry.threadId];
+    const entryOptimistic = state.optimisticMessages?.[entry.threadId] ?? [];
+    const inOptimistic = entryOptimistic.some((message) => message.id === entry.messageId);
+    const inQueued =
+      entryDetail?.queuedMessages.some((message) => message.id === entry.messageId) ?? false;
+    const inTurns =
+      entryDetail?.turns.some((turn) =>
+        turn.items.some((item) => item.type === "userMessage" && item.id === entry.messageId),
+      ) ?? false;
+    const seenInTrackedMessages = Boolean(entry.seenInTrackedMessages || inOptimistic || inQueued);
+    if (!inOptimistic && !inQueued && !inTurns) {
+      if (entry.status === "pending") {
+        changed = true;
+        continue;
+      }
+      if (entry.status === "delivered") {
+        const expired =
+          Boolean(entry.tracksOptimistic && seenInTrackedMessages) ||
+          (entry.deliveredAtSnapshotEpoch !== undefined &&
+            state.snapshotEpoch > entry.deliveredAtSnapshotEpoch) ||
+          (entry.deliveredAtDetailSequence !== undefined &&
+            entry.deliveredAtDetailSequence !== null &&
+            (entryDetail?.version?.sequence ?? 0) > entry.deliveredAtDetailSequence);
+        if (expired) {
+          changed = true;
+          continue;
+        }
+      }
+    }
+    if (
+      remainingIds.length !== entry.attentionIds.length ||
+      seenInTrackedMessages !== Boolean(entry.seenInTrackedMessages)
+    ) {
+      changed = true;
+      next.push({ ...entry, attentionIds: remainingIds, seenInTrackedMessages });
+    } else {
+      next.push(entry);
+    }
+  }
+  return changed ? next : (current as SteeringAttentionDismissal[]);
+}
+
+export function reconcileVoiceAttentionDismissals(
+  current: Readonly<Record<string, VoiceAttentionDismissal>>,
+  state: Pick<ClientState, "snapshot" | "details" | "optimisticMessages" | "voiceRemovals">,
+  pendingVoiceRecordingErrors: Readonly<Record<string, string>>,
+): Record<string, VoiceAttentionDismissal> {
+  const entries = Object.entries(current);
+  if (!entries.length) return current as Record<string, VoiceAttentionDismissal>;
+  const existingAttentionIds = new Set(
+    (state.snapshot?.attention ?? []).map((request) => request.id),
+  );
+  let changed = false;
+  const next: Record<string, VoiceAttentionDismissal> = {};
+  for (const [entryThreadId, entry] of entries) {
+    const pendingError = pendingVoiceRecordingErrors[entryThreadId];
+    if (hasBlockingPendingVoiceError(entry, pendingError)) {
+      changed = true;
+      continue;
+    }
+    const remainingIds = entry.attentionIds.filter((id) => existingAttentionIds.has(id));
+    if (remainingIds.length !== entry.attentionIds.length) changed = true;
+    if (!remainingIds.length) {
+      changed = true;
+      continue;
+    }
+    let updated =
+      remainingIds.length === entry.attentionIds.length
+        ? entry
+        : { ...entry, attentionIds: remainingIds };
+    if (!pendingError && updated.previousPendingError) {
+      changed = true;
+      updated = { ...updated, previousPendingError: null };
+    }
+    if (!updated.uploading) {
+      const entryVoiceJob =
+        state.snapshot?.voiceTranscriptions?.find(
+          (job) => job.threadId === entryThreadId && !job.userInput,
+        ) ?? null;
+      const rawRemoval = state.voiceRemovals?.[entryThreadId];
+      const entryVoiceRemoval =
+        rawRemoval &&
+        (updated.jobId !== null
+          ? rawRemoval.jobId === updated.jobId
+          : rawRemoval.jobId !== updated.previousVoiceRemovalJobId)
+          ? rawRemoval
+          : undefined;
+      if (entryVoiceJob) {
+        if (
+          entryVoiceJob.status === "failed" ||
+          entryVoiceJob.mode === "draft" ||
+          Boolean(entryVoiceJob.error)
+        ) {
+          changed = true;
+          continue;
+        }
+        if (updated.jobId !== entryVoiceJob.id || updated.awaitingJob) {
+          changed = true;
+          updated = { ...updated, jobId: entryVoiceJob.id, awaitingJob: false };
+        }
+      } else if (
+        entryVoiceRemoval?.outcome === "cancelled" ||
+        entryVoiceRemoval?.outcome === "draft"
+      ) {
+        changed = true;
+        continue;
+      } else if (
+        updated.jobId !== null &&
+        entryVoiceRemoval?.outcome !== "send" &&
+        !hasMaterializedVoiceMessage(
+          state.details?.[entryThreadId],
+          state.optimisticMessages?.[entryThreadId] ?? [],
+          updated.jobId,
+        )
+      ) {
+        changed = true;
+        continue;
+      }
+    }
+    next[entryThreadId] = updated;
+  }
+  return changed ? next : (current as Record<string, VoiceAttentionDismissal>);
+}
 
 export type ClientAction =
   | { type: "network"; network: ClientState["network"]; error?: string | null }
@@ -319,20 +515,25 @@ export function clientReducer(state: ClientState, action: ClientAction): ClientS
           : withoutKey(state.voiceRemovals, action.job.threadId),
       };
     }
-    case "optimistic.add":
+    case "optimistic.add": {
       if (isMessageConfirmed(state, action.message)) return state;
+      const current = state.optimisticMessages[action.message.threadId] ?? [];
+      const existing = current.find((message) => message.id === action.message.id);
+      const nextMessage =
+        !action.message.dismissedAttentionIds && existing?.dismissedAttentionIds?.length
+          ? { ...action.message, dismissedAttentionIds: existing.dismissedAttentionIds }
+          : action.message;
       return {
         ...state,
         optimisticMessages: {
           ...state.optimisticMessages,
           [action.message.threadId]: [
-            ...(state.optimisticMessages[action.message.threadId] ?? []).filter(
-              (message) => message.id !== action.message.id,
-            ),
-            action.message,
+            ...current.filter((message) => message.id !== action.message.id),
+            nextMessage,
           ],
         },
       };
+    }
     case "optimistic.accept":
       return updateOptimisticMessage(state, action.threadId, action.messageId, (message) => ({
         ...message,

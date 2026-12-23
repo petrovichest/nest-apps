@@ -37,7 +37,7 @@ import {
 import type { WorkerCompletionObserver } from "@nest-apps/kanban";
 import { readJson, writeJsonAtomic } from "../../claude-server/src/io";
 import { SUPPORTED_OPENCODE_VERSION, type Config } from "./config";
-import { OpenCodeClient, type OpenCodeEvent } from "./opencode";
+import { OpenCodeClient, OpenCodeError, type OpenCodeEvent } from "./opencode";
 import { projectTurns, type NativeMessage, type NativePart, type NativeTokens } from "./projection";
 import { AttachmentStore, appendAttachmentContext } from "../../claude-server/src/attachments";
 import { cleanTitle, messageTitleText, sessionTitlePrompt } from "../../gemini-server/src/title";
@@ -1422,8 +1422,17 @@ export class Engine extends EventEmitter {
       event.type === "question.rejected"
     ) {
       const requestId = `${event.type.startsWith("permission") ? "permission" : "question"}:${properties.requestID}`;
+      const existing = this.requests.get(requestId);
       this.requests.delete(requestId);
+      if (event.type === "question.rejected" && this.data.userInputDrafts?.[requestId]) {
+        delete this.data.userInputDrafts[requestId];
+        await this.save();
+      }
       this.publish({ type: "attention.removed", attentionId: requestId });
+      const targetId = typeof id === "string" ? id : existing?.threadId;
+      if (event.type === "question.rejected" && targetId && this.data.threads[targetId]) {
+        this.changed(targetId);
+      }
     }
     if (typeof id !== "string" || !this.data.threads[id]) return;
     const thread = this.thread(id);
@@ -1634,14 +1643,18 @@ export class Engine extends EventEmitter {
       await this.save();
       this.publish({ type: "queue.changed", threadId: id, messages: thread.queue });
       this.changed(id);
-      if (!queued) await this.dispatch(id, message.id);
+      if (!queued) await this.dispatch(id, message.id, { dismissQuestions: true });
       else this.queuePump(id);
       return message;
     });
   }
-  private async dispatch(id: string, messageId: string) {
+  private async dispatch(id: string, messageId: string, options?: { dismissQuestions?: boolean }) {
     const thread = this.thread(id);
     const receipt = thread.receipts[messageId]!;
+    const threadRequests = [...this.requests.values()].filter((request) => request.threadId === id);
+    const hasBlockingRequest = threadRequests.some(
+      (request) => request.kind !== "userInput" || !request.id.startsWith("question:"),
+    );
     if (
       !receipt ||
       receipt.status !== "prepared" ||
@@ -1650,7 +1663,8 @@ export class Engine extends EventEmitter {
       !this.accepting ||
       this.syncing ||
       !thread.queue.some((message) => message.id === messageId) ||
-      [...this.requests.values()].some((request) => request.threadId === id)
+      hasBlockingRequest ||
+      (!options?.dismissQuestions && threadRequests.length > 0)
     )
       return;
     this.nativeDispatch.add(id);
@@ -1716,6 +1730,41 @@ export class Engine extends EventEmitter {
       if (content) parts.push({ type: "text", text: content });
       for (const image of [...(receipt.message.images ?? []), ...fileImages])
         parts.push({ type: "file", mime: /^data:([^;]+);/.exec(image)![1], url: image });
+      if (options?.dismissQuestions) {
+        const currentRequests = [...this.requests.values()].filter(
+          (request) => request.threadId === id,
+        );
+        if (
+          currentRequests.some(
+            (request) => request.kind !== "userInput" || !request.id.startsWith("question:"),
+          )
+        ) {
+          receipt.status = "prepared";
+          receipt.message.status = "queued";
+          await this.save();
+          return;
+        }
+        // Reject pending native questions before prompt_async so OpenCode unwinds
+        // the blocked question step instead of swallowing the new prompt on loop stop.
+        let draftsChanged = false;
+        for (const question of currentRequests) {
+          const nativeId = question.id.slice("question:".length);
+          try {
+            await this.native.request("POST", `/question/${encodeURIComponent(nativeId)}/reject`, {
+              directory: thread.summary.cwd,
+            });
+          } catch (error) {
+            if (!(error instanceof OpenCodeError && error.status === 404)) throw error;
+          }
+          const removed = this.requests.delete(question.id);
+          if (this.data.userInputDrafts?.[question.id]) {
+            delete this.data.userInputDrafts[question.id];
+            draftsChanged = true;
+          }
+          if (removed) this.publish({ type: "attention.removed", attentionId: question.id });
+        }
+        if (draftsChanged) await this.save();
+      }
       // Establish local admission before the HTTP call. Native idle/error events
       // may arrive before its 204 acknowledgement and remain authoritative.
       this.busy.add(id);
@@ -1795,7 +1844,7 @@ export class Engine extends EventEmitter {
       delete receipt.message.deliveryError;
       receipt.message.deliveryMode = "steer";
       await this.save();
-      await this.dispatch(id, messageId);
+      await this.dispatch(id, messageId, { dismissQuestions: true });
       return { turnId: thread.summary.currentTurnId, thread: this.summary(id) };
     });
   }

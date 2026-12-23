@@ -1690,6 +1690,7 @@
   .skills-settings-search,
   .task-model-search,
   .worker-project-search,
+  .project-browser-search,
   .kanban-picker-search,
   .schedules-search
 ) {
@@ -1702,6 +1703,7 @@
     .skills-settings-search,
     .task-model-search,
     .worker-project-search,
+    .project-browser-search,
     .kanban-picker-search,
     .schedules-search
   )
@@ -1718,6 +1720,7 @@
     .skills-settings-search,
     .task-model-search,
     .worker-project-search,
+    .project-browser-search,
     .kanban-picker-search,
     .schedules-search
   )
@@ -7132,13 +7135,17 @@ button.composer-card-filter:active {
 }
 
 .project-browser-modal {
-  height: min(500px, calc(100dvh - 36px - var(--app-safe-area-top) - var(--app-safe-area-bottom)));
+  height: min(820px, calc(100dvh - 48px - var(--app-safe-area-top) - var(--app-safe-area-bottom)));
   width: min(560px, 100%);
   min-height: 0;
   display: flex;
   flex-direction: column;
   overflow: hidden;
   gap: var(--space-3);
+}
+
+.project-browser-search {
+  flex: 0 0 auto;
 }
 
 .project-browser-navigation {
@@ -8239,6 +8246,7 @@ button.composer-card-filter:active {
 
   .project-browser-modal {
     width: 100%;
+    height: 100dvh;
     min-height: 100dvh;
     max-height: 100dvh;
     padding: calc(17px + var(--app-safe-area-top)) max(15px, var(--app-safe-area-right))

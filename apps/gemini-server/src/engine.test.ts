@@ -3218,4 +3218,379 @@ describe("GeminiNest worker memory sync", () => {
     fake.pending.shift()!.resolve({ stopReason: "end_turn" });
     await vi.waitFor(() => expect(engine.summary(thread.id).state).toBe("completed"));
   });
+
+  it("dismisses pending userInput and form elicitation after writing session/prompt on steer, voice, and sendQueued without touching commandApproval", async () => {
+    const { engine, fake, thread, config } = await setup();
+    const app = await buildApp(engine);
+    cleanups.push(() => app.close());
+    const headers = { authorization: `Bearer ${config.token}` };
+    const events: any[] = [];
+    engine.on("frame", (frame) => events.push(frame.event));
+
+    await engine.send(thread.id, { input: "Start", clientMessageId: "start-q" });
+
+    const order: string[] = [];
+    const originalRequest = fake.request.bind(fake);
+    vi.spyOn(fake, "request").mockImplementation((method, params) => {
+      if (method === "session/prompt") order.push(`prompt:${params.prompt[0]?.text}`);
+      return originalRequest(method, params);
+    });
+
+    const userInputPromise = fake
+      .onRequest(
+        "elicitation/create",
+        {
+          sessionId: "native-session",
+          toolCallId: "ask-1",
+          mode: "form",
+          message: "Pick an option",
+          requestedSchema: {
+            type: "object",
+            properties: {
+              q1: {
+                type: "string",
+                title: "Mode?",
+                oneOf: [{ const: "1", title: "Fast" }],
+              },
+            },
+          },
+        },
+        1,
+      )
+      .then((res) => {
+        order.push(`userInput:${res.action}`);
+        return res;
+      });
+    const formElicitationPromise = fake
+      .onRequest(
+        "elicitation/create",
+        {
+          sessionId: "native-session",
+          mode: "form",
+          message: "Provide file",
+          requestedSchema: { properties: { file: { type: "string" } }, required: ["file"] },
+        },
+        2,
+      )
+      .then((res) => {
+        order.push(`elicitation:${res.action}`);
+        return res;
+      });
+    const [questionAttention, formAttention] = engine.snapshot().attention;
+    expect(questionAttention!.kind).toBe("userInput");
+    expect(formAttention!.kind).toBe("elicitation");
+    await engine.updateUserInputDraft(questionAttention!.id, {
+      answers: { q1: ["Fast"] },
+      currentQuestionId: "q1",
+    });
+    expect(engine.data.userInputDrafts?.[questionAttention!.id]).toBeDefined();
+    expect(engine.summary(thread.id).state).toBe("needsAttention");
+
+    // Queuing does NOT dismiss pending questions.
+    const queuedRes = await app.inject({
+      method: "POST",
+      url: `/api/v1/threads/${thread.id}/queue`,
+      headers,
+      payload: { input: "Queued follow-up", clientMessageId: "queued-q" },
+    });
+    expect(queuedRes.statusCode).toBe(200);
+    expect(engine.snapshot().attention).toHaveLength(2);
+    expect(engine.summary(thread.id).state).toBe("needsAttention");
+
+    // Steering writes session/prompt BEFORE declining pending questions and clears drafts without fake userInputResponse.
+    const steerRes = await app.inject({
+      method: "POST",
+      url: `/api/v1/threads/${thread.id}/steer`,
+      headers,
+      payload: { input: "Instead do X", clientMessageId: "steer-q" },
+    });
+    expect(steerRes.statusCode).toBe(200);
+    await expect(userInputPromise).resolves.toEqual({ action: "decline", content: null });
+    await expect(formElicitationPromise).resolves.toEqual({ action: "decline", content: null });
+    expect(order[0]).toBe("prompt:Instead do X");
+    expect(order.slice(1)).toEqual(["userInput:decline", "elicitation:decline"]);
+    expect(engine.snapshot().attention).toEqual([]);
+    expect(engine.data.userInputDrafts?.[questionAttention!.id]).toBeUndefined();
+    expect(engine.summary(thread.id).state).toBe("running");
+    expect(events.filter((e) => e.type === "attention.removed").map((e) => e.attentionId)).toEqual(
+      expect.arrayContaining([questionAttention!.id, formAttention!.id]),
+    );
+    expect(
+      engine
+        .detail(thread.id)
+        .turns.at(-1)!
+        .items.some((item) => item.type === "userInputResponse"),
+    ).toBe(false);
+
+    // When both commandApproval and userInput are open, sendQueued(!onlyWhenIdle) dismisses only userInput and preserves commandApproval + needsAttention.
+    let approvalResolved = false;
+    const approvalPromise = fake
+      .onRequest(
+        "session/request_permission",
+        {
+          sessionId: "native-session",
+          toolCall: { toolCallId: "bash-1", title: "Run rm" },
+          options: [
+            { optionId: "allow", kind: "allow_once" },
+            { optionId: "deny", kind: "reject_once" },
+          ],
+        },
+        3,
+      )
+      .then((res) => {
+        approvalResolved = true;
+        return res;
+      });
+    const secondQuestionPromise = fake.onRequest(
+      "elicitation/create",
+      {
+        sessionId: "native-session",
+        toolCallId: "ask-2",
+        mode: "form",
+        message: "Another question",
+        requestedSchema: {
+          type: "object",
+          properties: { q1: { type: "string", title: "Any notes?" } },
+        },
+      },
+      4,
+    );
+    expect(engine.snapshot().attention.map((a) => a.kind)).toEqual([
+      "commandApproval",
+      "userInput",
+    ]);
+    await engine.sendQueued(thread.id, "queued-q", false);
+    await expect(secondQuestionPromise).resolves.toEqual({ action: "decline", content: null });
+    await delay(10);
+    expect(approvalResolved).toBe(false);
+    expect(engine.snapshot().attention.map((a) => a.kind)).toEqual(["commandApproval"]);
+    expect(engine.summary(thread.id).state).toBe("needsAttention");
+
+    // Voice send/steer (engine.send(..., false)) also dismisses userInput without touching commandApproval.
+    const voiceQuestionPromise = fake.onRequest(
+      "elicitation/create",
+      {
+        sessionId: "native-session",
+        toolCallId: "ask-3",
+        mode: "form",
+        message: "Voice question",
+        requestedSchema: {
+          type: "object",
+          properties: { q1: { type: "string", title: "Confirm?" } },
+        },
+      },
+      5,
+    );
+    await engine.send(
+      thread.id,
+      { input: "Voice override", clientMessageId: "voice:job-1", deliveryMode: "steer" },
+      false,
+    );
+    await expect(voiceQuestionPromise).resolves.toEqual({ action: "decline", content: null });
+    expect(approvalResolved).toBe(false);
+    expect(engine.snapshot().attention.map((a) => a.kind)).toEqual(["commandApproval"]);
+    expect(engine.summary(thread.id).state).toBe("needsAttention");
+
+    // Clean up approval & active prompts.
+    engine.respond(engine.snapshot().attention[0]!.id, { kind: "approval", decision: "accept" });
+    await expect(approvalPromise).resolves.toEqual({
+      outcome: { outcome: "selected", optionId: "allow" },
+    });
+    while (fake.pending.length) fake.pending.shift()!.resolve({ stopReason: "end_turn" });
+    await vi.waitFor(() => expect(engine.summary(thread.id).state).toBe("completed"));
+  });
+
+  it("auto-retries standalone transient API warnings with hidden continuation and resets attempts on recovery", async () => {
+    const { engine, fake, thread } = await setup({ transientRetryDelaysMs: [15, 25, 35] });
+    const completions: Array<{ id: string; completed: boolean }> = [];
+    engine.setWorkerSummaryProvider(
+      () => ({
+        workerCompletionNotification: { state: "pending", updatedAt: 0 },
+      }),
+      (_threadId, turn) => {
+        completions.push({ id: turn.id, completed: turn.completed });
+      },
+    );
+
+    await engine.send(thread.id, { input: "Do work", clientMessageId: "work-1" });
+    fake.update({
+      sessionUpdate: "agent_message_chunk",
+      content: {
+        type: "text",
+        text: "⚠ NOT_FOUND (code 404): Requested entity was not found.",
+      },
+    });
+    fake.pending.shift()!.resolve({ stopReason: "end_turn" });
+
+    // While retry is scheduled: state stays running, unread/unseen stay false, no worker completion yet.
+    expect(engine.summary(thread.id).state).toBe("running");
+    expect(engine.summary(thread.id).unread).toBe(false);
+    expect(engine.summary(thread.id).unseen).toBe(false);
+    expect(engine.summary(thread.id).currentTurnId).toBeTruthy();
+    expect(completions).toEqual([]);
+
+    // Wait for automatic retry prompt.
+    await vi.waitFor(() => expect(fake.pending).toHaveLength(1));
+    const retryCall = fake.calls.filter((c) => c.method === "session/prompt").at(-1)!;
+    expect(retryCall.params.prompt[0].text).toContain("transient backend error");
+    expect(retryCall.params.prompt[0].text).toContain("NOT_FOUND (code 404)");
+
+    // Internal continuation message is hidden from public turns and queue.
+    const publicItems = engine.detail(thread.id).turns.flatMap((t) => t.items);
+    expect(
+      publicItems.filter((item) => item.type === "userMessage").map((item) => item.id),
+    ).toEqual(["work-1"]);
+    expect(engine.detail(thread.id).queuedMessages).toEqual([]);
+
+    // Retry succeeds normally.
+    fake.update({
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: "Finished the work cleanly." },
+    });
+    fake.pending.shift()!.resolve({ stopReason: "end_turn" });
+    await vi.waitFor(() => expect(engine.summary(thread.id).state).toBe("completed"));
+    expect(engine.summary(thread.id).unread).toBe(true);
+    expect(engine.summary(thread.id).unseen).toBe(true);
+    expect(completions).toEqual([expect.objectContaining({ completed: true })]);
+
+    // Counter was reset after recovery: a later transient error gets a full retry budget again.
+    await engine.send(thread.id, { input: "Second task", clientMessageId: "work-2" });
+    fake.pending.shift()!.reject(new Error("UNAVAILABLE (code 503): Service unavailable"));
+    expect(engine.summary(thread.id).state).toBe("running");
+    await vi.waitFor(() => expect(fake.pending).toHaveLength(1));
+    fake.update({
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: "Second task recovered." },
+    });
+    fake.pending.shift()!.resolve({ stopReason: "end_turn" });
+    await vi.waitFor(() => expect(engine.summary(thread.id).state).toBe("completed"));
+  });
+
+  it("marks turn failed with Russian error and notifies worker completion false when transient retries are exhausted", async () => {
+    const { engine, fake, thread } = await setup({ transientRetryDelaysMs: [10, 10, 10] });
+    const completions: Array<{ id: string; completed: boolean }> = [];
+    engine.setWorkerSummaryProvider(
+      () => ({
+        workerCompletionNotification: { state: "pending", updatedAt: 0 },
+      }),
+      (_threadId, turn) => {
+        completions.push({ id: turn.id, completed: turn.completed });
+      },
+    );
+
+    await engine.send(thread.id, { input: "Long task", clientMessageId: "exhaust-1" });
+    for (let attempt = 0; attempt < 4; attempt++) {
+      await vi.waitFor(() => expect(fake.pending).toHaveLength(1));
+      fake.update({
+        sessionUpdate: "agent_message_chunk",
+        content: {
+          type: "text",
+          text: "⚠ NOT_FOUND (code 404): Requested entity was not found.",
+        },
+      });
+      fake.pending.shift()!.resolve({ stopReason: "end_turn" });
+      if (attempt < 3) {
+        expect(engine.summary(thread.id).state).toBe("running");
+        expect(completions).toEqual([]);
+      }
+    }
+
+    await vi.waitFor(() => expect(engine.summary(thread.id).state).toBe("failed"));
+    expect(engine.summary(thread.id).unread).toBe(true);
+    expect(engine.summary(thread.id).unseen).toBe(true);
+    const lastTurn = engine.detail(thread.id).turns.at(-1)!;
+    expect(lastTurn.status).toBe("failed");
+    expect(lastTurn.items.find((i) => i.type === "error")).toMatchObject({
+      type: "error",
+      status: "failed",
+      message: expect.stringContaining("Временная ошибка API Gemini"),
+    });
+    expect(completions).toEqual([expect.objectContaining({ completed: false })]);
+    // Exactly 1 initial + 3 automatic retries = 4 session/prompt calls total.
+    expect(fake.calls.filter((c) => c.method === "session/prompt")).toHaveLength(4);
+  });
+
+  it("cancels scheduled transient retries on cancel, new user message, sendQueued, archive, and close, and rejects reserved retry IDs", async () => {
+    const { engine, fake, thread } = await setup({ transientRetryDelaysMs: [200, 200, 200] });
+
+    await expect(
+      engine.send(thread.id, {
+        input: "Spoof",
+        clientMessageId: `gemini-transient-retry:${randomUUID()}`,
+      }),
+    ).rejects.toMatchObject({ message: "Reserved client message ID" });
+
+    // 1. Cancelled by cancel()
+    await engine.send(thread.id, { input: "Task 1", clientMessageId: "t1" });
+    fake.update({
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: "⚠ INTERNAL (code 500): Internal error encountered." },
+    });
+    fake.pending.shift()!.resolve({ stopReason: "end_turn" });
+    await vi.waitFor(() => expect(engine.hasPendingTransientRetries).toBe(true));
+    expect(engine.summary(thread.id).state).toBe("running");
+    await engine.cancel(thread.id);
+    expect(engine.hasPendingTransientRetries).toBe(false);
+    expect(engine.summary(thread.id).state).toBe("interrupted");
+    await delay(240);
+    expect(fake.pending).toHaveLength(0);
+
+    // 2. Cancelled by a new user message
+    await engine.send(thread.id, { input: "Task 2", clientMessageId: "t2" });
+    fake.update({
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: "⚠ UNAVAILABLE (code 503): Service unavailable." },
+    });
+    fake.pending.shift()!.resolve({ stopReason: "end_turn" });
+    await vi.waitFor(() => expect(engine.hasPendingTransientRetries).toBe(true));
+    expect(engine.summary(thread.id).state).toBe("running");
+    await engine.send(thread.id, { input: "Manual continuation", clientMessageId: "t2-manual" });
+    expect(engine.hasPendingTransientRetries).toBe(false);
+    expect(fake.pending).toHaveLength(1);
+    fake.update({
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: "Manual ok" },
+    });
+    fake.pending.shift()!.resolve({ stopReason: "end_turn" });
+    await vi.waitFor(() => expect(engine.summary(thread.id).state).toBe("completed"));
+    await delay(240);
+    expect(fake.pending).toHaveLength(0);
+
+    // 3. Cancelled by sendQueued(!onlyWhenIdle)
+    await engine.send(thread.id, { input: "Task 3", clientMessageId: "t3" });
+    await engine.send(thread.id, { input: "Queued 3", clientMessageId: "t3-q" }, true);
+    fake.update({
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: "⚠ BAD_GATEWAY (code 502): Bad gateway." },
+    });
+    fake.pending.shift()!.resolve({ stopReason: "end_turn" });
+    await vi.waitFor(() => expect(engine.hasPendingTransientRetries).toBe(true));
+    expect(engine.summary(thread.id).state).toBe("running");
+    await engine.sendQueued(thread.id, "t3-q", false);
+    expect(engine.hasPendingTransientRetries).toBe(false);
+    expect(fake.pending).toHaveLength(1);
+    fake.update({
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: "Queued sent" },
+    });
+    fake.pending.shift()!.resolve({ stopReason: "end_turn" });
+    await vi.waitFor(() => expect(engine.summary(thread.id).state).toBe("completed"));
+    await delay(240);
+    expect(fake.pending).toHaveLength(0);
+
+    // 4. Cancelled by archive
+    await engine.send(thread.id, { input: "Task 4", clientMessageId: "t4" });
+    fake.update({
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: "⚠ DEADLINE_EXCEEDED (code 504): Timed out." },
+    });
+    fake.pending.shift()!.resolve({ stopReason: "end_turn" });
+    await vi.waitFor(() => expect(engine.hasPendingTransientRetries).toBe(true));
+    expect(engine.summary(thread.id).state).toBe("running");
+    await engine.patchThread(thread.id, { archived: true });
+    expect(engine.hasPendingTransientRetries).toBe(false);
+    expect(engine.summary(thread.id).state).toBe("interrupted");
+    await delay(240);
+    expect(fake.pending).toHaveLength(0);
+  });
 });

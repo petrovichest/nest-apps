@@ -396,6 +396,157 @@ describe("durable OpenCode facade", () => {
       body: { answers: [["One"]] },
     });
   });
+  it("rejects open native questions before prompt_async on steer and sendQueued, keeps queue waiting, and never bypasses commandApproval", async () => {
+    const { engine, native, thread } = await setup();
+    const events: any[] = [];
+    engine.on("frame", (frame) => events.push(frame.event));
+
+    // Ask a question and save a draft for it.
+    await engine.onNativeEvent({
+      type: "question.asked",
+      properties: {
+        id: "q_steer",
+        sessionID: thread.id,
+        questions: [
+          {
+            header: "Choice",
+            question: "Which path?",
+            options: [{ label: "A", description: "Option A" }],
+            multiple: false,
+          },
+        ],
+      },
+    });
+    (engine.data.userInputDrafts ??= {})["question:q_steer"] = {
+      answers: { "0": ["A"] },
+      currentQuestionId: "0",
+      revision: 1,
+      updatedAt: Date.now(),
+    };
+    await engine.save();
+    expect(engine.summary(thread.id).state).toBe("needsAttention");
+
+    // Passive queue (queued=true) must NOT reject the question or dispatch.
+    await engine.send(thread.id, { input: "Queued note", clientMessageId: "q-passive" }, true);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(engine.snapshot().attention.map((item) => item.id)).toEqual(["question:q_steer"]);
+    expect(native.prompts()).toHaveLength(0);
+
+    // Explicit steer (queued=false) rejects the question BEFORE prompt_async, clears draft, and emits attention.removed.
+    const callsBefore = native.calls.length;
+    await engine.send(thread.id, { input: "Do B instead", clientMessageId: "steer-msg" }, false);
+    const newCalls = native.calls.slice(callsBefore);
+    const rejectIndex = newCalls.findIndex(
+      (call) => call.method === "POST" && call.path === "/question/q_steer/reject",
+    );
+    const promptIndex = newCalls.findIndex(
+      (call) => call.method === "POST" && call.path === `/session/${thread.id}/prompt_async`,
+    );
+    expect(rejectIndex).toBeGreaterThanOrEqual(0);
+    expect(promptIndex).toBeGreaterThan(rejectIndex);
+    expect(engine.snapshot().attention).toEqual([]);
+    expect(engine.data.userInputDrafts?.["question:q_steer"]).toBeUndefined();
+    expect(engine.summary(thread.id).state).toBe("running");
+    expect(events).toContainEqual({
+      type: "attention.removed",
+      attentionId: "question:q_steer",
+    });
+
+    // sendQueued() also rejects a pending question and dispatches the queued message.
+    await engine.onNativeEvent({
+      type: "question.asked",
+      properties: {
+        id: "q_queued",
+        sessionID: thread.id,
+        questions: [{ header: "Next", question: "Proceed?" }],
+      },
+    });
+    (engine.data.userInputDrafts ??= {})["question:q_queued"] = {
+      answers: { "0": ["Yes"] },
+      currentQuestionId: "0",
+      revision: 1,
+      updatedAt: Date.now(),
+    };
+    const callsBeforeSendQueued = native.calls.length;
+    await engine.sendQueued(thread.id, "q-passive");
+    const sqCalls = native.calls.slice(callsBeforeSendQueued);
+    const sqRejectIndex = sqCalls.findIndex(
+      (call) => call.method === "POST" && call.path === "/question/q_queued/reject",
+    );
+    const sqPromptIndex = sqCalls.findIndex(
+      (call) => call.method === "POST" && call.path === `/session/${thread.id}/prompt_async`,
+    );
+    expect(sqRejectIndex).toBeGreaterThanOrEqual(0);
+    expect(sqPromptIndex).toBeGreaterThan(sqRejectIndex);
+    expect(engine.snapshot().attention).toEqual([]);
+    expect(engine.data.userInputDrafts?.["question:q_queued"]).toBeUndefined();
+
+    // When a commandApproval (permission:*) is pending alongside a question, steer must NOT bypass or reject either.
+    await engine.onNativeEvent({
+      type: "permission.asked",
+      properties: {
+        id: "perm_1",
+        sessionID: thread.id,
+        permission: "bash",
+        patterns: ["rm -rf /tmp/test"],
+      },
+    });
+    await engine.onNativeEvent({
+      type: "question.asked",
+      properties: {
+        id: "q_blocked",
+        sessionID: thread.id,
+        questions: [{ header: "Blocked", question: "Still blocked?" }],
+      },
+    });
+    const promptCountBeforeBlocked = native.prompts().length;
+    await engine.send(thread.id, { input: "Try bypass", clientMessageId: "blocked-steer" }, false);
+    expect(native.prompts()).toHaveLength(promptCountBeforeBlocked);
+    expect(engine.snapshot().attention.map((item) => item.id)).toEqual([
+      "permission:perm_1",
+      "question:q_blocked",
+    ]);
+    expect(engine.summary(thread.id).state).toBe("needsAttention");
+  });
+  it("clears userInputDrafts and republishes thread summary on native question.rejected event", async () => {
+    const { engine, thread } = await setup();
+    const events: any[] = [];
+    engine.on("frame", (frame) => events.push(frame.event));
+
+    await engine.onNativeEvent({
+      type: "question.asked",
+      properties: {
+        id: "q_native_reject",
+        sessionID: thread.id,
+        questions: [{ header: "Q", question: "Reject externally?" }],
+      },
+    });
+    (engine.data.userInputDrafts ??= {})["question:q_native_reject"] = {
+      answers: { "0": ["Draft"] },
+      currentQuestionId: "0",
+      revision: 1,
+      updatedAt: Date.now(),
+    };
+    await engine.save();
+    events.length = 0;
+
+    await engine.onNativeEvent({
+      type: "question.rejected",
+      properties: { requestID: "q_native_reject", sessionID: thread.id },
+    });
+    expect(engine.snapshot().attention).toEqual([]);
+    expect(engine.data.userInputDrafts?.["question:q_native_reject"]).toBeUndefined();
+    expect(events).toContainEqual({
+      type: "attention.removed",
+      attentionId: "question:q_native_reject",
+    });
+    expect(events).toContainEqual(
+      expect.objectContaining({
+        type: "thread.upserted",
+        thread: expect.objectContaining({ id: thread.id, state: "idle" }),
+      }),
+    );
+  });
   it("does not infer saved or verified authorization from provider.connected", async () => {
     const { engine } = await setup();
     expect(engine.connectionStatus().apiKeyConfigured).toBe(false);
