@@ -29,6 +29,8 @@ import type {
   UiLanguage,
 } from "@codexnest/protocol";
 import {
+  AUTO_FINISH_INTERVAL_MS,
+  collectAutoFinishThreadIds,
   pastedText,
   serializePastedMessage,
   sessionTitleSource,
@@ -247,6 +249,9 @@ export class Engine extends EventEmitter {
   private relayRevision = -1;
   private relayParts = new Map<string, RelayPart>();
   private relayCompleted = new Map<string, string>();
+  private autoFinishTimer?: NodeJS.Timeout;
+  private autoFinishRunning = false;
+  private autoFinishPromise?: Promise<number>;
 
   constructor(
     public readonly config: Config,
@@ -290,6 +295,7 @@ export class Engine extends EventEmitter {
       if (this.config.nativeEventSocket) this.relayTask = this.watchRelay();
       this.streamTask = this.watch();
     }
+    this.scheduleAutoFinish(this.ready ? 0 : AUTO_FINISH_INTERVAL_MS);
   }
   private serial<T>(run: () => Promise<T>): Promise<T> {
     const next = this.operationTail.then(run);
@@ -1095,6 +1101,7 @@ export class Engine extends EventEmitter {
       }
       this.queuePump(id);
     }
+    if (this.ready) this.triggerAutoFinish();
   }
   private async watch() {
     while (!this.closed) {
@@ -2199,13 +2206,87 @@ export class Engine extends EventEmitter {
   resumeAccepting() {
     this.accepting = true;
     for (const id of Object.keys(this.data.threads)) this.queuePump(id);
+    this.triggerAutoFinish();
+  }
+  private scheduleAutoFinish(delayMs = 0): void {
+    if (this.closed || this.autoFinishTimer || this.autoFinishRunning) return;
+    this.autoFinishTimer = setTimeout(() => {
+      this.autoFinishTimer = undefined;
+      this.autoFinishRunning = true;
+      const run = this.finishInactiveSessions().catch(() => 0);
+      this.autoFinishPromise = run;
+      void run.finally(() => {
+        if (this.autoFinishPromise === run) this.autoFinishPromise = undefined;
+        this.autoFinishRunning = false;
+        this.scheduleAutoFinish(AUTO_FINISH_INTERVAL_MS);
+      });
+    }, delayMs);
+    this.autoFinishTimer.unref?.();
+  }
+  private triggerAutoFinish(): void {
+    if (this.closed || this.autoFinishRunning) return;
+    if (this.autoFinishTimer) {
+      clearTimeout(this.autoFinishTimer);
+      this.autoFinishTimer = undefined;
+    }
+    this.scheduleAutoFinish(0);
+  }
+  async finishInactiveSessions(now = Date.now()): Promise<number> {
+    if (!this.canAcceptWork()) return 0;
+    const buildSummaries = () =>
+      Object.keys(this.data.threads).map((id) => {
+        const summary = this.summary(id);
+        const thread = this.data.threads[id]!;
+        if (
+          this.isBusy(id) ||
+          this.terminalRefreshes.has(id) ||
+          this.helpers.has(id) ||
+          thread.queue.length > 0
+        ) {
+          return {
+            ...summary,
+            state:
+              summary.state === "needsAttention" || summary.state === "queued"
+                ? summary.state
+                : ("running" as const),
+          };
+        }
+        return summary;
+      });
+    const preview = collectAutoFinishThreadIds(buildSummaries(), now);
+    if (preview.rootIds.length === 0) return 0;
+    return this.serial(async () => {
+      if (!this.canAcceptWork()) return 0;
+      const selection = collectAutoFinishThreadIds(buildSummaries(), now);
+      const orderedIds = [...selection.descendantIds, ...selection.rootIds];
+      if (orderedIds.length === 0) return 0;
+      const finishedIds: string[] = [];
+      for (const id of orderedIds) {
+        const thread = this.data.threads[id];
+        if (!thread) continue;
+        if (!thread.summary.unread && !thread.summary.unseen) continue;
+        thread.summary.unread = false;
+        thread.summary.unseen = false;
+        finishedIds.push(id);
+      }
+      if (finishedIds.length === 0) return 0;
+      await this.save();
+      if (this.closed) return finishedIds.length;
+      for (const id of finishedIds) {
+        if (this.data.threads[id]) this.changed(id);
+      }
+      return finishedIds.length;
+    });
   }
   async close() {
     this.closed = true;
     this.accepting = false;
+    if (this.autoFinishTimer) clearTimeout(this.autoFinishTimer);
+    this.autoFinishTimer = undefined;
     this.controller.abort();
     await this.streamTask;
     await this.relayTask;
+    await this.autoFinishPromise;
     await this.operationTail;
     await Promise.allSettled([...this.terminalRefreshes.values()]);
     await this.saveTail;

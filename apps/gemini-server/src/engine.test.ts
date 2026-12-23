@@ -1,4 +1,9 @@
 import { buildApp } from "./app";
+import {
+  AUTO_FINISH_INACTIVITY_MS,
+  AUTO_FINISH_INTERVAL_MS,
+  type ServerFrame,
+} from "@codexnest/protocol";
 import { WorkerStore } from "@nest-apps/kanban";
 import { createHash, randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
@@ -3592,5 +3597,247 @@ describe("GeminiNest worker memory sync", () => {
     expect(engine.summary(thread.id).state).toBe("interrupted");
     await delay(240);
     expect(fake.pending).toHaveLength(0);
+  });
+});
+
+describe("automatic session finishing", () => {
+  const now = Date.UTC(2026, 8, 29, 12, 0, 0);
+  const old = now - AUTO_FINISH_INACTIVITY_MS - 1_000;
+  const boundary = now - AUTO_FINISH_INACTIVITY_MS;
+  const fresh = now - 60_000;
+
+  it("finishes even a single old completed session (including pinned), saves incrementally, publishes events, and persists across restart", async () => {
+    const { engine, thread, config } = await setup();
+    const summary = engine.thread(thread.id).detail.summary;
+    summary.state = "completed";
+    summary.unread = true;
+    summary.unseen = true;
+    summary.pinned = true;
+    summary.updatedAt = old;
+    await engine.saveThread(thread.id);
+
+    const saveThreadsSpy = vi.spyOn(engine, "saveThreads");
+    const upserted: string[] = [];
+    engine.on("frame", (frame: ServerFrame) => {
+      if (frame.type === "event" && frame.event.type === "thread.upserted") {
+        upserted.push(frame.event.thread.id);
+      }
+    });
+
+    await expect(engine.finishInactiveSessions(now)).resolves.toBe(1);
+    expect(engine.summary(thread.id)).toMatchObject({
+      state: "completed",
+      unread: false,
+      unseen: false,
+      pinned: true,
+      archived: false,
+    });
+    expect(saveThreadsSpy).toHaveBeenCalledWith([thread.id]);
+    expect(upserted).toEqual([thread.id]);
+    await expect(engine.finishInactiveSessions(now)).resolves.toBe(0);
+
+    await engine.close();
+    const restored = new Engine(config, () => new FakeAcp() as unknown as AcpClient);
+    await restored.initialize();
+    cleanups.push(() => restored.close());
+    expect(restored.summary(thread.id)).toMatchObject({
+      state: "completed",
+      unread: false,
+      unseen: false,
+      pinned: true,
+    });
+  });
+
+  it("enforces strict 72h boundary and skips active, queued, failed, interrupted, commandWait, backgroundFollowUp, transientRetry, and archived threads", async () => {
+    const { engine, project, thread } = await setup();
+    const s = engine.thread(thread.id).detail.summary;
+    s.state = "completed";
+    s.unread = true;
+    s.unseen = true;
+    s.updatedAt = boundary;
+
+    await expect(engine.finishInactiveSessions(now)).resolves.toBe(0);
+    await expect(engine.finishInactiveSessions(now + 1)).resolves.toBe(1);
+    expect(engine.summary(thread.id)).toMatchObject({ unread: false, unseen: false });
+
+    const cases = [
+      "failed",
+      "interrupted",
+      "idle",
+      "needsAttention",
+      "archived",
+      "currentTurnId",
+      "commandWait",
+      "backgroundFollowUp",
+      "transientRetry",
+      "active",
+      "queued",
+    ] as const;
+
+    for (const kind of cases) {
+      const created = await engine.createThread(project.id, `skip-${kind}`);
+      const stored = engine.thread(created.thread.id);
+      stored.detail.summary.state =
+        kind === "failed" || kind === "interrupted" || kind === "idle" || kind === "needsAttention"
+          ? kind
+          : "completed";
+      stored.detail.summary.unread = true;
+      stored.detail.summary.unseen = true;
+      stored.detail.summary.updatedAt = old;
+      if (kind === "archived") stored.detail.summary.archived = true;
+      if (kind === "currentTurnId") stored.detail.summary.currentTurnId = "turn-live";
+      if (kind === "commandWait") {
+        stored.commandWait = {
+          markerPath: "/tmp/nonexistent",
+          turnId: "turn-cmd",
+          startedAt: old,
+        };
+      }
+      if (kind === "backgroundFollowUp") {
+        (
+          engine as unknown as { backgroundFollowUps: Map<string, unknown> }
+        ).backgroundFollowUps.set(created.thread.id, { originTurnId: "turn-bg" });
+      }
+      if (kind === "transientRetry") {
+        (engine as unknown as { transientRetries: Map<string, unknown> }).transientRetries.set(
+          created.thread.id,
+          { originTurnId: "turn-retry" },
+        );
+      }
+      if (kind === "active") {
+        (engine as unknown as { active: Map<string, number> }).active.set(created.thread.id, 1);
+      }
+      if (kind === "queued") {
+        stored.detail.queuedMessages.push({
+          id: "q-1",
+          threadId: created.thread.id,
+          text: "Next",
+          createdAt: old,
+          status: "queued",
+        });
+      }
+    }
+
+    await expect(engine.finishInactiveSessions(now)).resolves.toBe(0);
+  });
+
+  it("holds parent while a nested worker child is active or fresh, cascades descendants before parent when branch >72h, and finishes orphaned worker children", async () => {
+    const { engine, project, thread: parent } = await setup();
+    const { thread: child } = await engine.createThread(project.id, "child-worker");
+    const { thread: readParent } = await engine.createThread(project.id, "read-parent");
+    const { thread: orphanChild } = await engine.createThread(project.id, "orphan-worker");
+
+    engine.setWorkerSummaryProvider((id) => {
+      if (id === child.id) {
+        return {
+          workerSession: { name: "Child", workerId: "w-child", parentThreadId: parent.id },
+        };
+      }
+      if (id === orphanChild.id) {
+        return {
+          workerSession: { name: "Orphan", workerId: "w-orphan", parentThreadId: readParent.id },
+        };
+      }
+      return {};
+    });
+
+    Object.assign(engine.thread(parent.id).detail.summary, {
+      state: "completed",
+      unread: true,
+      unseen: true,
+      updatedAt: old,
+    });
+    Object.assign(engine.thread(child.id).detail.summary, {
+      state: "completed",
+      unread: true,
+      unseen: true,
+      updatedAt: fresh,
+    });
+    Object.assign(engine.thread(readParent.id).detail.summary, {
+      state: "completed",
+      unread: false,
+      unseen: false,
+      updatedAt: fresh,
+    });
+    Object.assign(engine.thread(orphanChild.id).detail.summary, {
+      state: "completed",
+      unread: true,
+      unseen: true,
+      updatedAt: old,
+    });
+
+    // Fresh child holds parent, while orphaned child under read parent finishes immediately.
+    await expect(engine.finishInactiveSessions(now)).resolves.toBe(1);
+    expect(engine.summary(orphanChild.id)).toMatchObject({ unread: false, unseen: false });
+    expect(engine.summary(parent.id).unread).toBe(true);
+    expect(engine.summary(child.id).unread).toBe(true);
+
+    // Once child is also >72h old, child and parent cascade-finish with child published first.
+    engine.thread(child.id).detail.summary.updatedAt = old;
+    const upserted: string[] = [];
+    engine.on("frame", (frame: ServerFrame) => {
+      if (frame.type === "event" && frame.event.type === "thread.upserted") {
+        upserted.push(frame.event.thread.id);
+      }
+    });
+    await expect(engine.finishInactiveSessions(now)).resolves.toBe(2);
+    expect(engine.summary(parent.id)).toMatchObject({ unread: false, unseen: false });
+    expect(engine.summary(child.id)).toMatchObject({ unread: false, unseen: false });
+    expect(upserted).toEqual([child.id, parent.id]);
+  });
+
+  it("stays passive during startPaused draining and schedules periodic auto-finish on resumeAccepting until close", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(now);
+    const root = await mkdtemp(join(tmpdir(), "gemininest-autofinish-paused-"));
+    cleanups.push(() => rm(root, { recursive: true, force: true }));
+    const config = {
+      ...paths({
+        GEMININEST_CONFIG_DIR: join(root, "config"),
+        GEMININEST_STATE_DIR: join(root, "state"),
+        GEMININEST_RUNTIME_DIR: join(root, "run"),
+        GEMININEST_AGY_BIN: "/bin/true",
+        GEMININEST_START_PAUSED: "1",
+      }),
+      token: "t".repeat(48),
+    };
+    await writeJsonAtomic(join(config.configDir, "connection.json"), {
+      proxy: "http://unused.example:3128",
+      authenticated: true,
+    });
+    const engine = new Engine(config, () => new FakeAcp() as unknown as AcpClient);
+    cleanups.push(() => engine.close());
+    try {
+      await engine.initialize();
+      const project = await engine.addProject(root);
+      const { thread } = await engine.createThread(project.id, "paused-thread");
+      Object.assign(engine.thread(thread.id).detail.summary, {
+        state: "completed",
+        unread: true,
+        unseen: true,
+        updatedAt: old,
+      });
+
+      const spy = vi.spyOn(engine, "finishInactiveSessions");
+      await vi.advanceTimersByTimeAsync(AUTO_FINISH_INTERVAL_MS * 2);
+      expect(spy).not.toHaveBeenCalled();
+      await expect(engine.finishInactiveSessions(now)).resolves.toBe(0);
+      expect(engine.summary(thread.id).unread).toBe(true);
+
+      spy.mockClear();
+      engine.resumeAccepting();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(spy).toHaveBeenCalledTimes(1);
+      expect(engine.summary(thread.id)).toMatchObject({ unread: false, unseen: false });
+
+      await vi.advanceTimersByTimeAsync(AUTO_FINISH_INTERVAL_MS);
+      expect(spy).toHaveBeenCalledTimes(2);
+
+      await engine.close();
+      await vi.advanceTimersByTimeAsync(AUTO_FINISH_INTERVAL_MS * 2);
+      expect(spy).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

@@ -625,39 +625,44 @@ describe("session result viewing", () => {
       }
       return request(method, params);
     });
-    await store.update((state) => {
-      state.threadMeta.one = { pinned: false, lastReadUpdatedAt: 0 };
-    });
-    await projection.sync();
-    expect(projection.summary("one")).toMatchObject({ unread: true, unseen: true });
-    await projection.markViewed("one", 10_000);
-    expect(projection.summary("one")).toMatchObject({ unread: true, unseen: false });
+    const clock = vi.spyOn(Date, "now").mockReturnValue(20_000);
+    try {
+      await store.update((state) => {
+        state.threadMeta.one = { pinned: false, lastReadUpdatedAt: 0 };
+      });
+      await projection.sync();
+      expect(projection.summary("one")).toMatchObject({ unread: true, unseen: true });
+      await projection.markViewed("one", 10_000);
+      expect(projection.summary("one")).toMatchObject({ unread: true, unseen: false });
 
-    updatedAt = 20;
-    projection.upsertThread(thread("one", "/work", updatedAt));
-    expect(projection.summary("one")).toMatchObject({ unread: true, unseen: false });
-    bridge.emit("state", "unavailable");
-    bridge.emit("state", "ready");
-    await projection.sync();
-    expect(projection.summary("one")).toMatchObject({ unread: true, unseen: false });
-    await store.flushed();
+      updatedAt = 20;
+      projection.upsertThread(thread("one", "/work", updatedAt));
+      expect(projection.summary("one")).toMatchObject({ unread: true, unseen: false });
+      bridge.emit("state", "unavailable");
+      bridge.emit("state", "ready");
+      await projection.sync();
+      expect(projection.summary("one")).toMatchObject({ unread: true, unseen: false });
+      await store.flushed();
 
-    const reloaded = new StateStore(store.path);
-    await reloaded.load();
-    const restored = new AppProjection(
-      bridge as unknown as CodexBridge,
-      reloaded,
-      new AttentionManager(),
-    );
-    expect(restored.summary("one")).toMatchObject({
-      state: "completed",
-      unread: true,
-      unseen: false,
-      updatedAt: 20_000,
-    });
-    await restored.markRead("one", 20_000);
-    expect(restored.summary("one")).toMatchObject({ unread: false, unseen: false });
-    bridge.emit("state", "unavailable");
+      const reloaded = new StateStore(store.path);
+      await reloaded.load();
+      const restored = new AppProjection(
+        bridge as unknown as CodexBridge,
+        reloaded,
+        new AttentionManager(),
+      );
+      expect(restored.summary("one")).toMatchObject({
+        state: "completed",
+        unread: true,
+        unseen: false,
+        updatedAt: 20_000,
+      });
+      await restored.markRead("one", 20_000);
+      expect(restored.summary("one")).toMatchObject({ unread: false, unseen: false });
+      bridge.emit("state", "unavailable");
+    } finally {
+      clock.mockRestore();
+    }
   });
 
   it("announces a new result despite a late viewed mark and ignores an older completion replay", async () => {
@@ -756,31 +761,30 @@ describe("automatic session finishing", () => {
   const now = Date.UTC(2026, 8, 29);
   const threeDays = 72 * 60 * 60 * 1_000;
 
-  it("finishes only old sessions beyond the newest fifteen, including pinned sessions and forks across projects", async () => {
-    const { store, bridge, projection, threads } = await autoFinishHarness(now);
+  it("finishes even a single old session without a count threshold, including pinned sessions and forks across projects", async () => {
+    const { store, bridge, projection, threads } = await autoFinishHarness(now, [
+      now - 4 * 86_400_000,
+    ]);
+    const only = threads[0]!;
     await store.update((state) => {
-      state.threadMeta[threads[0]!.id]!.pinned = true;
-      state.threadMeta[threads[15]!.id]!.pinned = true;
+      state.threadMeta[only.id]!.pinned = true;
     });
-    projection.upsertThread({ ...threads[15]!, forkedFromId: threads[0]!.id });
+    projection.upsertThread({ ...only, forkedFromId: "source-thread" });
     const events: ServerEvent[] = [];
     projection.on("event", (_sequence, event: ServerEvent) => events.push(event));
 
     await expect(projection.finishInactiveSessions(now)).resolves.toBe(1);
 
-    expect(threads.slice(0, 15).every((item) => projection.summary(item.id)?.unread)).toBe(true);
-    expect(projection.summary(threads[15]!.id)).toMatchObject({
+    expect(projection.summary(only.id)).toMatchObject({
       state: "completed",
       unread: false,
       pinned: true,
       archived: false,
-      updatedAt: threads[15]!.updatedAt * 1_000,
-      relation: { kind: "session", forkedFromId: threads[0]!.id },
+      updatedAt: only.updatedAt * 1_000,
+      relation: { kind: "session", forkedFromId: "source-thread" },
     });
-    expect(projection.threadCount).toBe(16);
-    expect(events).toEqual([
-      { type: "thread.upserted", thread: projection.summary(threads[15]!.id) },
-    ]);
+    expect(projection.threadCount).toBe(1);
+    expect(events).toEqual([{ type: "thread.upserted", thread: projection.summary(only.id) }]);
     expect(bridge.request).not.toHaveBeenCalled();
     await expect(projection.finishInactiveSessions(now)).resolves.toBe(0);
 
@@ -791,56 +795,68 @@ describe("automatic session finishing", () => {
       restoredStore,
       new AttentionManager(),
     );
-    expect(restored.summary(threads[15]!.id)).toMatchObject({ unread: false, pinned: true });
-    expect(restored.summary(threads[8]!.id)?.unread).toBe(true);
+    expect(restored.summary(only.id)).toMatchObject({ unread: false, pinned: true });
 
-    projection.upsertThread({ ...threads[15]!, updatedAt: now / 1_000 });
-    expect(projection.summary(threads[15]!.id)).toMatchObject({ unread: true, pinned: true });
+    projection.upsertThread({ ...only, updatedAt: now / 1_000 });
+    expect(projection.summary(only.id)).toMatchObject({ unread: true, pinned: true });
     await store.flushed();
   });
 
-  it.each([9, 15, 20])(
-    "keeps %i old or recent sessions when either condition is unmet",
-    async (count) => {
-      const updatedAt = now - (count === 20 ? 60_000 : threeDays + 60_000);
-      const { projection, bridge } = await autoFinishHarness(now, Array(count).fill(updatedAt));
+  it("finishes all old sessions across projects while keeping recent sessions unread", async () => {
+    const { projection, bridge, threads } = await autoFinishHarness(now, [
+      now - 60_000,
+      now - 4 * 86_400_000,
+      now - 5 * 86_400_000,
+    ]);
 
-      await expect(projection.finishInactiveSessions(now)).resolves.toBe(0);
-      expect(projection.snapshot().threads.every((item) => item.unread)).toBe(true);
-      expect(bridge.request).not.toHaveBeenCalled();
-    },
-  );
+    await expect(projection.finishInactiveSessions(now)).resolves.toBe(2);
+    expect(projection.summary(threads[0]!.id)?.unread).toBe(true);
+    expect(projection.summary(threads[1]!.id)?.unread).toBe(false);
+    expect(projection.summary(threads[2]!.id)?.unread).toBe(false);
+    expect(bridge.request).not.toHaveBeenCalled();
+  });
 
-  it("uses a strict 72-hour boundary and stable ordering for equal activity times", async () => {
-    const { projection, threads } = await autoFinishHarness(now, Array(17).fill(now - threeDays));
+  it.each([1, 9, 20])("keeps %i recent sessions unread regardless of count", async (count) => {
+    const { projection, bridge } = await autoFinishHarness(now, Array(count).fill(now - 60_000));
+
+    await expect(projection.finishInactiveSessions(now)).resolves.toBe(0);
+    expect(projection.snapshot().threads.every((item) => item.unread)).toBe(true);
+    expect(bridge.request).not.toHaveBeenCalled();
+  });
+
+  it("uses a strict 72-hour boundary", async () => {
+    const { projection, threads } = await autoFinishHarness(now, [
+      now - threeDays,
+      now - threeDays,
+    ]);
     await expect(projection.finishInactiveSessions(now)).resolves.toBe(0);
     await expect(projection.finishInactiveSessions(now + 1)).resolves.toBe(2);
-    expect(threads.slice(0, 15).every((item) => projection.summary(item.id)?.unread)).toBe(true);
-    expect(threads.slice(15).every((item) => !projection.summary(item.id)?.unread)).toBe(true);
+    expect(threads.every((item) => !projection.summary(item.id)?.unread)).toBe(true);
   });
 
   it("ignores viewing but respects new messages and agent activity", async () => {
-    const { projection, bridge, threads } = await autoFinishHarness(
-      now,
-      Array.from({ length: 18 }, (_, index) => now - threeDays - (index + 1) * 1_000),
-    );
-    await projection.markViewed(threads[15]!.id, threads[15]!.updatedAt * 1_000);
-    projection.publishQueue(threads[16]!.id, []);
+    const { projection, bridge, threads } = await autoFinishHarness(now, [
+      now - threeDays - 1_000,
+      now - threeDays - 2_000,
+      now - threeDays - 3_000,
+    ]);
+    await projection.markViewed(threads[0]!.id, threads[0]!.updatedAt * 1_000);
+    projection.publishQueue(threads[1]!.id, []);
     bridge.emit("notification", {
       method: "item/completed",
       params: {
-        threadId: threads[17]!.id,
+        threadId: threads[2]!.id,
         turnId: "turn",
         item: { type: "agentMessage", id: "answer", text: "Fresh answer", phase: null },
         completedAtMs: now,
       },
     } satisfies ServerNotification);
-    await vi.waitFor(() => expect(projection.summary(threads[17]!.id)?.updatedAt).toBe(now));
+    await vi.waitFor(() => expect(projection.summary(threads[2]!.id)?.updatedAt).toBe(now));
 
-    await expect(projection.finishInactiveSessions(now)).resolves.toBe(3);
-    expect(projection.summary(threads[15]!.id)).toMatchObject({ unread: false, unseen: false });
-    expect(projection.summary(threads[16]!.id)?.unread).toBe(true);
-    expect(projection.summary(threads[17]!.id)?.unread).toBe(true);
+    await expect(projection.finishInactiveSessions(now)).resolves.toBe(1);
+    expect(projection.summary(threads[0]!.id)).toMatchObject({ unread: false, unseen: false });
+    expect(projection.summary(threads[1]!.id)?.unread).toBe(true);
+    expect(projection.summary(threads[2]!.id)?.unread).toBe(true);
     expect(bridge.request).not.toHaveBeenCalled();
   });
 
@@ -860,8 +876,8 @@ describe("automatic session finishing", () => {
     "dismissed",
     "ephemeral",
   ])("leaves %s sessions alone", async (kind) => {
-    const { projection, store, threads } = await autoFinishHarness(now);
-    const candidate = threads[15]!;
+    const { projection, store, threads } = await autoFinishHarness(now, [now - 4 * 86_400_000]);
+    const candidate = threads[0]!;
     await store.update((state) => {
       const meta = state.threadMeta[candidate.id]!;
       if (kind === "read") meta.lastReadUpdatedAt = candidate.updatedAt * 1_000;
@@ -896,98 +912,152 @@ describe("automatic session finishing", () => {
 
     await expect(projection.finishInactiveSessions(now)).resolves.toBe(0);
     expect(store.view().threadMeta[candidate.id]!.lastReadUpdatedAt).toBe(before);
-    expect(projection.threadCount).toBe(16);
+    expect(projection.threadCount).toBe(1);
   });
 
-  it("does not let archived, read or child sessions consume the fifteen protected places", async () => {
-    const { projection, store, threads } = await autoFinishHarness(
-      now,
-      Array(18).fill(now - threeDays - 1_000),
-    );
-    await projection.markRead(threads[0]!.id, threads[0]!.updatedAt * 1_000);
-    await projection.setArchived(threads[1]!.id, true);
-    projection.upsertThread({ ...threads[2]!, parentThreadId: "parent" });
-    await store.flushed();
-    await expect(projection.finishInactiveSessions(now)).resolves.toBe(0);
-    expect(projection.summary(threads[17]!.id)?.unread).toBe(true);
-  });
-
-  it("cascades auto-finish to finishable descendants before parent while leaving running and pinned children untouched", async () => {
-    const { projection, store, threads } = await autoFinishHarness(now, [
-      ...Array.from({ length: 15 }, (_, index) => now - 60_000 - index * 1_000),
+  it("holds parent while a nested descendant is active or recent, then cascades when the whole branch is inactive >72h", async () => {
+    const oldTimeSec = Math.floor((now - 4 * 86_400_000) / 1_000);
+    const freshTimeSec = Math.floor((now - 60_000) / 1_000);
+    const { projection, store, bridge, threads } = await autoFinishHarness(now, [
       now - 4 * 86_400_000,
     ]);
-    const oldParent = threads[15]!;
-    const doneSubagent = thread("sub-done", "/work", Math.floor(now / 1_000));
-    const doneWorkerChild = thread("child-done", "/work", Math.floor(now / 1_000));
-    const runningChild = thread("child-running", "/work", Math.floor(now / 1_000));
-    const pinnedChild = thread("child-pinned", "/work", Math.floor(now / 1_000));
+    const oldParent = threads[0]!;
+    const doneSubagent = thread("sub-done", "/work", oldTimeSec);
+    const doneWorkerChild = thread("child-done", "/work", oldTimeSec);
+    const activeChild = thread("child-active", "/work", oldTimeSec);
+    const pinnedFreshChild = thread("child-pinned", "/work", freshTimeSec);
 
     projection.upsertThread({ ...doneSubagent, parentThreadId: oldParent.id });
     projection.upsertThread(doneWorkerChild);
-    projection.upsertThread(runningChild);
-    projection.upsertThread(pinnedChild);
-    projection.setWorkerSummaryProvider((id) =>
-      id === doneWorkerChild.id || id === runningChild.id || id === pinnedChild.id
-        ? {
-            workerSession: {
-              name: `Worker ${id}`,
-              workerId: `w-${id}`,
-              parentThreadId: oldParent.id,
-            },
-          }
-        : {},
+    projection.upsertThread(activeChild);
+    projection.upsertThread(pinnedFreshChild);
+    projection.setWorkerSummaryProvider(
+      (id) =>
+        id === doneWorkerChild.id || id === activeChild.id || id === pinnedFreshChild.id
+          ? {
+              workerSession: {
+                name: `Worker ${id}`,
+                workerId: `w-${id}`,
+                parentThreadId: oldParent.id,
+              },
+            }
+          : {},
+      () => undefined,
     );
     await store.update((state) => {
-      state.threadMeta[doneSubagent.id] = {
-        pinned: false,
-        lastReadUpdatedAt: 0,
-        lastOutcome: "completed",
-      };
-      state.threadMeta[doneWorkerChild.id] = {
-        pinned: false,
-        lastReadUpdatedAt: 0,
-        lastOutcome: "completed",
-      };
-      state.threadMeta[runningChild.id] = {
-        pinned: false,
-        lastReadUpdatedAt: 0,
-        lastOutcome: "completed",
-      };
-      state.threadMeta[pinnedChild.id] = {
+      for (const id of [doneSubagent.id, doneWorkerChild.id, activeChild.id]) {
+        state.threadMeta[id] = {
+          pinned: false,
+          lastReadUpdatedAt: 0,
+          lastOutcome: "completed",
+        };
+      }
+      state.threadMeta[pinnedFreshChild.id] = {
         pinned: true,
         lastReadUpdatedAt: 0,
         lastOutcome: "completed",
       };
     });
-    await projection.setCurrentTurn(runningChild.id, "active-turn");
+    await projection.setCurrentTurn(activeChild.id, "active-turn");
 
+    // 1. Running child blocks the whole branch from auto-finishing.
+    await expect(projection.finishInactiveSessions(now)).resolves.toBe(0);
+    expect(projection.summary(oldParent.id)?.unread).toBe(true);
+    expect(projection.summary(doneSubagent.id)?.unread).toBe(true);
+    expect(projection.summary(doneWorkerChild.id)?.unread).toBe(true);
+
+    // 2. Recent (<=72h) child also blocks the parent even after its turn finishes.
+    bridge.emit("notification", {
+      method: "turn/completed",
+      params: {
+        threadId: activeChild.id,
+        turn: { id: "active-turn", items: [], status: "completed", error: null },
+      },
+    } satisfies ServerNotification);
+    bridge.emit("notification", {
+      method: "thread/status/changed",
+      params: {
+        threadId: activeChild.id,
+        status: { type: "idle" },
+      },
+    } satisfies ServerNotification);
+    await vi.waitFor(() =>
+      expect(projection.summary(activeChild.id)).toMatchObject({
+        state: "completed",
+        currentTurnId: null,
+      }),
+    );
+    const activeChildUpdatedAt = projection.summary(activeChild.id)!.updatedAt;
+    const pinnedFreshAt = Math.floor((activeChildUpdatedAt + threeDays) / 1_000);
+    projection.upsertThread({ ...pinnedFreshChild, updatedAt: pinnedFreshAt });
+    await expect(projection.finishInactiveSessions(activeChildUpdatedAt + threeDays)).resolves.toBe(
+      0,
+    );
+    expect(projection.summary(oldParent.id)?.unread).toBe(true);
+
+    // 3. Once every nested descendant is inactive >72h, parent and descendants cascade-finish;
+    // the detached pinned fresh child stays untouched.
     const upserted: string[] = [];
     projection.on("event", (_seq, event: ServerEvent) => {
       if (event.type === "thread.upserted") upserted.push(event.thread.id);
     });
 
-    await expect(projection.finishInactiveSessions(now)).resolves.toBe(3);
+    await expect(
+      projection.finishInactiveSessions(activeChildUpdatedAt + threeDays + 1),
+    ).resolves.toBe(4);
     expect(projection.summary(oldParent.id)).toMatchObject({ unread: false, unseen: false });
     expect(projection.summary(doneSubagent.id)).toMatchObject({ unread: false, unseen: false });
     expect(projection.summary(doneWorkerChild.id)).toMatchObject({ unread: false, unseen: false });
-    expect(projection.summary(runningChild.id)).toMatchObject({ state: "running" });
-    expect(projection.summary(pinnedChild.id)).toMatchObject({ pinned: true, unread: true });
+    expect(projection.summary(activeChild.id)).toMatchObject({ unread: false, unseen: false });
+    expect(projection.summary(pinnedFreshChild.id)).toMatchObject({ pinned: true, unread: true });
     expect(upserted.at(-1)).toBe(oldParent.id);
-    expect(upserted.slice(0, -1).sort()).toEqual([doneSubagent.id, doneWorkerChild.id].sort());
+    expect(upserted.slice(0, -1).sort()).toEqual(
+      [doneSubagent.id, doneWorkerChild.id, activeChild.id].sort(),
+    );
     await store.flushed();
   });
 
-  it("rechecks activity and the count after queued writes", async () => {
-    const { projection, store, threads } = await autoFinishHarness(now);
-    const newest = threads[0]!;
-    const oldest = threads[15]!;
+  it("auto-finishes an orphaned non-pinned worker whose parent is already read", async () => {
+    const oldTimeSec = Math.floor((now - 4 * 86_400_000) / 1_000);
+    const { projection, store, threads } = await autoFinishHarness(now, [now - 60_000]);
+    const readParent = threads[0]!;
+    await projection.markRead(readParent.id, readParent.updatedAt * 1_000);
+    const orphanWorker = thread("worker-orphan", "/work", oldTimeSec);
+    projection.upsertThread(orphanWorker);
+    projection.setWorkerSummaryProvider(
+      (id) =>
+        id === orphanWorker.id
+          ? {
+              workerSession: {
+                name: "Worker",
+                workerId: "w-orphan",
+                parentThreadId: readParent.id,
+              },
+            }
+          : {},
+      () => undefined,
+    );
+    await store.update((state) => {
+      state.threadMeta[orphanWorker.id] = {
+        pinned: false,
+        lastReadUpdatedAt: 0,
+        lastOutcome: "completed",
+      };
+    });
+
+    await expect(projection.finishInactiveSessions(now)).resolves.toBe(1);
+    expect(projection.summary(orphanWorker.id)).toMatchObject({ unread: false, unseen: false });
+    await store.flushed();
+  });
+
+  it("rechecks activity after queued writes", async () => {
+    const { projection, store, threads } = await autoFinishHarness(now, [now - 4 * 86_400_000]);
+    const oldest = threads[0]!;
     let release!: () => void;
-    const pending = store.update(async (state) => {
+    const pending = store.update(async () => {
       await new Promise<void>((resolve) => {
         release = resolve;
       });
-      state.threadMeta[newest.id]!.lastReadUpdatedAt = newest.updatedAt * 1_000;
     });
     await Promise.resolve();
     const finishing = projection.finishInactiveSessions(now);
@@ -996,7 +1066,6 @@ describe("automatic session finishing", () => {
     await pending;
     await expect(finishing).resolves.toBe(0);
     expect(projection.summary(oldest.id)?.unread).toBe(true);
-    expect(projection.summary(threads[14]!.id)?.unread).toBe(true);
 
     await store.flushed();
   });
@@ -1004,10 +1073,9 @@ describe("automatic session finishing", () => {
   it("checks after sync and every minute without clients or RPC, then pauses until reconnect sync", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(now);
-    const { projection, store, bridge, threads, setConnection } = await autoFinishHarness(
-      now,
-      Array.from({ length: 16 }, (_, index) => now - threeDays + (16 - index) * 1_000),
-    );
+    const { projection, store, bridge, threads, setConnection } = await autoFinishHarness(now, [
+      now - threeDays + 1_000,
+    ]);
     try {
       const finish = vi.spyOn(projection, "finishInactiveSessions");
       await vi.advanceTimersByTimeAsync(60_000);
@@ -1018,12 +1086,12 @@ describe("automatic session finishing", () => {
       await vi.advanceTimersByTimeAsync(0);
       await finish.mock.results.at(-1)!.value;
       expect(finish).toHaveBeenCalledTimes(1);
-      expect(projection.summary(threads[15]!.id)?.unread).toBe(true);
+      expect(projection.summary(threads[0]!.id)?.unread).toBe(true);
 
       await vi.advanceTimersByTimeAsync(60_000);
       await finish.mock.results.at(-1)!.value;
       expect(finish).toHaveBeenCalledTimes(2);
-      expect(projection.summary(threads[15]!.id)?.unread).toBe(false);
+      expect(projection.summary(threads[0]!.id)?.unread).toBe(false);
       expect(bridge.request).not.toHaveBeenCalled();
 
       setConnection("unavailable");
@@ -1045,7 +1113,9 @@ describe("automatic session finishing", () => {
   it("retries failed checks and does not overlap slow checks", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(now);
-    const { projection, store, setConnection } = await autoFinishHarness(now);
+    const { projection, store, setConnection } = await autoFinishHarness(now, [
+      now - 4 * 86_400_000,
+    ]);
     try {
       const error = new Error("Temporary storage failure");
       const onError = vi.fn();

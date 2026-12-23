@@ -318,6 +318,7 @@ export async function buildApp(
   });
   app.post("/api/v1/internal/restart/resume", async () => {
     manager.resume();
+    ui?.resumeAutoFinish();
     return { resumed: true };
   });
   app.get("/api/v1/events", { websocket: true }, (socket) => {

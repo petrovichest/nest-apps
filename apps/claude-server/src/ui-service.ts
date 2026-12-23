@@ -7,6 +7,8 @@ import { Readable } from "node:stream";
 import { isDeepStrictEqual } from "node:util";
 import type { ReplyCheck, TitleGenerator } from "./title";
 import {
+  AUTO_FINISH_INTERVAL_MS,
+  collectAutoFinishThreadIds,
   copyPastedMessage,
   pastedText,
   serializePastedMessage,
@@ -170,6 +172,9 @@ export class UiService extends EventEmitter {
   };
   private rateLimitsRequest?: Promise<CodexRateLimitsResponse>;
   private rateLimitsTimer?: NodeJS.Timeout;
+  private autoFinishTimer?: NodeJS.Timeout;
+  private autoFinishRunning = false;
+  private autoFinishPromise?: Promise<number>;
   private readonly quotaEvents = new Map<string, Record<string, unknown>[]>();
   private readonly recoveries = new Map<string, Promise<void>>();
   private readonly manualRecoveries = new Map<string, Promise<void>>();
@@ -355,6 +360,9 @@ export class UiService extends EventEmitter {
         else if (manualTarget && manualTarget !== thread.quotaRecovery.failedAccountId)
           this.recoverQuotaManual(thread.id, manualTarget);
       } else if (thread.queue.length) this.schedule(thread.id);
+    this.scheduleAutoFinish(
+      this.manager.accepting && !this.dispatchDeferred ? 0 : AUTO_FINISH_INTERVAL_MS,
+    );
   }
   /** Uses subscription state only; a warm-up must never delay a user's message with extra RPC. */
   accountIdle(accountId: string): boolean {
@@ -2219,6 +2227,81 @@ export class UiService extends EventEmitter {
     this.dispatchDeferred = false;
     for (const thread of Object.values(this.store.data.threads))
       if (thread.queue.length) this.schedule(thread.id);
+    this.resumeAutoFinish();
+  }
+  private scheduleAutoFinish(delayMs = 0): void {
+    if (this.closed || this.autoFinishTimer || this.autoFinishRunning) return;
+    this.autoFinishTimer = setTimeout(() => {
+      this.autoFinishTimer = undefined;
+      this.autoFinishRunning = true;
+      const run = this.finishInactiveSessions().catch(() => 0);
+      this.autoFinishPromise = run;
+      void run.finally(() => {
+        if (this.autoFinishPromise === run) this.autoFinishPromise = undefined;
+        this.autoFinishRunning = false;
+        this.scheduleAutoFinish(AUTO_FINISH_INTERVAL_MS);
+      });
+    }, delayMs);
+    this.autoFinishTimer.unref();
+  }
+  resumeAutoFinish(): void {
+    if (this.closed || this.dispatchDeferred || !this.manager.accepting || this.autoFinishRunning)
+      return;
+    if (this.autoFinishTimer) {
+      clearTimeout(this.autoFinishTimer);
+      this.autoFinishTimer = undefined;
+    }
+    this.scheduleAutoFinish(0);
+  }
+  async finishInactiveSessions(now = Date.now()): Promise<number> {
+    if (this.closed || this.dispatchDeferred || !this.manager.accepting) return 0;
+    const buildSummaries = () =>
+      this.threadIds.map((id) => {
+        const summary = this.summary(id);
+        const owner = this.owners.get(id);
+        if (
+          this.dispatches.has(id) ||
+          this.stops.has(id) ||
+          this.recoveries.has(id) ||
+          this.manualRecoveries.has(id) ||
+          this.attaching.has(id) ||
+          owner?.awaitingResult
+        ) {
+          return {
+            ...summary,
+            state:
+              summary.state === "needsAttention" || summary.state === "queued"
+                ? summary.state
+                : ("running" as const),
+          };
+        }
+        return summary;
+      });
+    const preview = collectAutoFinishThreadIds(buildSummaries(), now);
+    if (preview.rootIds.length === 0) return 0;
+    const finishedIds = await this.store.update((data) => {
+      if (this.closed || this.dispatchDeferred || !this.manager.accepting) return [] as string[];
+      const selection = collectAutoFinishThreadIds(buildSummaries(), now);
+      const finished: string[] = [];
+      for (const id of [...selection.descendantIds, ...selection.rootIds]) {
+        const thread = data.threads[id];
+        if (!thread || thread.subagent || thread.awaitingPlanResponse) continue;
+        const nextReadAt = Math.max(thread.readAt, thread.updatedAt);
+        const nextViewedAt = Math.max(thread.viewedAt, thread.updatedAt);
+        if (nextReadAt === thread.readAt && nextViewedAt === thread.viewedAt) continue;
+        thread.readAt = nextReadAt;
+        thread.viewedAt = nextViewedAt;
+        finished.push(id);
+      }
+      return finished;
+    });
+    if (this.closed) return finishedIds.length;
+    for (const id of finishedIds) {
+      if (this.store.data.threads[id]) {
+        this.publish({ type: "thread.upserted", thread: this.summary(id) });
+      }
+    }
+    return finishedIds.length;
   }
   schedule(id: string): void {
     if (
@@ -2826,6 +2909,8 @@ export class UiService extends EventEmitter {
     this.closed = true;
     clearInterval(this.reconnect);
     clearInterval(this.rateLimitsTimer);
+    clearTimeout(this.autoFinishTimer);
+    this.autoFinishTimer = undefined;
     this.manager.accounts?.off("changed", this.accountsChanged);
     for (const connection of this.subscriptions.values()) connection.close();
     await Promise.allSettled([
@@ -2834,6 +2919,7 @@ export class UiService extends EventEmitter {
       ...this.recoveries.values(),
       ...this.manualRecoveries.values(),
       ...this.stops.values(),
+      this.autoFinishPromise,
     ]);
     await this.store.flush();
   }

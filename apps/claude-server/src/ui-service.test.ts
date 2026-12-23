@@ -3,7 +3,12 @@ import { EventEmitter } from "node:events";
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { Readable } from "node:stream";
-import type { ClaudeAccountsStatus, ServerFrame } from "@codexnest/protocol";
+import {
+  AUTO_FINISH_INACTIVITY_MS,
+  AUTO_FINISH_INTERVAL_MS,
+  type ClaudeAccountsStatus,
+  type ServerFrame,
+} from "@codexnest/protocol";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Config } from "./config";
 import type { SessionManager } from "./manager";
@@ -126,6 +131,7 @@ class FakeManager {
   readonly steers: Delivery[] = [];
   readonly commands: Array<{ id: string; method: string; params: Record<string, unknown> }> = [];
   readonly launcher = { active: async (id: string) => this.owners.has(id) };
+  setWorkerMemorySessions(): void {}
   outcome: "completed" | "accepted" | "unknown" | "lostAck" | "lostAcceptedAck" | "lostUnknownAck" =
     "completed";
   constructor(readonly config: Config) {}
@@ -3502,4 +3508,246 @@ describe("Claude owner release upgrades", () => {
       ]);
     },
   );
+});
+
+describe("automatic session finishing", () => {
+  const now = Date.UTC(2026, 8, 29, 12, 0, 0);
+  const old = now - AUTO_FINISH_INACTIVITY_MS - 1_000;
+  const boundary = now - AUTO_FINISH_INACTIVITY_MS;
+  const fresh = now - 60_000;
+
+  async function seedCompleted(
+    service: UiService,
+    manager: FakeManager,
+    id: string,
+    updatedAt: number,
+    overrides: Partial<{
+      pinned: boolean;
+      archived: boolean;
+      awaitingPlanResponse: boolean;
+      isError: boolean;
+      interrupted: boolean;
+    }> = {},
+  ): Promise<void> {
+    await service.enqueue(id, { clientMessageId: randomUUID(), input: "Task", images: [] });
+    await waitForQueue(service, id, 0);
+    if (overrides.interrupted) {
+      manager.emit(id, "native", { type: "result", subtype: "interrupted" });
+      manager.emit(id, "state", { state: "interrupted", awaitingResult: false });
+    } else {
+      manager.emit(id, "native", { type: "result", is_error: Boolean(overrides.isError) });
+      manager.emit(id, "state", {
+        state: overrides.isError ? "failed" : "idle",
+        awaitingResult: false,
+      });
+    }
+    const expectedState = overrides.interrupted
+      ? "interrupted"
+      : overrides.isError
+        ? "failed"
+        : "completed";
+    await expect.poll(() => service.summary(id).state).toBe(expectedState);
+    await service.store.update((data) => {
+      const thread = data.threads[id]!;
+      thread.updatedAt = updatedAt;
+      thread.readAt = 0;
+      thread.viewedAt = 0;
+      if (overrides.pinned !== undefined) thread.pinned = overrides.pinned;
+      if (overrides.archived !== undefined) thread.archived = overrides.archived;
+      if (overrides.awaitingPlanResponse !== undefined) {
+        thread.awaitingPlanResponse = overrides.awaitingPlanResponse;
+      }
+    });
+  }
+
+  it("finishes an inactive completed session (including pinned), enforces strict 72h boundary, publishes thread.upserted, and persists readAt/viewedAt", async () => {
+    const { manager, start, reserve } = await fixture();
+    manager.accepting = true;
+    const service = await start();
+    const id = await reserve(service);
+    await seedCompleted(service, manager, id, boundary, { pinned: true });
+
+    const upserted: string[] = [];
+    service.on("frame", (frame: ServerFrame) => {
+      if (frame.type === "event" && frame.event.type === "thread.upserted") {
+        upserted.push(frame.event.thread.id);
+      }
+    });
+
+    await expect(service.finishInactiveSessions(now)).resolves.toBe(0);
+    expect(service.summary(id)).toMatchObject({ unread: true, unseen: true, pinned: true });
+
+    await expect(service.finishInactiveSessions(now + 1)).resolves.toBe(1);
+    expect(service.summary(id)).toMatchObject({
+      state: "completed",
+      unread: false,
+      unseen: false,
+      pinned: true,
+    });
+    expect(service.thread(id)).toMatchObject({ readAt: boundary, viewedAt: boundary });
+    expect(upserted).toEqual([id]);
+    await expect(service.finishInactiveSessions(now + 1)).resolves.toBe(0);
+  });
+
+  it("skips failed, interrupted, running, queued, needsAttention, awaitingPlanResponse, archived, and paused/deferred sessions", async () => {
+    const { manager, directory, start, reserve } = await fixture();
+    manager.accepting = true;
+    const service = await start();
+
+    const failedId = await reserve(service);
+    await seedCompleted(service, manager, failedId, old, { isError: true });
+
+    const interruptedId = await reserve(service);
+    await seedCompleted(service, manager, interruptedId, old, { interrupted: true });
+
+    const planId = await reserve(service);
+    await seedCompleted(service, manager, planId, old, { awaitingPlanResponse: true });
+
+    const archivedId = await reserve(service);
+    await seedCompleted(service, manager, archivedId, old, { archived: true });
+
+    const attentionId = await reserve(service);
+    await seedCompleted(service, manager, attentionId, old);
+    manager.emit(attentionId, "request", {
+      requestId: randomUUID(),
+      toolName: "AskUserQuestion",
+      toolUseId: "tu-1",
+      input: {
+        questions: [
+          {
+            question: "Proceed?",
+            header: "Confirm",
+            options: [{ label: "Yes", description: "Continue" }],
+            multiSelect: false,
+          },
+        ],
+      },
+      createdAt: old,
+    });
+    await expect.poll(() => service.summary(attentionId).state).toBe("needsAttention");
+
+    const runningId = await reserve(service);
+    await seedCompleted(service, manager, runningId, old);
+    manager.emit(runningId, "state", { state: "running", awaitingResult: true });
+
+    const queuedId = await reserve(service);
+    await seedCompleted(service, manager, queuedId, old);
+    await service.store.update((data) => {
+      data.threads[queuedId]!.queue.push({
+        id: randomUUID(),
+        threadId: queuedId,
+        text: "Next",
+        createdAt: old,
+        status: "queued",
+      });
+    });
+
+    const idleId = await reserve(service);
+    await service.store.update((data) => {
+      data.threads[idleId]!.updatedAt = old;
+      data.threads[idleId]!.readAt = 0;
+    });
+
+    await expect(service.finishInactiveSessions(now)).resolves.toBe(0);
+
+    // Also verify pause / draining skips an otherwise eligible completed thread.
+    const eligibleId = await reserve(service);
+    await seedCompleted(service, manager, eligibleId, old);
+    manager.accepting = false;
+    await expect(service.finishInactiveSessions(now)).resolves.toBe(0);
+    expect(service.summary(eligibleId).unread).toBe(true);
+
+    manager.accepting = true;
+    expect(directory).toBeTruthy();
+    await expect(service.finishInactiveSessions(now)).resolves.toBe(1);
+    expect(service.summary(eligibleId)).toMatchObject({ unread: false, unseen: false });
+  });
+
+  it("holds parent while a nested worker child is fresh, cascades descendants before parent once >72h, and finishes orphaned worker children", async () => {
+    const { manager, start, reserve } = await fixture();
+    manager.accepting = true;
+    const service = await start();
+    const parentId = await reserve(service);
+    const childId = await reserve(service);
+    const readParentId = await reserve(service);
+    const orphanId = await reserve(service);
+
+    service.setWorkerSummaryProvider(
+      (id) => {
+        if (id === childId) {
+          return {
+            workerSession: { name: "Child", workerId: "w-child", parentThreadId: parentId },
+          };
+        }
+        if (id === orphanId) {
+          return {
+            workerSession: { name: "Orphan", workerId: "w-orphan", parentThreadId: readParentId },
+          };
+        }
+        return {};
+      },
+      () => undefined,
+    );
+
+    await seedCompleted(service, manager, parentId, old);
+    await seedCompleted(service, manager, childId, fresh);
+    await seedCompleted(service, manager, readParentId, fresh);
+    await seedCompleted(service, manager, orphanId, old);
+    await service.store.update((data) => {
+      data.threads[readParentId]!.readAt = fresh;
+      data.threads[readParentId]!.viewedAt = fresh;
+    });
+
+    await expect(service.finishInactiveSessions(now)).resolves.toBe(1);
+    expect(service.summary(orphanId)).toMatchObject({ unread: false, unseen: false });
+    expect(service.summary(parentId).unread).toBe(true);
+    expect(service.summary(childId).unread).toBe(true);
+
+    await service.store.update((data) => {
+      data.threads[childId]!.updatedAt = old;
+    });
+    const upserted: string[] = [];
+    service.on("frame", (frame: ServerFrame) => {
+      if (frame.type === "event" && frame.event.type === "thread.upserted") {
+        upserted.push(frame.event.thread.id);
+      }
+    });
+    await expect(service.finishInactiveSessions(now)).resolves.toBe(2);
+    expect(service.summary(parentId)).toMatchObject({ unread: false, unseen: false });
+    expect(service.summary(childId)).toMatchObject({ unread: false, unseen: false });
+    expect(upserted).toEqual([childId, parentId]);
+  });
+
+  it("runs periodic auto-finish after initialize/resume and stops cleanly on close", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(now);
+    const { manager, start, reserve } = await fixture();
+    const service = await start();
+    const id = await reserve(service);
+    manager.accepting = true;
+    await seedCompleted(service, manager, id, old);
+    manager.accepting = false;
+
+    try {
+      const spy = vi.spyOn(service, "finishInactiveSessions");
+      await vi.advanceTimersByTimeAsync(AUTO_FINISH_INTERVAL_MS);
+      expect(spy).toHaveBeenCalledTimes(1);
+      expect(service.summary(id).unread).toBe(true);
+
+      manager.accepting = true;
+      service.resumeAutoFinish();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(spy).toHaveBeenCalledTimes(2);
+      await vi.waitFor(() => expect(service.summary(id).unread).toBe(false));
+
+      await vi.advanceTimersByTimeAsync(AUTO_FINISH_INTERVAL_MS);
+      expect(spy).toHaveBeenCalledTimes(3);
+
+      await service.close();
+      await vi.advanceTimersByTimeAsync(AUTO_FINISH_INTERVAL_MS * 2);
+      expect(spy).toHaveBeenCalledTimes(3);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

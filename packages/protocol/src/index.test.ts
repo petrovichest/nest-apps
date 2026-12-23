@@ -11,6 +11,8 @@ import type {
   UserInputDraft,
 } from "./index.js";
 import {
+  AUTO_FINISH_INACTIVITY_MS,
+  AUTO_FINISH_INTERVAL_MS,
   BROWSER_EXTENSION_PROTOCOL,
   BROWSER_EXTENSION_PROTOCOL_VERSION,
   BROWSER_EXTENSION_PROTOCOL_VERSION_V1,
@@ -30,6 +32,7 @@ import {
   mergeProjectDraft,
   isActiveFeedEligible,
   isFinishableThread,
+  collectAutoFinishThreadIds,
   collectFinishableDescendantThreadIds,
   isBrowserExtensionClientFrame,
   isBrowserExtensionServerFrame,
@@ -323,6 +326,241 @@ describe("finishable thread descendants", () => {
     expect(
       collectFinishableDescendantThreadIds("root", [root, childA, childB, selfParent]),
     ).toEqual(["child-a", "child-b"]);
+  });
+});
+
+describe("automatic session finish selection", () => {
+  const now = Date.UTC(2026, 8, 29, 12, 0, 0);
+  const old = now - AUTO_FINISH_INACTIVITY_MS - 1;
+  const boundary = now - AUTO_FINISH_INACTIVITY_MS;
+  const fresh = now - 60_000;
+
+  const makeThread = (id: string, overrides: Partial<ThreadSummary> = {}): ThreadSummary => ({
+    ...activeFeedThread,
+    id,
+    state: "completed",
+    unread: true,
+    unseen: true,
+    updatedAt: old,
+    relation: { kind: "session", sessionId: id },
+    ...overrides,
+  });
+
+  const workerChild = (
+    id: string,
+    parentThreadId: string,
+    overrides: Partial<ThreadSummary> = {},
+  ): ThreadSummary =>
+    makeThread(id, {
+      workerSession: {
+        name: `Worker ${id}`,
+        workerId: `worker-${id}`,
+        parentThreadId,
+      },
+      ...overrides,
+    });
+
+  const subagentChild = (
+    id: string,
+    parentThreadId: string,
+    overrides: Partial<ThreadSummary> = {},
+  ): ThreadSummary =>
+    makeThread(id, {
+      relation: {
+        kind: "subagent",
+        sessionId: id,
+        parentThreadId,
+        nickname: null,
+        role: null,
+      },
+      ...overrides,
+    });
+
+  it("exports 72-hour inactivity and 60-second polling constants", () => {
+    expect(AUTO_FINISH_INACTIVITY_MS).toBe(72 * 60 * 60 * 1_000);
+    expect(AUTO_FINISH_INTERVAL_MS).toBe(60_000);
+  });
+
+  it("selects even a single inactive completed session without any count threshold", () => {
+    expect(collectAutoFinishThreadIds([makeThread("only")], now)).toEqual({
+      rootIds: ["only"],
+      descendantIds: [],
+    });
+  });
+
+  it("enforces a strict > 72h inactivity boundary", () => {
+    const exactBoundary = makeThread("exact", { updatedAt: boundary });
+    const oneMsPast = makeThread("past", { updatedAt: boundary - 1 });
+    expect(collectAutoFinishThreadIds([exactBoundary, oneMsPast], now)).toEqual({
+      rootIds: ["past"],
+      descendantIds: [],
+    });
+    expect(collectAutoFinishThreadIds([exactBoundary], now + 1)).toEqual({
+      rootIds: ["exact"],
+      descendantIds: [],
+    });
+  });
+
+  it("includes pinned completed sessions older than 72h", () => {
+    expect(collectAutoFinishThreadIds([makeThread("pinned", { pinned: true })], now)).toEqual({
+      rootIds: ["pinned"],
+      descendantIds: [],
+    });
+  });
+
+  it.each([
+    { name: "failed", overrides: { state: "failed" } },
+    { name: "interrupted", overrides: { state: "interrupted" } },
+    { name: "running", overrides: { state: "running" } },
+    { name: "queued", overrides: { state: "queued" } },
+    { name: "needsAttention", overrides: { state: "needsAttention" } },
+    { name: "idle", overrides: { state: "idle" } },
+    { name: "unavailable", overrides: { state: "unavailable" } },
+    { name: "already read", overrides: { unread: false } },
+    { name: "archived", overrides: { archived: true } },
+    { name: "active turn id", overrides: { currentTurnId: "turn-1" } },
+    { name: "queued messages", overrides: { queuedMessageCount: 1 } },
+    { name: "awaiting plan response", overrides: { awaitingPlanResponse: true } },
+    {
+      name: "standalone subagent",
+      overrides: {
+        relation: {
+          kind: "subagent",
+          sessionId: "sub",
+          parentThreadId: "missing-parent",
+          nickname: null,
+          role: null,
+        },
+      },
+    },
+  ] satisfies Array<{ name: string; overrides: Partial<ThreadSummary> }>)(
+    "excludes $name threads from auto-finish",
+    ({ overrides }) => {
+      expect(collectAutoFinishThreadIds([makeThread("t", overrides)], now)).toEqual({
+        rootIds: [],
+        descendantIds: [],
+      });
+    },
+  );
+
+  it.each([
+    { name: "running worker child", child: workerChild("c", "root", { state: "running" }) },
+    { name: "queued worker child", child: workerChild("c", "root", { state: "queued" }) },
+    {
+      name: "needsAttention worker child",
+      child: workerChild("c", "root", { state: "needsAttention" }),
+    },
+    {
+      name: "worker child with queued messages",
+      child: workerChild("c", "root", { queuedMessageCount: 1 }),
+    },
+    {
+      name: "worker child with currentTurnId",
+      child: workerChild("c", "root", { currentTurnId: "turn-1" }),
+    },
+    {
+      name: "worker child awaiting plan response",
+      child: workerChild("c", "root", { awaitingPlanResponse: true }),
+    },
+    { name: "recent worker child", child: workerChild("c", "root", { updatedAt: fresh }) },
+    {
+      name: "boundary-age worker child",
+      child: workerChild("c", "root", { updatedAt: boundary }),
+    },
+    {
+      name: "read but recent worker child",
+      child: workerChild("c", "root", { unread: false, updatedAt: fresh }),
+    },
+    { name: "running subagent", child: subagentChild("c", "root", { state: "running" }) },
+    { name: "recent subagent", child: subagentChild("c", "root", { updatedAt: fresh }) },
+  ])("holds parent when it has a $name", ({ child }) => {
+    const root = makeThread("root");
+    expect(collectAutoFinishThreadIds([root, child], now)).toEqual({
+      rootIds: [],
+      descendantIds: [],
+    });
+  });
+
+  it("holds parent when a deeply nested grandchild is active or recent", () => {
+    const root = makeThread("root");
+    const mid = workerChild("mid", "root", { unread: false });
+    const freshGrandchild = subagentChild("grand", "mid", { updatedAt: fresh });
+    expect(collectAutoFinishThreadIds([root, mid, freshGrandchild], now)).toEqual({
+      rootIds: [],
+      descendantIds: [],
+    });
+  });
+
+  it("cascades finishable descendants once the entire branch is inactive >72h and ignores pinned/archived children", () => {
+    const root = makeThread("root");
+    const doneWorker = workerChild("worker-done", "root");
+    const readMid = workerChild("mid-read", "root", { unread: false });
+    const failedGrandchild = subagentChild("grand-failed", "mid-read", { state: "failed" });
+    const pinnedFreshWorker = workerChild("worker-pinned", "root", {
+      pinned: true,
+      updatedAt: fresh,
+    });
+    const archivedFreshWorker = workerChild("worker-archived", "root", {
+      archived: true,
+      updatedAt: fresh,
+    });
+
+    expect(
+      collectAutoFinishThreadIds(
+        [root, doneWorker, readMid, failedGrandchild, pinnedFreshWorker, archivedFreshWorker],
+        now,
+      ),
+    ).toEqual({
+      rootIds: ["root"],
+      descendantIds: ["worker-done", "grand-failed"],
+    });
+  });
+
+  it("auto-finishes an orphaned non-pinned worker whose parent is already read or idle", () => {
+    const readParent = makeThread("parent-read", {
+      state: "completed",
+      unread: false,
+      updatedAt: fresh,
+    });
+    const orphanWorker = workerChild("worker-orphan", "parent-read");
+    const orphanSubagent = subagentChild("sub-orphan", "worker-orphan");
+
+    expect(collectAutoFinishThreadIds([readParent, orphanWorker, orphanSubagent], now)).toEqual({
+      rootIds: ["worker-orphan"],
+      descendantIds: ["sub-orphan"],
+    });
+
+    const idleParent = makeThread("parent-idle", { state: "idle", unread: false });
+    const idleChild = workerChild("worker-idle-child", "parent-idle");
+    expect(collectAutoFinishThreadIds([idleParent, idleChild], now)).toEqual({
+      rootIds: ["worker-idle-child"],
+      descendantIds: [],
+    });
+  });
+
+  it("does not independently auto-finish a worker child while its parent is still unread or running", () => {
+    const freshUnreadParent = makeThread("parent-fresh", { updatedAt: fresh });
+    const oldWorker = workerChild("worker-old", "parent-fresh");
+    expect(collectAutoFinishThreadIds([freshUnreadParent, oldWorker], now)).toEqual({
+      rootIds: [],
+      descendantIds: [],
+    });
+
+    const runningParent = makeThread("parent-running", { state: "running", unread: false });
+    const oldWorkerOfRunning = workerChild("worker-old-running", "parent-running");
+    expect(collectAutoFinishThreadIds([runningParent, oldWorkerOfRunning], now)).toEqual({
+      rootIds: [],
+      descendantIds: [],
+    });
+  });
+
+  it("protects against parent cycles without looping", () => {
+    const a = workerChild("a", "b");
+    const b = workerChild("b", "a");
+    expect(collectAutoFinishThreadIds([a, b], now)).toEqual({
+      rootIds: [],
+      descendantIds: [],
+    });
   });
 });
 

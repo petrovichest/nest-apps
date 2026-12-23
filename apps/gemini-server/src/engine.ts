@@ -34,7 +34,9 @@ import type {
 } from "@codexnest/protocol";
 import type { WorkerCompletionObserver } from "@nest-apps/kanban";
 import {
+  AUTO_FINISH_INTERVAL_MS,
   buildGeminiElicitationContent,
+  collectAutoFinishThreadIds,
   geminiQuestionsToUserInput,
   parseGeminiQuestionSchema,
   pastedText,
@@ -573,6 +575,9 @@ export class Engine extends EventEmitter {
   >();
   private transcriptWatchTimer?: NodeJS.Timeout;
   private readonly transcriptPollMs: number;
+  private autoFinishTimer?: NodeJS.Timeout;
+  private autoFinishRunning = false;
+  private autoFinishPromise?: Promise<number>;
   private recoveries = new Map<string, Promise<void>>();
   private manualRecoveries = new Map<string, Promise<void>>();
   private accountFailureTasks = new Set<Promise<void>>();
@@ -1087,6 +1092,9 @@ export class Engine extends EventEmitter {
       this.startBackgroundPolling();
     }
     await this.finishAccountRuntimeRecovery(recovery);
+    if (!this.isDrainingPaused && !this.closing) {
+      this.scheduleAutoFinish();
+    }
   }
 
   get activeCount() {
@@ -1210,6 +1218,95 @@ export class Engine extends EventEmitter {
       this.startBackgroundPolling();
       this.accountActivityChanged();
     }
+    this.scheduleAutoFinish();
+  }
+
+  private scheduleAutoFinish(delayMs = 0): void {
+    if (
+      this.closing ||
+      this.isDrainingPaused ||
+      !this.accepting ||
+      this.autoFinishTimer ||
+      this.autoFinishRunning
+    ) {
+      return;
+    }
+    this.autoFinishTimer = setTimeout(() => {
+      this.autoFinishTimer = undefined;
+      this.autoFinishRunning = true;
+      const run = this.finishInactiveSessions().catch(() => 0);
+      this.autoFinishPromise = run;
+      void run.finally(() => {
+        if (this.autoFinishPromise === run) this.autoFinishPromise = undefined;
+        this.autoFinishRunning = false;
+        this.scheduleAutoFinish(AUTO_FINISH_INTERVAL_MS);
+      });
+    }, delayMs);
+    this.autoFinishTimer.unref?.();
+  }
+
+  async finishInactiveSessions(now = Date.now()): Promise<number> {
+    if (this.closing || this.isDrainingPaused || !this.accepting) return 0;
+    const threadIds = Object.keys(this.data.threads);
+    if (threadIds.length === 0) return 0;
+    const pendingAttentionThreadIds = new Set<string>();
+    for (const request of this.requests.values()) {
+      if (request.attention.threadId) pendingAttentionThreadIds.add(request.attention.threadId);
+    }
+    const summaries = threadIds.map((id) => {
+      const thread = this.data.threads[id]!;
+      const summary = this.summary(id);
+      if (pendingAttentionThreadIds.has(id)) {
+        return { ...summary, state: "needsAttention" as const };
+      }
+      const hasRuntimeActivity =
+        Boolean(thread.detail.summary.currentTurnId) ||
+        Boolean(thread.commandWait) ||
+        this.backgroundFollowUps.has(id) ||
+        this.transientRetries.has(id) ||
+        this.active.has(id) ||
+        this.backgroundDispatches.has(id) ||
+        this.settingThreads.has(id) ||
+        this.loading.has(id) ||
+        this.admissions.has(id) ||
+        thread.detail.queuedMessages.length > 0 ||
+        Boolean(
+          thread.quotaRecovery &&
+          ["pending", "waiting", "resuming"].includes(thread.quotaRecovery.state),
+        );
+      if (hasRuntimeActivity) {
+        return {
+          ...summary,
+          state:
+            summary.state === "needsAttention" || summary.state === "queued"
+              ? summary.state
+              : ("running" as const),
+        };
+      }
+      return summary;
+    });
+
+    const selection = collectAutoFinishThreadIds(summaries, now);
+    const orderedIds = [...selection.descendantIds, ...selection.rootIds];
+    if (orderedIds.length === 0) return 0;
+
+    const finishedIds: string[] = [];
+    for (const id of orderedIds) {
+      const thread = this.data.threads[id];
+      if (!thread) continue;
+      const summary = thread.detail.summary;
+      if (!summary.unread && !summary.unseen) continue;
+      summary.unread = false;
+      summary.unseen = false;
+      finishedIds.push(id);
+    }
+    if (finishedIds.length === 0) return 0;
+    await this.saveThreads(finishedIds);
+    if (this.closing) return finishedIds.length;
+    for (const id of finishedIds) {
+      if (this.data.threads[id]) this.changed(id);
+    }
+    return finishedIds.length;
   }
 
   get stateStoreStats(): StoreWriteStats | undefined {
@@ -6755,6 +6852,8 @@ export class Engine extends EventEmitter {
     this.rateLimitsTimer = undefined;
     if (this.modelsTimer) clearInterval(this.modelsTimer);
     this.modelsTimer = undefined;
+    if (this.autoFinishTimer) clearTimeout(this.autoFinishTimer);
+    this.autoFinishTimer = undefined;
     for (const timer of this.timers.values()) clearTimeout(timer);
     this.timers.clear();
     if (this.usesAccountRuntime) {
@@ -6776,6 +6875,7 @@ export class Engine extends EventEmitter {
       this.activeTitleGeneration?.done,
       this.rateLimitsRequest,
       this.modelsRequest,
+      this.autoFinishPromise,
     ]);
     await this.accounts.close();
     for (const entry of this.clients.values()) {

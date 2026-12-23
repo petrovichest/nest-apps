@@ -2,7 +2,11 @@ import { randomUUID } from "node:crypto";
 import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
-import type { ServerFrame } from "@codexnest/protocol";
+import {
+  AUTO_FINISH_INACTIVITY_MS,
+  AUTO_FINISH_INTERVAL_MS,
+  type ServerFrame,
+} from "@codexnest/protocol";
 import { Engine } from "./engine";
 import { buildApp } from "./app";
 import { cleanups, setup } from "./test-fixture";
@@ -1074,5 +1078,213 @@ describe("session cost", () => {
     expect(secondReadRes.statusCode).toBe(200);
     expect(engine.summary(lateChildId)).toMatchObject({ unread: false, unseen: false });
     expect(upserted).toEqual([lateChildId, parentId]);
+  });
+});
+
+describe("automatic session finishing", () => {
+  const now = Date.UTC(2026, 8, 29, 12, 0, 0);
+  const old = now - AUTO_FINISH_INACTIVITY_MS - 1_000;
+  const boundary = now - AUTO_FINISH_INACTIVITY_MS;
+  const fresh = now - 60_000;
+
+  it("finishes an old completed session (including pinned), enforces strict 72h boundary, saves and publishes events, and persists across restart", async () => {
+    const { engine, thread, config, native } = await setup();
+    const stored = engine.thread(thread.id);
+    stored.outcome = "completed";
+    stored.summary.unread = true;
+    stored.summary.unseen = true;
+    stored.summary.pinned = true;
+    stored.summary.updatedAt = boundary;
+    await engine.save();
+
+    const upserted: string[] = [];
+    engine.on("frame", (frame: ServerFrame) => {
+      if (frame.type === "event" && frame.event.type === "thread.upserted") {
+        upserted.push(frame.event.thread.id);
+      }
+    });
+
+    await expect(engine.finishInactiveSessions(now)).resolves.toBe(0);
+    await expect(engine.finishInactiveSessions(now + 1)).resolves.toBe(1);
+    expect(engine.summary(thread.id)).toMatchObject({
+      state: "completed",
+      unread: false,
+      unseen: false,
+      pinned: true,
+      archived: false,
+    });
+    expect(upserted).toEqual([thread.id]);
+    await expect(engine.finishInactiveSessions(now + 1)).resolves.toBe(0);
+
+    await engine.close();
+    const restored = new Engine(config, { native: native.client() });
+    cleanups.push(() => restored.close());
+    await restored.initialize({ watch: false });
+    await restored.reconcile();
+    expect(restored.summary(thread.id)).toMatchObject({
+      state: "completed",
+      unread: false,
+      unseen: false,
+      pinned: true,
+    });
+  });
+
+  it("skips failed, interrupted, idle, running, queued, needsAttention, archived, and paused sessions", async () => {
+    const { engine, project } = await setup();
+    const kinds = [
+      "failed",
+      "interrupted",
+      "idle",
+      "running",
+      "queued",
+      "needsAttention",
+      "archived",
+    ] as const;
+
+    for (const kind of kinds) {
+      const { thread } = await engine.createThread(project.id, `skip-${kind}`);
+      const stored = engine.thread(thread.id);
+      stored.outcome =
+        kind === "failed" || kind === "interrupted"
+          ? kind
+          : kind === "idle"
+            ? undefined
+            : "completed";
+      stored.summary.unread = true;
+      stored.summary.unseen = true;
+      stored.summary.updatedAt = old;
+      if (kind === "archived") stored.summary.archived = true;
+      if (kind === "running") {
+        (engine as unknown as { busy: Set<string> }).busy.add(thread.id);
+      }
+      if (kind === "queued") {
+        stored.queue.push({
+          id: "q-1",
+          threadId: thread.id,
+          text: "Queued",
+          createdAt: old,
+          status: "queued",
+        });
+      }
+      if (kind === "needsAttention") {
+        (engine as unknown as { requests: Map<string, unknown> }).requests.set("att-1", {
+          id: "att-1",
+          kind: "approval",
+          threadId: thread.id,
+          turnId: null,
+          itemId: null,
+          title: "Approve",
+          detail: "",
+          createdAt: old,
+          actions: [],
+        });
+      }
+    }
+
+    await expect(engine.finishInactiveSessions(now)).resolves.toBe(0);
+
+    // Eligible thread is skipped while paused for restart, then finishes after resumeAccepting.
+    const { thread: eligible } = await engine.createThread(project.id, "eligible");
+    const stored = engine.thread(eligible.id);
+    stored.outcome = "completed";
+    stored.summary.unread = true;
+    stored.summary.unseen = true;
+    stored.summary.updatedAt = old;
+
+    await engine.prepareRestart();
+    await expect(engine.finishInactiveSessions(now)).resolves.toBe(0);
+    expect(engine.summary(eligible.id).unread).toBe(true);
+
+    engine.resumeAccepting();
+    await expect(engine.finishInactiveSessions(now)).resolves.toBe(1);
+    expect(engine.summary(eligible.id)).toMatchObject({ unread: false, unseen: false });
+  });
+
+  it("holds parent while a nested worker/subagent child is fresh, cascades descendants before parent once >72h, and finishes orphaned worker children", async () => {
+    const { engine, project, thread: parent } = await setup();
+    const { thread: workerChild } = await engine.createThread(project.id, "worker-child");
+    const { thread: subChild } = await engine.createThread(project.id, "sub-child", undefined, {
+      parentThreadId: parent.id,
+    });
+    const { thread: readParent } = await engine.createThread(project.id, "read-parent");
+    const { thread: orphanChild } = await engine.createThread(project.id, "orphan-child");
+
+    engine.setWorkerSummaryProvider(
+      (id) => {
+        if (id === workerChild.id) {
+          return {
+            workerSession: { name: "Child", workerId: "w-child", parentThreadId: parent.id },
+          };
+        }
+        if (id === orphanChild.id) {
+          return {
+            workerSession: { name: "Orphan", workerId: "w-orphan", parentThreadId: readParent.id },
+          };
+        }
+        return {};
+      },
+      () => undefined,
+    );
+
+    for (const [id, updatedAt, unread] of [
+      [parent.id, old, true],
+      [workerChild.id, fresh, true],
+      [subChild.id, old, true],
+      [readParent.id, fresh, false],
+      [orphanChild.id, old, true],
+    ] as const) {
+      const stored = engine.thread(id);
+      stored.outcome = "completed";
+      stored.summary.unread = unread;
+      stored.summary.unseen = unread;
+      stored.summary.updatedAt = updatedAt;
+    }
+
+    await expect(engine.finishInactiveSessions(now)).resolves.toBe(1);
+    expect(engine.summary(orphanChild.id)).toMatchObject({ unread: false, unseen: false });
+    expect(engine.summary(parent.id).unread).toBe(true);
+
+    engine.thread(workerChild.id).summary.updatedAt = old;
+    const upserted: string[] = [];
+    engine.on("frame", (frame: ServerFrame) => {
+      if (frame.type === "event" && frame.event.type === "thread.upserted") {
+        upserted.push(frame.event.thread.id);
+      }
+    });
+    await expect(engine.finishInactiveSessions(now)).resolves.toBe(3);
+    expect(engine.summary(parent.id)).toMatchObject({ unread: false, unseen: false });
+    expect(engine.summary(workerChild.id)).toMatchObject({ unread: false, unseen: false });
+    expect(engine.summary(subChild.id)).toMatchObject({ unread: false, unseen: false });
+    expect(upserted.at(-1)).toBe(parent.id);
+    expect(upserted.slice(0, -1).sort()).toEqual([workerChild.id, subChild.id].sort());
+  });
+
+  it("schedules periodic auto-finish after initialize/reconcile and cleans up on close", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(now);
+    const { engine, thread } = await setup();
+    try {
+      const stored = engine.thread(thread.id);
+      stored.outcome = "completed";
+      stored.summary.unread = true;
+      stored.summary.unseen = true;
+      stored.summary.updatedAt = old;
+
+      const spy = vi.spyOn(engine, "finishInactiveSessions");
+      await vi.advanceTimersByTimeAsync(0);
+      await spy.mock.results.at(-1)!.value;
+      expect(spy).toHaveBeenCalledTimes(1);
+      expect(engine.summary(thread.id)).toMatchObject({ unread: false, unseen: false });
+
+      await vi.advanceTimersByTimeAsync(AUTO_FINISH_INTERVAL_MS);
+      await spy.mock.results.at(-1)!.value;
+      expect(spy).toHaveBeenCalledTimes(2);
+
+      await engine.close();
+      await vi.advanceTimersByTimeAsync(AUTO_FINISH_INTERVAL_MS * 2);
+      expect(spy).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

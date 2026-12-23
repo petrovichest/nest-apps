@@ -641,11 +641,20 @@ export function isFinishableThread(thread: ThreadSummary): boolean {
   );
 }
 
-export function collectFinishableDescendantThreadIds(
-  rootId: string,
-  threads: readonly ThreadSummary[],
-): string[] {
+export const AUTO_FINISH_INACTIVITY_MS = 72 * 60 * 60 * 1_000;
+export const AUTO_FINISH_INTERVAL_MS = 60_000;
+
+export type AutoFinishSelection = {
+  rootIds: string[];
+  descendantIds: string[];
+};
+
+function buildNestedThreadTree(threads: readonly ThreadSummary[]): {
+  parentByChild: Map<string, ThreadSummary>;
+  childrenByParent: Map<string, ThreadSummary[]>;
+} {
   const byId = new Map(threads.map((thread) => [thread.id, thread]));
+  const parentByChild = new Map<string, ThreadSummary>();
   const childrenByParent = new Map<string, ThreadSummary[]>();
   for (const thread of threads) {
     let parent: ThreadSummary | undefined;
@@ -655,11 +664,26 @@ export function collectFinishableDescendantThreadIds(
       parent = byId.get(thread.workerSession.parentThreadId);
     }
     if (!parent || parent.id === thread.id || parent.archived !== thread.archived) continue;
+    parentByChild.set(thread.id, parent);
     const children = childrenByParent.get(parent.id);
     if (children) children.push(thread);
     else childrenByParent.set(parent.id, [thread]);
   }
+  return { parentByChild, childrenByParent };
+}
 
+export function collectFinishableDescendantThreadIds(
+  rootId: string,
+  threads: readonly ThreadSummary[],
+): string[] {
+  const { childrenByParent } = buildNestedThreadTree(threads);
+  return collectFinishableDescendantIdsFromTree(rootId, childrenByParent);
+}
+
+function collectFinishableDescendantIdsFromTree(
+  rootId: string,
+  childrenByParent: Map<string, ThreadSummary[]>,
+): string[] {
   const visited = new Set<string>([rootId]);
   const queue: ThreadSummary[] = [...(childrenByParent.get(rootId) ?? [])];
   const finishable: string[] = [];
@@ -672,6 +696,97 @@ export function collectFinishableDescendantThreadIds(
     if (nested) queue.push(...nested);
   }
   return finishable;
+}
+
+function isAutoFinishBlockingThread(thread: ThreadSummary): boolean {
+  return (
+    thread.state === "running" ||
+    thread.state === "queued" ||
+    thread.state === "needsAttention" ||
+    thread.queuedMessageCount > 0 ||
+    thread.currentTurnId !== null ||
+    thread.awaitingPlanResponse === true
+  );
+}
+
+function isAutoFinishRootCandidate(thread: ThreadSummary, now: number): boolean {
+  return (
+    thread.relation.kind === "session" &&
+    !thread.archived &&
+    thread.state === "completed" &&
+    thread.unread &&
+    thread.currentTurnId === null &&
+    thread.queuedMessageCount === 0 &&
+    !thread.awaitingPlanResponse &&
+    now - thread.updatedAt > AUTO_FINISH_INACTIVITY_MS
+  );
+}
+
+function hasUnreadOrBlockingAncestor(
+  threadId: string,
+  parentByChild: Map<string, ThreadSummary>,
+): boolean {
+  const visited = new Set<string>([threadId]);
+  let ancestor = parentByChild.get(threadId);
+  while (ancestor && !visited.has(ancestor.id)) {
+    visited.add(ancestor.id);
+    if (ancestor.unread || isAutoFinishBlockingThread(ancestor)) return true;
+    ancestor = parentByChild.get(ancestor.id);
+  }
+  return false;
+}
+
+function hasBlockingOrRecentDescendant(
+  rootId: string,
+  childrenByParent: Map<string, ThreadSummary[]>,
+  now: number,
+): boolean {
+  const visited = new Set<string>([rootId]);
+  const queue: ThreadSummary[] = [...(childrenByParent.get(rootId) ?? [])];
+  for (let index = 0; index < queue.length; index += 1) {
+    const descendant = queue[index]!;
+    if (visited.has(descendant.id)) continue;
+    visited.add(descendant.id);
+    if (
+      isAutoFinishBlockingThread(descendant) ||
+      !(now - descendant.updatedAt > AUTO_FINISH_INACTIVITY_MS)
+    ) {
+      return true;
+    }
+    const nested = childrenByParent.get(descendant.id);
+    if (nested) queue.push(...nested);
+  }
+  return false;
+}
+
+export function collectAutoFinishThreadIds(
+  threads: readonly ThreadSummary[],
+  now: number,
+): AutoFinishSelection {
+  const { parentByChild, childrenByParent } = buildNestedThreadTree(threads);
+  const rootIds: string[] = [];
+  const rootSet = new Set<string>();
+
+  for (const thread of threads) {
+    if (!isAutoFinishRootCandidate(thread, now)) continue;
+    if (hasUnreadOrBlockingAncestor(thread.id, parentByChild)) continue;
+    if (hasBlockingOrRecentDescendant(thread.id, childrenByParent, now)) continue;
+    if (rootSet.has(thread.id)) continue;
+    rootSet.add(thread.id);
+    rootIds.push(thread.id);
+  }
+
+  const descendantIds: string[] = [];
+  const descendantSet = new Set<string>();
+  for (const rootId of rootIds) {
+    for (const descendantId of collectFinishableDescendantIdsFromTree(rootId, childrenByParent)) {
+      if (rootSet.has(descendantId) || descendantSet.has(descendantId)) continue;
+      descendantSet.add(descendantId);
+      descendantIds.push(descendantId);
+    }
+  }
+
+  return { rootIds, descendantIds };
 }
 
 export type AsyncQuestionReference = { turnId: string; itemId: string };

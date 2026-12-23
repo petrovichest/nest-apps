@@ -1,8 +1,10 @@
 import { isAccountFailure } from "./codex-accounts";
 import {
+  AUTO_FINISH_INTERVAL_MS,
   appendUserInputRecordings,
   asyncQuestionReplyMessageId,
   canonicalServiceTier,
+  collectAutoFinishThreadIds,
   collectFinishableDescendantThreadIds,
   modelServiceTier,
   parseWorkerMemorySave,
@@ -122,9 +124,6 @@ const THREAD_TURN_PAGE_SIZE = 20;
 const THREAD_SEARCH_PAGE_SIZE = 20;
 const LIVE_ACTIVITY_DELTA_FLUSH_MS = 50;
 const SESSION_RETENTION_BATCH_SIZE = 25;
-const AUTO_FINISH_SESSION_LIMIT = 15;
-const AUTO_FINISH_INACTIVITY_MS = 72 * 60 * 60 * 1_000;
-const AUTO_FINISH_INTERVAL_MS = 60_000;
 const MANAGED_RECOVERY_DELAYS_MS = [1_000, 5_000, 30_000] as const;
 const LOADED_RECOVERY_DELAYS_MS = [1_000, 5_000, 30_000] as const;
 const LOADED_RECOVERY_BATCH_SIZE = 4;
@@ -1207,86 +1206,52 @@ export class AppProjection extends EventEmitter {
   }
 
   async finishInactiveSessions(now = Date.now()): Promise<number> {
-    if (
-      this.bridge.state !== "ready" ||
-      this.syncPromise ||
-      this.threads.size <= AUTO_FINISH_SESSION_LIMIT
-    )
-      return 0;
+    if (this.bridge.state !== "ready" || this.syncPromise || this.threads.size === 0) return 0;
 
     const finished: string[] = [];
     await this.store.update((state) => {
       // Recompute after waiting for earlier writes, so new activity and manual
-      // finishes cannot leave a stale selection outside the newest fifteen.
+      // finishes cannot leave a stale selection.
       if (this.bridge.state !== "ready" || this.syncPromise) return;
       const allVisibleSummaries = [...this.threads.values()]
         .filter(
           (entry) =>
+            !entry.thread.ephemeral &&
             !this.removedThreads.has(entry.thread.id) &&
             this.isThreadVisible(entry.thread.id, state),
         )
-        .map((entry) => this.toSummary(entry, state));
-      const candidates = [...this.threads.values()]
-        .filter(
-          (cached) =>
-            !cached.thread.ephemeral &&
-            !this.removedThreads.has(cached.thread.id) &&
-            this.isThreadVisible(cached.thread.id, state),
-        )
-        .map((cached) => ({ cached, summary: this.toSummary(cached, state) }))
-        .filter(
-          ({ summary }) =>
-            summary.relation.kind === "session" &&
-            !summary.archived &&
-            summary.state === "completed" &&
-            summary.unread,
-        )
-        .sort(
-          (a, b) =>
-            b.summary.updatedAt - a.summary.updatedAt || a.summary.id.localeCompare(b.summary.id),
-        )
-        .slice(AUTO_FINISH_SESSION_LIMIT);
+        .map((entry) => {
+          const summary = this.toSummary(entry, state);
+          if (entry.thread.status.type === "active") {
+            return {
+              ...summary,
+              state:
+                summary.state === "needsAttention" || summary.state === "queued"
+                  ? summary.state
+                  : ("running" as const),
+            };
+          }
+          return summary;
+        });
 
-      const finishedSet = new Set<string>();
-      for (const { cached, summary } of candidates) {
+      const selection = collectAutoFinishThreadIds(allVisibleSummaries, now);
+      for (const threadId of [...selection.descendantIds, ...selection.rootIds]) {
+        const cached = this.threads.get(threadId);
         if (
-          finishedSet.has(summary.id) ||
-          summary.currentTurnId !== null ||
+          !cached ||
+          cached.thread.ephemeral ||
+          cached.currentTurnId !== null ||
           cached.thread.status.type === "active" ||
-          summary.queuedMessageCount > 0 ||
-          now - summary.updatedAt <= AUTO_FINISH_INACTIVITY_MS
+          state.threadMeta[threadId]?.awaitingPlanResponse
         )
           continue;
-        for (const descendantId of collectFinishableDescendantThreadIds(
-          summary.id,
-          allVisibleSummaries,
-        )) {
-          if (finishedSet.has(descendantId)) continue;
-          const descendant = this.threads.get(descendantId);
-          if (
-            !descendant ||
-            descendant.currentTurnId !== null ||
-            descendant.thread.status.type === "active"
-          )
-            continue;
-          const descendantMeta = state.threadMeta[descendantId] ?? {
-            pinned: false,
-            lastReadUpdatedAt: 0,
-          };
-          descendantMeta.lastReadUpdatedAt = Math.max(
-            descendantMeta.lastReadUpdatedAt,
-            descendant.thread.updatedAt * 1_000,
-          );
-          state.threadMeta[descendantId] = descendantMeta;
-          finishedSet.add(descendantId);
-          finished.push(descendantId);
-        }
-        const meta = state.threadMeta[summary.id] ?? { pinned: false, lastReadUpdatedAt: 0 };
+        const updatedAt = cached.thread.updatedAt * 1_000;
+        const meta = state.threadMeta[threadId] ?? { pinned: false, lastReadUpdatedAt: 0 };
+        if (meta.lastReadUpdatedAt >= updatedAt) continue;
         // Use the same acknowledgement as Finish, limited to the observed activity.
-        meta.lastReadUpdatedAt = Math.max(meta.lastReadUpdatedAt, summary.updatedAt);
-        state.threadMeta[summary.id] = meta;
-        finishedSet.add(summary.id);
-        finished.push(summary.id);
+        meta.lastReadUpdatedAt = Math.max(meta.lastReadUpdatedAt, updatedAt);
+        state.threadMeta[threadId] = meta;
+        finished.push(threadId);
       }
     });
     for (const threadId of finished) this.publishThread(threadId);
