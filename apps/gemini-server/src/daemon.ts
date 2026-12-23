@@ -1,5 +1,6 @@
 import { chmod, lstat, unlink } from "node:fs/promises";
 import { connect } from "node:net";
+import { isSystemdUserAvailable } from "./account-runtime";
 import { loadConfig } from "./config";
 import { Engine } from "./engine";
 import { buildApp } from "./app";
@@ -27,7 +28,11 @@ if (
   if (live) throw new Error("A GeminiNest daemon already owns this socket");
   await unlink(config.socket);
 }
-const engine = new Engine(config);
+const useAccountRuntime =
+  process.env.GEMININEST_ACCOUNT_RUNTIME !== "0" && (await isSystemdUserAvailable());
+const engine = new Engine(config, undefined, {
+  ...(useAccountRuntime ? { accountRuntime: { enabled: true } } : {}),
+});
 engine.on("deliveryStorageFailed", (error: Error) => {
   process.stderr.write(`${error.message}; stopping daemon for journal replay.\n`);
   process.exit(1);

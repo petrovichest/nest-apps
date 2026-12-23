@@ -31,6 +31,7 @@ export function clientSupportsSessionResume(initializeResult: any): boolean {
 /** ACP v1 NDJSON. Protocol messages never appear in application logs. */
 export class AcpClient extends EventEmitter {
   private child?: ChildProcessWithoutNullStreams;
+  private exitPromise?: Promise<void>;
   private pending = new Map<
     number,
     {
@@ -60,6 +61,10 @@ export class AcpClient extends EventEmitter {
     const child =
       this.spawnWorking?.() ?? spawnNative(this.config, nativeArgs(this.config), this.env);
     this.child = child;
+    this.exitPromise = new Promise<void>((resolve) => {
+      child.once("close", () => resolve());
+      child.once("error", () => resolve());
+    });
     child.stderr.resume();
     child.stdout.setEncoding("utf8");
     child.stdout.on("data", (chunk: string) => {
@@ -198,5 +203,38 @@ export class AcpClient extends EventEmitter {
     if (this.spawnWorking) this.child?.stdin.destroy();
     this.child?.kill("SIGTERM");
     this.fail();
+  }
+
+  async closeAndWait(timeoutMs = 5_000): Promise<void> {
+    const child = this.child;
+    const exit = this.exitPromise;
+    this.close();
+    if (!child || !exit || child.exitCode !== null || child.signalCode !== null) return;
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      await Promise.race([
+        exit,
+        new Promise<void>((resolve) => {
+          timer = setTimeout(() => {
+            try {
+              child.kill("SIGKILL");
+            } catch {
+              // Ignore if already exited.
+            }
+            if (child.pid !== undefined) {
+              try {
+                process.kill(-child.pid, "SIGKILL");
+              } catch {
+                // Ignore if not a process group leader or already exited.
+              }
+            }
+            resolve();
+          }, timeoutMs);
+          timer.unref?.();
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
   }
 }

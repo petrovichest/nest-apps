@@ -59,6 +59,7 @@ jobs:
           test -s apps/server/dist/account-runtime-main.js
           test -s apps/claude-server/dist/index.js
           test -s apps/gemini-server/dist/daemon.js
+          test -s apps/gemini-server/dist/account-runtime-main.js
           test -s apps/gemini-server/dist/index.js
           test -s apps/open-server/dist/index.js
           test -s apps/open-server/dist/native.js

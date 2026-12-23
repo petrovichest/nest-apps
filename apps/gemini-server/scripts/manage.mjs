@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { execFile } from "node:child_process";
-import { randomBytes, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import {
   access,
   chmod,
@@ -126,6 +126,7 @@ async function verifyRelease(target) {
     "packages/kanban/dist/index.js",
     "apps/gemini-server/dist/index.js",
     "apps/gemini-server/dist/daemon.js",
+    "apps/gemini-server/dist/account-runtime-main.js",
     "apps/client/dist-gemini/index.html",
   ])
     await access(join(target, path));
@@ -308,6 +309,56 @@ async function measureUpdateOrigin(old, target, manifest) {
   return measureOrigin(old, process.execPath);
 }
 
+async function supportedProtocols(target) {
+  try {
+    const manifest = JSON.parse(
+      await readFile(join(target, "apps/gemini-server/runner-protocol.json"), "utf8"),
+    );
+    if (
+      !Array.isArray(manifest.supportedRunnerProtocols) ||
+      !manifest.supportedRunnerProtocols.every(Number.isInteger)
+    )
+      throw new Error("Invalid runner protocol manifest");
+    return manifest.supportedRunnerProtocols;
+  } catch (error) {
+    if (error.code === "ENOENT") return [];
+    throw error;
+  }
+}
+
+async function resolvedStateDir() {
+  const env = await configuration();
+  return resolve(
+    env.GEMININEST_STATE_DIR ||
+      process.env.GEMININEST_STATE_DIR ||
+      join(homedir(), ".local/state/gemininest"),
+  );
+}
+
+async function stopAccountRuntimes() {
+  const dir = await resolvedStateDir();
+  const hash = createHash("sha256").update(dir).digest("hex").slice(0, 8);
+  const pattern = `gemininest-acp-${hash}-*.service`;
+  const { stdout } = await exec("systemctl", [
+    "--user",
+    "list-units",
+    "--type=service",
+    "--all",
+    "--no-legend",
+    "--plain",
+    pattern,
+  ]).catch(() => ({ stdout: "" }));
+  const units = stdout
+    .split("\n")
+    .map((line) => line.trim().split(/\s+/)[0])
+    .filter(
+      (name) => name && name.startsWith(`gemininest-acp-${hash}-`) && name.endsWith(".service"),
+    );
+  if (units.length > 0) {
+    await exec("systemctl", ["--user", "stop", ...units]).catch(() => undefined);
+  }
+}
+
 async function updateRelease(target, manifest) {
   await verifyRelease(target);
   const targetCommit = await releaseCommit(target);
@@ -316,15 +367,16 @@ async function updateRelease(target, manifest) {
   const old = await currentReleasePath();
   const services = ["gemininest-daemon.service", "gemininest.service"];
   const origin = await measureUpdateOrigin(old, target, manifest);
-  const restart = await api("internal/restart/prepare", { supportedRunnerProtocols: [1] }).catch(
-    () => undefined,
-  );
+  const protocols = await supportedProtocols(target);
+  const restart = await api("internal/restart/prepare", {
+    supportedRunnerProtocols: protocols,
+  }).catch(() => undefined);
   if (restart?.canRestart === false || (origin && restart?.canRestart !== true))
     throw new Error("GeminiNest rejected the release switch");
 
-  // The writer is stopped before inspecting the journal. A concurrent admission
-  // cannot create a generation between that inspection and the release switch.
-  await exec("systemctl", ["--user", "stop", ...services]);
+  // Stop only the daemon first so the gateway keeps buffering MCP calls and live
+  // account ACP runtime units (gemininest-acp-<stateHash>-*.service) stay untouched.
+  await exec("systemctl", ["--user", "stop", "gemininest-daemon.service"]);
   let switched = false;
   let handoff;
   try {
@@ -344,6 +396,8 @@ async function updateRelease(target, manifest) {
     await requireLegacyState(); // The selected reader must have retired the journal.
     await setRelease(target, false);
     await api("internal/restart/resume", {});
+    await waitHealthy(target, "ready", true);
+    await exec("systemctl", ["--user", "restart", "gemininest.service"]);
     await waitHealthy(target, "ready", true);
     if (handoff) {
       await requireLegacyState();
@@ -375,13 +429,15 @@ async function updateRelease(target, manifest) {
       await waitHealthy(old, "ready", true);
       throw error;
     }
-    await exec("systemctl", ["--user", "stop", ...services]);
+    await exec("systemctl", ["--user", "stop", "gemininest-daemon.service"]);
     if (handoff) await clearHandoff(configRoot);
     await requireLegacyState();
     if (origin) await verifyOrigin(origin, process.execPath);
     await setRelease(old, false);
     await writeService(old);
     await exec("systemctl", ["--user", "start", ...services]);
+    await waitHealthy(old, "ready", true);
+    await exec("systemctl", ["--user", "restart", "gemininest.service"]);
     await waitHealthy(old, "ready", true);
     throw new Error(`Update failed; previous GeminiNest release restored: ${error.message}`, {
       cause: error,
@@ -641,7 +697,8 @@ if (managesInstall && !process.argv.includes("--locked")) {
       await updateWorker();
     } else if (command === "restart") {
       const current = await currentReleasePath();
-      await api("internal/restart/prepare", { supportedRunnerProtocols: [1] }).catch(
+      const protocols = await supportedProtocols(current);
+      await api("internal/restart/prepare", { supportedRunnerProtocols: protocols }).catch(
         () => undefined,
       );
       await exec("systemctl", [
@@ -673,6 +730,7 @@ if (managesInstall && !process.argv.includes("--locked")) {
         "gemininest.service",
         "gemininest-daemon.service",
       ]);
+      await stopAccountRuntimes();
       process.stdout.write("GeminiNest stopped.\n");
     } else {
       throw new Error(

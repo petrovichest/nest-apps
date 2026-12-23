@@ -60,6 +60,25 @@ import {
   type GeminiAuthRecoveryOutcome,
 } from "./accounts";
 import { AcpClient, clientSupportsSessionResume, RpcError } from "./acp";
+import {
+  AccountRuntimeManager,
+  type AccountRuntimeLauncher,
+  type RemoteAcpClient,
+} from "./account-runtime";
+import {
+  ACCOUNT_RUNTIME_PROTOCOL_VERSION,
+  daemonRuntimeStatePath,
+  readPrivateJson,
+  writePrivateJson,
+  type AccountRuntimeDescriptor,
+  type DaemonRuntimeState,
+  type PersistedActivePrompt,
+  type RuntimeAttachResult,
+  type RuntimeEvent,
+  type RuntimePendingRequest,
+  type RuntimePromptSummary,
+  type SettledPromptResult,
+} from "./account-runtime-protocol";
 import type { StoredArtifactRecord } from "./artifacts";
 import type { Config } from "./config";
 import {
@@ -370,6 +389,13 @@ export interface EngineOptions {
   transientRetryDelaysMs?: number[];
   rootIdleReleaseMs?: number;
   rootWorkingAcpSupportsResume?: boolean | (() => boolean);
+  accountRuntime?: {
+    enabled?: boolean;
+    launcher?: AccountRuntimeLauncher;
+    workerPath?: string;
+    socketRoot?: string;
+    idleReleaseMs?: number;
+  };
 }
 
 type CommandWaitOutcome = Omit<NonNullable<TurnView["backgroundCommand"]>, "startedAt">;
@@ -411,11 +437,34 @@ type TransientRetry = {
   dispatching?: boolean;
 };
 
+type EngineAcpClient = AcpClient | RemoteAcpClient;
+
+type RemoteRuntimeEntry = {
+  client: RemoteAcpClient;
+  runtimeId: string;
+  protocolVersion: typeof ACCOUNT_RUNTIME_PROTOCOL_VERSION;
+  descriptor: AccountRuntimeDescriptor;
+  lastSeq: number;
+  deferredEvents: RuntimeEvent[];
+  deferredPendingRequests: RuntimePendingRequest[];
+  deferredSettledPrompts: RuntimePromptSummary[];
+  deferredAcpDisconnected: boolean;
+  deferredAttachLatestSeq: number;
+};
+
 type AccountClientEntry = {
   accountId: string;
-  client: AcpClient;
+  client: EngineAcpClient;
   connection: AccountNativeConnection;
   loaded: Set<string>;
+  runtime?: RemoteRuntimeEntry;
+};
+
+type ReattachResult = {
+  recoveredThreadIds: Set<string>;
+  liveAccountIds: Set<string>;
+  attachedEntries: Array<{ entry: AccountClientEntry; attach: RuntimeAttachResult }>;
+  hadStaleBindings: boolean;
 };
 
 /** The daemon owns ACP and durable admissions. The HTTP gateway can restart independently. */
@@ -531,7 +580,16 @@ export class Engine extends EventEmitter {
   private readonly writeState: EngineOptions["writeState"];
   private timers = new Map<string, NodeJS.Timeout>();
   private active = new Map<string, number>();
-  private readonly sendObservations = new Map<string, { client: AcpClient; timing: SendTiming }>();
+  private readonly sendObservations = new Map<
+    string,
+    { client: EngineAcpClient; timing: SendTiming }
+  >();
+  private readonly accountRuntimeManager?: AccountRuntimeManager;
+  private readonly activePrompts = new Map<string, PersistedActivePrompt>();
+  private readonly activePromptTimings = new Map<string, SendTiming>();
+  private readonly activePromptMessages = new Map<string, QueuedMessage>();
+  private readonly pendingPromptSettlements = new Set<Promise<void>>();
+  private daemonStateWriting: Promise<void> = Promise.resolve();
   private activeAccount = new Map<string, string>();
   private activeCredentialPath = new Map<string, string | null>();
   private requests = new Map<
@@ -570,6 +628,26 @@ export class Engine extends EventEmitter {
       ? [...options.transientRetryDelaysMs]
       : [...TRANSIENT_RETRY_DELAYS_MS];
     this.rootIdleReleaseMs = Math.max(0, options.rootIdleReleaseMs ?? DEFAULT_ROOT_IDLE_RELEASE_MS);
+    const enableAccountRuntime =
+      options.accountRuntime?.enabled ?? Boolean(options.accountRuntime?.launcher);
+    if (enableAccountRuntime) {
+      this.accountRuntimeManager = new AccountRuntimeManager({
+        configDir: config.configDir,
+        stateDir: config.stateDir,
+        runtimeDir: config.runtimeDir,
+        nativeDir: config.nativeDir,
+        agyBin: config.agyBin,
+        rootWorkingAcp: config.rootWorkingAcp,
+        nodeBin: config.nodeBin,
+        releasePath: config.releasePath,
+        launcher: options.accountRuntime?.launcher,
+        workerPath: options.accountRuntime?.workerPath,
+        socketRoot: options.accountRuntime?.socketRoot,
+        idleReleaseMs:
+          options.accountRuntime?.idleReleaseMs ??
+          (config.rootWorkingAcp ? this.rootIdleReleaseMs : undefined),
+      });
+    }
     this.rootWorkingAcpResumeCheck =
       typeof options.rootWorkingAcpSupportsResume === "function"
         ? options.rootWorkingAcpSupportsResume
@@ -770,7 +848,9 @@ export class Engine extends EventEmitter {
       });
     }
     const existing =
-      !this.config.rootWorkingAcp && targetId ? this.clients.get(targetId) : undefined;
+      !this.config.rootWorkingAcp && !this.usesAccountRuntime && targetId
+        ? this.clients.get(targetId)
+        : undefined;
     if (existing) return action(existing.connection);
     let connection: AccountNativeConnection;
     try {
@@ -795,15 +875,27 @@ export class Engine extends EventEmitter {
     return this.runPrompt({ prompt, model: this.data.taskDefaults.model });
   }
 
+  get usesAccountRuntime(): boolean {
+    return Boolean(this.accountRuntimeManager);
+  }
+
+  private get isDrainingPaused(): boolean {
+    return this.config.startPaused && !this.hasResumedAccepting;
+  }
+
   private normalizeLoadedState(
     state: State,
     recoveredJournal: boolean,
+    recovery?: Pick<ReattachResult, "recoveredThreadIds" | "liveAccountIds">,
   ): { mutated: boolean; lostCommandWait: boolean } {
+    const recoveredThreadIds = recovery?.recoveredThreadIds ?? new Set<string>();
+    const liveAccountIds = recovery?.liveAccountIds ?? new Set<string>();
     let mutated = false;
     let lostCommandWait = false;
     for (const thread of Object.values(state.threads)) {
       const summary = thread.detail.summary;
-      if (summary.currentTurnId) {
+      const threadRecovered = recoveredThreadIds.has(summary.id);
+      if (summary.currentTurnId && !threadRecovered) {
         const turn = thread.detail.turns.find((turn) => turn.id === summary.currentTurnId);
         if (turn) {
           turn.status = "interrupted";
@@ -829,17 +921,43 @@ export class Engine extends EventEmitter {
         mutated = true;
       }
       if (thread.commandWait) {
-        this.discardCommandWait(summary.id, { state: "cancelled", reason: "restart" });
-        lostCommandWait = true;
-        mutated = true;
-      } else if (!summary.currentTurnId && summary.state === "running") {
+        const wait = thread.commandWait;
+        const ownerAccountId = wait.service ? undefined : (wait.accountId ?? thread.accountId);
+        const canSurvive =
+          this.usesAccountRuntime &&
+          (threadRecovered ||
+            (wait.expiresAt !== undefined &&
+              (Boolean(wait.service) ||
+                Boolean(ownerAccountId && liveAccountIds.has(ownerAccountId)))));
+        if (canSurvive) {
+          if (!this.commandWaits.has(summary.id)) {
+            this.commandWaits.set(summary.id, { wait, saved: Promise.resolve() });
+          }
+        } else {
+          this.discardCommandWait(summary.id, { state: "cancelled", reason: "restart" });
+          lostCommandWait = true;
+          mutated = true;
+        }
+      } else if (!summary.currentTurnId && summary.state === "running" && !threadRecovered) {
         // In-memory background follow-ups do not survive a daemon restart.
         summary.state = "interrupted";
         lostCommandWait = true;
         mutated = true;
       }
-      for (const message of thread.detail.queuedMessages) {
+      for (const message of [...thread.detail.queuedMessages]) {
         if (message.status !== "dispatching") continue;
+        if (
+          threadRecovered &&
+          [...this.activePrompts.values()].some(
+            (prompt) => prompt.threadId === summary.id && prompt.messageId === message.id,
+          )
+        ) {
+          thread.detail.queuedMessages = thread.detail.queuedMessages.filter(
+            (queued) => queued.id !== message.id,
+          );
+          mutated = true;
+          continue;
+        }
         const originId = waitOriginTurnId(message.id);
         const origin = originId && thread.detail.turns.find((turn) => turn.id === originId);
         if (origin && origin.backgroundCommand?.state === "exited") {
@@ -877,6 +995,11 @@ export class Engine extends EventEmitter {
     });
     const statePath = join(this.config.stateDir, "state.json");
     const journalPath = join(this.config.stateDir, journalName);
+    let reattachResult: ReattachResult | undefined;
+    const ensureReattached = async () => {
+      reattachResult ??= await this.reattachAccountRuntimes();
+      return reattachResult;
+    };
     if (this.writeState || (await pathExists(journalPath))) {
       const saved = await DeliverySnapshot.read(statePath);
       if (saved) {
@@ -889,7 +1012,8 @@ export class Engine extends EventEmitter {
         };
       }
       const recoveredJournal = await replayDeliveryJournal(this.config.stateDir, this.data);
-      const { lostCommandWait } = this.normalizeLoadedState(this.data, recoveredJournal);
+      const recovery = await ensureReattached();
+      const { lostCommandWait } = this.normalizeLoadedState(this.data, recoveredJournal, recovery);
       if (recoveredJournal || lostCommandWait) {
         if (this.writeState) {
           await this.save();
@@ -905,9 +1029,10 @@ export class Engine extends EventEmitter {
           stateDir: this.config.stateDir,
           initial,
           ...(fingerprint ? { recoveredState: { state: this.data, fingerprint } } : {}),
-          normalizeState: (loaded) => {
+          normalizeState: async (loaded) => {
             this.data = loaded;
-            return this.normalizeLoadedState(loaded, false).mutated;
+            const currentRecovery = await ensureReattached();
+            return this.normalizeLoadedState(loaded, false, currentRecovery).mutated;
           },
           startPaused: this.config.startPaused,
         });
@@ -918,15 +1043,17 @@ export class Engine extends EventEmitter {
       const { store, state } = await GeminiStateStore.openOrImport({
         stateDir: this.config.stateDir,
         initial,
-        normalizeState: (loaded) => {
+        normalizeState: async (loaded) => {
           this.data = loaded;
-          return this.normalizeLoadedState(loaded, false).mutated;
+          const currentRecovery = await ensureReattached();
+          return this.normalizeLoadedState(loaded, false, currentRecovery).mutated;
         },
         startPaused: this.config.startPaused,
       });
       this.data = state;
       this.stateStore = store;
     }
+    const recovery = await ensureReattached();
     await this.accounts.initialize();
     if (!this.customReadRateLimits) {
       this.rateLimits = this.accounts.currentRateLimits();
@@ -940,6 +1067,7 @@ export class Engine extends EventEmitter {
       this.modelsTimer.unref?.();
       this.pollModels();
     }
+    await this.finishAccountRuntimeRecovery(recovery);
   }
 
   get activeCount() {
@@ -984,31 +1112,81 @@ export class Engine extends EventEmitter {
     return this.accepting && !this.closing;
   }
 
-  prepareRestart(supportedRunnerProtocols?: number[]) {
-    if (
-      Array.isArray(supportedRunnerProtocols) &&
-      supportedRunnerProtocols.length > 0 &&
-      !supportedRunnerProtocols.includes(1)
-    ) {
-      return {
-        canRestart: false,
-        reason: "protocol_incompatible",
-        activeRunnerSessionIds: [...this.active.keys()],
-        unsupportedSessionIds: [...this.active.keys()],
-      };
-    }
+  async prepareRestart(supportedRunnerProtocols?: number[]) {
+    const previousAccepting = this.accepting;
     this.accepting = false;
+    await Promise.allSettled([...this.pendingPromptSettlements]);
+    await this.writing.catch(() => undefined);
+    if (this.usesAccountRuntime && !this.isDrainingPaused) {
+      await this.persistDaemonState().catch(() => undefined);
+    }
+    const liveRuntimes = [...this.clients.values()].filter((entry) => entry.runtime);
+    const hasActive = liveRuntimes.length > 0 || this.active.size > 0;
+    const activeRunnerSessionIds = this.usesAccountRuntime
+      ? [
+          ...new Set([
+            ...liveRuntimes.map((entry) => entry.runtime!.runtimeId),
+            ...this.active.keys(),
+          ]),
+        ]
+      : [...this.active.keys()];
+    if (Array.isArray(supportedRunnerProtocols) && hasActive) {
+      const supported = new Set(supportedRunnerProtocols);
+      const unsupportedSessionIds = this.usesAccountRuntime
+        ? liveRuntimes
+            .filter((entry) => !supported.has(entry.runtime!.protocolVersion))
+            .map((entry) => entry.runtime!.runtimeId)
+        : supported.has(ACCOUNT_RUNTIME_PROTOCOL_VERSION)
+          ? []
+          : [...this.active.keys()];
+      if (
+        unsupportedSessionIds.length > 0 ||
+        (!this.usesAccountRuntime && !supported.has(ACCOUNT_RUNTIME_PROTOCOL_VERSION))
+      ) {
+        this.accepting = previousAccepting;
+        return {
+          canRestart: false,
+          reason: "protocol_incompatible",
+          activeRunnerSessionIds,
+          unsupportedSessionIds:
+            unsupportedSessionIds.length > 0 ? unsupportedSessionIds : activeRunnerSessionIds,
+        };
+      }
+    }
     return {
       canRestart: true,
       reason: null,
-      activeRunnerSessionIds: [...this.active.keys()],
+      activeRunnerSessionIds,
       unsupportedSessionIds: [],
     };
   }
 
   resumeAccepting() {
+    const wasDrainingPaused = this.isDrainingPaused;
     this.accepting = true;
     this.hasResumedAccepting = true;
+    if (wasDrainingPaused && this.usesAccountRuntime) {
+      for (const entry of [...this.clients.values()]) {
+        if (!entry.runtime) continue;
+        const rt = entry.runtime;
+        const deferredEvents = rt.deferredEvents.splice(0);
+        const deferredPending = rt.deferredPendingRequests.splice(0);
+        const deferredSettled = rt.deferredSettledPrompts.splice(0);
+        const deferredDisconnected = rt.deferredAcpDisconnected;
+        const attachLatestSeq = rt.deferredAttachLatestSeq;
+        rt.deferredAcpDisconnected = false;
+        this.replayRuntimeEventsAndState(
+          entry,
+          deferredEvents,
+          deferredPending,
+          deferredSettled,
+          !deferredDisconnected,
+          attachLatestSeq,
+        );
+      }
+      if (this.commandWaits.size > 0) this.scheduleCommandWaits();
+      void this.persistDaemonState().catch(() => undefined);
+    }
   }
 
   get stateStoreStats(): StoreWriteStats | undefined {
@@ -1357,7 +1535,13 @@ export class Engine extends EventEmitter {
       setTimeout(() => {
         this.timers.delete(id);
         this.changed(id);
-        void this.saveThread(id).catch(() => this.emit("storageError"));
+        void this.saveThread(id)
+          .then(() => {
+            if (this.usesAccountRuntime && !this.isDrainingPaused) {
+              void this.persistDaemonState().catch(() => undefined);
+            }
+          })
+          .catch(() => this.emit("storageError"));
       }, 100),
     );
   }
@@ -1921,8 +2105,20 @@ export class Engine extends EventEmitter {
     }
     for (const threadId of entry.loaded) this.transcriptWatches.delete(threadId);
     entry.loaded.clear();
-    entry.client.close();
-    await entry.connection.close().catch(() => undefined);
+    if (entry.runtime) {
+      for (const [promptId, prompt] of [...this.activePrompts]) {
+        if (prompt.runtimeId === entry.runtime.runtimeId) {
+          this.activePrompts.delete(promptId);
+          this.activePromptTimings.delete(promptId);
+          this.activePromptMessages.delete(promptId);
+        }
+      }
+      await entry.runtime.client.shutdown().catch(() => undefined);
+      await this.persistDaemonState().catch(() => undefined);
+    } else {
+      entry.client.close();
+      await entry.connection.close().catch(() => undefined);
+    }
   }
 
   async releaseIdleRootClients(
@@ -2165,6 +2361,545 @@ export class Engine extends EventEmitter {
     return status;
   }
 
+  private persistDaemonState(): Promise<void> {
+    if (!this.usesAccountRuntime || this.isDrainingPaused) return Promise.resolve();
+    const snapshot: DaemonRuntimeState = {
+      version: 1,
+      runtimes: {},
+      activePrompts: {},
+    };
+    for (const entry of this.clients.values()) {
+      if (!entry.runtime) continue;
+      snapshot.runtimes[entry.runtime.runtimeId] = {
+        runtimeId: entry.runtime.runtimeId,
+        accountId: entry.accountId,
+        fingerprint: entry.runtime.descriptor.fingerprint,
+        protocolVersion: entry.runtime.protocolVersion,
+        descriptor: entry.runtime.descriptor,
+        lastSeq: entry.runtime.lastSeq,
+      };
+    }
+    for (const [promptId, prompt] of this.activePrompts) {
+      snapshot.activePrompts[promptId] = prompt;
+    }
+    const write = this.daemonStateWriting
+      .catch(() => undefined)
+      .then(() => writePrivateJson(daemonRuntimeStatePath(this.config.stateDir), snapshot));
+    this.daemonStateWriting = write;
+    return write;
+  }
+
+  private syncRunnerCommandWait(accountId?: string): void {
+    if (!this.usesAccountRuntime || !accountId) return;
+    const entry = this.clients.get(accountId);
+    if (!entry?.runtime || !entry.runtime.client.connected) return;
+    let hasWait = false;
+    for (const [id, { wait }] of this.commandWaits) {
+      if (!wait.service && this.commandWaitOwnerAccountId(id, wait) === accountId) {
+        hasWait = true;
+        break;
+      }
+    }
+    void entry.runtime.client.setCommandWait(hasWait).catch(() => undefined);
+  }
+
+  private createRemoteConnectionStub(
+    descriptor: AccountRuntimeDescriptor,
+  ): AccountNativeConnection {
+    return {
+      env: {},
+      proxyUrl: null,
+      native: {
+        agyBin: descriptor.agyBin,
+        nativeDir: descriptor.nativeDir,
+      },
+      close: async () => undefined,
+      accountId: descriptor.accountId,
+      credentialPath: descriptor.credentialPath,
+      fingerprint: descriptor.fingerprint,
+      ...(descriptor.workingCredential ? { workingCredential: descriptor.workingCredential } : {}),
+    };
+  }
+
+  private wireRemoteRuntimeEntry(
+    accountId: string,
+    client: RemoteAcpClient,
+    descriptor: AccountRuntimeDescriptor,
+    attach: RuntimeAttachResult,
+    initialLastSeq: number,
+  ): AccountClientEntry {
+    const connection = this.createRemoteConnectionStub(descriptor);
+    const entry: AccountClientEntry = {
+      accountId,
+      client,
+      connection,
+      loaded: new Set<string>(),
+      runtime: {
+        client,
+        runtimeId: descriptor.id,
+        protocolVersion: attach.protocolVersion,
+        descriptor,
+        lastSeq: initialLastSeq,
+        deferredEvents: [],
+        deferredPendingRequests: [],
+        deferredSettledPrompts: [],
+        deferredAcpDisconnected: false,
+        deferredAttachLatestSeq: attach.latestSeq,
+      },
+    };
+    client.on("runtimeEvent", (event: RuntimeEvent) => {
+      this.handleRuntimeEvent(entry, event);
+    });
+    client.once("disconnected", () => {
+      this.handleAccountClientDisconnected(accountId, entry);
+    });
+    return entry;
+  }
+
+  private handleRuntimeEvent(entry: AccountClientEntry, event: RuntimeEvent): void {
+    const rt = entry.runtime;
+    if (!rt) return;
+    if (event.seq <= rt.lastSeq) return;
+    if (this.isDrainingPaused) {
+      if (!rt.deferredEvents.some((existing) => existing.seq === event.seq)) {
+        rt.deferredEvents.push(event);
+      }
+      return;
+    }
+    this.applyRuntimeEvent(entry, event);
+  }
+
+  private applyRuntimeEvent(entry: AccountClientEntry, event: RuntimeEvent): void {
+    const rt = entry.runtime;
+    if (!rt) return;
+    if (event.seq <= rt.lastSeq) return;
+    rt.lastSeq = event.seq;
+    const { payload } = event;
+    switch (payload.kind) {
+      case "acp.notification":
+        if (payload.method === "session/update") {
+          this.update(payload.params, entry.client);
+        }
+        break;
+      case "acp.truncatedReplay":
+        this.markTruncatedReplay(payload.sessionId);
+        break;
+      case "acp.request":
+        this.handleRemoteAcpRequest(entry, payload.request);
+        break;
+      case "prompt.settled":
+        void this.handleRemotePromptSettled(entry, payload.promptId, payload.outcome);
+        break;
+      case "acp.disconnected":
+        this.handleAccountClientDisconnected(entry.accountId, entry);
+        break;
+    }
+  }
+
+  private markTruncatedReplay(sessionId?: string): void {
+    for (const thread of Object.values(this.data.threads)) {
+      if (
+        thread.nativeId &&
+        (sessionId ? thread.nativeId === sessionId : this.replaying.has(thread.nativeId))
+      ) {
+        this.replayGuard(thread.detail.summary.id).markTruncatedReplay();
+      }
+    }
+  }
+
+  private handleRemoteAcpRequest(entry: AccountClientEntry, pending: RuntimePendingRequest): void {
+    if (!entry.runtime) return;
+    if (this.requests.has(pending.requestId)) return;
+    const runtimeClient = entry.runtime.client;
+    void this.openAcpRequest(pending.method, pending.params, {
+      requestId: pending.requestId,
+      autoApprovePermissions: !this.isDrainingPaused,
+    }).then(
+      (result) => {
+        if (!this.closing) {
+          void runtimeClient
+            .respondAcpRequest(pending.requestId, { result })
+            .catch(() => undefined);
+        }
+      },
+      (error: unknown) => {
+        if (!this.closing) {
+          void runtimeClient
+            .respondAcpRequest(pending.requestId, {
+              error: {
+                code: error instanceof RpcError ? error.code : -32603,
+                message: error instanceof Error ? error.message : "Client request failed",
+              },
+            })
+            .catch(() => undefined);
+        }
+      },
+    );
+  }
+
+  private handleRemotePromptSettled(
+    entry: AccountClientEntry,
+    promptId: string,
+    outcome: SettledPromptResult,
+  ): Promise<void> {
+    const task = (async () => {
+      const tracked = this.activePrompts.get(promptId);
+      const timing = this.activePromptTimings.get(promptId);
+      const message = this.activePromptMessages.get(promptId);
+      this.activePrompts.delete(promptId);
+      this.activePromptTimings.delete(promptId);
+      this.activePromptMessages.delete(promptId);
+
+      if (tracked) {
+        const thread = this.data.threads[tracked.threadId];
+        if (thread) {
+          if (message) {
+            const pending = this.journalPrompts.get(tracked.threadId);
+            if (pending?.delete(message) && pending.size === 0) {
+              this.journalPrompts.delete(tracked.threadId);
+            }
+          }
+          if (outcome.ok) {
+            await this.settlePromptSuccess({
+              id: tracked.threadId,
+              turnId: tracked.turnId,
+              result: outcome.result,
+              clearInitialWorkerContext: Boolean(tracked.clearInitialWorkerContext),
+              timing,
+            });
+          } else {
+            const err =
+              outcome.error.code !== undefined
+                ? new RpcError(outcome.error.code, outcome.error.message)
+                : new Error(outcome.error.message);
+            this.settlePromptFailure({
+              id: tracked.threadId,
+              turnId: tracked.turnId,
+              thread,
+              failedAccountId: tracked.accountId,
+              failedCredentialPath: tracked.credentialPath,
+              commandWait: tracked.commandWait,
+              error: err,
+              timing,
+            });
+          }
+        }
+      }
+
+      if (!this.isDrainingPaused) {
+        await this.writing.catch(() => undefined);
+        await this.persistDaemonState().catch(() => undefined);
+        if (entry.runtime?.client.connected) {
+          await entry.runtime.client.ackPrompt(promptId).catch(() => undefined);
+        }
+      }
+    })().finally(() => {
+      this.pendingPromptSettlements.delete(task);
+    });
+    this.pendingPromptSettlements.add(task);
+    return task;
+  }
+
+  private replayRuntimeEventsAndState(
+    entry: AccountClientEntry,
+    events: RuntimeEvent[],
+    pendingRequests: RuntimePendingRequest[],
+    settledPrompts: RuntimePromptSummary[],
+    acpConnected: boolean,
+    attachLatestSeq: number,
+  ): void {
+    const rt = entry.runtime;
+    if (!rt) return;
+    const openPendingIds = new Set(pendingRequests.map((req) => req.requestId));
+    const settledPromptIds = new Set<string>();
+    let sawDisconnected = false;
+
+    const sorted = [...events].sort((a, b) => a.seq - b.seq);
+    for (const event of sorted) {
+      if (event.seq <= rt.lastSeq) continue;
+      if (
+        event.payload.kind === "acp.request" &&
+        event.seq <= attachLatestSeq &&
+        !openPendingIds.has(event.payload.request.requestId)
+      ) {
+        rt.lastSeq = event.seq;
+        continue;
+      }
+      if (event.payload.kind === "acp.disconnected") {
+        rt.lastSeq = event.seq;
+        sawDisconnected = true;
+        continue;
+      }
+      if (event.payload.kind === "prompt.settled") {
+        settledPromptIds.add(event.payload.promptId);
+      }
+      this.applyRuntimeEvent(entry, event);
+    }
+
+    if (attachLatestSeq > rt.lastSeq) {
+      rt.lastSeq = attachLatestSeq;
+    }
+
+    for (const pending of pendingRequests) {
+      this.handleRemoteAcpRequest(entry, pending);
+    }
+
+    for (const [threadId, owner] of this.activeAccount.entries()) {
+      if (owner !== entry.accountId || !this.active.has(threadId)) continue;
+      const thread = this.data.threads[threadId];
+      if (
+        thread &&
+        thread.detail.summary.state === "needsAttention" &&
+        ![...this.requests.values()].some((req) => req.attention.threadId === threadId)
+      ) {
+        thread.detail.summary.state = "running";
+      }
+    }
+
+    for (const summary of settledPrompts) {
+      if (
+        summary.state === "settled" &&
+        summary.outcome &&
+        !settledPromptIds.has(summary.promptId)
+      ) {
+        void this.handleRemotePromptSettled(entry, summary.promptId, summary.outcome);
+      }
+    }
+
+    if (sawDisconnected || !acpConnected) {
+      const pending = [...this.pendingPromptSettlements];
+      if (pending.length > 0) {
+        void Promise.allSettled(pending).then(() => {
+          this.handleAccountClientDisconnected(entry.accountId, entry);
+        });
+      } else {
+        this.handleAccountClientDisconnected(entry.accountId, entry);
+      }
+    } else {
+      this.syncRunnerCommandWait(entry.accountId);
+    }
+  }
+
+  private async reattachAccountRuntimes(): Promise<ReattachResult> {
+    const empty: ReattachResult = {
+      recoveredThreadIds: new Set<string>(),
+      liveAccountIds: new Set<string>(),
+      attachedEntries: [],
+      hadStaleBindings: false,
+    };
+    if (!this.accountRuntimeManager) return empty;
+    const daemonState = await readPrivateJson<DaemonRuntimeState>(
+      daemonRuntimeStatePath(this.config.stateDir),
+    ).catch(() => undefined);
+    if (!daemonState || daemonState.version !== 1) return empty;
+
+    const result: ReattachResult = {
+      recoveredThreadIds: new Set<string>(),
+      liveAccountIds: new Set<string>(),
+      attachedEntries: [],
+      hadStaleBindings: false,
+    };
+
+    const reattachedRuntimeIds = new Set<string>();
+    for (const binding of Object.values(daemonState.runtimes ?? {})) {
+      if (binding.protocolVersion !== ACCOUNT_RUNTIME_PROTOCOL_VERSION) {
+        result.hadStaleBindings = true;
+        continue;
+      }
+      const reattached = await this.accountRuntimeManager
+        .tryReattach(binding.descriptor, binding.lastSeq)
+        .catch(() => null);
+      if (!reattached) {
+        result.hadStaleBindings = true;
+        continue;
+      }
+      reattachedRuntimeIds.add(binding.runtimeId);
+      const entry = this.wireRemoteRuntimeEntry(
+        binding.accountId,
+        reattached.client,
+        binding.descriptor,
+        reattached.attach,
+        binding.lastSeq,
+      );
+      this.clients.set(binding.accountId, entry);
+      for (const loaded of reattached.attach.loadedSessions) {
+        const thread =
+          (loaded.threadId && Object.hasOwn(this.data.threads, loaded.threadId)
+            ? this.data.threads[loaded.threadId]
+            : undefined) ??
+          Object.values(this.data.threads).find((t) => t.nativeId === loaded.sessionId);
+        if (thread) entry.loaded.add(thread.detail.summary.id);
+      }
+      if (reattached.attach.acpConnected) {
+        result.liveAccountIds.add(binding.accountId);
+      }
+      const runnerPrompts = new Map(
+        reattached.attach.activePrompts.map((prompt) => [prompt.promptId, prompt]),
+      );
+      for (const persisted of Object.values(daemonState.activePrompts ?? {})) {
+        if (persisted.runtimeId !== binding.runtimeId) continue;
+        const runnerPrompt = runnerPrompts.get(persisted.promptId);
+        const thread = Object.hasOwn(this.data.threads, persisted.threadId)
+          ? this.data.threads[persisted.threadId]
+          : undefined;
+        if (!runnerPrompt || !thread || thread.detail.summary.currentTurnId !== persisted.turnId) {
+          result.hadStaleBindings = true;
+          continue;
+        }
+        result.recoveredThreadIds.add(persisted.threadId);
+        this.activePrompts.set(persisted.promptId, persisted);
+        this.active.set(persisted.threadId, (this.active.get(persisted.threadId) ?? 0) + 1);
+        this.activeAccount.set(persisted.threadId, binding.accountId);
+        this.activeCredentialPath.set(persisted.threadId, persisted.credentialPath);
+        if (persisted.commandWait) {
+          this.commandWaitPrompts.set(persisted.threadId, persisted.commandWait);
+        }
+        entry.loaded.add(persisted.threadId);
+      }
+      result.attachedEntries.push({ entry, attach: reattached.attach });
+    }
+
+    for (const persisted of Object.values(daemonState.activePrompts ?? {})) {
+      if (!reattachedRuntimeIds.has(persisted.runtimeId)) {
+        result.hadStaleBindings = true;
+      }
+    }
+
+    // Pre-register surviving commandWaits so accounts.initialize() sees busy accounts immediately.
+    for (const thread of Object.values(this.data.threads)) {
+      const wait = thread.commandWait;
+      if (!wait) continue;
+      const id = thread.detail.summary.id;
+      const ownerAccountId = wait.service ? undefined : (wait.accountId ?? thread.accountId);
+      const canSurvive =
+        result.recoveredThreadIds.has(id) ||
+        (wait.expiresAt !== undefined &&
+          (Boolean(wait.service) ||
+            Boolean(ownerAccountId && result.liveAccountIds.has(ownerAccountId))));
+      if (canSurvive) {
+        this.commandWaits.set(id, { wait, saved: Promise.resolve() });
+      }
+    }
+
+    return result;
+  }
+
+  private async finishAccountRuntimeRecovery(recovery: ReattachResult): Promise<void> {
+    if (!this.usesAccountRuntime) return;
+    if (this.isDrainingPaused) {
+      for (const { entry, attach } of recovery.attachedEntries) {
+        const rt = entry.runtime;
+        if (!rt) continue;
+        for (const event of attach.events) {
+          if (!rt.deferredEvents.some((existing) => existing.seq === event.seq)) {
+            rt.deferredEvents.push(event);
+          }
+        }
+        rt.deferredPendingRequests = [...attach.pendingRequests];
+        rt.deferredSettledPrompts = attach.activePrompts.filter((p) => p.state === "settled");
+        rt.deferredAcpDisconnected = !attach.acpConnected;
+        rt.deferredAttachLatestSeq = attach.latestSeq;
+      }
+      return;
+    }
+
+    for (const { entry, attach } of recovery.attachedEntries) {
+      this.replayRuntimeEventsAndState(
+        entry,
+        attach.events,
+        attach.pendingRequests,
+        attach.activePrompts.filter((p) => p.state === "settled"),
+        attach.acpConnected,
+        attach.latestSeq,
+      );
+    }
+
+    if (this.commandWaits.size > 0) {
+      this.scheduleCommandWaits();
+    }
+
+    if (recovery.attachedEntries.length > 0 || recovery.hadStaleBindings) {
+      await Promise.allSettled([...this.pendingPromptSettlements]);
+      await this.persistDaemonState().catch(() => undefined);
+    }
+  }
+
+  private handleAccountClientDisconnected(accountId: string, entry: AccountClientEntry): void {
+    if (this.closing && this.usesAccountRuntime) return;
+    this.clearRootIdleTimer(accountId);
+    const wasCurrent = this.clients.get(accountId) === entry;
+    if (wasCurrent) {
+      this.clients.delete(accountId);
+      if (!this.closing) {
+        for (const [id, { wait }] of [...this.commandWaits]) {
+          if (
+            this.commandWaitOwnerAccountId(id, wait) === accountId &&
+            this.discardCommandWait(id, { state: "cancelled", reason: "disconnected" })
+          ) {
+            this.changed(id);
+            void this.saveThread(id).catch(() => this.emit("storageError"));
+          }
+        }
+        for (const [id, followUp] of [...this.backgroundFollowUps]) {
+          if (
+            followUp.accountId === accountId &&
+            this.discardBackgroundFollowUp(id, "interrupted")
+          ) {
+            this.changed(id);
+            void this.saveThread(id).catch(() => this.emit("storageError"));
+          }
+        }
+      }
+    }
+    if (entry.runtime) {
+      for (const [promptId, prompt] of [...this.activePrompts]) {
+        if (prompt.runtimeId === entry.runtime.runtimeId) {
+          this.activePrompts.delete(promptId);
+          this.activePromptTimings.delete(promptId);
+          this.activePromptMessages.delete(promptId);
+        }
+      }
+      if (!this.closing && !this.isDrainingPaused) {
+        void this.persistDaemonState().catch(() => undefined);
+      }
+    } else {
+      void entry.connection.close().catch(() => undefined);
+    }
+    for (const threadId of entry.loaded) this.transcriptWatches.delete(threadId);
+    entry.loaded.clear();
+    for (const [threadId, owner] of [...this.activeAccount.entries()]) {
+      if (owner !== accountId) continue;
+      if (this.active.has(threadId)) {
+        this.markUnknownPrompts(threadId);
+        const wait = this.commandWaitPrompts.get(threadId);
+        if (wait && !this.closing)
+          this.setBackgroundCommand(this.thread(threadId), wait.turnId, {
+            state: "failed",
+            reason: "disconnected",
+          });
+        this.finish(
+          threadId,
+          "interrupted",
+          wait
+            ? undefined
+            : "Соединение с Antigravity прервано. Задача автоматически не перезапускалась.",
+        );
+      }
+      for (const [key, request] of [...this.requests.entries()]) {
+        if (request.attention.threadId !== threadId) continue;
+        request.resolve(
+          this.isAcpElicitation(request)
+            ? { action: "cancel" }
+            : { outcome: { outcome: "cancelled" } },
+        );
+        this.requests.delete(key);
+        this.clearUserInputDraft(key);
+        this.publish({ type: "attention.removed", attentionId: key });
+      }
+    }
+    if (this.config.rootWorkingAcp && !this.closing) void this.releaseIdleRootClients();
+  }
+
   private async getClient(accountId: string, timing?: SendTiming): Promise<AccountClientEntry> {
     if (this.changingAccounts.has(accountId)) {
       throw new AppError("Настройки подключения меняются. Повторите попытку.", 409, "conflict");
@@ -2186,6 +2921,42 @@ export class Engine extends EventEmitter {
       if (this.config.rootWorkingAcp) {
         await this.preemptActiveTitleGeneration(accountId);
       }
+      if (this.accountRuntimeManager) {
+        let profile: Awaited<ReturnType<GeminiAccounts["runtimeProfile"]>>;
+        try {
+          profile = await sendPhase(timing, "acquisition", () =>
+            this.accounts.runtimeProfile(accountId),
+          );
+        } catch (error) {
+          if (error instanceof GeminiAccountError)
+            throw new AppError(error.code, error.message, error.statusCode);
+          throw error;
+        }
+        const descriptor = this.accountRuntimeManager.createDescriptor({
+          accountId: profile.accountId,
+          fingerprint: profile.fingerprint,
+          credentialPath: profile.credentialPath,
+          savedPath: profile.savedPath,
+          registryPath: profile.registryPath,
+          workingCredential: profile.workingCredential,
+          proxy: profile.proxy,
+          routeMode: "google-only",
+        });
+        const { client, attach } = await sendPhase(timing, "initialize", () =>
+          this.accountRuntimeManager!.launchAndAttach(descriptor, 0),
+        );
+        const entry = this.wireRemoteRuntimeEntry(
+          accountId,
+          client,
+          descriptor,
+          attach,
+          attach.latestSeq,
+        );
+        this.clients.set(accountId, entry);
+        await this.persistDaemonState().catch(() => undefined);
+        return entry;
+      }
+
       let connection: AccountNativeConnection;
       try {
         connection = await sendPhase(timing, "acquisition", () =>
@@ -2208,74 +2979,10 @@ export class Engine extends EventEmitter {
         if (method === "session/update") this.update(params, client);
       });
       client.on("truncatedReplay", (sessionId?: string) => {
-        for (const thread of Object.values(this.data.threads)) {
-          if (
-            thread.nativeId &&
-            (sessionId ? thread.nativeId === sessionId : this.replaying.has(thread.nativeId))
-          ) {
-            this.replayGuard(thread.detail.summary.id).markTruncatedReplay();
-          }
-        }
+        this.markTruncatedReplay(sessionId);
       });
       client.once("disconnected", () => {
-        this.clearRootIdleTimer(accountId);
-        if (this.clients.get(accountId) === entry) {
-          this.clients.delete(accountId);
-          if (!this.closing) {
-            for (const [id, { wait }] of [...this.commandWaits]) {
-              if (
-                this.commandWaitOwnerAccountId(id, wait) === accountId &&
-                this.discardCommandWait(id, { state: "cancelled", reason: "disconnected" })
-              ) {
-                this.changed(id);
-                void this.saveThread(id).catch(() => this.emit("storageError"));
-              }
-            }
-            for (const [id, followUp] of [...this.backgroundFollowUps]) {
-              if (
-                followUp.accountId === accountId &&
-                this.discardBackgroundFollowUp(id, "interrupted")
-              ) {
-                this.changed(id);
-                void this.saveThread(id).catch(() => this.emit("storageError"));
-              }
-            }
-          }
-        }
-        void connection.close().catch(() => undefined);
-        for (const threadId of entry.loaded) this.transcriptWatches.delete(threadId);
-        entry.loaded.clear();
-        for (const [threadId, owner] of [...this.activeAccount.entries()]) {
-          if (owner !== accountId) continue;
-          if (this.active.has(threadId)) {
-            this.markUnknownPrompts(threadId);
-            const wait = this.commandWaitPrompts.get(threadId);
-            if (wait && !this.closing)
-              this.setBackgroundCommand(this.thread(threadId), wait.turnId, {
-                state: "failed",
-                reason: "disconnected",
-              });
-            this.finish(
-              threadId,
-              "interrupted",
-              wait
-                ? undefined
-                : "Соединение с Antigravity прервано. Задача автоматически не перезапускалась.",
-            );
-          }
-          for (const [key, request] of [...this.requests.entries()]) {
-            if (request.attention.threadId !== threadId) continue;
-            request.resolve(
-              this.isAcpElicitation(request)
-                ? { action: "cancel" }
-                : { outcome: { outcome: "cancelled" } },
-            );
-            this.requests.delete(key);
-            this.clearUserInputDraft(key);
-            this.publish({ type: "attention.removed", attentionId: key });
-          }
-        }
-        if (this.config.rootWorkingAcp && !this.closing) void this.releaseIdleRootClients();
+        this.handleAccountClientDisconnected(accountId, entry);
       });
       try {
         await sendPhase(timing, "initialize", () => client.start());
@@ -2296,7 +3003,7 @@ export class Engine extends EventEmitter {
     return task;
   }
 
-  private registerCommandWait(id: string, tool: any, client: AcpClient) {
+  private registerCommandWait(id: string, tool: any, client: EngineAcpClient) {
     const thread = this.thread(id);
     const turnId = thread.detail.summary.currentTurnId;
     const ownerAccountId = this.activeAccount.get(id) ?? thread.accountId;
@@ -2343,6 +3050,7 @@ export class Engine extends EventEmitter {
     thread.commandWait = wait;
     const saved = this.saveThread(id);
     this.commandWaits.set(id, { wait, saved });
+    this.syncRunnerCommandWait(this.commandWaitOwnerAccountId(id, wait));
     void saved.catch(() => {
       if (thread.commandWait === wait) {
         this.discardCommandWait(id, { state: "failed", reason: "storageFailed" });
@@ -2358,7 +3066,7 @@ export class Engine extends EventEmitter {
     toolCallId: string,
     observation: ServiceObservation,
     reported: { invocationId?: string },
-    client: AcpClient,
+    client: EngineAcpClient,
   ) {
     const id = thread.detail.summary.id;
     const ownerAccountId = this.activeAccount.get(id) ?? thread.accountId ?? "";
@@ -2436,6 +3144,7 @@ export class Engine extends EventEmitter {
     }
     delete thread.commandWait;
     this.commandWaits.delete(id);
+    this.syncRunnerCommandWait(this.commandWaitOwnerAccountId(id, wait));
     if (!wait.service) removeCommandMarkerSync(this.config.stateDir, wait);
     const messageId = waitMessageId(wait);
     const detail = thread.detail;
@@ -3103,11 +3812,18 @@ export class Engine extends EventEmitter {
         if (canResume) {
           try {
             result = await sendPhase(timing, "sessionLoad", () =>
-              entry.client.request(
-                "session/resume",
-                { ...workspace, sessionId: thread.nativeId },
-                90_000,
-              ),
+              entry.runtime
+                ? entry.runtime.client.request(
+                    "session/resume",
+                    { ...workspace, sessionId: thread.nativeId },
+                    90_000,
+                    id,
+                  )
+                : entry.client.request(
+                    "session/resume",
+                    { ...workspace, sessionId: thread.nativeId },
+                    90_000,
+                  ),
             );
             guard.beginLoad(thread.detail.turns, "session/resume");
             resumed = true;
@@ -3120,11 +3836,18 @@ export class Engine extends EventEmitter {
           this.replaying.add(thread.nativeId);
           try {
             result = await sendPhase(timing, "sessionLoad", () =>
-              entry.client.request(
-                "session/load",
-                { ...workspace, sessionId: thread.nativeId },
-                90_000,
-              ),
+              entry.runtime
+                ? entry.runtime.client.request(
+                    "session/load",
+                    { ...workspace, sessionId: thread.nativeId },
+                    90_000,
+                    id,
+                  )
+                : entry.client.request(
+                    "session/load",
+                    { ...workspace, sessionId: thread.nativeId },
+                    90_000,
+                  ),
             );
           } finally {
             this.replaying.delete(thread.nativeId);
@@ -3132,7 +3855,9 @@ export class Engine extends EventEmitter {
         }
       } else {
         result = await sendPhase(timing, "sessionLoad", () =>
-          entry.client.request("session/new", workspace, 90_000),
+          entry.runtime
+            ? entry.runtime.client.request("session/new", workspace, 90_000, id)
+            : entry.client.request("session/new", workspace, 90_000),
         );
         if (typeof result.sessionId !== "string")
           throw new Error("Antigravity did not return a session ID");
@@ -3326,7 +4051,7 @@ export class Engine extends EventEmitter {
 
   private async applySettings(
     thread: StoredThread,
-    client: AcpClient,
+    client: EngineAcpClient,
     settings: SessionSettings,
     strictEffort = false,
   ) {
@@ -4069,26 +4794,6 @@ export class Engine extends EventEmitter {
           JSON.stringify(message.files.map((f) => ({ name: f.name, path: f.path }))),
       });
     this.observeSend(id, entry.client, timing);
-    const request = entry.client.request(
-      "session/prompt",
-      { sessionId: thread.nativeId, prompt },
-      0,
-    );
-    if (!commandWait && !isInternalContinuationMessageId(message.id)) {
-      this.dismissPendingQuestions(id);
-    }
-    if (deliveredWorkerMemoryHash !== undefined)
-      this.pendingWorkerMemoryHashes.set(id, deliveredWorkerMemoryHash);
-    if (continuation) {
-      this.discardCommandWait(id, {
-        state: "exited",
-        ...(continuation.exitCode !== undefined && { exitCode: continuation.exitCode }),
-      });
-      this.accountActivityChanged();
-    }
-    timing?.promptWritten();
-    detail.queuedMessages = detail.queuedMessages.filter((m) => m.id !== message.id);
-    this.changed(id);
     const failedAccountId = entry.accountId;
     const failedCredentialPath = entry.connection.credentialPath;
     const turnId = turn.id;
@@ -4096,79 +4801,201 @@ export class Engine extends EventEmitter {
       const pending = this.journalPrompts.get(id);
       if (pending?.delete(message) && pending.size === 0) this.journalPrompts.delete(id);
     };
+    const finalizeDispatched = () => {
+      if (!commandWait && !isInternalContinuationMessageId(message.id)) {
+        this.dismissPendingQuestions(id);
+      }
+      if (deliveredWorkerMemoryHash !== undefined)
+        this.pendingWorkerMemoryHashes.set(id, deliveredWorkerMemoryHash);
+      if (continuation) {
+        this.discardCommandWait(id, {
+          state: "exited",
+          ...(continuation.exitCode !== undefined && { exitCode: continuation.exitCode }),
+        });
+        this.accountActivityChanged();
+      }
+      timing?.promptWritten();
+      detail.queuedMessages = detail.queuedMessages.filter((m) => m.id !== message.id);
+      this.changed(id);
+    };
+
+    if (entry.runtime) {
+      const promptId = randomUUID();
+      const persistedPrompt: PersistedActivePrompt = {
+        promptId,
+        threadId: id,
+        turnId,
+        messageId: message.id,
+        accountId: failedAccountId,
+        runtimeId: entry.runtime.runtimeId,
+        credentialPath: failedCredentialPath,
+        ...(commandWait ? { commandWait } : {}),
+        ...(workerContext ? { clearInitialWorkerContext: true } : {}),
+      };
+      this.activePrompts.set(promptId, persistedPrompt);
+      if (timing) this.activePromptTimings.set(promptId, timing);
+      this.activePromptMessages.set(promptId, message);
+      await this.persistDaemonState().catch(() => undefined);
+      try {
+        const started = await entry.runtime.client.startPrompt({
+          promptId,
+          sessionId: thread.nativeId!,
+          threadId: id,
+          prompt,
+        });
+        finalizeDispatched();
+        if (started.state === "settled" && started.outcome) {
+          void this.handleRemotePromptSettled(entry, promptId, started.outcome);
+        }
+      } catch (error) {
+        this.activePrompts.delete(promptId);
+        this.activePromptTimings.delete(promptId);
+        this.activePromptMessages.delete(promptId);
+        await this.persistDaemonState().catch(() => undefined);
+        finalizeDispatched();
+        settleDelivery();
+        this.settlePromptFailure({
+          id,
+          turnId,
+          thread,
+          failedAccountId,
+          failedCredentialPath,
+          commandWait,
+          error,
+          timing,
+        });
+      }
+      return;
+    }
+
+    const request = entry.client.request(
+      "session/prompt",
+      { sessionId: thread.nativeId, prompt },
+      0,
+    );
+    finalizeDispatched();
     void request.then(
       async (result) => {
         settleDelivery();
-        const check = this.serviceChecks.get(id);
-        if (result.stopReason === "end_turn" && check?.turnId === turnId) await check.done;
-        this.completePrompt(
+        await this.settlePromptSuccess({
           id,
           turnId,
-          result.stopReason === "cancelled" ? "interrupted" : "completed",
-          undefined,
-          undefined,
-          result.stopReason === "end_turn",
-          Boolean(workerContext),
-        );
-        timing?.stop("ended");
+          result,
+          clearInitialWorkerContext: Boolean(workerContext),
+          timing,
+        });
       },
       (error: unknown) => {
         settleDelivery();
-        timing?.stop("failed");
-        if (
-          commandWait &&
-          !this.closing &&
-          this.commandWaitPrompts.get(id) === commandWait &&
-          this.outcomes.get(id)?.status !== "interrupted"
-        )
-          this.setBackgroundCommand(thread, commandWait.turnId, {
-            state: "failed",
-            reason: "deliveryFailed",
-          });
-        const failure = classifyGeminiTurnFailure(error);
-        const autoSwitch = this.accounts.status().autoSwitch;
-        const shouldRecover =
-          !commandWait &&
-          failure !== null &&
-          !this.closing &&
-          !thread.detail.summary.archived &&
-          this.outcomes.get(id)?.status !== "interrupted";
-        const transientError =
-          !commandWait &&
-          failure === null &&
-          !this.closing &&
-          !thread.detail.summary.archived &&
-          this.outcomes.get(id)?.status !== "interrupted" &&
-          isGeminiTransientTurnError(error)
-            ? (error instanceof Error ? error.message : String(error)).trim() ||
-              "Temporary Gemini API error"
-            : undefined;
-        this.completePrompt(
+        this.settlePromptFailure({
           id,
           turnId,
-          "failed",
-          commandWait
-            ? undefined
-            : shouldRecover
-              ? this.quotaFailureMessage(failure, autoSwitch)
-              : transientError
-                ? undefined
-                : "Gemini не завершил запрос. Проверьте вход, прокси и доступ к модели. Запрос автоматически не повторялся.",
-          shouldRecover
-            ? {
-                failedAccountId,
-                failedCredentialPath,
-                reason: failure,
-                ...(failure === "authentication" && isTerminalGeminiOAuthError(error)
-                  ? { terminalAuthError: true }
-                  : {}),
-              }
-            : undefined,
-          false,
-          false,
-          transientError,
-        );
+          thread,
+          failedAccountId,
+          failedCredentialPath,
+          commandWait,
+          error,
+          timing,
+        });
       },
+    );
+  }
+
+  private async settlePromptSuccess(params: {
+    id: string;
+    turnId: string;
+    result: any;
+    clearInitialWorkerContext: boolean;
+    timing?: SendTiming;
+  }): Promise<void> {
+    const { id, turnId, result, clearInitialWorkerContext, timing } = params;
+    const check = this.serviceChecks.get(id);
+    if (result?.stopReason === "end_turn" && check?.turnId === turnId) await check.done;
+    this.completePrompt(
+      id,
+      turnId,
+      result?.stopReason === "cancelled" ? "interrupted" : "completed",
+      undefined,
+      undefined,
+      result?.stopReason === "end_turn",
+      clearInitialWorkerContext,
+    );
+    timing?.stop("ended");
+  }
+
+  private settlePromptFailure(params: {
+    id: string;
+    turnId: string;
+    thread: StoredThread;
+    failedAccountId: string;
+    failedCredentialPath: string | null;
+    commandWait?: CommandWait;
+    error: unknown;
+    timing?: SendTiming;
+  }): void {
+    const {
+      id,
+      turnId,
+      thread,
+      failedAccountId,
+      failedCredentialPath,
+      commandWait,
+      error,
+      timing,
+    } = params;
+    timing?.stop("failed");
+    if (
+      commandWait &&
+      !this.closing &&
+      this.commandWaitPrompts.get(id) === commandWait &&
+      this.outcomes.get(id)?.status !== "interrupted"
+    )
+      this.setBackgroundCommand(thread, commandWait.turnId, {
+        state: "failed",
+        reason: "deliveryFailed",
+      });
+    const failure = classifyGeminiTurnFailure(error);
+    const autoSwitch = this.accounts.status().autoSwitch;
+    const shouldRecover =
+      !commandWait &&
+      failure !== null &&
+      !this.closing &&
+      !thread.detail.summary.archived &&
+      this.outcomes.get(id)?.status !== "interrupted";
+    const transientError =
+      !commandWait &&
+      failure === null &&
+      !this.closing &&
+      !thread.detail.summary.archived &&
+      this.outcomes.get(id)?.status !== "interrupted" &&
+      isGeminiTransientTurnError(error)
+        ? (error instanceof Error ? error.message : String(error)).trim() ||
+          "Temporary Gemini API error"
+        : undefined;
+    this.completePrompt(
+      id,
+      turnId,
+      "failed",
+      commandWait
+        ? undefined
+        : shouldRecover
+          ? this.quotaFailureMessage(failure, autoSwitch)
+          : transientError
+            ? undefined
+            : "Gemini не завершил запрос. Проверьте вход, прокси и доступ к модели. Запрос автоматически не повторялся.",
+      shouldRecover
+        ? {
+            failedAccountId,
+            failedCredentialPath,
+            reason: failure,
+            ...(failure === "authentication" && isTerminalGeminiOAuthError(error)
+              ? { terminalAuthError: true }
+              : {}),
+          }
+        : undefined,
+      false,
+      false,
+      transientError,
     );
   }
 
@@ -4183,7 +5010,7 @@ export class Engine extends EventEmitter {
       : "Достигнут лимит аккаунта Google. Выберите другой аккаунт или включите автопереключение, чтобы продолжить.";
   }
 
-  private observeSend(id: string, client: AcpClient, timing?: SendTiming) {
+  private observeSend(id: string, client: EngineAcpClient, timing?: SendTiming) {
     // ACP updates have a session ID but no prompt ID. A concurrent steer
     // makes attribution unsafe even if one of the sends is internal.
     this.sendObservations.get(id)?.timing.stop("overlap");
@@ -5336,7 +6163,7 @@ export class Engine extends EventEmitter {
     );
   }
 
-  private update(params: any, client: AcpClient) {
+  private update(params: any, client: EngineAcpClient) {
     const thread = Object.values(this.data.threads).find((t) => t.nativeId === params.sessionId);
     if (!thread) return;
     const update = params.update;
@@ -5482,9 +6309,17 @@ export class Engine extends EventEmitter {
   }
 
   private request(method: string, params: any): Promise<any> {
+    return this.openAcpRequest(method, params);
+  }
+
+  private openAcpRequest(
+    method: string,
+    params: any,
+    options: { requestId?: string; autoApprovePermissions?: boolean } = {},
+  ): Promise<any> {
     const thread = Object.values(this.data.threads).find((t) => t.nativeId === params.sessionId);
     if (!thread) return Promise.reject(new RpcError(-32602, "Unknown session"));
-    const id = randomUUID();
+    const id = options.requestId ?? randomUUID();
     const summary = thread.detail.summary;
     const base = {
       id,
@@ -5512,7 +6347,7 @@ export class Engine extends EventEmitter {
           )
         : response;
     if (method === "session/request_permission") {
-      if (this.data.permission === "full-access") {
+      if (this.data.permission === "full-access" && options.autoApprovePermissions !== false) {
         const choice = params.options?.find((o: any) => o.kind === "allow_once");
         if (choice)
           return Promise.resolve(
@@ -5870,8 +6705,16 @@ export class Engine extends EventEmitter {
     this.modelsTimer = undefined;
     for (const timer of this.timers.values()) clearTimeout(timer);
     this.timers.clear();
-    for (const entry of this.clients.values()) {
-      entry.client.close();
+    if (this.usesAccountRuntime) {
+      await Promise.allSettled([...this.pendingPromptSettlements]);
+      for (const entry of this.clients.values()) {
+        if (entry.runtime) entry.runtime.client.detach();
+        else entry.client.close();
+      }
+    } else {
+      for (const entry of this.clients.values()) {
+        entry.client.close();
+      }
     }
     await Promise.allSettled([
       ...this.recoveries.values(),
@@ -5884,16 +6727,17 @@ export class Engine extends EventEmitter {
     ]);
     await this.accounts.close();
     for (const entry of this.clients.values()) {
-      await entry.connection.close().catch(() => undefined);
+      if (!entry.runtime) await entry.connection.close().catch(() => undefined);
     }
-    this.clients.clear();
     if (this.useSqliteStore()) {
       const store = this.stateStore!;
       try {
-        await this.save();
+        if (!this.isDrainingPaused) {
+          await this.save();
+        }
         await this.commit(async () => {
           await store.closeAndExportLegacy({
-            skipExportIfClean: this.config.startPaused && !this.hasResumedAccepting,
+            skipExportIfClean: this.isDrainingPaused,
           });
         });
       } finally {
@@ -5901,12 +6745,18 @@ export class Engine extends EventEmitter {
         if (this.stateStore === store) this.stateStore = undefined;
       }
     } else {
-      await this.save();
+      if (!this.isDrainingPaused) {
+        await this.save();
+      }
       if (this.deliveryWriter) await this.commit(() => this.deliveryWriter!.retire(), true);
       if (this.stateStore) {
         this.stateStore.close();
         this.stateStore = undefined;
       }
     }
+    if (this.usesAccountRuntime && !this.isDrainingPaused) {
+      await this.persistDaemonState().catch(() => undefined);
+    }
+    this.clients.clear();
   }
 }

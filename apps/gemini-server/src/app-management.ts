@@ -20,12 +20,13 @@ export class AppManager {
       args: string[],
       options: { timeout: number; maxBuffer?: number },
     ) => Promise<{ stdout: string; stderr: string }> = exec,
+    private readonly hasAccountRuntime: () => boolean = () => false,
   ) {}
 
   async status(): Promise<AppUpdateStatus> {
     const status: AppUpdateStatus = {
       supported: this.config.managedInstall === true,
-      canUpdateWithActiveTurns: this.config.managedInstall === true,
+      canUpdateWithActiveTurns: this.config.managedInstall === true && this.hasAccountRuntime(),
       currentVersion: this.config.version ?? "0.1.0",
       latestVersion: null,
       updateAvailable: null,

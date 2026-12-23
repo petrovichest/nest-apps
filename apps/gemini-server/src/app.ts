@@ -103,7 +103,8 @@ export interface BuildAppOptions {
 export async function buildApp(engine: Engine, options: BuildAppOptions = {}) {
   const app = Fastify({ logger: false, bodyLimit: 64 * 1024 * 1024, forceCloseConnections: true });
   const { config } = engine;
-  const appManager = options.appManager ?? new AppManager(config);
+  const appManager =
+    options.appManager ?? new AppManager(config, undefined, () => engine.usesAccountRuntime);
   const cliManager = options.cliManager ?? new GeminiCliManager(engine);
   const voice =
     options.voice ??

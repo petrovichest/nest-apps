@@ -1050,6 +1050,57 @@ export class GeminiAccounts extends EventEmitter {
     return this.openAccountConnection(account);
   }
 
+  async runtimeProfile(accountId?: string): Promise<{
+    accountId: string;
+    credentialPath: string | null;
+    savedPath: string | null;
+    registryPath: string;
+    workingCredential?: ReturnType<typeof rootAcpCredential>;
+    proxy: ParsedClaudeProxy | null;
+    fingerprint: string;
+  }> {
+    await this.initialize();
+    if (this.closed) {
+      throw new GeminiAccountError("unavailable", "GeminiNest завершает работу.", 503);
+    }
+    const account = accountId
+      ? (this.registry.accounts.find((a) => a.id === accountId) ?? this.retired.get(accountId))
+      : this.currentAccount();
+    if (!account) {
+      throw new GeminiAccountError(
+        "unavailable",
+        "Добавьте и подключите аккаунт Google в настройках Gemini.",
+        503,
+      );
+    }
+    if (!account.proxyConfigured) {
+      throw new GeminiAccountError(
+        "conflict",
+        "Настройте подключение для выбранного аккаунта Gemini.",
+        409,
+      );
+    }
+    if (!account.authenticated) {
+      throw new GeminiAccountError(
+        "unavailable",
+        "Войдите в аккаунт Google в настройках Gemini.",
+        503,
+      );
+    }
+    const workingCredential = this.config.rootWorkingAcp
+      ? rootAcpCredential(this.config, account.id, account.credentialPath)
+      : undefined;
+    return {
+      accountId: account.id,
+      credentialPath: account.credentialPath,
+      savedPath: account.credentialPath,
+      registryPath: this.registryPath,
+      workingCredential,
+      proxy: account.proxy,
+      fingerprint: proxyFingerprint(account),
+    };
+  }
+
   private async openAccountConnection(account: SavedAccount): Promise<AccountNativeConnection> {
     if (this.closed) {
       throw new GeminiAccountError("unavailable", "GeminiNest завершает работу.", 503);

@@ -547,7 +547,7 @@ export class GeminiStateStore {
     stateDir: string;
     initial: () => State;
     recoveredState?: { state: State; fingerprint: LegacyStateFingerprint };
-    normalizeState: (state: State) => boolean;
+    normalizeState: (state: State) => boolean | Promise<boolean>;
     startPaused: boolean;
   }): Promise<{ store: GeminiStateStore; state: State; fromSqlite: boolean }> {
     const { stateDir, initial, recoveredState, normalizeState, startPaused } = options;
@@ -588,7 +588,7 @@ export class GeminiStateStore {
           const store = new GeminiStateStore(stateDir, existingDb, legacyDirty, storedFp);
           const state = store.loadFromSqlite(initial);
           store.stats.sqliteLoads = 1;
-          const mutated = normalizeState(state);
+          const mutated = await normalizeState(state);
           if (mutated) {
             store.saveAll(state);
           }
@@ -597,7 +597,7 @@ export class GeminiStateStore {
         // Case 4c with existing valid sqlite: state.json changed (e.g. rollback A->B->A->B).
         const saved = await DeliverySnapshot.read(legacyPath);
         const state = GeminiStateStore.mergeInitial(initial, saved);
-        const normalizedMutated = normalizeState(state);
+        const normalizedMutated = await normalizeState(state);
         const legacyDirty = !startPaused && normalizedMutated;
         const store = new GeminiStateStore(stateDir, existingDb, legacyDirty, legacyFp);
         store.replaceAllInTransaction(state, legacyFp, legacyDirty);
@@ -610,7 +610,7 @@ export class GeminiStateStore {
     if (legacyFp) {
       const saved = await DeliverySnapshot.read(legacyPath);
       const state = GeminiStateStore.mergeInitial(initial, saved);
-      const normalizedMutated = normalizeState(state);
+      const normalizedMutated = await normalizeState(state);
       const legacyDirty = !startPaused && normalizedMutated;
       const db = await buildFreshDatabase(dbPath, state, legacyFp, legacyDirty);
       const store = new GeminiStateStore(stateDir, db, legacyDirty, legacyFp);
