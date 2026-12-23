@@ -916,6 +916,8 @@ const ENGLISH: Record<string, string> = {
   "Задач пока нет": "No tasks yet",
   "Не удалось загрузить задачи": "Could not load the tasks",
   "Нет активных сессий": "No active sessions",
+  "Показать предыдущие": "Show previous",
+  "Скрыть предыдущие": "Hide previous",
   Задачи: "Tasks",
   "Без проекта": "No project",
   "Перетащить проект {{project}}": "Drag project {{project}}",

@@ -254,6 +254,11 @@ describe("interface localization", () => {
       "Use the account whose 5-hour quota resets first; reserve accounts are used last; switch to another available account when limited or signed out.",
     );
   });
+
+  it("localizes the previous sessions toggle in Active", () => {
+    expect(translate("en", "Показать предыдущие")).toBe("Show previous");
+    expect(translate("en", "Скрыть предыдущие")).toBe("Hide previous");
+  });
 });
 
 function LanguageProbe() {

@@ -114,6 +114,7 @@ const PROJECT_DRAG_SCROLL_SPEED = 12;
 const THREAD_TITLE_SCROLL_PX_PER_SECOND = 45;
 // Keep in sync with --thread-leave-duration in styles.css.
 const THREAD_LEAVE_DURATION_MS = 900;
+const PREVIOUS_SESSIONS_PAGE_SIZE = 15;
 const SIDEBAR_TREE_STATE_KEY_PREFIX = `${application.storagePrefix}.sidebarTree.v1:`;
 const LAST_THREAD_KEY_PREFIX = `${application.storagePrefix}.lastThread.v1:`;
 const SESSION_LIST_MODE_KEY = `${application.storagePrefix}.sessionListMode`;
@@ -1022,6 +1023,8 @@ function Sidebar({
     readStoredText(BOARD_PROJECT_KEY),
   );
   const [listResetKey, resetLists] = useReducer((value: number) => value + 1, 0);
+  const [showPreviousActive, setShowPreviousActive] = useState(false);
+  const [previousActiveLimit, setPreviousActiveLimit] = useState(PREVIOUS_SESSIONS_PAGE_SIZE);
   const [movingProjectId, setMovingProjectId] = useState<string | null>(null);
   const [deletingProjectId, setDeletingProjectId] = useState<string | null>(null);
   const [projectDrag, setProjectDrag] = useState<ProjectDragView | null>(null);
@@ -1230,6 +1233,14 @@ function Sidebar({
   }
   // Rows already on their way out must not be detected as leaving again once released.
   const stableActiveFeedRoots = activeFeedRoots.filter((thread) => !leavingThreads.has(thread.id));
+  const previousFeedRoots = activeRoots.filter(
+    (thread) =>
+      !thread.pinned &&
+      !leavingThreads.has(thread.id) &&
+      !isActiveFeedEligible(thread) &&
+      !team.activeAncestors.has(thread.id) &&
+      !pendingForkSourceIds.has(thread.id),
+  );
   previousFeedRef.current = stableActiveFeedRoots;
   previousActiveAncestorsRef.current = new Set(team.activeAncestors);
   previousFinishableAncestorsRef.current = new Set(team.finishableAncestors);
@@ -1315,6 +1326,15 @@ function Sidebar({
     storeText(BOARD_PROJECT_KEY, openBoardProjectId);
     setStoredBoardProject(openBoardProjectId);
   }, [openBoardProjectId]);
+
+  useEffect(() => {
+    setShowPreviousActive(false);
+    setPreviousActiveLimit(PREVIOUS_SESSIONS_PAGE_SIZE);
+  }, [serverBaseUrl]);
+
+  useEffect(() => {
+    setPreviousActiveLimit(PREVIOUS_SESSIONS_PAGE_SIZE);
+  }, [listResetKey]);
 
   useEffect(() => {
     writeSidebarTreeState(serverBaseUrl, sidebarTree);
@@ -1487,6 +1507,23 @@ function Sidebar({
         projectLabel={
           (thread.projectId ? projectNames.get(thread.projectId) : null) ?? t("Без проекта")
         }
+      />
+    );
+  }
+
+  function renderPreviousThread(thread: ThreadSummary) {
+    return (
+      <ThreadBranch
+        key={thread.id}
+        listResetKey={listResetKey}
+        onNavigate={onClose}
+        onNewSession={openNewSession}
+        projectLabel={
+          (thread.projectId ? projectNames.get(thread.projectId) : null) ?? t("Без проекта")
+        }
+        thread={thread}
+        childrenByParent={childrenByParent}
+        team={team}
       />
     );
   }
@@ -2129,6 +2166,55 @@ function Sidebar({
             {!activeFeedRoots.length && (
               <div className="active-session-empty">{t("Нет активных сессий")}</div>
             )}
+            {previousFeedRoots.length > 0 && (
+              <div className="active-previous-section">
+                <button
+                  aria-controls="active-previous-sessions"
+                  aria-expanded={showPreviousActive}
+                  className="active-previous-toggle"
+                  type="button"
+                  onClick={() => {
+                    if (showPreviousActive) {
+                      setShowPreviousActive(false);
+                      setPreviousActiveLimit(PREVIOUS_SESSIONS_PAGE_SIZE);
+                    } else {
+                      setShowPreviousActive(true);
+                    }
+                  }}
+                >
+                  {showPreviousActive ? <ChevronDownIcon /> : <ChevronRightIcon />}
+                  <span>
+                    {showPreviousActive ? t("Скрыть предыдущие") : t("Показать предыдущие")}
+                  </span>
+                </button>
+                {showPreviousActive && (
+                  <div className="active-previous-sessions" id="active-previous-sessions">
+                    {previousFeedRoots.slice(0, previousActiveLimit).map(renderPreviousThread)}
+                    {previousFeedRoots.length > previousActiveLimit && (
+                      <button
+                        className="active-previous-more"
+                        type="button"
+                        onClick={() =>
+                          setPreviousActiveLimit((current) =>
+                            Math.min(
+                              previousFeedRoots.length,
+                              current + PREVIOUS_SESSIONS_PAGE_SIZE,
+                            ),
+                          )
+                        }
+                      >
+                        {t("Показать ещё {{count}}", {
+                          count: Math.min(
+                            PREVIOUS_SESSIONS_PAGE_SIZE,
+                            previousFeedRoots.length - previousActiveLimit,
+                          ),
+                        })}
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         ) : (
           <div className={`project-list${projectDrag ? " project-list-dragging" : ""}`}>
@@ -2392,12 +2478,16 @@ function ThreadBranch({
   team,
   listResetKey,
   onNavigate,
+  projectLabel,
+  onNewSession,
 }: {
   thread: ThreadSummary;
   childrenByParent: Map<string, ThreadSummary[]>;
   team: SidebarTeamState;
   listResetKey: number;
   onNavigate(): void;
+  projectLabel?: string;
+  onNewSession?(projectId: string): void;
 }) {
   const { state } = useConnection();
   const [expansion, setExpansion] = useState<boolean>();
@@ -2418,6 +2508,8 @@ function ThreadBranch({
       <ThreadLink
         thread={thread}
         onNavigate={onNavigate}
+        secondaryLabel={projectLabel}
+        onNewSession={onNewSession}
         hasFinishableDescendants={team.finishableAncestors.has(thread.id)}
         hasRunningTeamWork={team.leadsWithRunningWork.has(thread.id)}
         teamLead={

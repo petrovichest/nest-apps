@@ -2029,6 +2029,327 @@ describe("App routing and navigation", () => {
     ).toBeNull();
   });
 
+  describe("active list previous sessions", () => {
+    function openActiveWithUpdater(threads: ThreadSummary[], projects = [defaultProject()]) {
+      localStorage.setItem("codexnest.sessionListMode", "active");
+      mockConnection(snapshot(threads, projects));
+      const initialRoute = threads[0] ? `/threads/${threads[0].id}` : "/";
+      const view = renderApp(initialRoute);
+      const context = connection.mock.results.at(-1)!.value;
+      const update = (next: ThreadSummary[]) => {
+        context.state.snapshot = snapshot(next, projects);
+        view.rerender(
+          <MemoryRouter initialEntries={[initialRoute]} useTransitions={false}>
+            <ThemedApp
+              settings={{ baseUrl: "https://pi.local", token: "secret" }}
+              onDisconnected={() => undefined}
+            />
+          </MemoryRouter>,
+        );
+      };
+      return { view, update };
+    }
+
+    function endAnimation(element: Element, animationName: string) {
+      const event = new Event("animationend", { bubbles: true });
+      Object.defineProperty(event, "animationName", { value: animationName });
+      act(() => {
+        element.dispatchEvent(event);
+      });
+    }
+
+    it("hides previous sessions by default and shows the toggle at the bottom even when no active sessions exist", () => {
+      const finished: ThreadSummary = {
+        ...baseThread,
+        id: "finished-only",
+        title: "Законченная задача",
+        state: "completed",
+        unread: false,
+        updatedAt: 50,
+      };
+      const { view } = openActiveWithUpdater([finished]);
+      const activeList = view.container.querySelector(".active-session-list") as HTMLElement;
+
+      expect(within(activeList).getByText("Нет активных сессий")).toBeInTheDocument();
+      const toggle = within(activeList).getByRole("button", { name: "Показать предыдущие" });
+      expect(toggle).toHaveClass("active-previous-toggle");
+      expect(toggle).not.toHaveClass("show-more");
+      expect(toggle).toHaveAttribute("aria-expanded", "false");
+      expect(toggle).toHaveAttribute("aria-controls", "active-previous-sessions");
+      expect(activeList.querySelector("#active-previous-sessions")).toBeNull();
+      expect(screen.queryByRole("link", { name: /Законченная задача/ })).not.toBeInTheDocument();
+
+      fireEvent.click(toggle);
+      expect(toggle).toHaveAttribute("aria-expanded", "true");
+      expect(toggle).toHaveTextContent("Скрыть предыдущие");
+      const previousList = activeList.querySelector("#active-previous-sessions") as HTMLElement;
+      expect(previousList).toBeInTheDocument();
+      expect(
+        within(previousList).getByRole("link", { name: /Законченная задача/ }),
+      ).toBeInTheDocument();
+    });
+
+    it("does not render the toggle when there are no previous sessions", () => {
+      const running: ThreadSummary = {
+        ...baseThread,
+        id: "running-only",
+        title: "Активная задача",
+        state: "running",
+      };
+      openActiveWithUpdater([running]);
+      expect(
+        screen.queryByRole("button", { name: /Показать предыдущие|Скрыть предыдущие/ }),
+      ).not.toBeInTheDocument();
+    });
+
+    it("reveals finished non-archived sessions in chronological order with project labels, no duplicates, and expandable descendants", () => {
+      const secondProject = { ...defaultProject(), id: "project-2", displayName: "Второй" };
+      const threads: ThreadSummary[] = [
+        {
+          ...baseThread,
+          id: "active-running",
+          title: "Активная",
+          state: "running",
+          updatedAt: 100,
+        },
+        {
+          ...baseThread,
+          id: "pinned-finished",
+          title: "Закреплённая законченная",
+          state: "completed",
+          unread: false,
+          pinned: true,
+          updatedAt: 95,
+        },
+        {
+          ...baseThread,
+          id: "archived-finished",
+          title: "Архивная законченная",
+          state: "completed",
+          unread: false,
+          archived: true,
+          updatedAt: 90,
+        },
+        {
+          ...baseThread,
+          id: "prev-failed",
+          title: "Прочитанная ошибка 80",
+          projectId: secondProject.id,
+          state: "failed",
+          unread: false,
+          updatedAt: 80,
+        },
+        {
+          ...baseThread,
+          id: "prev-completed",
+          title: "Автозавершённая 60",
+          projectId: null,
+          state: "completed",
+          unread: false,
+          updatedAt: 60,
+        },
+        {
+          ...baseThread,
+          id: "prev-interrupted",
+          title: "Прерванная 70",
+          projectId: defaultProject().id,
+          state: "interrupted",
+          unread: false,
+          updatedAt: 70,
+        },
+        {
+          ...baseThread,
+          id: "prev-idle",
+          title: "Старая idle 40",
+          projectId: defaultProject().id,
+          state: "idle",
+          unread: false,
+          updatedAt: 40,
+        },
+        {
+          ...baseThread,
+          id: "prev-child",
+          title: "Завершённый субагент",
+          projectId: defaultProject().id,
+          state: "completed",
+          unread: false,
+          updatedAt: 65,
+          relation: {
+            kind: "subagent",
+            sessionId: "prev-child-session",
+            parentThreadId: "prev-completed",
+            nickname: "Рецензент",
+            role: null,
+          },
+        },
+      ];
+
+      const { view } = openActiveWithUpdater(threads, [defaultProject(), secondProject]);
+      const activeList = view.container.querySelector(".active-session-list") as HTMLElement;
+
+      fireEvent.click(within(activeList).getByRole("button", { name: "Показать предыдущие" }));
+
+      const previousList = activeList.querySelector("#active-previous-sessions") as HTMLElement;
+      const titles = Array.from(
+        previousList.querySelectorAll(
+          ":scope > .thread-branch > .thread-branch-row .thread-link-title",
+        ),
+      ).map((element) => element.textContent);
+      const projects = Array.from(
+        previousList.querySelectorAll(
+          ":scope > .thread-branch > .thread-branch-row .thread-link-project",
+        ),
+      ).map((element) => element.textContent);
+
+      // prev-completed has a child updatedAt 65 so sortThreadBranchesByActivity places it after 70 and before 40.
+      expect(titles).toEqual([
+        "Прочитанная ошибка 80",
+        "Прерванная 70",
+        "Автозавершённая 60",
+        "Старая idle 40",
+      ]);
+      expect(projects).toEqual(["Второй", "Проект", "Без проекта", "Проект"]);
+
+      expect(within(previousList).queryByText("Активная")).not.toBeInTheDocument();
+      expect(within(previousList).queryByText("Закреплённая законченная")).not.toBeInTheDocument();
+      expect(within(previousList).queryByText("Архивная законченная")).not.toBeInTheDocument();
+
+      // Expanding descendants of a previous session shows all finished children.
+      expandSidebarSubagents(/Автозавершённая 60/);
+      expect(
+        within(previousList).getByRole("link", { name: /Рецензент · Завершённый субагент/ }),
+      ).toBeInTheDocument();
+    });
+
+    it("paginates previous sessions in batches of 15 and resets the limit when collapsed", () => {
+      const threads: ThreadSummary[] = Array.from({ length: 32 }, (_, index) => ({
+        ...baseThread,
+        id: `prev-${index}`,
+        title: `Прошлая ${index + 1}`,
+        state: "completed" as const,
+        unread: false,
+        updatedAt: 1000 - index,
+      }));
+
+      const { view } = openActiveWithUpdater(threads);
+      const activeList = view.container.querySelector(".active-session-list") as HTMLElement;
+      const toggle = within(activeList).getByRole("button", { name: "Показать предыдущие" });
+
+      fireEvent.click(toggle);
+      const getPreviousList = () =>
+        activeList.querySelector("#active-previous-sessions") as HTMLElement;
+      const countRows = () => getPreviousList().querySelectorAll(":scope > .thread-branch").length;
+
+      expect(countRows()).toBe(15);
+      fireEvent.click(within(getPreviousList()).getByRole("button", { name: "Показать ещё 15" }));
+      expect(countRows()).toBe(30);
+      fireEvent.click(within(getPreviousList()).getByRole("button", { name: "Показать ещё 2" }));
+      expect(countRows()).toBe(32);
+      expect(
+        within(getPreviousList()).queryByRole("button", { name: /Показать ещё/ }),
+      ).not.toBeInTheDocument();
+
+      fireEvent.click(toggle);
+      expect(toggle).toHaveAttribute("aria-expanded", "false");
+      expect(toggle).toHaveTextContent("Показать предыдущие");
+      expect(activeList.querySelector("#active-previous-sessions")).toBeNull();
+
+      // Re-expanding starts again from the initial 15-item page.
+      fireEvent.click(toggle);
+      expect(countRows()).toBe(15);
+      expect(
+        within(getPreviousList()).getByRole("button", { name: "Показать ещё 15" }),
+      ).toBeInTheDocument();
+    });
+
+    it("moves a previous session back to Active without duplicates when it becomes running", () => {
+      const prevA: ThreadSummary = {
+        ...baseThread,
+        id: "prev-a",
+        title: "Прошлая А",
+        state: "completed",
+        unread: false,
+        updatedAt: 100,
+      };
+      const prevB: ThreadSummary = {
+        ...baseThread,
+        id: "prev-b",
+        title: "Прошлая Б",
+        state: "completed",
+        unread: false,
+        updatedAt: 50,
+      };
+
+      const { view, update } = openActiveWithUpdater([prevA, prevB]);
+      const activeList = view.container.querySelector(".active-session-list") as HTMLElement;
+
+      fireEvent.click(within(activeList).getByRole("button", { name: "Показать предыдущие" }));
+      const previousList = () =>
+        activeList.querySelector("#active-previous-sessions") as HTMLElement;
+      expect(within(previousList()).getByRole("link", { name: /Прошлая А/ })).toBeInTheDocument();
+
+      update([{ ...prevA, state: "running", updatedAt: 200 }, prevB]);
+
+      expect(screen.getAllByRole("link", { name: /Прошлая А/ })).toHaveLength(1);
+      expect(
+        activeList.querySelectorAll(":scope > .thread-branch > .thread-branch-row .thread-link"),
+      ).toHaveLength(1);
+      expect(within(previousList()).queryByRole("link", { name: /Прошлая А/ })).toBeNull();
+      expect(within(previousList()).getByRole("link", { name: /Прошлая Б/ })).toBeInTheDocument();
+    });
+
+    it("does not duplicate a dissolving session in Previous until leaving finishes", () => {
+      const finishedUnread: ThreadSummary = {
+        ...baseThread,
+        id: "dissolving",
+        title: "Растворяемая сессия",
+        state: "completed",
+        unread: true,
+        updatedAt: 200,
+      };
+      const olderPrevious: ThreadSummary = {
+        ...baseThread,
+        id: "older-prev",
+        title: "Давняя сессия",
+        state: "completed",
+        unread: false,
+        updatedAt: 50,
+      };
+
+      const { view, update } = openActiveWithUpdater([finishedUnread, olderPrevious]);
+      const activeList = view.container.querySelector(".active-session-list") as HTMLElement;
+
+      fireEvent.click(within(activeList).getByRole("button", { name: "Показать предыдущие" }));
+      const previousList = () =>
+        activeList.querySelector("#active-previous-sessions") as HTMLElement;
+      expect(
+        within(previousList()).getByRole("link", { name: /Давняя сессия/ }),
+      ).toBeInTheDocument();
+
+      // Finish the unread session: it enters leavingThreads and must stay only in Active while dissolving.
+      update([{ ...finishedUnread, unread: false }, olderPrevious]);
+
+      const leavingBranch = screen
+        .getByRole("link", { name: /Растворяемая сессия/ })
+        .closest(".thread-branch")!;
+      expect(leavingBranch).toHaveClass("leaving");
+      expect(screen.getAllByRole("link", { name: /Растворяемая сессия/ })).toHaveLength(1);
+      expect(
+        within(previousList()).queryByRole("link", { name: /Растворяемая сессия/ }),
+      ).toBeNull();
+
+      // Once the collapse animation completes, it leaves Active and appears at the top of Previous.
+      endAnimation(leavingBranch, "thread-leave-collapse");
+      expect(screen.getAllByRole("link", { name: /Растворяемая сессия/ })).toHaveLength(1);
+      const previousTitles = Array.from(
+        previousList().querySelectorAll(
+          ":scope > .thread-branch > .thread-branch-row .thread-link-title",
+        ),
+      ).map((element) => element.textContent);
+      expect(previousTitles).toEqual(["Растворяемая сессия", "Давняя сессия"]);
+    });
+  });
+
   it.each(["pinned", "active", "archive", "project-children", "active-children"])(
     "limits the %s sidebar list only outside Active",
     async (kind) => {
