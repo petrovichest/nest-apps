@@ -1,6 +1,17 @@
 import { randomUUID } from "node:crypto";
 import { createServer } from "node:http";
-import { access, chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { createServer as createNetServer } from "node:net";
+import {
+  access,
+  chmod,
+  mkdir,
+  mkdtemp,
+  readFile,
+  rm,
+  stat,
+  unlink,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -14,7 +25,11 @@ import {
   type AccountRuntimeState,
   type DaemonRuntimeState,
 } from "./account-runtime-protocol";
-import { AccountRuntimeManager, DetachedAccountRuntimeLauncher } from "./account-runtime";
+import {
+  AccountRuntimeManager,
+  DetachedAccountRuntimeLauncher,
+  RemoteAcpClient,
+} from "./account-runtime";
 import { buildApp } from "./app";
 import { AppManager } from "./app-management";
 import { paths, type Config } from "./config";
@@ -393,7 +408,14 @@ async function setupFixtureEnv(
     overrides: {
       startPaused?: boolean;
       managedInstall?: boolean;
+      rootWorkingAcp?: boolean;
       idleReleaseMs?: number;
+      rootIdleReleaseMs?: number;
+      pollModels?: boolean;
+      pollRateLimits?: boolean;
+      readModels?: EngineOptions["readModels"];
+      readRateLimits?: EngineOptions["readRateLimits"];
+      readVersion?: () => Promise<string | null>;
       readSystemdService?: EngineOptions["readSystemdService"];
     } = {},
   ) =>
@@ -403,17 +425,23 @@ async function setupFixtureEnv(
         ...((overrides.managedInstall ?? options.managedInstall)
           ? { GEMININEST_MANAGED_INSTALL: "1" }
           : {}),
+        ...(overrides.rootWorkingAcp ? { GEMININEST_ROOT_WORKING_ACP: "1" } : {}),
       }),
       undefined,
       {
-        pollRateLimits: false,
-        pollModels: false,
+        pollRateLimits: overrides.pollRateLimits ?? false,
+        pollModels: overrides.pollModels ?? false,
+        ...(overrides.readModels ? { readModels: overrides.readModels } : {}),
+        ...(overrides.readRateLimits ? { readRateLimits: overrides.readRateLimits } : {}),
+        ...(overrides.rootIdleReleaseMs !== undefined
+          ? { rootIdleReleaseMs: overrides.rootIdleReleaseMs }
+          : {}),
         generateTitle: async () => null,
         checkReply: async () => ({ status: "done" }),
         readSystemdService: overrides.readSystemdService ?? options.readSystemdService,
         accounts: {
           poll: false,
-          readVersion: async () => "1.5.29",
+          readVersion: overrides.readVersion ?? (async () => "1.5.29"),
         },
         accountRuntime: {
           enabled: true,
@@ -1046,5 +1074,267 @@ describe("GeminiNest Account ACP Runtime & Seamless Updates", () => {
     candidate.resumeAccepting();
     await waitForCondition(() => candidate.summary(thread.id).state === "completed");
     expect(agentText(candidate, thread.id)).toContain("Permission:allow");
+  });
+
+  it("regression 1a: preserves attach.events and live events arriving during accounts.initialize() in exact seq order", async () => {
+    const env = await setupFixtureEnv();
+    const daemon1 = env.makeEngine();
+    await daemon1.initialize();
+    const project = await daemon1.addProject(env.projectDir);
+    const { thread } = await daemon1.createThread(project.id, "attach-race");
+
+    await daemon1.send(thread.id, { input: "stream-restart", clientMessageId: randomUUID() });
+    await waitForCondition(async () => {
+      const exists = await access(join(env.ctrlDir, "before-sent")).then(
+        () => true,
+        () => false,
+      );
+      return exists && agentText(daemon1, thread.id).includes("Before-restart ");
+    });
+    await daemon1.close();
+
+    // Emit chunk while daemon is offline (will arrive inside attach.events).
+    await writeFile(join(env.ctrlDir, "send-offline"), "1");
+    await waitForCondition(() =>
+      access(join(env.ctrlDir, "offline-sent")).then(
+        () => true,
+        () => false,
+      ),
+    );
+
+    // Start daemon2 with a hook inside accounts.initialize() (readVersion) that triggers
+    // live events (After-reattach + prompt.settled) AFTER attach but BEFORE finishAccountRuntimeRecovery().
+    const daemon2 = env.makeEngine({
+      readVersion: async () => {
+        await writeFile(join(env.ctrlDir, "finish"), "1");
+        // Give the live runtime.event frames time to arrive over the socket while accounts.initialize() is still running.
+        await new Promise((resolve) => setTimeout(resolve, 150));
+        return "1.5.29";
+      },
+    });
+    await daemon2.initialize();
+    cleanups.push(() => daemon2.close());
+
+    await waitForCondition(() => daemon2.summary(thread.id).state === "completed");
+    expect(agentText(daemon2, thread.id)).toBe("Before-restart During-offline After-reattach.");
+  });
+
+  it("regression 1b: RemoteAcpClient buffers runtime.event arriving in the same chunk as runtime.attach until consumeEvents()", async () => {
+    const dir = await mkdtemp("/tmp/gn-early-");
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+    const sockPath = join(dir, "runtime.sock");
+    const runtimeId = randomUUID();
+    const accountId = randomUUID();
+
+    const server = createNetServer((socket) => {
+      socket.setEncoding("utf8");
+      socket.on("data", (chunk: string) => {
+        for (const line of chunk.split("\n")) {
+          if (!line.trim()) continue;
+          const msg = JSON.parse(line);
+          if (msg.method === "runtime.attach") {
+            const attachReply = JSON.stringify({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: {
+                protocolVersion: ACCOUNT_RUNTIME_PROTOCOL_VERSION,
+                id: runtimeId,
+                accountId,
+                fingerprint: "fp",
+                pid: process.pid,
+                startedAt: Date.now(),
+                initializeResult: { protocolVersion: 1 },
+                acpConnected: true,
+                latestSeq: 1,
+                oldestBufferedSeq: 1,
+                gap: false,
+                events: [],
+                loadedSessions: [],
+                activePrompts: [],
+                pendingRequests: [],
+                hasCommandWait: false,
+              },
+            });
+            const earlyEvent = JSON.stringify({
+              jsonrpc: "2.0",
+              method: "runtime.event",
+              params: {
+                event: {
+                  seq: 2,
+                  ts: Date.now(),
+                  payload: { kind: "acp.notification", method: "session/update", params: { n: 2 } },
+                },
+              },
+            });
+            // Write attach response + live event in a single socket chunk.
+            socket.write(`${attachReply}\n${earlyEvent}\n`);
+          }
+        }
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(sockPath, resolve));
+    cleanups.push(() => new Promise<void>((resolve) => server.close(() => resolve())));
+
+    const client = new RemoteAcpClient(
+      {
+        protocolVersion: ACCOUNT_RUNTIME_PROTOCOL_VERSION,
+        id: runtimeId,
+        accountId,
+        fingerprint: "fp",
+        configDir: dir,
+        stateDir: dir,
+        nativeDir: dir,
+        agyBin: "/bin/true",
+        rootWorkingAcp: false,
+        credentialPath: null,
+        savedPath: null,
+        registryPath: join(dir, "accounts.json"),
+        proxy: null,
+        routeMode: "google-only",
+        socketPath: sockPath,
+        directory: dir,
+      },
+      new DetachedAccountRuntimeLauncher(),
+    );
+    cleanups.push(async () => client.detach());
+
+    await client.attach(1);
+    const received: number[] = [];
+    client.consumeEvents((event) => received.push(event.seq));
+    expect(received).toEqual([2]);
+  });
+
+  it("regression 2: gateway handles sequential MCP requests before and after daemon.sock restart without stale socket reuse", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "gemininest-gw-seq-"));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+    const sockPath = join(dir, "daemon.sock");
+
+    const gateway = createGateway(sockPath, { mcpRetryWindowMs: 4_000, mcpRetryDelayMs: 40 });
+    await new Promise<void>((resolve) => gateway.server.listen(0, "127.0.0.1", resolve));
+    cleanups.push(() => gateway.close());
+    const port = (gateway.server.address() as { port: number }).port;
+    const baseUrl = `http://127.0.0.1:${port}`;
+
+    const startFakeDaemon = async (gen: number) => {
+      await unlink(sockPath).catch(() => undefined);
+      const srv = createServer((req, res) => {
+        let body = "";
+        req.setEncoding("utf8");
+        req.on("data", (chunk) => {
+          body += chunk;
+        });
+        req.on("end", () => {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ gen, path: req.url, body: JSON.parse(body) }));
+        });
+      });
+      await new Promise<void>((resolve) => srv.listen(sockPath, resolve));
+      return async () => {
+        srv.closeAllConnections();
+        await new Promise<void>((resolve) => srv.close(() => resolve()));
+        await unlink(sockPath).catch(() => undefined);
+      };
+    };
+
+    const stopDaemon1 = await startFakeDaemon(1);
+    for (let i = 1; i <= 3; i++) {
+      const res = await fetch(`${baseUrl}/api/v1/internal/session-mcp/thread-seq`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ step: i }),
+      });
+      expect(res.status).toBe(200);
+      expect(await res.json()).toMatchObject({ gen: 1, body: { step: i } });
+    }
+
+    // Stop daemon 1 and send request 4 across the restart gap.
+    await stopDaemon1();
+    const acrossRestart = fetch(`${baseUrl}/api/v1/internal/browser-mcp/thread-seq`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ step: 4 }),
+    });
+    await new Promise((resolve) => setTimeout(resolve, 180));
+    const stopDaemon2 = await startFakeDaemon(2);
+    cleanups.push(stopDaemon2);
+
+    const res4 = await acrossRestart;
+    expect(res4.status).toBe(200);
+    expect(await res4.json()).toMatchObject({ gen: 2, body: { step: 4 } });
+
+    // Sequential follow-up requests after restart must all cleanly route to daemon 2.
+    for (let i = 5; i <= 7; i++) {
+      const res = await fetch(`${baseUrl}/api/v1/internal/session-mcp/thread-seq`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ step: i }),
+      });
+      expect(res.status).toBe(200);
+      expect(await res.json()).toMatchObject({ gen: 2, body: { step: i } });
+    }
+  });
+
+  it("regression 3: candidate in draining (startPaused=1) stays fully passive and does not poll or shutdown warm runners until resumeAccepting()", async () => {
+    const env = await setupFixtureEnv({ useRepoFixtureAgent: true });
+    const daemon1 = env.makeEngine();
+    await daemon1.initialize();
+    const project = await daemon1.addProject(env.projectDir);
+    const { thread } = await daemon1.createThread(project.id, "passive-draining");
+    await daemon1.send(thread.id, { input: "hello", clientMessageId: randomUUID() });
+    await waitForCondition(() => daemon1.summary(thread.id).state === "completed");
+    await daemon1.close();
+
+    const dsBefore = await readPrivateJson<DaemonRuntimeState>(
+      daemonRuntimeStatePath(env.stateDir),
+    );
+    const warmRuntime = Object.values(dsBefore!.runtimes)[0]!;
+    expect(warmRuntime).toBeDefined();
+
+    const readModels = vi.fn(async () => []);
+    const readRateLimits = vi.fn(async () => ({
+      rateLimits: {
+        limits: null,
+        updatedAt: null,
+        refreshing: false,
+        refreshError: false,
+      },
+    }));
+
+    const candidate = env.makeEngine({
+      startPaused: true,
+      rootWorkingAcp: true,
+      rootIdleReleaseMs: 0,
+      pollModels: true,
+      pollRateLimits: true,
+      readModels,
+      readRateLimits,
+    });
+    await candidate.initialize();
+    cleanups.push(() => candidate.close());
+
+    // Explicitly invoking releaseIdleRootClients during draining must be a no-op.
+    await candidate.releaseIdleRootClients({ immediate: true });
+    await new Promise((resolve) => setTimeout(resolve, 120));
+
+    expect(readModels).not.toHaveBeenCalled();
+    expect(readRateLimits).not.toHaveBeenCalled();
+
+    // Warm runner must still be alive and ready for rollback!
+    const rtStateDuringDraining = await readPrivateJson<AccountRuntimeState>(
+      join(warmRuntime.descriptor.directory, "runtime.json"),
+    );
+    expect(rtStateDuringDraining?.state).toBe("ready");
+    expect(
+      await access(warmRuntime.descriptor.socketPath).then(
+        () => true,
+        () => false,
+      ),
+    ).toBe(true);
+
+    // After resumeAccepting(), background polling starts normally.
+    candidate.resumeAccepting();
+    await waitForCondition(
+      () => readModels.mock.calls.length > 0 && readRateLimits.mock.calls.length > 0,
+    );
   });
 });

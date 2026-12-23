@@ -445,6 +445,7 @@ type RemoteRuntimeEntry = {
   protocolVersion: typeof ACCOUNT_RUNTIME_PROTOCOL_VERSION;
   descriptor: AccountRuntimeDescriptor;
   lastSeq: number;
+  replayingAttach: boolean;
   deferredEvents: RuntimeEvent[];
   deferredPendingRequests: RuntimePendingRequest[];
   deferredSettledPrompts: RuntimePromptSummary[];
@@ -662,10 +663,12 @@ export class Engine extends EventEmitter {
     this.accounts = new GeminiAccounts(config, {
       poll: this.pollRateLimitsEnabled && !this.customReadRateLimits,
       canWarm: (accountId) =>
-        !this.isAccountBusy(accountId) && this.activeTitleGeneration?.accountId !== accountId,
+        !this.isDrainingPaused &&
+        !this.isAccountBusy(accountId) &&
+        this.activeTitleGeneration?.accountId !== accountId,
       beforeOrdinaryCli: config.rootWorkingAcp
         ? async (accountId) => {
-            if (!this.isAccountBusy(accountId)) {
+            if (!this.isDrainingPaused && !this.isAccountBusy(accountId)) {
               await this.releaseIdleRootClients({
                 immediate: true,
                 accountId,
@@ -675,11 +678,14 @@ export class Engine extends EventEmitter {
           }
         : undefined,
       replaceCredential: (accountId, commit) => this.replaceWorkingCredential(accountId, commit),
-      canRefresh: config.rootWorkingAcp
-        ? (accountId) =>
-            (!this.clients.has(accountId) || !this.isAccountBusy(accountId)) &&
-            this.activeTitleGeneration?.accountId !== accountId
-        : undefined,
+      canRefresh: (accountId) => {
+        if (this.isDrainingPaused) return false;
+        if (!config.rootWorkingAcp) return true;
+        return (
+          (!this.clients.has(accountId) || !this.isAccountBusy(accountId)) &&
+          this.activeTitleGeneration?.accountId !== accountId
+        );
+      },
       warmupModel: () => this.chooseWarmupModel(),
       ...options.accounts,
       instanceId: this.instanceId,
@@ -707,7 +713,7 @@ export class Engine extends EventEmitter {
     this.emit("account");
     if (!this.closing) {
       this.publish({ type: "geminiAccounts.changed", geminiAccounts: status });
-      if (this.config.rootWorkingAcp) {
+      if (this.config.rootWorkingAcp && !this.isDrainingPaused) {
         void this.releaseIdleRootClients({
           immediate: true,
           ...(status.currentAccountId ? { excludeAccountId: status.currentAccountId } : {}),
@@ -772,10 +778,15 @@ export class Engine extends EventEmitter {
           }
         }
       }
-      if (!this.changingConnection && this.pollModelsEnabled && !this.data.models.length) {
+      if (
+        !this.changingConnection &&
+        !this.isDrainingPaused &&
+        this.pollModelsEnabled &&
+        !this.data.models.length
+      ) {
         this.pollModels();
       }
-      if (this.config.rootWorkingAcp && this.pendingTitles.size) {
+      if (this.config.rootWorkingAcp && !this.isDrainingPaused && this.pendingTitles.size) {
         void this.flushPendingTitles();
       }
     }
@@ -826,9 +837,23 @@ export class Engine extends EventEmitter {
   }
 
   private pollAccount() {
-    if (this.changingConnection) return;
+    if (this.changingConnection || this.isDrainingPaused) return;
     if (this.pollRateLimitsEnabled) this.pollRateLimits();
     if (this.pollModelsEnabled) this.pollModels();
+  }
+
+  private startBackgroundPolling() {
+    if (this.closing || this.isDrainingPaused) return;
+    if (this.customReadRateLimits && this.pollRateLimitsEnabled && !this.rateLimitsTimer) {
+      this.rateLimitsTimer = setInterval(() => this.pollRateLimits(), RATE_LIMITS_POLL_MS);
+      this.rateLimitsTimer.unref?.();
+      this.pollRateLimits();
+    }
+    if (this.pollModelsEnabled && !this.modelsTimer) {
+      this.modelsTimer = setInterval(() => this.pollModels(), MODELS_POLL_MS);
+      this.modelsTimer.unref?.();
+      this.pollModels();
+    }
   }
 
   private async withNativeConnection<T>(
@@ -1057,15 +1082,9 @@ export class Engine extends EventEmitter {
     await this.accounts.initialize();
     if (!this.customReadRateLimits) {
       this.rateLimits = this.accounts.currentRateLimits();
-    } else if (this.pollRateLimitsEnabled) {
-      this.rateLimitsTimer = setInterval(() => this.pollRateLimits(), RATE_LIMITS_POLL_MS);
-      this.rateLimitsTimer.unref?.();
-      this.pollRateLimits();
     }
-    if (this.pollModelsEnabled) {
-      this.modelsTimer = setInterval(() => this.pollModels(), MODELS_POLL_MS);
-      this.modelsTimer.unref?.();
-      this.pollModels();
+    if (!this.isDrainingPaused) {
+      this.startBackgroundPolling();
     }
     await this.finishAccountRuntimeRecovery(recovery);
   }
@@ -1165,27 +1184,31 @@ export class Engine extends EventEmitter {
     const wasDrainingPaused = this.isDrainingPaused;
     this.accepting = true;
     this.hasResumedAccepting = true;
-    if (wasDrainingPaused && this.usesAccountRuntime) {
-      for (const entry of [...this.clients.values()]) {
-        if (!entry.runtime) continue;
-        const rt = entry.runtime;
-        const deferredEvents = rt.deferredEvents.splice(0);
-        const deferredPending = rt.deferredPendingRequests.splice(0);
-        const deferredSettled = rt.deferredSettledPrompts.splice(0);
-        const deferredDisconnected = rt.deferredAcpDisconnected;
-        const attachLatestSeq = rt.deferredAttachLatestSeq;
-        rt.deferredAcpDisconnected = false;
-        this.replayRuntimeEventsAndState(
-          entry,
-          deferredEvents,
-          deferredPending,
-          deferredSettled,
-          !deferredDisconnected,
-          attachLatestSeq,
-        );
+    if (wasDrainingPaused) {
+      if (this.usesAccountRuntime) {
+        for (const entry of [...this.clients.values()]) {
+          if (!entry.runtime) continue;
+          const rt = entry.runtime;
+          const deferredEvents = rt.deferredEvents.splice(0);
+          const deferredPending = rt.deferredPendingRequests.splice(0);
+          const deferredSettled = rt.deferredSettledPrompts.splice(0);
+          const deferredDisconnected = rt.deferredAcpDisconnected;
+          const attachLatestSeq = rt.deferredAttachLatestSeq;
+          rt.deferredAcpDisconnected = false;
+          this.replayRuntimeEventsAndState(
+            entry,
+            deferredEvents,
+            deferredPending,
+            deferredSettled,
+            !deferredDisconnected,
+            attachLatestSeq,
+          );
+        }
+        if (this.commandWaits.size > 0) this.scheduleCommandWaits();
+        void this.persistDaemonState().catch(() => undefined);
       }
-      if (this.commandWaits.size > 0) this.scheduleCommandWaits();
-      void this.persistDaemonState().catch(() => undefined);
+      this.startBackgroundPolling();
+      this.accountActivityChanged();
     }
   }
 
@@ -2070,7 +2093,12 @@ export class Engine extends EventEmitter {
   }
 
   private scheduleRootIdleRelease(accountId: string): void {
-    if (this.closing || !this.clients.has(accountId) || this.isAccountBusy(accountId)) {
+    if (
+      this.closing ||
+      this.isDrainingPaused ||
+      !this.clients.has(accountId) ||
+      this.isAccountBusy(accountId)
+    ) {
       this.clearRootIdleTimer(accountId);
       return;
     }
@@ -2129,7 +2157,7 @@ export class Engine extends EventEmitter {
       forOrdinaryCli?: boolean;
     } = {},
   ): Promise<void> {
-    if (!this.config.rootWorkingAcp) return;
+    if (!this.config.rootWorkingAcp || this.isDrainingPaused) return;
     const { immediate = false, accountId, excludeAccountId, forOrdinaryCli = false } = options;
     const candidates = accountId
       ? this.clients.has(accountId)
@@ -2427,6 +2455,7 @@ export class Engine extends EventEmitter {
     descriptor: AccountRuntimeDescriptor,
     attach: RuntimeAttachResult,
     initialLastSeq: number,
+    options: { replayingAttach?: boolean } = {},
   ): AccountClientEntry {
     const connection = this.createRemoteConnectionStub(descriptor);
     const entry: AccountClientEntry = {
@@ -2440,6 +2469,7 @@ export class Engine extends EventEmitter {
         protocolVersion: attach.protocolVersion,
         descriptor,
         lastSeq: initialLastSeq,
+        replayingAttach: Boolean(options.replayingAttach),
         deferredEvents: [],
         deferredPendingRequests: [],
         deferredSettledPrompts: [],
@@ -2447,7 +2477,7 @@ export class Engine extends EventEmitter {
         deferredAttachLatestSeq: attach.latestSeq,
       },
     };
-    client.on("runtimeEvent", (event: RuntimeEvent) => {
+    client.consumeEvents((event: RuntimeEvent) => {
       this.handleRuntimeEvent(entry, event);
     });
     client.once("disconnected", () => {
@@ -2460,7 +2490,7 @@ export class Engine extends EventEmitter {
     const rt = entry.runtime;
     if (!rt) return;
     if (event.seq <= rt.lastSeq) return;
-    if (this.isDrainingPaused) {
+    if (rt.replayingAttach || this.isDrainingPaused) {
       if (!rt.deferredEvents.some((existing) => existing.seq === event.seq)) {
         rt.deferredEvents.push(event);
       }
@@ -2614,7 +2644,11 @@ export class Engine extends EventEmitter {
     const settledPromptIds = new Set<string>();
     let sawDisconnected = false;
 
-    const sorted = [...events].sort((a, b) => a.seq - b.seq);
+    const bySeq = new Map<number, RuntimeEvent>();
+    for (const event of events) bySeq.set(event.seq, event);
+    for (const event of rt.deferredEvents.splice(0)) bySeq.set(event.seq, event);
+
+    const sorted = [...bySeq.values()].sort((a, b) => a.seq - b.seq);
     for (const event of sorted) {
       if (event.seq <= rt.lastSeq) continue;
       if (
@@ -2638,6 +2672,23 @@ export class Engine extends EventEmitter {
 
     if (attachLatestSeq > rt.lastSeq) {
       rt.lastSeq = attachLatestSeq;
+    }
+
+    rt.replayingAttach = false;
+    while (rt.deferredEvents.length > 0 && !this.isDrainingPaused) {
+      const extra = rt.deferredEvents.splice(0).sort((a, b) => a.seq - b.seq);
+      for (const event of extra) {
+        if (event.seq <= rt.lastSeq) continue;
+        if (event.payload.kind === "acp.disconnected") {
+          rt.lastSeq = event.seq;
+          sawDisconnected = true;
+          continue;
+        }
+        if (event.payload.kind === "prompt.settled") {
+          settledPromptIds.add(event.payload.promptId);
+        }
+        this.applyRuntimeEvent(entry, event);
+      }
     }
 
     for (const pending of pendingRequests) {
@@ -2720,6 +2771,7 @@ export class Engine extends EventEmitter {
         binding.descriptor,
         reattached.attach,
         binding.lastSeq,
+        { replayingAttach: true },
       );
       this.clients.set(binding.accountId, entry);
       for (const loaded of reattached.attach.loadedSessions) {

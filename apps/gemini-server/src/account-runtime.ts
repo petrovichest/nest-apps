@@ -297,6 +297,8 @@ export class RemoteAcpClient extends EventEmitter {
   private sequence = 0;
   private detached = false;
   private shuttingDown = false;
+  private eventConsumer?: (event: RuntimeEvent) => void;
+  private earlyEvents: RuntimeEvent[] = [];
   private pending = new Map<
     number,
     {
@@ -452,10 +454,23 @@ export class RemoteAcpClient extends EventEmitter {
     await this.rpc("runtime.setCommandWait", { active }, 5_000);
   }
 
+  /** Subscribes to live runtime events, first draining any events buffered before subscription. */
+  consumeEvents(handler: (event: RuntimeEvent) => void): void {
+    this.eventConsumer = handler;
+    if (this.earlyEvents.length > 0) {
+      const queued = this.earlyEvents.splice(0);
+      for (const event of queued) {
+        handler(event);
+      }
+    }
+  }
+
   /** Disconnects the daemon socket without stopping the remote ACP runtime. */
   detach(): void {
     if (this.detached) return;
     this.detached = true;
+    this.eventConsumer = undefined;
+    this.earlyEvents = [];
     const sock = this.socket;
     this.socket = undefined;
     for (const pending of this.pending.values()) {
@@ -517,7 +532,13 @@ export class RemoteAcpClient extends EventEmitter {
 
   private receive(message: any): void {
     if (message.method === "runtime.event" && message.params?.event) {
-      this.emit("runtimeEvent", message.params.event as RuntimeEvent);
+      const event = message.params.event as RuntimeEvent;
+      if (this.eventConsumer) {
+        this.eventConsumer(event);
+      } else {
+        this.earlyEvents.push(event);
+      }
+      this.emit("runtimeEvent", event);
       return;
     }
     if (message.id === undefined) return;

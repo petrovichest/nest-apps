@@ -1,4 +1,4 @@
-import { createServer, request, type IncomingMessage, type ServerResponse } from "node:http";
+import { Agent, createServer, request, type IncomingMessage, type ServerResponse } from "node:http";
 import { connect, type Socket } from "node:net";
 import { isLoopbackAddress } from "./browser-extension";
 
@@ -126,9 +126,11 @@ export function createGateway(socketPath: string, options: GatewayOptions = {}) 
           }
           return;
         }
+        const agent = new Agent({ keepAlive: false });
+        agent.createConnection = () => upstreamSocket;
         const upstream = request(
           {
-            createConnection: () => upstreamSocket,
+            agent,
             path: req.url,
             method: req.method,
             headers: req.headers,
@@ -136,11 +138,21 @@ export function createGateway(socketPath: string, options: GatewayOptions = {}) 
           (response) => {
             res.writeHead(response.statusCode ?? 502, response.headers);
             response.pipe(res);
-            response.once("error", () => res.destroy());
+            response.once("end", () => agent.destroy());
+            response.once("error", () => {
+              agent.destroy();
+              res.destroy();
+            });
           },
         );
-        upstream.on("error", () => sendUnavailable(res));
-        req.on("aborted", () => upstream.destroy());
+        upstream.on("error", () => {
+          agent.destroy();
+          sendUnavailable(res);
+        });
+        req.on("aborted", () => {
+          upstream.destroy();
+          agent.destroy();
+        });
         req.pipe(upstream);
       });
       return;
