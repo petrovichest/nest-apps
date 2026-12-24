@@ -468,9 +468,13 @@ export class OpenVoiceJobs {
       await chmod(this.directory, 0o700);
       await this.engine.mutateVoice((voiceMap) => {
         for (const record of Object.values(voiceMap)) {
-          if (record.cancelled || record.applied) continue;
+          if (record.cancelled || record.applied) {
+            delete record.sendInput;
+            continue;
+          }
           if (!this.engine.data.threads[record.job.threadId]) {
             record.cancelled = true;
+            delete record.sendInput;
             continue;
           }
           if (record.job.status === "transcribing") {
@@ -647,6 +651,7 @@ export class OpenVoiceJobs {
                     409,
                   );
                 value.cancelled = true;
+                delete value.sendInput;
                 retired.push(structuredClone(value));
               }
             }
@@ -693,6 +698,7 @@ export class OpenVoiceJobs {
         );
       for (const record of current) {
         record.cancelled = true;
+        delete record.sendInput;
         cancelled.push(structuredClone(record));
       }
     });
@@ -849,6 +855,7 @@ export class OpenVoiceJobs {
       const thread = this.engine.data.threads[record.job.threadId];
       if (!thread) {
         record.cancelled = true;
+        delete record.sendInput;
         return;
       }
       const transcript = record.job.transcript?.trim();
@@ -875,6 +882,7 @@ export class OpenVoiceJobs {
         thread.draft = nextDraft;
         record.applied = true;
         record.job.status = "completed";
+        delete record.sendInput;
         completed = structuredClone(record);
       } else {
         record.sendDraftUpdatedAt = currentRevision;
@@ -908,6 +916,7 @@ export class OpenVoiceJobs {
           if (!current || current.cancelled || current.applied) return;
           current.applied = true;
           current.job.status = "completed";
+          delete current.sendInput;
           const thread = this.engine.data.threads[current.job.threadId];
           if (thread && (thread.draft?.updatedAt ?? null) === current.sendDraftUpdatedAt) {
             thread.draft = null;

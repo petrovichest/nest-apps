@@ -2568,6 +2568,62 @@ describe("pasted text delivery", () => {
     );
     await app.close();
   });
+
+  it("supports PUT /api/v1/threads/:id/draft?response=meta for non-empty and cleared drafts", async () => {
+    const { app, headers } = await createSkillsHarness();
+    const imageUrl = "data:image/png;base64,aW1hZ2U=";
+    const draftPayload = {
+      input: "draft with image",
+      images: [{ id: "img-1", name: "photo.png", url: imageUrl }],
+      annotations: [],
+      goalMode: false,
+    };
+
+    const metaRes = await app.inject({
+      method: "PUT",
+      url: "/api/v1/threads/thread/draft?expectedUpdatedAt=none&response=meta",
+      headers,
+      payload: draftPayload,
+    });
+    expect(metaRes.statusCode).toBe(200);
+    const metaBody = metaRes.json();
+    expect(Object.keys(metaBody)).toEqual(["updatedAt"]);
+    expect(typeof metaBody.updatedAt).toBe("number");
+
+    // Conflict check still applies with response=meta
+    const conflictRes = await app.inject({
+      method: "PUT",
+      url: "/api/v1/threads/thread/draft?expectedUpdatedAt=none&response=meta",
+      headers,
+      payload: { ...draftPayload, input: "stale" },
+    });
+    expect(conflictRes.statusCode).toBe(409);
+
+    // Without response=meta, full ThreadDraft is still returned
+    const fullRes = await app.inject({
+      method: "PUT",
+      url: `/api/v1/threads/thread/draft?expectedUpdatedAt=${metaBody.updatedAt}`,
+      headers,
+      payload: { ...draftPayload, input: "full echo" },
+    });
+    expect(fullRes.statusCode).toBe(200);
+    expect(fullRes.json()).toMatchObject({
+      input: "full echo",
+      images: [{ id: "img-1", name: "photo.png", url: imageUrl }],
+      updatedAt: expect.any(Number),
+    });
+
+    // Clearing the draft (empty draft -> saved === null) with response=meta returns null
+    const clearedRes = await app.inject({
+      method: "PUT",
+      url: `/api/v1/threads/thread/draft?expectedUpdatedAt=${fullRes.json().updatedAt}&response=meta`,
+      headers,
+      payload: { input: "", images: [], annotations: [], goalMode: false },
+    });
+    expect(clearedRes.statusCode).toBe(200);
+    expect(clearedRes.json()).toBeNull();
+    await app.close();
+  });
 });
 
 describe("HTTP authentication", () => {

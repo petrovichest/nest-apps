@@ -1914,6 +1914,39 @@ describe("Composer", () => {
     ).not.toBeInTheDocument();
   });
 
+  it("omits the error alert and in-memory retry button when a persisted recording is auto-retrying in the background", async () => {
+    installMediaRecorder(
+      async () => ({ getTracks: () => [{ stop: vi.fn() }] }) as unknown as MediaStream,
+    );
+    const persistedIds = new Set<string>();
+    const onRecordingReady = vi
+      .fn<NonNullable<Parameters<typeof Composer>[0]["onRecordingReady"]>>()
+      .mockImplementation(async (recording) => {
+        persistedIds.add(recording.id);
+        throw new Error("Не удалось подключиться к серверу");
+      });
+
+    render(
+      <Harness
+        sessionIdentity="thread-1"
+        transcriptionConfig={transcriptionConfig}
+        onRecordingReady={onRecordingReady}
+        isVoiceRecordingPersisted={(id) => persistedIds.has(id)}
+        pendingVoiceRecordingError={null}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Начать запись" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Остановить запись" }));
+
+    await waitFor(() => expect(onRecordingReady).toHaveBeenCalledOnce());
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "Начать запись" })).toBeEnabled(),
+    );
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Повторить" })).not.toBeInTheDocument();
+  });
+
   it("keeps the existing text when microphone permission is denied", async () => {
     installMediaRecorder(async () => {
       throw new DOMException("denied", "NotAllowedError");

@@ -236,7 +236,9 @@ describe("ApiClient", () => {
     await api.updateThreadDraft("thread", restoredDraft, { expectedUpdatedAt: 123 });
 
     expect(fetchMock.mock.calls[0]?.[0]).toEqual(
-      new URL("https://codexnest.example/api/v1/threads/thread/draft?expectedUpdatedAt=123"),
+      new URL(
+        "https://codexnest.example/api/v1/threads/thread/draft?expectedUpdatedAt=123&response=meta",
+      ),
     );
     const request = fetchMock.mock.calls[0]?.[1] as RequestInit;
     expect(JSON.parse(String(request.body))).toEqual({
@@ -245,6 +247,82 @@ describe("ApiClient", () => {
       goalMode: false,
       annotations: [],
     });
+  });
+
+  it("normalizes response=meta, null, and legacy full ThreadDraft responses in updateThreadDraft", async () => {
+    const draftBody: UpdateThreadDraftRequest = {
+      input: "Черновик с фото",
+      images: [{ id: "img-1", name: "photo.png", url: "data:image/png;base64,AAA=" }],
+      goalMode: true,
+      annotations: [],
+    };
+    const legacyServerDraft: ThreadDraft = {
+      input: "Серверная версия",
+      images: [{ id: "img-2", name: "old.png", url: "data:image/png;base64,BBB=" }],
+      goalMode: false,
+      annotations: [],
+      updatedAt: 99,
+    };
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(Response.json({ updatedAt: 42 }))
+      .mockResolvedValueOnce(Response.json(null))
+      .mockResolvedValueOnce(Response.json(legacyServerDraft));
+    vi.stubGlobal("fetch", fetchMock);
+    const api = new ApiClient({ baseUrl: "https://codexnest.example", token: "token" });
+
+    await expect(api.updateThreadDraft("thread", draftBody)).resolves.toEqual({
+      ...draftBody,
+      updatedAt: 42,
+    });
+    expect(fetchMock.mock.calls[0]?.[0]).toEqual(
+      new URL("https://codexnest.example/api/v1/threads/thread/draft?response=meta"),
+    );
+
+    await expect(
+      api.updateThreadDraft("thread", emptyDraft, { expectedUpdatedAt: 42 }),
+    ).resolves.toBeNull();
+    expect(fetchMock.mock.calls[1]?.[0]).toEqual(
+      new URL(
+        "https://codexnest.example/api/v1/threads/thread/draft?expectedUpdatedAt=42&response=meta",
+      ),
+    );
+
+    await expect(api.updateThreadDraft("thread", draftBody)).resolves.toEqual(legacyServerDraft);
+  });
+
+  it("uses keepalive only for small thread and fork draft writes during page exit", async () => {
+    const fetchMock = vi.fn().mockImplementation(async () => Response.json({ updatedAt: 1 }));
+    vi.stubGlobal("fetch", fetchMock);
+    const api = new ApiClient({ baseUrl: "https://codexnest.example", token: "token" });
+    const small: UpdateThreadDraftRequest = { ...emptyDraft, input: "Текст" };
+    const largeText: UpdateThreadDraftRequest = { ...emptyDraft, input: "я".repeat(40_000) };
+    const largeImage: UpdateThreadDraftRequest = {
+      ...emptyDraft,
+      images: [
+        { id: "image", name: "photo.png", url: `data:image/png;base64,${"a".repeat(100_000)}` },
+      ],
+    };
+
+    for (const send of [
+      (draft: UpdateThreadDraftRequest, keepalive?: boolean) =>
+        api.updateThreadDraft("thread", draft, keepalive === undefined ? undefined : { keepalive }),
+      (draft: UpdateThreadDraftRequest, keepalive?: boolean) =>
+        api.updateForkOperationDraft(
+          "fork",
+          draft,
+          keepalive === undefined ? undefined : { keepalive },
+        ),
+    ]) {
+      await send(small);
+      expect(fetchMock.mock.calls.at(-1)?.[1].keepalive).toBe(false);
+      await send(small, true);
+      expect(fetchMock.mock.calls.at(-1)?.[1].keepalive).toBe(true);
+      await send(largeText, true);
+      expect(fetchMock.mock.calls.at(-1)?.[1].keepalive).toBe(false);
+      await send(largeImage, true);
+      expect(fetchMock.mock.calls.at(-1)?.[1].keepalive).toBe(false);
+    }
   });
 
   const emptyDraft: UpdateThreadDraftRequest = {

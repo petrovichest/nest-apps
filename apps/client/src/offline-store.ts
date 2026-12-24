@@ -165,6 +165,7 @@ export type PendingVoiceRecording = {
   createdAt: number;
   attempts: number;
   lastError: string | null;
+  lastErrorCode?: string | null;
 };
 
 let cleanupStartedAt = 0;

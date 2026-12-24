@@ -5266,7 +5266,7 @@ export function registerApi(app: FastifyInstance, services: ApiServices): void {
 
   app.put<{
     Params: { id: string };
-    Querystring: { expectedUpdatedAt?: string };
+    Querystring: { expectedUpdatedAt?: string; response?: string };
     Body: UpdateThreadDraftRequest;
   }>("/api/v1/threads/:id/draft", { bodyLimit: CHAT_BODY_LIMIT }, async (request, reply) => {
     const summary = projection.summary(request.params.id);
@@ -5300,6 +5300,9 @@ export function registerApi(app: FastifyInstance, services: ApiServices): void {
         expectedUpdatedAt === undefined ? undefined : { expectedUpdatedAt },
       );
       await voiceTranscriptions?.clearFailure(request.params.id);
+      if (request.query.response === "meta") {
+        return saved ? { updatedAt: saved.updatedAt } : null;
+      }
       return saved;
     } catch (error) {
       if (error instanceof ThreadDraftConflictError) {

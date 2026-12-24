@@ -584,13 +584,15 @@ export async function registerUiRoutes(
       items: detail.turns.find((turn) => turn.id === p.turnId)?.items ?? [],
     };
   });
-  app.put("/api/v1/threads/:id/draft", async (request) =>
-    ui.setDraft(
+  app.put("/api/v1/threads/:id/draft", async (request) => {
+    const q = query(request);
+    const saved = await ui.setDraft(
       params(request).id,
       record(request.body) as UpdateThreadDraftRequest,
-      query(request).expectedUpdatedAt,
-    ),
-  );
+      q.expectedUpdatedAt,
+    );
+    return q.response === "meta" ? (saved ? { updatedAt: saved.updatedAt } : null) : saved;
+  });
   app.patch("/api/v1/threads/:id", async (request) => {
     const id = params(request).id;
     ui.thread(id);

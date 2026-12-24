@@ -860,21 +860,24 @@ export async function buildApp(engine: Engine, options: BuildAppOptions = {}) {
       engine.changed(summary.id);
       return engine.summary(summary.id);
     });
-  app.put<{ Params: { id: string }; Querystring: { expectedUpdatedAt?: string } }>(
-    "/api/v1/threads/:id/draft",
-    async (req) => {
-      const detail = engine.thread(req.params.id).detail;
-      if (
-        req.query.expectedUpdatedAt !== undefined &&
-        (req.query.expectedUpdatedAt === "none" ? null : Number(req.query.expectedUpdatedAt)) !==
-          (detail.draft?.updatedAt ?? null)
-      )
-        throw new AppError("Черновик изменился на другом устройстве.", 409, "draft_conflict");
-      detail.draft = draft(req.body);
-      await engine.saveThread(req.params.id);
-      return detail.draft;
-    },
-  );
+  app.put<{
+    Params: { id: string };
+    Querystring: { expectedUpdatedAt?: string; response?: string };
+  }>("/api/v1/threads/:id/draft", async (req) => {
+    const detail = engine.thread(req.params.id).detail;
+    if (
+      req.query.expectedUpdatedAt !== undefined &&
+      (req.query.expectedUpdatedAt === "none" ? null : Number(req.query.expectedUpdatedAt)) !==
+        (detail.draft?.updatedAt ?? null)
+    )
+      throw new AppError("Черновик изменился на другом устройстве.", 409, "draft_conflict");
+    detail.draft = draft(req.body);
+    await engine.saveThread(req.params.id);
+    if (req.query.response === "meta") {
+      return detail.draft ? { updatedAt: detail.draft.updatedAt } : null;
+    }
+    return detail.draft;
+  });
   const sendTimings = sendTimingHooks((event) => engine.emit("sendTiming", event));
   const sendHooks = { onResponse: sendTimings.onResponse };
   app.post<{ Params: { id: string } }>("/api/v1/threads/:id/turns", sendHooks, (req, reply) =>

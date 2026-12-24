@@ -463,9 +463,13 @@ export class GeminiVoiceJobs {
       await chmod(this.directory, 0o700);
       await this.engine.mutateVoice((voiceMap) => {
         for (const record of Object.values(voiceMap)) {
-          if (record.cancelled || record.applied) continue;
+          if (record.cancelled || record.applied) {
+            delete record.sendInput;
+            continue;
+          }
           if (!this.engine.data.threads[record.job.threadId]) {
             record.cancelled = true;
+            delete record.sendInput;
             continue;
           }
           if (record.job.status === "transcribing") {
@@ -642,6 +646,7 @@ export class GeminiVoiceJobs {
                     409,
                   );
                 value.cancelled = true;
+                delete value.sendInput;
                 retired.push(structuredClone(value));
               }
             }
@@ -688,6 +693,7 @@ export class GeminiVoiceJobs {
         );
       for (const record of current) {
         record.cancelled = true;
+        delete record.sendInput;
         cancelled.push(structuredClone(record));
       }
     });
@@ -831,6 +837,7 @@ export class GeminiVoiceJobs {
   private async apply(id: string): Promise<void> {
     let input: QueueMessageRequest | undefined;
     let completed: StoredVoice | undefined;
+    let draftChangedThreadId: string | undefined;
     await this.engine.mutateVoice((voiceMap) => {
       const record = voiceMap[id];
       if (
@@ -844,6 +851,7 @@ export class GeminiVoiceJobs {
       const thread = this.engine.data.threads[record.job.threadId];
       if (!thread) {
         record.cancelled = true;
+        delete record.sendInput;
         return;
       }
       const transcript = record.job.transcript?.trim();
@@ -868,8 +876,10 @@ export class GeminiVoiceJobs {
           updatedAt: Math.max(Date.now(), (currentRevision ?? 0) + 1),
         };
         thread.detail.draft = nextDraft;
+        draftChangedThreadId = record.job.threadId;
         record.applied = true;
         record.job.status = "completed";
+        delete record.sendInput;
         completed = structuredClone(record);
       } else {
         record.sendDraftUpdatedAt = currentRevision;
@@ -890,6 +900,9 @@ export class GeminiVoiceJobs {
         input = structuredClone(record.sendInput);
       }
     });
+    if (draftChangedThreadId) {
+      await this.engine.saveThread(draftChangedThreadId);
+    }
     if (input && !this.closed) {
       const record = this.engine.data.voice?.[id];
       if (record) {
@@ -898,17 +911,23 @@ export class GeminiVoiceJobs {
           input,
           record.job.mode === "queue" && input.deliveryMode !== "steer",
         );
+        let clearedDraftThreadId: string | undefined;
         await this.engine.mutateVoice((voiceMap) => {
           const current = voiceMap[id];
           if (!current || current.cancelled || current.applied) return;
           current.applied = true;
           current.job.status = "completed";
+          delete current.sendInput;
           const thread = this.engine.data.threads[current.job.threadId];
           if (thread && (thread.detail.draft?.updatedAt ?? null) === current.sendDraftUpdatedAt) {
             thread.detail.draft = null;
+            clearedDraftThreadId = current.job.threadId;
           }
           completed = structuredClone(current);
         });
+        if (clearedDraftThreadId) {
+          await this.engine.saveThread(clearedDraftThreadId);
+        }
       }
     }
     if (completed) {

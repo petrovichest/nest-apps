@@ -15,7 +15,9 @@ const listPendingVoiceRecordings = vi.hoisted(() =>
 const deletePendingVoiceRecording = vi.hoisted(() =>
   vi.fn<(id: string) => Promise<void>>(() => Promise.resolve()),
 );
-const loadPendingVoiceRecording = vi.hoisted(() => vi.fn(() => Promise.resolve(null)));
+const loadPendingVoiceRecording = vi.hoisted(() =>
+  vi.fn<(id: string) => Promise<PendingVoiceRecording | null>>(() => Promise.resolve(null)),
+);
 const putPendingVoiceRecording = vi.hoisted(() =>
   vi.fn<(recording: PendingVoiceRecording) => Promise<boolean>>(() => Promise.resolve(true)),
 );
@@ -920,18 +922,6 @@ describe("ConnectionProvider", () => {
       .mockResolvedValueOnce(
         new Response(
           JSON.stringify({
-            error: { code: "draft_conflict", message: "The draft changed before voice upload" },
-          }),
-          { status: 409 },
-        ),
-      )
-      .mockResolvedValueOnce(
-        new Response(
-          JSON.stringify({
-            input: "Текущий черновик",
-            images: [],
-            goalMode: false,
-            annotations: [],
             updatedAt: 21,
           }),
           { status: 200 },
@@ -947,9 +937,12 @@ describe("ConnectionProvider", () => {
       });
     });
 
-    expect(fetchMock).toHaveBeenCalledTimes(3);
-    expect(fetchMock.mock.calls[1]?.[0]).toEqual(
-      new URL("https://codexnest.example/api/v1/threads/thread/draft?expectedUpdatedAt=20"),
+    // Already failed with draft_conflict and received fresher context: rebase directly without a wasted retry.
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock.mock.calls[0]?.[0]).toEqual(
+      new URL(
+        "https://codexnest.example/api/v1/threads/thread/draft?expectedUpdatedAt=20&response=meta",
+      ),
     );
     expect(
       putPendingVoiceRecording.mock.calls.some(
@@ -964,7 +957,19 @@ describe("ConnectionProvider", () => {
     view.unmount();
   });
 
-  it("persists a new voice recording before upload and retains it after a failed upload", async () => {
+  it("persists a new voice recording before upload, queues background auto-retry on 5xx, and wakes on online", async () => {
+    let stored: PendingVoiceRecording[] = [];
+    listPendingVoiceRecordings.mockImplementation(async () => stored);
+    loadPendingVoiceRecording.mockImplementation(
+      async (id: string) => stored.find((item) => item.id === id) ?? null,
+    );
+    putPendingVoiceRecording.mockImplementation(async (recording: PendingVoiceRecording) => {
+      stored = [...stored.filter((item) => item.id !== recording.id), recording];
+      return true;
+    });
+    deletePendingVoiceRecording.mockImplementation(async (id: string) => {
+      stored = stored.filter((item) => item.id !== id);
+    });
     const fetchMock = vi
       .fn()
       .mockResolvedValueOnce(new Response("null", { status: 200 }))
@@ -973,25 +978,25 @@ describe("ConnectionProvider", () => {
           JSON.stringify({ error: { code: "transcription_unavailable", message: "offline" } }),
           { status: 503 },
         ),
-      );
+      )
+      .mockResolvedValueOnce(new Response(null, { status: 204 }));
     vi.stubGlobal("fetch", fetchMock);
     vi.stubGlobal("WebSocket", FakeWebSocket);
-    let queueRecording: ReturnType<typeof useConnection>["queueVoiceRecording"] | undefined;
-
-    function Probe() {
-      queueRecording = useConnection().queueVoiceRecording;
-      return null;
-    }
+    let controls: ReturnType<typeof useConnection> | undefined;
 
     const view = render(
       <ConnectionProvider settings={{ baseUrl: "https://codexnest.example", token: "token" }}>
-        <Probe />
+        <ConnectionProbe
+          onConnection={(value) => {
+            controls = value;
+          }}
+        />
       </ConnectionProvider>,
     );
 
     await act(async () => {
       await expect(
-        queueRecording!({
+        controls!.queueVoiceRecording({
           id: "recording",
           threadId: "thread",
           audio: new Blob(["audio"], { type: "audio/webm" }),
@@ -1006,17 +1011,476 @@ describe("ConnectionProvider", () => {
     });
     expect(fetchMock).toHaveBeenCalledTimes(2);
     expect(fetchMock.mock.calls[0]?.[0]).toEqual(
-      new URL("https://codexnest.example/api/v1/threads/thread/draft?expectedUpdatedAt=none"),
+      new URL(
+        "https://codexnest.example/api/v1/threads/thread/draft?expectedUpdatedAt=none&response=meta",
+      ),
     );
     expect(putPendingVoiceRecording).toHaveBeenCalled();
     expect(putPendingVoiceRecording.mock.invocationCallOrder[0]).toBeLessThan(
       fetchMock.mock.invocationCallOrder[0]!,
     );
     expect(deletePendingVoiceRecording).not.toHaveBeenCalledWith("recording");
+    expect(controls!.pendingVoiceRecordingRetrying).toEqual({ thread: "retrying" });
+    expect(controls!.pendingVoiceRecordingErrors).toEqual({});
 
     act(() => window.dispatchEvent(new Event("online")));
-    await act(async () => Promise.resolve());
+    await waitFor(() => expect(deletePendingVoiceRecording).toHaveBeenCalledWith("recording"));
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(controls!.pendingVoiceRecordingRetrying).toEqual({});
+    expect(controls!.pendingVoiceRecordingThreadIds).toEqual([]);
+    view.unmount();
+  });
+
+  it("auto-retries a failed voice upload on backoff, visibilitychange, and WebSocket reconnect", async () => {
+    let stored: PendingVoiceRecording[] = [];
+    listPendingVoiceRecordings.mockImplementation(async () => stored);
+    loadPendingVoiceRecording.mockImplementation(
+      async (id: string) => stored.find((item) => item.id === id) ?? null,
+    );
+    putPendingVoiceRecording.mockImplementation(async (recording: PendingVoiceRecording) => {
+      stored = [...stored.filter((item) => item.id !== recording.id), recording];
+      return true;
+    });
+    deletePendingVoiceRecording.mockImplementation(async (id: string) => {
+      stored = stored.filter((item) => item.id !== id);
+    });
+    let visibilityState: DocumentVisibilityState = "hidden";
+    const originalVisibility = Object.getOwnPropertyDescriptor(document, "visibilityState");
+    Object.defineProperty(document, "visibilityState", {
+      configurable: true,
+      get: () => visibilityState,
+    });
+    const fetchMock = vi
+      .fn()
+      // 1st attempt: network failure (connection_failed)
+      .mockRejectedValueOnce(new TypeError("Failed to fetch"))
+      // 2nd attempt (visibilitychange): 503
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ error: { code: "unavailable", message: "busy" } }), {
+          status: 503,
+        }),
+      )
+      // 3rd attempt (WebSocket snapshot reconnect): succeeds
+      .mockResolvedValueOnce(new Response(null, { status: 204 }));
+    vi.stubGlobal("fetch", fetchMock);
+    vi.stubGlobal("WebSocket", FakeWebSocket);
+    let controls: ReturnType<typeof useConnection> | undefined;
+
+    try {
+      const view = render(
+        <ConnectionProvider settings={{ baseUrl: "https://codexnest.example", token: "token" }}>
+          <ConnectionProbe
+            onConnection={(value) => {
+              controls = value;
+            }}
+          />
+        </ConnectionProvider>,
+      );
+
+      await act(async () => {
+        await expect(
+          controls!.queueVoiceRecording({
+            id: "voice-bg",
+            threadId: "thread",
+            audio: new Blob(["audio"], { type: "audio/webm" }),
+            durationMs: 1_500,
+            mode: "send",
+            selectionStart: 0,
+            selectionEnd: 0,
+            draftUpdatedAt: 42,
+            serverDraftUpdatedAt: 42,
+            draft: {
+              input: "",
+              images: [{ id: "img-1", name: "photo.jpg", url: "data:image/jpeg;base64,AAA=" }],
+              goalMode: false,
+              annotations: [],
+            },
+          }),
+        ).rejects.toThrow();
+      });
+
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect((fetchMock.mock.calls[0]?.[0] as URL).pathname).toBe(
+        "/api/v1/threads/thread/voice-transcriptions",
+      );
+      expect(controls!.pendingVoiceRecordingRetrying).toEqual({ thread: "offline" });
+      expect(controls!.pendingVoiceRecordingErrors).toEqual({});
+
+      // Returning to foreground wakes recovery immediately.
+      visibilityState = "visible";
+      await act(async () => {
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+      await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+      await waitFor(() =>
+        expect(controls!.pendingVoiceRecordingRetrying).toEqual({ thread: "retrying" }),
+      );
+      expect(controls!.pendingVoiceRecordingErrors).toEqual({});
+
+      // WebSocket reconnect snapshot wakes recovery and delivers the recording.
+      const socket = FakeWebSocket.instances.at(-1)!;
+      act(() => {
+        socket.open();
+        socket.receive({ type: "snapshot", snapshot: snapshot(1) });
+      });
+      await waitFor(() => expect(deletePendingVoiceRecording).toHaveBeenCalledWith("voice-bg"));
+      expect(fetchMock).toHaveBeenCalledTimes(3);
+      expect(discardConsumedLocalDraft).toHaveBeenCalledWith(expect.anything(), "thread", 42);
+      expect(controls!.pendingVoiceRecordingRetrying).toEqual({});
+      expect(controls!.pendingVoiceRecordingThreadIds).toEqual([]);
+      view.unmount();
+    } finally {
+      if (originalVisibility) {
+        Object.defineProperty(document, "visibilityState", originalVisibility);
+      } else {
+        delete (document as unknown as Record<string, unknown>).visibilityState;
+      }
+    }
+  });
+
+  it("retries a failed voice upload automatically on exponential backoff timer", async () => {
+    vi.useFakeTimers();
+    let stored: PendingVoiceRecording[] = [];
+    listPendingVoiceRecordings.mockImplementation(async () => stored);
+    loadPendingVoiceRecording.mockImplementation(
+      async (id: string) => stored.find((item) => item.id === id) ?? null,
+    );
+    putPendingVoiceRecording.mockImplementation(async (recording: PendingVoiceRecording) => {
+      stored = [...stored.filter((item) => item.id !== recording.id), recording];
+      return true;
+    });
+    deletePendingVoiceRecording.mockImplementation(async (id: string) => {
+      stored = stored.filter((item) => item.id !== id);
+    });
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ error: { code: "unavailable", message: "retry 1" } }), {
+          status: 503,
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ error: { code: "unavailable", message: "retry 2" } }), {
+          status: 503,
+        }),
+      )
+      .mockResolvedValueOnce(new Response(null, { status: 204 }));
+    vi.stubGlobal("fetch", fetchMock);
+    vi.stubGlobal("WebSocket", FakeWebSocket);
+    let controls: ReturnType<typeof useConnection> | undefined;
+
+    const view = render(
+      <ConnectionProvider settings={{ baseUrl: "https://codexnest.example", token: "token" }}>
+        <ConnectionProbe
+          onConnection={(value) => {
+            controls = value;
+          }}
+        />
+      </ConnectionProvider>,
+    );
+
+    await act(async () => {
+      await expect(
+        controls!.queueVoiceRecording({
+          id: "voice-backoff",
+          threadId: "thread",
+          audio: new Blob(["audio"], { type: "audio/webm" }),
+          durationMs: 1_000,
+          mode: "send",
+          selectionStart: 0,
+          selectionEnd: 0,
+          draftUpdatedAt: 10,
+          serverDraftUpdatedAt: 10,
+          draft: { input: "", images: [], goalMode: false, annotations: [] },
+        }),
+      ).rejects.toThrow("retry 1");
+    });
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(controls!.pendingVoiceRecordingRetrying).toEqual({ thread: "retrying" });
+
+    // First backoff (~1s with jitter up to 1.2s) triggers second attempt -> 503.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1_300);
+    });
     expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(controls!.pendingVoiceRecordingRetrying).toEqual({ thread: "retrying" });
+
+    // Second backoff (~2s with jitter up to 2.4s) triggers third attempt -> 204 success.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2_500);
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(deletePendingVoiceRecording).toHaveBeenCalledWith("voice-backoff");
+    expect(controls!.pendingVoiceRecordingRetrying).toEqual({});
+    expect(controls!.pendingVoiceRecordingThreadIds).toEqual([]);
+    view.unmount();
+  });
+
+  it("syncs saved draft into client state when uploadVoiceRecording updates the server draft", async () => {
+    const draft = {
+      input: "Фото с комментарием",
+      images: [{ id: "img-1", name: "photo.png", url: "data:image/png;base64,AAA=" }],
+      goalMode: false,
+      annotations: [],
+    };
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(Response.json({ updatedAt: 77 }))
+      .mockResolvedValueOnce(new Response(null, { status: 204 }));
+    vi.stubGlobal("fetch", fetchMock);
+    vi.stubGlobal("WebSocket", FakeWebSocket);
+    let controls: ReturnType<typeof useConnection> | undefined;
+
+    const view = render(
+      <ConnectionProvider settings={{ baseUrl: "https://codexnest.example", token: "token" }}>
+        <ConnectionProbe
+          onConnection={(value) => {
+            controls = value;
+          }}
+        />
+      </ConnectionProvider>,
+    );
+    const socket = FakeWebSocket.instances[0]!;
+    act(() => {
+      socket.open();
+      socket.receive({ type: "snapshot", snapshot: snapshot(1) });
+      controls!.dispatch({
+        type: "detail",
+        detail: {
+          version: { instanceId: "server-instance", sequence: 1 },
+          summary,
+          turns: [],
+          queuedMessages: [],
+          olderTurnsCursor: null,
+          draft: null,
+        },
+      });
+    });
+
+    await act(async () => {
+      await controls!.queueVoiceRecording({
+        id: "voice-sync-draft",
+        threadId: "thread",
+        audio: new Blob(["audio"], { type: "audio/webm" }),
+        durationMs: 1_000,
+        mode: "send",
+        selectionStart: 0,
+        selectionEnd: 0,
+        draftUpdatedAt: null,
+        draft,
+      });
+    });
+
+    expect(controls!.state.details.thread?.draft).toEqual({ ...draft, updatedAt: 77 });
+    expect((fetchMock.mock.calls[1]?.[0] as URL).searchParams.get("draftUpdatedAt")).toBe("77");
+    view.unmount();
+  });
+
+  it("auto-resolves a safe self draft_conflict on send when server draft matches content without showing an error", async () => {
+    const draft = {
+      input: "",
+      images: [{ id: "img-1", name: "photo.jpg", url: "data:image/jpeg;base64,AAA=" }],
+      goalMode: false,
+      annotations: [],
+    };
+    const serverDraft = { ...draft, updatedAt: 55 };
+    const freshDetail: ThreadDetail = {
+      version: { instanceId: "server-instance", sequence: 2 },
+      summary,
+      turns: [],
+      queuedMessages: [],
+      olderTurnsCursor: null,
+      draft: serverDraft,
+    };
+    const fetchMock = vi
+      .fn()
+      // Initial PUT /draft?expectedUpdatedAt=10 -> 409 draft_conflict
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            error: { code: "draft_conflict", message: "The draft changed before voice upload" },
+          }),
+          { status: 409 },
+        ),
+      )
+      // Auto-resolution reads fresh thread detail
+      .mockResolvedValueOnce(Response.json(freshDetail))
+      // Adopts serverDraftUpdatedAt=55 and posts voice directly without re-uploading 9 MB draft
+      .mockResolvedValueOnce(new Response(null, { status: 204 }));
+    vi.stubGlobal("fetch", fetchMock);
+    vi.stubGlobal("WebSocket", FakeWebSocket);
+    let controls: ReturnType<typeof useConnection> | undefined;
+
+    const view = render(
+      <ConnectionProvider settings={{ baseUrl: "https://codexnest.example", token: "token" }}>
+        <ConnectionProbe
+          onConnection={(value) => {
+            controls = value;
+          }}
+        />
+      </ConnectionProvider>,
+    );
+
+    await act(async () => {
+      await controls!.queueVoiceRecording({
+        id: "self-conflict-same",
+        threadId: "thread",
+        audio: new Blob(["audio"], { type: "audio/webm" }),
+        durationMs: 1_200,
+        mode: "send",
+        selectionStart: 0,
+        selectionEnd: 0,
+        draftUpdatedAt: 10,
+        draft,
+      });
+    });
+
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect((fetchMock.mock.calls[0]?.[0] as URL).pathname).toBe("/api/v1/threads/thread/draft");
+    expect((fetchMock.mock.calls[1]?.[0] as URL).pathname).toBe("/api/v1/threads/thread");
+    expect(fetchMock.mock.calls[1]?.[1]).toMatchObject({ cache: "no-store" });
+    expect((fetchMock.mock.calls[2]?.[0] as URL).pathname).toBe(
+      "/api/v1/threads/thread/voice-transcriptions",
+    );
+    expect((fetchMock.mock.calls[2]?.[0] as URL).searchParams.get("draftUpdatedAt")).toBe("55");
+    expect(controls!.pendingVoiceRecordingErrors).toEqual({});
+    expect(controls!.pendingVoiceRecordingThreadIds).toEqual([]);
+    expect(deletePendingVoiceRecording).toHaveBeenCalledWith("self-conflict-same");
+    view.unmount();
+  });
+
+  it("auto-resolves draft_conflict on send when server draft is empty and uploads local attachments", async () => {
+    const draft = {
+      input: "",
+      images: [{ id: "img-1", name: "photo.jpg", url: "data:image/jpeg;base64,AAA=" }],
+      goalMode: false,
+      annotations: [],
+    };
+    const freshDetail: ThreadDetail = {
+      version: { instanceId: "server-instance", sequence: 2 },
+      summary,
+      turns: [],
+      queuedMessages: [],
+      olderTurnsCursor: null,
+      draft: null,
+    };
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            error: { code: "draft_conflict", message: "The draft changed before voice upload" },
+          }),
+          { status: 409 },
+        ),
+      )
+      .mockResolvedValueOnce(Response.json(freshDetail))
+      .mockResolvedValueOnce(Response.json({ updatedAt: 88 }))
+      .mockResolvedValueOnce(new Response(null, { status: 204 }));
+    vi.stubGlobal("fetch", fetchMock);
+    vi.stubGlobal("WebSocket", FakeWebSocket);
+    let controls: ReturnType<typeof useConnection> | undefined;
+
+    const view = render(
+      <ConnectionProvider settings={{ baseUrl: "https://codexnest.example", token: "token" }}>
+        <ConnectionProbe
+          onConnection={(value) => {
+            controls = value;
+          }}
+        />
+      </ConnectionProvider>,
+    );
+
+    await act(async () => {
+      await controls!.queueVoiceRecording({
+        id: "self-conflict-empty",
+        threadId: "thread",
+        audio: new Blob(["audio"], { type: "audio/webm" }),
+        durationMs: 1_200,
+        mode: "send",
+        selectionStart: 0,
+        selectionEnd: 0,
+        draftUpdatedAt: 10,
+        draft,
+      });
+    });
+
+    expect(fetchMock).toHaveBeenCalledTimes(4);
+    expect(fetchMock.mock.calls[2]?.[0]).toEqual(
+      new URL(
+        "https://codexnest.example/api/v1/threads/thread/draft?expectedUpdatedAt=none&response=meta",
+      ),
+    );
+    expect((fetchMock.mock.calls[3]?.[0] as URL).searchParams.get("draftUpdatedAt")).toBe("88");
+    expect(controls!.pendingVoiceRecordingErrors).toEqual({});
+    expect(deletePendingVoiceRecording).toHaveBeenCalledWith("self-conflict-empty");
+    view.unmount();
+  });
+
+  it("keeps manual recovery when draft_conflict reveals a different non-empty draft from another device", async () => {
+    const freshDetail: ThreadDetail = {
+      version: { instanceId: "server-instance", sequence: 2 },
+      summary,
+      turns: [],
+      queuedMessages: [],
+      olderTurnsCursor: null,
+      draft: {
+        input: "Черновик с другого устройства",
+        images: [],
+        goalMode: false,
+        annotations: [],
+        updatedAt: 99,
+      },
+    };
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            error: { code: "draft_conflict", message: "The draft changed before voice upload" },
+          }),
+          { status: 409 },
+        ),
+      )
+      .mockResolvedValueOnce(Response.json(freshDetail));
+    vi.stubGlobal("fetch", fetchMock);
+    vi.stubGlobal("WebSocket", FakeWebSocket);
+    let controls: ReturnType<typeof useConnection> | undefined;
+
+    const view = render(
+      <ConnectionProvider settings={{ baseUrl: "https://codexnest.example", token: "token" }}>
+        <ConnectionProbe
+          onConnection={(value) => {
+            controls = value;
+          }}
+        />
+      </ConnectionProvider>,
+    );
+
+    await act(async () => {
+      await expect(
+        controls!.queueVoiceRecording({
+          id: "other-device-conflict",
+          threadId: "thread",
+          audio: new Blob(["audio"], { type: "audio/webm" }),
+          durationMs: 1_200,
+          mode: "send",
+          selectionStart: 0,
+          selectionEnd: 0,
+          draftUpdatedAt: 10,
+          draft: { input: "Мой черновик", images: [], goalMode: false, annotations: [] },
+        }),
+      ).rejects.toThrow("The draft changed before voice upload");
+    });
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(deletePendingVoiceRecording).not.toHaveBeenCalledWith("other-device-conflict");
+    expect(controls!.pendingVoiceRecordingRetrying).toEqual({});
+    expect(controls!.pendingVoiceRecordingErrors).toEqual({
+      thread: "The draft changed before voice upload",
+    });
+    expect(controls!.pendingVoiceRecordingThreadIds).toEqual(["thread"]);
     view.unmount();
   });
 
@@ -1203,9 +1667,13 @@ describe("ConnectionProvider", () => {
       );
       await expect(activeUpload).rejects.toThrow("offline");
     });
-    // Because active-new was not marked discarded, its failure is still persisted for recovery.
+    // Because active-new was not marked discarded, its retryable failure is queued for background auto-retry.
     expect(controls!.pendingVoiceRecordingIds).toEqual(["active-new"]);
-    expect(controls!.pendingVoiceRecordingErrors).toEqual({ thread: "offline" });
+    expect(controls!.pendingVoiceRecordingRetrying).toEqual({ thread: "retrying" });
+    expect(controls!.pendingVoiceRecordingErrors).toEqual({});
+    expect(putPendingVoiceRecording).toHaveBeenCalledWith(
+      expect.objectContaining({ id: "active-new", lastError: "offline" }),
+    );
     view.unmount();
   });
 
@@ -2443,7 +2911,7 @@ describe("ConnectionProvider", () => {
         const url = new URL(typeof input === "string" ? input : input.toString());
         if (rejectInitialRecovery) {
           return new Response(JSON.stringify({ error: { message: "Upload failed" } }), {
-            status: 500,
+            status: 400,
             headers: { "content-type": "application/json" },
           });
         }

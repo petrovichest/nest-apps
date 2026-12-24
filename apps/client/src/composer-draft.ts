@@ -1,9 +1,83 @@
 import {
   pastedText,
   replacePasteRanges,
+  samePastedText,
   type MessagePresentation,
   type UpdateThreadDraftRequest,
 } from "@codexnest/protocol";
+
+export function draftHasContent(draft: UpdateThreadDraftRequest | null | undefined): boolean {
+  if (!draft) return false;
+  return Boolean(
+    draft.input ||
+    draft.pasteBlocks?.length ||
+    draft.images.length ||
+    draft.files?.length ||
+    draft.goalMode ||
+    draft.annotations.length,
+  );
+}
+
+export function sameDraftContent(
+  left: UpdateThreadDraftRequest | null | undefined,
+  right: UpdateThreadDraftRequest | null | undefined,
+): boolean {
+  const leftHasContent = draftHasContent(left);
+  const rightHasContent = draftHasContent(right);
+  if (!leftHasContent && !rightHasContent) return true;
+  if (!left || !right || leftHasContent !== rightHasContent) return false;
+  if (left.input !== right.input || left.goalMode !== right.goalMode) return false;
+  if (!samePastedText(left, right)) return false;
+
+  if (
+    left.images.length !== right.images.length ||
+    !left.images.every((image, index) => {
+      const other = right.images[index]!;
+      return image.id === other.id && image.name === other.name && image.url === other.url;
+    })
+  ) {
+    return false;
+  }
+
+  const leftFiles = left.files ?? [];
+  const rightFiles = right.files ?? [];
+  if (
+    leftFiles.length !== rightFiles.length ||
+    !leftFiles.every((file, index) => {
+      const other = rightFiles[index]!;
+      return (
+        file.id === other.id &&
+        file.name === other.name &&
+        file.path === other.path &&
+        file.size === other.size &&
+        file.mediaType === other.mediaType
+      );
+    })
+  ) {
+    return false;
+  }
+
+  if (
+    left.annotations.length !== right.annotations.length ||
+    !left.annotations.every((item, index) => {
+      const other = right.annotations[index]!;
+      return (
+        item.id === other.id &&
+        item.messageId === other.messageId &&
+        item.source === other.source &&
+        item.quote === other.quote &&
+        item.startOffset === other.startOffset &&
+        item.endOffset === other.endOffset &&
+        item.comment === other.comment &&
+        item.createdAt === other.createdAt
+      );
+    })
+  ) {
+    return false;
+  }
+
+  return true;
+}
 
 function isHighSurrogate(code: number): boolean {
   return code >= 0xd800 && code <= 0xdbff;

@@ -1339,3 +1339,222 @@ it("cascades PUT /api/v1/threads/:id/read to finishable descendants before paren
   expect(engine.summary(lateChildId)).toMatchObject({ unread: false, unseen: false });
   expect(upserted).toEqual([lateChildId, parentId]);
 });
+
+it("supports PUT /api/v1/threads/:id/draft?response=meta and persists cleaned voice sendInput and draft changes", async () => {
+  const root = await mkdtemp(join(tmpdir(), "gemininest-voice-draft-meta-"));
+  cleanups.push(() => rm(root, { recursive: true, force: true }));
+  const config = {
+    ...paths({
+      GEMININEST_CONFIG_DIR: root,
+      GEMININEST_STATE_DIR: join(root, "state"),
+      GEMININEST_RUNTIME_DIR: root,
+      GEMININEST_AGY_BIN: "/bin/true",
+    }),
+    token: "t".repeat(48),
+  };
+  await mkdir(config.stateDir, { recursive: true, mode: 0o700 });
+  await writeJsonAtomic(join(config.configDir, "connection.json"), {
+    proxy: "http://unused.example:3128",
+    authenticated: true,
+  });
+
+  const engine = new Engine(config, undefined, { pollRateLimits: false, pollModels: false });
+  await engine.initialize();
+  const project = await engine.addProject(root, "VoiceMeta");
+  const { thread } = await engine.createThread(project.id, "voice-meta-thread");
+  const transcribe = vi.fn(async () => "транскрипт");
+  const voice = new GeminiVoiceService({
+    fetch: async () =>
+      new Response(JSON.stringify({ text: "транскрипт" }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      }),
+    settings: { refineLocal: false },
+  });
+  vi.spyOn(voice, "transcribe").mockImplementation(transcribe);
+
+  // Seed legacy applied & cancelled records with large sendInput before buildApp/initialize runs.
+  const legacyAppliedId = randomUUID();
+  const legacyCancelledId = randomUUID();
+  const legacyUploadId = `legacy-upload-${randomUUID()}`;
+  const legacyAudio = Buffer.from("legacy-voice-audio");
+  const bigImage = `data:image/png;base64,${"A".repeat(4096)}`;
+  await engine.mutateVoice((voiceMap, uploadsMap) => {
+    voiceMap[legacyAppliedId] = {
+      job: {
+        id: legacyAppliedId,
+        threadId: thread.id,
+        mode: "send",
+        status: "completed",
+        createdAt: 1,
+        startedAt: 1,
+        audioDurationMs: 1000,
+        estimatedTotalSeconds: 1,
+        error: null,
+        transcript: "old",
+      },
+      audioPath: join(config.stateDir, "voice", `${legacyAppliedId}.webm`),
+      contentType: "audio/webm",
+      selectionStart: 0,
+      selectionEnd: 0,
+      draftUpdatedAt: null,
+      applied: true,
+      audioFingerprint: undefined,
+      sendInput: { input: "old", images: [bigImage], clientMessageId: `voice:${legacyAppliedId}` },
+    };
+    voiceMap[legacyCancelledId] = {
+      job: {
+        id: legacyCancelledId,
+        threadId: thread.id,
+        mode: "steer",
+        status: "failed",
+        createdAt: 2,
+        startedAt: 2,
+        audioDurationMs: 1000,
+        estimatedTotalSeconds: 1,
+        error: "err",
+      },
+      audioPath: join(config.stateDir, "voice", `${legacyCancelledId}.webm`),
+      contentType: "audio/webm",
+      selectionStart: 0,
+      selectionEnd: 0,
+      draftUpdatedAt: null,
+      cancelled: true,
+      sendInput: {
+        input: "cancelled",
+        images: [bigImage],
+        clientMessageId: `voice:${legacyCancelledId}`,
+      },
+    };
+    uploadsMap[legacyUploadId] = legacyAppliedId;
+  });
+
+  const app = await buildApp(engine, { voice });
+  const headers = { authorization: `Bearer ${config.token}` };
+
+  // 1. PUT /draft?response=meta returns only { updatedAt } while persisting full draft
+  const draftPayload = {
+    input: "hello",
+    images: [{ id: "img-1", name: "photo.png", url: bigImage }],
+    annotations: [],
+    goalMode: false,
+  };
+  const metaRes = await app.inject({
+    method: "PUT",
+    url: `/api/v1/threads/${thread.id}/draft?expectedUpdatedAt=none&response=meta`,
+    headers,
+    payload: draftPayload,
+  });
+  expect(metaRes.statusCode).toBe(200);
+  const metaBody = metaRes.json();
+  expect(Object.keys(metaBody)).toEqual(["updatedAt"]);
+  expect(typeof metaBody.updatedAt).toBe("number");
+  expect(engine.detail(thread.id).draft?.images).toHaveLength(1);
+
+  // Conflict check works alongside response=meta
+  const conflictRes = await app.inject({
+    method: "PUT",
+    url: `/api/v1/threads/${thread.id}/draft?expectedUpdatedAt=none&response=meta`,
+    headers,
+    payload: draftPayload,
+  });
+  expect(conflictRes.statusCode).toBe(409);
+
+  // Without response=meta, full ThreadDraft is returned for backward compatibility
+  const fullRes = await app.inject({
+    method: "PUT",
+    url: `/api/v1/threads/${thread.id}/draft?expectedUpdatedAt=${metaBody.updatedAt}`,
+    headers,
+    payload: { ...draftPayload, input: "hello full" },
+  });
+  expect(fullRes.statusCode).toBe(200);
+  expect(fullRes.json()).toMatchObject({
+    input: "hello full",
+    images: [{ id: "img-1", name: "photo.png", url: bigImage }],
+    updatedAt: expect.any(Number),
+  });
+  const fullUpdatedAt = fullRes.json().updatedAt as number;
+
+  // 2. Voice send with images: initialize() cleans legacy sendInput, apply() deletes sendInput and persists draft=null via saveThread
+  const sendSpy = vi.spyOn(engine, "send").mockResolvedValue({
+    id: randomUUID(),
+    threadId: thread.id,
+    text: "транскрипт hello full",
+    status: "queued",
+    createdAt: Date.now(),
+    deliveryMode: "steer",
+  });
+  const saveThreadSpy = vi.spyOn(engine, "saveThread");
+  const sendUploadId = `send-upload-${randomUUID()}`;
+  const sendVoiceRes = await app.inject({
+    method: "POST",
+    url: `/api/v1/threads/${thread.id}/voice-transcriptions?mode=steer&selectionStart=0&selectionEnd=0&draftUpdatedAt=${fullUpdatedAt}&clientUploadId=${sendUploadId}`,
+    headers: {
+      ...headers,
+      "content-type": "audio/webm",
+      "x-codexnest-audio-duration-ms": "1500",
+    },
+    payload: legacyAudio,
+  });
+  expect(sendVoiceRes.statusCode).toBe(202);
+  const sendJobId = sendVoiceRes.json().id as string;
+  await vi.waitFor(() => expect(engine.data.voice?.[sendJobId]?.applied).toBe(true));
+  expect(sendSpy).toHaveBeenCalledTimes(1);
+  // Legacy records cleaned by initialize(), new applied record cleaned on apply()
+  expect(engine.data.voice?.[legacyAppliedId]?.sendInput).toBeUndefined();
+  expect(engine.data.voice?.[legacyCancelledId]?.sendInput).toBeUndefined();
+  expect(engine.data.voice?.[sendJobId]?.sendInput).toBeUndefined();
+  expect(engine.detail(thread.id).draft).toBeNull();
+  expect(saveThreadSpy).toHaveBeenCalledWith(thread.id);
+
+  // Deduplication still works after sendInput removal
+  const dupRes = await app.inject({
+    method: "POST",
+    url: `/api/v1/threads/${thread.id}/voice-transcriptions?mode=send&selectionStart=0&selectionEnd=0&draftUpdatedAt=99999&clientUploadId=${sendUploadId}`,
+    headers: {
+      ...headers,
+      "content-type": "audio/webm",
+      "x-codexnest-audio-duration-ms": "1500",
+    },
+    payload: legacyAudio,
+  });
+  expect(dupRes.statusCode).toBe(204);
+
+  // 3. Verify cleared draft and cleaned sendInput are persisted in SQLite even after raw crash (no legacy export)
+  await app.close();
+  (engine as unknown as { stateStore?: { close(): void } }).stateStore?.close();
+
+  const reloaded = new Engine(config, undefined, { pollRateLimits: false, pollModels: false });
+  await reloaded.initialize();
+  expect(reloaded.detail(thread.id).draft).toBeNull();
+  expect(reloaded.data.voice?.[legacyAppliedId]?.sendInput).toBeUndefined();
+  expect(reloaded.data.voice?.[legacyCancelledId]?.sendInput).toBeUndefined();
+  expect(reloaded.data.voice?.[sendJobId]?.sendInput).toBeUndefined();
+
+  // 4. Also verify mode=draft persists updated draft to SQLite via saveThread
+  const app2 = await buildApp(reloaded, { voice });
+  const draftVoiceRes = await app2.inject({
+    method: "POST",
+    url: `/api/v1/threads/${thread.id}/voice-transcriptions?mode=draft&selectionStart=0&selectionEnd=0&draftUpdatedAt=none`,
+    headers: {
+      ...headers,
+      "content-type": "audio/webm",
+      "x-codexnest-audio-duration-ms": "1200",
+    },
+    payload: Buffer.from("draft-voice-audio"),
+  });
+  expect(draftVoiceRes.statusCode).toBe(202);
+  const draftJobId = draftVoiceRes.json().id as string;
+  await vi.waitFor(() => expect(reloaded.data.voice?.[draftJobId]?.applied).toBe(true));
+  expect(reloaded.detail(thread.id).draft?.input).toBe("транскрипт");
+  await app2.close();
+  (reloaded as unknown as { stateStore?: { close(): void } }).stateStore?.close();
+
+  const reloadedAfterDraft = new Engine(config, undefined, {
+    pollRateLimits: false,
+    pollModels: false,
+  });
+  await reloadedAfterDraft.initialize();
+  cleanups.push(() => reloadedAfterDraft.close());
+  expect(reloadedAfterDraft.detail(thread.id).draft?.input).toBe("транскрипт");
+});

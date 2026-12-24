@@ -62,10 +62,14 @@ export class UiVoiceJobs {
       await mkdir(this.directory, { recursive: true, mode: 0o700 });
       await chmod(this.directory, 0o700);
       await this.ui.store.update((data) => {
-        for (const record of Object.values(data.voice)) {
-          if (record.cancelled || record.applied) continue;
+        for (const record of Object.values(data.voice) as VoiceRecord[]) {
+          if (record.cancelled || record.applied) {
+            delete record.sendInput;
+            continue;
+          }
           if (!data.threads[record.job.threadId]) {
             record.cancelled = true;
+            delete record.sendInput;
             continue;
           }
           if (record.job.status === "transcribing") {
@@ -244,6 +248,7 @@ export class UiVoiceJobs {
                     409,
                   );
                 value.cancelled = true;
+                delete value.sendInput;
                 retired.push(structuredClone(value));
               }
             }
@@ -287,6 +292,7 @@ export class UiVoiceJobs {
         );
       for (const record of current) {
         record.cancelled = true;
+        delete record.sendInput;
         cancelled.push(structuredClone(record));
       }
     });
@@ -440,6 +446,7 @@ export class UiVoiceJobs {
       const thread = data.threads[record.job.threadId];
       if (!thread) {
         record.cancelled = true;
+        delete record.sendInput;
         return;
       }
       const transcript = record.job.transcript?.trim();
@@ -462,6 +469,7 @@ export class UiVoiceJobs {
         thread.draft = { ...inserted, updatedAt: Math.max(Date.now(), (currentRevision ?? 0) + 1) };
         record.applied = true;
         record.job.status = "completed";
+        delete record.sendInput;
         completed = structuredClone(record);
       } else {
         record.sendDraftUpdatedAt = currentRevision;
@@ -487,6 +495,7 @@ export class UiVoiceJobs {
         if (!current || current.cancelled || current.applied) return;
         current.applied = true;
         current.job.status = "completed";
+        delete current.sendInput;
         const thread = data.threads[current.job.threadId];
         if (thread && (thread.draft?.updatedAt ?? null) === current.sendDraftUpdatedAt)
           thread.draft = null;

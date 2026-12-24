@@ -822,6 +822,147 @@ describe("SQLite WAL incremental state store", () => {
     const recreated = await DeliverySnapshot.read(statePath);
     expect(recreated?.threads[crashThread.id]).toBeDefined();
   });
+
+  it("skips re-serializing unchanged finalized voice records while persisting mutations like sendInput cleanup", async () => {
+    const { root, config } = await createTestConfig("gemininest-sqlite-voice-sync-");
+    cleanups.push(() => rm(root, { recursive: true, force: true }));
+    const statePath = join(config.stateDir, "state.json");
+    const seed = makeHeavyState(root, 1, 1);
+    const threadId = "thread-0000";
+    const bigImage = `data:image/png;base64,${"V".repeat(16_000)}`;
+    seed.voice = {};
+    seed.voiceUploads = {};
+
+    const finalizedIds: string[] = [];
+    for (let i = 0; i < 400; i++) {
+      const id = `00000000-0000-4000-8000-${String(i).padStart(12, "0")}`;
+      finalizedIds.push(id);
+      seed.voice[id] = {
+        job: {
+          id,
+          threadId,
+          mode: "send",
+          status: "completed",
+          createdAt: 1000 + i,
+          startedAt: 1000 + i,
+          audioDurationMs: 1500,
+          estimatedTotalSeconds: 2,
+          error: null,
+          transcript: `transcript ${i}`,
+        },
+        audioPath: join(config.stateDir, "voice", `${id}.webm`),
+        contentType: "audio/webm",
+        selectionStart: 0,
+        selectionEnd: 0,
+        draftUpdatedAt: null,
+        applied: i % 2 === 0 ? true : undefined,
+        cancelled: i % 2 === 1 ? true : undefined,
+        audioFingerprint: `fp-${i}`,
+        ...(i < 5
+          ? {
+              sendInput: {
+                input: `legacy ${i}`,
+                images: [bigImage],
+                clientMessageId: `voice:${id}`,
+              },
+            }
+          : {}),
+      };
+      seed.voiceUploads[`upload-${i}`] = id;
+    }
+    await new DeliverySnapshot().write(statePath, seed);
+
+    const engine = new Engine(config, () => new FakeAcp() as unknown as AcpClient, {
+      pollRateLimits: false,
+      pollModels: false,
+    });
+    await engine.initialize();
+
+    // 1. Adding 1 active voice record must NOT stringify any of the 400 finalized records and writes only 1 record + 1 upload.
+    const activeId = "11111111-1111-4111-8111-000000000001";
+    const stringifySpy = vi.spyOn(JSON, "stringify");
+    const beforeAdd = { ...engine.stateStoreStats! };
+    await engine.mutateVoice((voiceMap, uploadsMap) => {
+      voiceMap[activeId] = {
+        job: {
+          id: activeId,
+          threadId,
+          mode: "send",
+          status: "queued",
+          createdAt: 9999,
+          startedAt: null,
+          audioDurationMs: 2000,
+          estimatedTotalSeconds: 2,
+          error: null,
+        },
+        audioPath: join(config.stateDir, "voice", `${activeId}.webm`),
+        contentType: "audio/webm",
+        selectionStart: 0,
+        selectionEnd: 0,
+        draftUpdatedAt: null,
+        audioFingerprint: "fp-active",
+      };
+      uploadsMap["upload-active"] = activeId;
+    });
+    const addDelta = statsDelta(beforeAdd, engine.stateStoreStats!);
+    expect(addDelta.transactions).toBe(1);
+    expect(addDelta.voiceRowsWritten).toBe(2); // 1 voice record + 1 upload
+    // Must only stringify the single active record, not the 400 finalized records!
+    expect(stringifySpy.mock.calls.length).toBeLessThanOrEqual(2);
+    stringifySpy.mockClear();
+
+    // 2. Deleting sendInput on the 5 legacy finalized records (as initialize() does) MUST be detected and persisted.
+    const beforeClean = { ...engine.stateStoreStats! };
+    await engine.mutateVoice((voiceMap) => {
+      for (const record of Object.values(voiceMap)) {
+        if (record.applied || record.cancelled) delete record.sendInput;
+      }
+    });
+    const cleanDelta = statsDelta(beforeClean, engine.stateStoreStats!);
+    expect(cleanDelta.transactions).toBe(1);
+    expect(cleanDelta.voiceRowsWritten).toBe(5); // ONLY the 5 mutated legacy records!
+    // Only the 5 mutated records + 1 active record (non-finalized) are checked via JSON.stringify
+    expect(stringifySpy.mock.calls.length).toBeLessThanOrEqual(6);
+    stringifySpy.mockClear();
+
+    // 3. Finalizing the active record and deleting its sendInput persists 1 row; a subsequent no-op saveVoice writes 0 rows and 0 JSON.stringify calls.
+    const beforeFinalize = { ...engine.stateStoreStats! };
+    await engine.mutateVoice((voiceMap) => {
+      const rec = voiceMap[activeId]!;
+      rec.applied = true;
+      rec.job.status = "completed";
+      delete rec.sendInput;
+    });
+    const finalizeDelta = statsDelta(beforeFinalize, engine.stateStoreStats!);
+    expect(finalizeDelta.voiceRowsWritten).toBe(1);
+    stringifySpy.mockClear();
+
+    const beforeNoop = { ...engine.stateStoreStats! };
+    await engine.mutateVoice(() => {
+      // No changes at all
+    });
+    const noopDelta = statsDelta(beforeNoop, engine.stateStoreStats!);
+    expect(noopDelta.transactions).toBe(0);
+    expect(noopDelta.voiceRowsWritten).toBe(0);
+    expect(stringifySpy).not.toHaveBeenCalled();
+    stringifySpy.mockRestore();
+
+    // 4. Crash-reload directly from SQLite and verify cleaned sendInput + finalized active record survived.
+    (engine as unknown as { stateStore?: { close(): void } }).stateStore?.close();
+    const reopened = new Engine(config, () => new FakeAcp() as unknown as AcpClient, {
+      pollRateLimits: false,
+      pollModels: false,
+    });
+    await reopened.initialize();
+    cleanups.push(() => reopened.close());
+    expect(reopened.stateStoreStats?.sqliteLoads).toBe(1);
+    for (let i = 0; i < 5; i++) {
+      expect(reopened.data.voice?.[finalizedIds[i]!]?.sendInput).toBeUndefined();
+      expect(reopened.data.voice?.[finalizedIds[i]!]?.audioFingerprint).toBe(`fp-${i}`);
+    }
+    expect(reopened.data.voice?.[activeId]?.applied).toBe(true);
+    expect(reopened.data.voice?.[activeId]?.sendInput).toBeUndefined();
+  });
 });
 
 async function allocateFreePort(): Promise<number> {

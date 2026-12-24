@@ -5,6 +5,7 @@ import { DatabaseSync, type StatementSync } from "node:sqlite";
 import type { QueuedMessage, TurnView } from "@codexnest/protocol";
 import { DeliverySnapshot } from "./delivery-writer";
 import type { State, StoredThread } from "./engine";
+import type { StoredVoice } from "./voice";
 
 const SCHEMA_VERSION = 1;
 export const STATE_DB_NAME = "state.sqlite";
@@ -73,6 +74,24 @@ interface TrackedThread {
   detailMetaJson: string;
   turns: TrackedTurn[];
   receipts: Map<string, TrackedReceipt>;
+}
+
+interface TrackedVoice {
+  /** Set only when the previously persisted record was finalized (applied || cancelled). */
+  finalizedRef: StoredVoice | null;
+  jobRef: StoredVoice["job"] | null;
+  applied: boolean;
+  cancelled: boolean;
+  status: string;
+  error: string | null;
+  transcript: string | undefined;
+  sendInputRef: unknown;
+  hasSendInput: boolean;
+  sendDraftUpdatedAt: number | null | undefined;
+  audioFingerprint: string | undefined;
+  fingerprint: string | undefined;
+  /** Retained only for non-finalized records; null when finalized to avoid holding redundant JSON strings. */
+  json: string | null;
 }
 
 interface PreparedStatements {
@@ -152,6 +171,50 @@ function receiptMatches(
 
 function isTurnImmutable(thread: StoredThread, turn: TurnView): boolean {
   return turn.id !== thread.detail.summary.currentTurnId && turn.status !== "inProgress";
+}
+
+function isVoiceFinalized(record: StoredVoice): boolean {
+  return Boolean(record.applied || record.cancelled);
+}
+
+function hasDefinedSendInput(record: StoredVoice): boolean {
+  return Object.hasOwn(record, "sendInput") && record.sendInput !== undefined;
+}
+
+function makeTrackedVoice(record: StoredVoice, json: string | null): TrackedVoice {
+  const finalized = isVoiceFinalized(record);
+  return {
+    finalizedRef: finalized ? record : null,
+    jobRef: finalized ? record.job : null,
+    applied: Boolean(record.applied),
+    cancelled: Boolean(record.cancelled),
+    status: record.job?.status ?? "",
+    error: record.job?.error ?? null,
+    transcript: record.job?.transcript,
+    sendInputRef: record.sendInput,
+    hasSendInput: hasDefinedSendInput(record),
+    sendDraftUpdatedAt: record.sendDraftUpdatedAt,
+    audioFingerprint: record.audioFingerprint,
+    fingerprint: record.fingerprint,
+    json: finalized ? null : json,
+  };
+}
+
+function voiceFinalizedMatches(tracked: TrackedVoice, record: StoredVoice): boolean {
+  return (
+    tracked.finalizedRef === record &&
+    tracked.jobRef === record.job &&
+    tracked.applied === Boolean(record.applied) &&
+    tracked.cancelled === Boolean(record.cancelled) &&
+    tracked.status === (record.job?.status ?? "") &&
+    tracked.error === (record.job?.error ?? null) &&
+    tracked.transcript === record.job?.transcript &&
+    tracked.sendInputRef === record.sendInput &&
+    tracked.hasSendInput === hasDefinedSendInput(record) &&
+    tracked.sendDraftUpdatedAt === record.sendDraftUpdatedAt &&
+    tracked.audioFingerprint === record.audioFingerprint &&
+    tracked.fingerprint === record.fingerprint
+  );
 }
 
 function serializeThreadMeta(thread: StoredThread): { metaJson: string; detailMetaJson: string } {
@@ -517,7 +580,7 @@ export class GeminiStateStore {
   private readonly trackedCreations = new Map<string, string>();
   private readonly trackedProjectDrafts = new Map<string, string>();
   private readonly trackedUserInputDrafts = new Map<string, string>();
-  private readonly trackedVoice = new Map<string, string>();
+  private readonly trackedVoice = new Map<string, TrackedVoice>();
   private readonly trackedVoiceUploads = new Map<string, string>();
   private readonly trackedThreads = new Map<string, TrackedThread>();
 
@@ -758,7 +821,11 @@ export class GeminiStateStore {
       this.trackedUserInputDrafts.set(attentionId, JSON.stringify(draft));
     }
     for (const [voiceId, record] of Object.entries(state.voice ?? {})) {
-      this.trackedVoice.set(voiceId, JSON.stringify(record));
+      const finalized = isVoiceFinalized(record);
+      this.trackedVoice.set(
+        voiceId,
+        makeTrackedVoice(record, finalized ? null : JSON.stringify(record)),
+      );
     }
     for (const [uploadId, voiceId] of Object.entries(state.voiceUploads ?? {})) {
       this.trackedVoiceUploads.set(uploadId, voiceId);
@@ -825,13 +892,14 @@ export class GeminiStateStore {
       this.trackedUserInputDrafts.set(row.attention_id, row.json);
     }
 
-    const voice = (state.voice = {} as Record<string, unknown>);
+    const voice = (state.voice = {} as Record<string, StoredVoice>);
     for (const row of this.db.prepare("SELECT id, json FROM voice_records").all() as Array<{
       id: string;
       json: string;
     }>) {
-      setProp(voice, row.id, JSON.parse(row.json));
-      this.trackedVoice.set(row.id, row.json);
+      const record = JSON.parse(row.json) as StoredVoice;
+      setProp(voice, row.id, record);
+      this.trackedVoice.set(row.id, makeTrackedVoice(record, row.json));
     }
 
     const voiceUploads = (state.voiceUploads = {} as Record<string, string>);
@@ -1179,12 +1247,15 @@ export class GeminiStateStore {
     let mutated = false;
     const voice = state.voice ?? {};
     for (const [id, record] of Object.entries(voice)) {
+      const prev = this.trackedVoice.get(id);
+      if (prev && isVoiceFinalized(record) && voiceFinalizedMatches(prev, record)) continue;
       const next = JSON.stringify(record);
-      if (this.trackedVoice.get(id) === next) continue;
+      if (prev && prev.json !== null && prev.json === next) continue;
       this.stmts.upsertVoiceRecord.run(id, next);
       mutated = true;
+      const nextTracked = makeTrackedVoice(record, next);
       onCommit.push(() => {
-        this.trackedVoice.set(id, next);
+        this.trackedVoice.set(id, nextTracked);
         this.stats.voiceRowsWritten++;
       });
     }

@@ -618,4 +618,126 @@ describe("durable Claude UI voice jobs", () => {
     expect(await readdir(join(state.directory, "voice"))).toHaveLength(0);
     expect(state.voice.transcribe).not.toHaveBeenCalled();
   });
+
+  it("removes sendInput when voice jobs finish and cleans legacy sendInput in initialize() without breaking deduplication", async () => {
+    const state = await fixture();
+    const bigImage = "data:image/png;base64,aW1hZ2U=";
+    await state.store.update((data) => {
+      data.threads[state.threadId]!.draft = {
+        ...draft("with image", 10),
+        images: [{ id: "img-1", name: "photo.png", url: bigImage }],
+      };
+    });
+
+    // 1. Seed pre-existing applied & cancelled records with legacy sendInput
+    const legacyAppliedId = randomUUID();
+    const legacyCancelledId = randomUUID();
+    await state.store.update((data) => {
+      data.voice[legacyAppliedId] = {
+        job: {
+          id: legacyAppliedId,
+          threadId: state.threadId,
+          mode: "send",
+          status: "completed",
+          createdAt: 1,
+          startedAt: 1,
+          audioDurationMs: 1000,
+          estimatedTotalSeconds: 1,
+          error: null,
+          transcript: "old",
+        },
+        audioPath: join(state.directory, "voice", `${legacyAppliedId}.webm`),
+        contentType: "audio/webm",
+        selectionStart: 0,
+        selectionEnd: 0,
+        draftUpdatedAt: null,
+        applied: true,
+        sendInput: {
+          input: "old",
+          images: [bigImage],
+          clientMessageId: `voice:${legacyAppliedId}`,
+        },
+      };
+      data.voice[legacyCancelledId] = {
+        job: {
+          id: legacyCancelledId,
+          threadId: state.threadId,
+          mode: "steer",
+          status: "failed",
+          createdAt: 2,
+          startedAt: 2,
+          audioDurationMs: 1000,
+          estimatedTotalSeconds: 1,
+          error: "err",
+        },
+        audioPath: join(state.directory, "voice", `${legacyCancelledId}.webm`),
+        contentType: "audio/webm",
+        selectionStart: 0,
+        selectionEnd: 0,
+        draftUpdatedAt: null,
+        cancelled: true,
+        sendInput: {
+          input: "cancelled",
+          images: [bigImage],
+          clientMessageId: `voice:${legacyCancelledId}`,
+        },
+      };
+    });
+
+    // 2. initialize() cleans legacy sendInput on already applied/cancelled records
+    await state.jobs.initialize();
+    expect(state.store.data.voice[legacyAppliedId]!.sendInput).toBeUndefined();
+    expect(state.store.data.voice[legacyCancelledId]!.sendInput).toBeUndefined();
+
+    // 3. New send job removes sendInput once applied while preserving uploadId deduplication
+    const audio = Buffer.from("voice-with-image");
+    const query = uploadQuery("steer");
+    const job = await state.jobs.create(state.threadId, audio, "audio/webm", query, 1000);
+    await vi.waitFor(() => expect(state.store.data.voice[job!.id]!.applied).toBe(true));
+    expect(state.store.data.voice[job!.id]!.sendInput).toBeUndefined();
+    expect(state.store.data.threads[state.threadId]!.draft).toBeNull();
+    expect(
+      await state.jobs.create(
+        state.threadId,
+        audio,
+        "audio/webm",
+        { ...query, mode: "send", draftUpdatedAt: "999" },
+        1000,
+      ),
+    ).toBeNull();
+
+    // 4. Orphaned active record with sendInput is cancelled & cleaned in initialize()
+    const orphanId = randomUUID();
+    await state.store.update((data) => {
+      data.voice[orphanId] = {
+        job: {
+          id: orphanId,
+          threadId: "missing-thread",
+          mode: "send",
+          status: "applying",
+          createdAt: 3,
+          startedAt: 3,
+          audioDurationMs: 1000,
+          estimatedTotalSeconds: 1,
+          error: null,
+          transcript: "orphan",
+        },
+        audioPath: join(state.directory, "voice", `${orphanId}.webm`),
+        contentType: "audio/webm",
+        selectionStart: 0,
+        selectionEnd: 0,
+        draftUpdatedAt: null,
+        sendInput: {
+          input: "orphan",
+          images: [bigImage],
+          clientMessageId: `voice:${orphanId}`,
+        },
+      };
+    });
+    const restarted = new UiVoiceJobs(state.ui, state.voice);
+    fixtures.push({ directory: state.directory, jobs: restarted });
+    await restarted.initialize();
+    expect(state.store.data.voice[orphanId]!.cancelled).toBe(true);
+    expect(state.store.data.voice[orphanId]!.sendInput).toBeUndefined();
+  });
 });

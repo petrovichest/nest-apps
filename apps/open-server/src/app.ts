@@ -473,22 +473,25 @@ export async function buildApp(engine: Engine) {
       }
       return engine.summary(request.params.id);
     });
-  app.put<{ Params: { id: string }; Querystring: { expectedUpdatedAt?: string } }>(
-    "/api/v1/threads/:id/draft",
-    async (request) => {
-      const thread = engine.thread(request.params.id);
-      if (
-        request.query.expectedUpdatedAt !== undefined &&
-        (request.query.expectedUpdatedAt === "none"
-          ? null
-          : Number(request.query.expectedUpdatedAt)) !== (thread.draft?.updatedAt ?? null)
-      )
-        throw new AppError("draft_conflict", "Draft changed on another device", 409);
-      thread.draft = draft(request.body);
-      await engine.save();
-      return thread.draft;
-    },
-  );
+  app.put<{
+    Params: { id: string };
+    Querystring: { expectedUpdatedAt?: string; response?: string };
+  }>("/api/v1/threads/:id/draft", async (request) => {
+    const thread = engine.thread(request.params.id);
+    if (
+      request.query.expectedUpdatedAt !== undefined &&
+      (request.query.expectedUpdatedAt === "none"
+        ? null
+        : Number(request.query.expectedUpdatedAt)) !== (thread.draft?.updatedAt ?? null)
+    )
+      throw new AppError("draft_conflict", "Draft changed on another device", 409);
+    thread.draft = draft(request.body);
+    await engine.save();
+    if (request.query.response === "meta") {
+      return thread.draft ? { updatedAt: thread.draft.updatedAt } : null;
+    }
+    return thread.draft;
+  });
   app.post<{ Params: { id: string } }>("/api/v1/threads/:id/turns", async (request) => {
     await engine.send(request.params.id, object(request.body) as QueueMessageRequest);
     return { turnId: engine.summary(request.params.id).currentTurnId };

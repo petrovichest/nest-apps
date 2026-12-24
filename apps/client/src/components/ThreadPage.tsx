@@ -2,7 +2,7 @@ import { Capacitor } from "@capacitor/core";
 import { onBeforeAppReload } from "../app-reload";
 import { application } from "../application";
 import { commandLabel } from "../activity-command";
-import { subtractSubmittedDraft } from "../composer-draft";
+import { sameDraftContent, subtractSubmittedDraft } from "../composer-draft";
 import { useTypography } from "../typography";
 import { PasteBlocks } from "./PasteBlocks";
 import { isNativeSubagentLaunch, NativeSubagentLaunchCard } from "./NativeSubagentLaunchCard";
@@ -816,6 +816,7 @@ export function ThreadPage({
     pendingVoiceRecordingIds = [],
     isVoiceRecordingPersisted,
     pendingVoiceRecordingErrors = {},
+    pendingVoiceRecordingRetrying = {},
     pendingVoiceInputDismissals = {},
     steeringAttentionDismissals: connectionSteeringAttentionDismissals,
     voiceAttentionDismissals: connectionVoiceAttentionDismissals,
@@ -1216,6 +1217,11 @@ export function ThreadPage({
     >(),
   );
   const savedDraftUpdatedAtRef = useRef(new Map<string, number | null>());
+  const savedDraftValueRef = useRef(new Map<string, ThreadDraft | null>());
+  const observedDetailDraftRef = useRef(new Map<string, ThreadDraft | null>());
+  const activeVoiceUploadThreadsRef = useRef(new Set<string>());
+  const pendingVoiceRecordingThreadIdsRef = useRef(new Set<string>());
+  pendingVoiceRecordingThreadIdsRef.current = new Set(pendingVoiceRecordingThreadIds);
   const draftRevisionRef = useRef(0);
   const draftSaveChainRef = useRef<Promise<void>>(Promise.resolve());
   const draftSendGenerationRef = useRef(new Map<string, number>());
@@ -2208,11 +2214,13 @@ export function ThreadPage({
           if (existingThreadId) {
             const existing = await api.readThread(existingThreadId, { fresh: true });
             thread = existing.summary;
-            if (application.supportsSteering || preparationRef.current.workerId)
+            if (application.supportsSteering || preparationRef.current.workerId) {
               savedDraftUpdatedAtRef.current.set(
                 existingThreadId,
                 existing.draft?.updatedAt ?? null,
               );
+              savedDraftValueRef.current.set(existingThreadId, existing.draft ?? null);
+            }
           } else {
             if (!(await enqueuePreparationSave(snapshotPreparation()))) {
               throw new Error(t("Не удалось сохранить черновик на устройстве"));
@@ -2236,8 +2244,10 @@ export function ThreadPage({
             );
             assertPreparationGeneration(generation);
             thread = created.thread;
-            if (application.supportsSteering || workerId)
+            if (application.supportsSteering || workerId) {
               savedDraftUpdatedAtRef.current.set(thread.id, created.draft?.updatedAt ?? null);
+              savedDraftValueRef.current.set(thread.id, created.draft ?? null);
+            }
             const transferredFiles = created.draft
               ? mergeComposerFiles(
                   created.draft.files ?? [],
@@ -2416,6 +2426,7 @@ export function ThreadPage({
             !composerDraftHasContent(currentComposerDraft(targetThreadId)))
         ) {
           savedDraftUpdatedAtRef.current.set(targetThreadId, cleared?.updatedAt ?? null);
+          savedDraftValueRef.current.set(targetThreadId, cleared ?? null);
           dispatch({ type: "draft", threadId: targetThreadId, draft: cleared });
         }
       })
@@ -2425,13 +2436,25 @@ export function ThreadPage({
       });
   }
 
+  function isVoiceDeliveryBlockingDraftSave(targetThreadId: string): boolean {
+    return (
+      activeVoiceUploadThreadsRef.current.has(targetThreadId) ||
+      pendingVoiceRecordingThreadIdsRef.current.has(targetThreadId)
+    );
+  }
+
   function persistPendingDraft(targetThreadId: string, keepalive = false): Promise<void> {
-    if (!pendingDraftsRef.current.has(targetThreadId)) return draftSaveChainRef.current;
+    if (
+      !pendingDraftsRef.current.has(targetThreadId) ||
+      isVoiceDeliveryBlockingDraftSave(targetThreadId)
+    ) {
+      return draftSaveChainRef.current;
+    }
     const request = draftSaveChainRef.current
       .catch(() => undefined)
       .then(async () => {
         const pending = pendingDraftsRef.current.get(targetThreadId);
-        if (!pending) return;
+        if (!pending || isVoiceDeliveryBlockingDraftSave(targetThreadId)) return;
         const sendGenAtStart = draftSendGenerationRef.current.get(targetThreadId) ?? 0;
         const threadScope = threadDraftScopeKey(targetThreadId);
         const payloadKey = draftPayloadKey(pending.value);
@@ -2459,6 +2482,7 @@ export function ThreadPage({
             }
             return;
           }
+          if (isVoiceDeliveryBlockingDraftSave(targetThreadId)) return;
           const saved = await api.updateThreadDraft(targetThreadId, pending.value, { keepalive });
           const currentSendGen = draftSendGenerationRef.current.get(targetThreadId) ?? 0;
           if (currentSendGen !== sendGenAtStart) {
@@ -2485,6 +2509,7 @@ export function ThreadPage({
           // unsent edit superseded pending.revision locally, so a fast Send passes the real
           // server updatedAt to POST /queue.
           savedDraftUpdatedAtRef.current.set(targetThreadId, saved?.updatedAt ?? null);
+          savedDraftValueRef.current.set(targetThreadId, saved ?? null);
           if (pendingDraftsRef.current.get(targetThreadId)?.revision !== pending.revision) return;
           pendingDraftsRef.current.delete(targetThreadId);
           await confirmLocalDraft(api.settings, targetThreadId, saved, pending.localUpdatedAt);
@@ -2497,10 +2522,16 @@ export function ThreadPage({
             }
           }
         } catch {
-          if (pendingDraftsRef.current.has(targetThreadId) && !draftTimerRef.current) {
+          if (
+            pendingDraftsRef.current.has(targetThreadId) &&
+            !draftTimerRef.current &&
+            !isVoiceDeliveryBlockingDraftSave(targetThreadId)
+          ) {
             const timer = window.setTimeout(() => {
               if (draftTimerRef.current?.timer === timer) draftTimerRef.current = null;
-              void persistPendingDraft(targetThreadId);
+              if (!isVoiceDeliveryBlockingDraftSave(targetThreadId)) {
+                void persistPendingDraft(targetThreadId);
+              }
             }, 5_000);
             draftTimerRef.current = { threadId: targetThreadId, timer };
           }
@@ -2854,7 +2885,14 @@ export function ThreadPage({
     recording: ComposerRecording,
     context?: VoiceRecordingContext,
   ): Promise<void> {
-    if (!transcriptionProvider || activeVoiceJob || voiceUploads[targetThreadId]) return;
+    if (
+      !transcriptionProvider ||
+      activeVoiceJob ||
+      voiceUploads[targetThreadId] ||
+      activeVoiceUploadThreadsRef.current.has(targetThreadId)
+    ) {
+      return;
+    }
     const uploadMode =
       context?.mode ??
       resolveVoiceTranscriptionMode(currentTurnIdRef.current, summary?.state === "running");
@@ -2876,6 +2914,11 @@ export function ThreadPage({
         ? blockingUserInputAttentionIds(state.snapshot?.attention, targetThreadId)
         : [];
     const uploadId = recording.id;
+    if (draftTimerRef.current?.threadId === targetThreadId) {
+      window.clearTimeout(draftTimerRef.current.timer);
+      draftTimerRef.current = null;
+    }
+    activeVoiceUploadThreadsRef.current.add(targetThreadId);
     if (voiceDismissedAttentionIds.length > 0) {
       updateVoiceAttentionDismissals((current) => ({
         ...current,
@@ -2895,13 +2938,29 @@ export function ThreadPage({
       [targetThreadId]: { mode: uploadMode, startedAt: Date.now(), dismissUserInput },
     }));
     localVoiceJobIdsRef.current.add(uploadId);
+    let pendingRevisionAtStart: number | undefined;
     try {
-      const draft = context?.draft ?? structuredClone(currentComposerDraft());
-      const expectedDraftUpdatedAt = context
-        ? context.draftUpdatedAt
-        : savedDraftUpdatedAtRef.current.has(targetThreadId)
-          ? savedDraftUpdatedAtRef.current.get(targetThreadId)!
-          : (state.details[targetThreadId]?.draft?.updatedAt ?? null);
+      await draftSaveChainRef.current.catch(() => undefined);
+      const rawDraft =
+        composerDraftRef.current.threadId === targetThreadId
+          ? composerDraftRef.current.value
+          : (context?.draft ?? emptyComposerDraft());
+      const draft = structuredClone(rawDraft);
+      pendingRevisionAtStart = pendingDraftsRef.current.get(targetThreadId)?.revision;
+      const hasKnownServerDraft = savedDraftUpdatedAtRef.current.has(targetThreadId);
+      const expectedDraftUpdatedAt = hasKnownServerDraft
+        ? savedDraftUpdatedAtRef.current.get(targetThreadId)!
+        : (latestStateRef.current.details[targetThreadId]?.draft?.updatedAt ??
+          context?.draftUpdatedAt ??
+          null);
+      const confirmedServerDraft = savedDraftValueRef.current.has(targetThreadId)
+        ? savedDraftValueRef.current.get(targetThreadId)
+        : latestStateRef.current.details[targetThreadId]?.draft;
+      const draftAlreadySavedOnServer =
+        !pendingDraftsRef.current.has(targetThreadId) &&
+        hasKnownServerDraft &&
+        confirmedServerDraft !== undefined &&
+        sameDraftContent(draft, confirmedServerDraft);
       await queueVoiceRecording({
         id: uploadId,
         threadId: targetThreadId,
@@ -2912,8 +2971,15 @@ export function ThreadPage({
         selectionStart: recording.selection.start,
         selectionEnd: recording.selection.end,
         draftUpdatedAt: expectedDraftUpdatedAt,
+        ...(draftAlreadySavedOnServer ? { serverDraftUpdatedAt: expectedDraftUpdatedAt } : {}),
         draft,
       });
+      if (
+        pendingRevisionAtStart !== undefined &&
+        pendingDraftsRef.current.get(targetThreadId)?.revision === pendingRevisionAtStart
+      ) {
+        pendingDraftsRef.current.delete(targetThreadId);
+      }
       if (voiceDismissedAttentionIds.length > 0) {
         updateVoiceAttentionDismissals((current) => {
           const existing = current[targetThreadId];
@@ -2925,6 +2991,13 @@ export function ThreadPage({
         });
       }
     } catch (error) {
+      if (
+        pendingRevisionAtStart !== undefined &&
+        pendingDraftsRef.current.get(targetThreadId)?.revision === pendingRevisionAtStart &&
+        isVoiceRecordingPersisted?.(uploadId)
+      ) {
+        pendingDraftsRef.current.delete(targetThreadId);
+      }
       localVoiceJobIdsRef.current.delete(uploadId);
       if (voiceDismissedAttentionIds.length > 0) {
         updateVoiceAttentionDismissals((current) => {
@@ -2936,6 +3009,7 @@ export function ThreadPage({
       }
       throw error;
     } finally {
+      activeVoiceUploadThreadsRef.current.delete(targetThreadId);
       setVoiceUploads((current) => {
         const next = { ...current };
         delete next[targetThreadId];
@@ -3113,8 +3187,10 @@ export function ThreadPage({
       }
       const storedThreadId =
         stored?.submission || stored?.voiceSubmission ? (stored.threadId ?? null) : null;
-      if (storedThreadId && stored?.threadDraftUpdatedAt !== undefined)
+      if (storedThreadId && stored?.threadDraftUpdatedAt !== undefined) {
         savedDraftUpdatedAtRef.current.set(storedThreadId, stored.threadDraftUpdatedAt);
+        savedDraftValueRef.current.delete(storedThreadId);
+      }
       const hasPendingSubmission = Boolean(stored?.submission || stored?.voiceSubmission);
       const recoveredWorkerId =
         workerId ??
@@ -3464,6 +3540,7 @@ export function ThreadPage({
     if (voiceRemoval.outcome === "send") {
       pendingDraftsRef.current.delete(threadId);
       savedDraftUpdatedAtRef.current.set(threadId, null);
+      savedDraftValueRef.current.set(threadId, null);
       draftTouchedThreadsRef.current.delete(threadId);
       hydratedDraftSourcesRef.current.delete(threadId);
       replaceComposerDraft(emptyComposerDraft(), false);
@@ -3535,6 +3612,8 @@ export function ThreadPage({
       draftTouchedThreadsRef.current.delete(threadId);
       hydratedDraftSourcesRef.current.delete(threadId);
       savedDraftUpdatedAtRef.current.delete(threadId);
+      savedDraftValueRef.current.delete(threadId);
+      observedDetailDraftRef.current.delete(threadId);
     }
     return () => {
       if (threadId) void flushComposerDraftEvent(threadId);
@@ -3551,10 +3630,24 @@ export function ThreadPage({
     }
     const detailDraft = detailDraftIsStale ? null : rawDetailDraft;
     if (draftTouchedThreadsRef.current.has(threadId)) {
-      // If the user started typing before the first detail arrived, seed savedDraftUpdatedAtRef
-      // from the server draft so POST /queue can still clear any previously saved server draft.
-      if (detail && !detailDraftIsStale && !savedDraftUpdatedAtRef.current.has(threadId)) {
-        savedDraftUpdatedAtRef.current.set(threadId, detailDraft?.updatedAt ?? null);
+      if (detail && !detailDraftIsStale) {
+        const previousObserved = observedDetailDraftRef.current.get(threadId);
+        if (previousObserved !== detailDraft) {
+          observedDetailDraftRef.current.set(threadId, detailDraft);
+          const currentSavedUpdatedAt = savedDraftUpdatedAtRef.current.get(threadId);
+          const nextUpdatedAt = detailDraft?.updatedAt ?? null;
+          if (
+            !savedDraftUpdatedAtRef.current.has(threadId) ||
+            (nextUpdatedAt !== null &&
+              (currentSavedUpdatedAt === null ||
+                currentSavedUpdatedAt === undefined ||
+                nextUpdatedAt >= currentSavedUpdatedAt)) ||
+            (nextUpdatedAt === null && !pendingDraftsRef.current.has(threadId))
+          ) {
+            savedDraftUpdatedAtRef.current.set(threadId, nextUpdatedAt);
+            savedDraftValueRef.current.set(threadId, detailDraft);
+          }
+        }
       }
       return;
     }
@@ -3580,7 +3673,9 @@ export function ThreadPage({
       };
     };
     if (detail) {
+      observedDetailDraftRef.current.set(threadId, detailDraft);
       savedDraftUpdatedAtRef.current.set(threadId, detailDraft?.updatedAt ?? null);
+      savedDraftValueRef.current.set(threadId, detailDraft);
     }
     if (detail && hydratedDraftSourcesRef.current.get(threadId) !== detailDraft) {
       hydratedDraftSourcesRef.current.set(threadId, detailDraft);
@@ -4319,6 +4414,7 @@ export function ThreadPage({
     }
     pendingDraftsRef.current.delete(targetThreadId);
     savedDraftUpdatedAtRef.current.set(targetThreadId, null);
+    savedDraftValueRef.current.set(targetThreadId, null);
     dispatch({ type: "draft", threadId: targetThreadId, draft: null });
     clearLegacyAnnotations(targetThreadId);
     const staleUpdatedAt = staleServerDraftUpdatedAtRef.current.get(targetThreadId);
@@ -5754,31 +5850,47 @@ export function ThreadPage({
     : browserUpdating
       ? t("Изменяем доступ браузера…")
       : browserSwitchLabel;
-  const backgroundVoiceContext: VoiceRecordingContext | null = preparationRef.current.active
-    ? null
-    : {
-        draft: structuredClone(currentComposerDraft()),
+  const canUseBackgroundVoice = !preparationRef.current.active;
+  const backgroundVoiceMode = resolveVoiceTranscriptionMode(
+    currentTurnIdRef.current,
+    workspaceSummary.state === "running",
+  );
+  const capturedBackgroundVoiceContext: VoiceRecordingContext | null = canUseBackgroundVoice
+    ? {
+        draft: currentComposerDraft(),
         draftUpdatedAt: savedDraftUpdatedAtRef.current.has(threadId)
           ? savedDraftUpdatedAtRef.current.get(threadId)!
           : (state.details[threadId]?.draft?.updatedAt ?? null),
-        mode: resolveVoiceTranscriptionMode(
-          currentTurnIdRef.current,
-          workspaceSummary.state === "running",
-        ),
-      };
+        mode: backgroundVoiceMode,
+      }
+    : null;
   const pendingVoiceRecordingError = pendingVoiceRecordingErrors[threadId] ?? null;
-  const hasRecoverableVoiceRecording = hasPendingVoiceRecording && backgroundVoiceContext !== null;
+  const pendingVoiceRetryStatus = pendingVoiceRecordingRetrying[threadId] ?? null;
+  const isAutoRetryingVoiceRecording =
+    canUseBackgroundVoice &&
+    hasPendingVoiceRecording &&
+    pendingVoiceRetryStatus !== null &&
+    !voiceRecoveryError &&
+    !pendingVoiceRecordingError;
+  const hasManualRecoverableVoiceRecording =
+    canUseBackgroundVoice && hasPendingVoiceRecording && !isAutoRetryingVoiceRecording;
 
   async function retryRecoveredVoiceRecording(): Promise<void> {
-    if (!backgroundVoiceContext || voiceRecoveryPending || voiceDiscardPending) return;
+    if (!canUseBackgroundVoice || voiceRecoveryPending || voiceDiscardPending) return;
     const targetThreadId = threadId;
+    const retryMode = backgroundVoiceMode;
     const voiceDismissedAttentionIds =
       application.supportsSteering &&
-      backgroundVoiceContext.mode !== "draft" &&
+      retryMode !== "draft" &&
       !hasBlockingApprovalAttention(state.snapshot?.attention, targetThreadId)
         ? blockingUserInputAttentionIds(state.snapshot?.attention, targetThreadId)
         : [];
     const retryUploadId = `retry:${Date.now()}`;
+    if (draftTimerRef.current?.threadId === targetThreadId) {
+      window.clearTimeout(draftTimerRef.current.timer);
+      draftTimerRef.current = null;
+    }
+    activeVoiceUploadThreadsRef.current.add(targetThreadId);
     if (voiceDismissedAttentionIds.length > 0) {
       updateVoiceAttentionDismissals((current) => ({
         ...current,
@@ -5798,7 +5910,17 @@ export function ThreadPage({
     setError(null);
     setVoiceRecoveryError(null);
     try {
-      await retryPendingVoiceRecording({ threadId: targetThreadId, ...backgroundVoiceContext });
+      await draftSaveChainRef.current.catch(() => undefined);
+      const draft = structuredClone(currentComposerDraft(targetThreadId));
+      const draftUpdatedAt = savedDraftUpdatedAtRef.current.has(targetThreadId)
+        ? savedDraftUpdatedAtRef.current.get(targetThreadId)!
+        : (latestStateRef.current.details[targetThreadId]?.draft?.updatedAt ?? null);
+      await retryPendingVoiceRecording({
+        threadId: targetThreadId,
+        mode: retryMode,
+        draft,
+        draftUpdatedAt,
+      });
       if (voiceDismissedAttentionIds.length > 0) {
         updateVoiceAttentionDismissals((current) => {
           const existing = current[targetThreadId];
@@ -5823,18 +5945,21 @@ export function ThreadPage({
           return next;
         });
       }
-      setVoiceRecoveryError(
-        caught instanceof Error && caught.message.trim()
-          ? caught.message
-          : "Не удалось отправить запись на сервер",
-      );
+      if (!isRetryableApiError(caught)) {
+        setVoiceRecoveryError(
+          caught instanceof Error && caught.message.trim()
+            ? caught.message
+            : "Не удалось отправить запись на сервер",
+        );
+      }
     } finally {
+      activeVoiceUploadThreadsRef.current.delete(targetThreadId);
       setVoiceRecoveryPending(false);
     }
   }
 
   async function discardRecoveredVoiceRecording(): Promise<void> {
-    if (!backgroundVoiceContext || voiceRecoveryPending || voiceDiscardPending) return;
+    if (!canUseBackgroundVoice || voiceRecoveryPending || voiceDiscardPending) return;
     const targetThreadId = threadId;
     setVoiceDiscardPending(true);
     setError(null);
@@ -6919,11 +7044,12 @@ export function ThreadPage({
             onRecordingReady={
               preparationRef.current.active
                 ? beginPreparingVoice
-                : backgroundVoiceContext
-                  ? (recording) => beginTranscription(threadId, recording, backgroundVoiceContext)
+                : capturedBackgroundVoiceContext
+                  ? (recording) =>
+                      beginTranscription(threadId, recording, capturedBackgroundVoiceContext)
                   : undefined
             }
-            preserveRecordingOnSessionChange={backgroundVoiceContext !== null}
+            preserveRecordingOnSessionChange={canUseBackgroundVoice}
             transcriptionStatus={draftVoiceProgress}
             onDismissTranscriptionError={() => void cancelVoiceTranscription()}
             transcriptionError={
@@ -6931,12 +7057,12 @@ export function ThreadPage({
                 ? (localizeKnownServerText(language, voiceJob.error) ?? voiceJob.error)
                 : null
             }
-            pendingVoiceRecordingIds={backgroundVoiceContext ? pendingVoiceRecordingIds : undefined}
+            pendingVoiceRecordingIds={canUseBackgroundVoice ? pendingVoiceRecordingIds : undefined}
             isVoiceRecordingPersisted={
-              backgroundVoiceContext ? isVoiceRecordingPersisted : undefined
+              canUseBackgroundVoice ? isVoiceRecordingPersisted : undefined
             }
             pendingVoiceRecordingError={
-              hasRecoverableVoiceRecording
+              hasManualRecoverableVoiceRecording
                 ? (voiceRecoveryError ?? pendingVoiceRecordingError)
                 : null
             }
@@ -6981,7 +7107,19 @@ export function ThreadPage({
                 </button>
               </div>
             )}
-            {hasRecoverableVoiceRecording && (
+            {isAutoRetryingVoiceRecording && !activeVoiceJob && !voiceUpload && (
+              <div className="voice-delivery-status" role="status">
+                <span className="spinner small" aria-hidden="true" />
+                <span>
+                  {pendingVoiceRetryStatus === "offline" || state.network === "offline"
+                    ? t(
+                        "Голосовое сообщение сохранено — отправим автоматически при восстановлении связи",
+                      )
+                    : t("Голосовое сообщение сохранено — отправляем в фоне")}
+                </span>
+              </div>
+            )}
+            {hasManualRecoverableVoiceRecording && (
               <div className="voice-recovery-actions">
                 <button
                   className="new-session-retry"

@@ -2153,4 +2153,49 @@ process.stdin.on("end", () => {
     expect(ui.summary(lateChildId)).toMatchObject({ unread: false, unseen: false });
     expect(upserted).toEqual([lateChildId, parentId]);
   });
+
+  it("supports PUT /api/v1/threads/:id/draft?response=meta while preserving default full response", async () => {
+    const { app, ui, headers, reserve } = await fixture();
+    const { id } = await reserve();
+    const imgUrl = "data:image/png;base64,aW1hZ2U=";
+    const payload = {
+      input: "Claude draft",
+      images: [{ id: "img-1", name: "pic.png", url: imgUrl }],
+      annotations: [],
+      goalMode: false,
+    };
+
+    const metaRes = await app.inject({
+      method: "PUT",
+      url: `/api/v1/threads/${id}/draft?expectedUpdatedAt=none&response=meta`,
+      headers,
+      payload,
+    });
+    expect(metaRes.statusCode).toBe(200);
+    const metaBody = metaRes.json();
+    expect(Object.keys(metaBody)).toEqual(["updatedAt"]);
+    expect(typeof metaBody.updatedAt).toBe("number");
+    expect(ui.thread(id).draft).toMatchObject(payload);
+
+    const conflictRes = await app.inject({
+      method: "PUT",
+      url: `/api/v1/threads/${id}/draft?expectedUpdatedAt=none&response=meta`,
+      headers,
+      payload: { ...payload, input: "Conflict draft" },
+    });
+    expect(conflictRes.statusCode).toBe(409);
+
+    const fullRes = await app.inject({
+      method: "PUT",
+      url: `/api/v1/threads/${id}/draft?expectedUpdatedAt=${metaBody.updatedAt}`,
+      headers,
+      payload: { ...payload, input: "Claude full draft" },
+    });
+    expect(fullRes.statusCode).toBe(200);
+    expect(fullRes.json()).toMatchObject({
+      input: "Claude full draft",
+      images: [{ id: "img-1", name: "pic.png", url: imgUrl }],
+      updatedAt: expect.any(Number),
+    });
+  });
 });

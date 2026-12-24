@@ -796,6 +796,10 @@ const ENGLISH: Record<string, string> = {
   Повторить: "Retry",
   "Повторить сохранённую запись": "Retry saved recording",
   "Восстанавливаем сохранённую запись…": "Recovering saved recording…",
+  "Голосовое сообщение сохранено — отправим автоматически при восстановлении связи":
+    "Voice message saved — we’ll send it automatically when back online",
+  "Голосовое сообщение сохранено — отправляем в фоне":
+    "Voice message saved — sending in the background",
   "Удалить сохранённую запись": "Discard saved recording",
   "Не удалось удалить сохранённую запись": "Failed to discard the saved recording",
   "Получаем состояние Codex…": "Loading Codex state…",

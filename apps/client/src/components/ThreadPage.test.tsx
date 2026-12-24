@@ -10141,6 +10141,125 @@ describe("Activity", () => {
     expect(screen.queryByRole("button", { name: "Удалить запись" })).not.toBeInTheDocument();
   });
 
+  it("shows a calm background delivery status while auto-retrying instead of red error and manual recovery buttons", async () => {
+    const api = threadApi();
+    const context = mockThreadConnection(api, summary);
+    context.pendingVoiceRecordingThreadIds = ["thread"];
+    context.pendingVoiceRecordingIds = ["auto-retry-rec"];
+    context.pendingVoiceRecordingErrors = {};
+    context.pendingVoiceRecordingRetrying = { thread: "offline" };
+
+    const view = render(voiceThreadRoute());
+
+    expect(
+      await screen.findByText(
+        "Голосовое сообщение сохранено — отправим автоматически при восстановлении связи",
+      ),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Повторить сохранённую запись" }),
+    ).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Удалить запись" })).not.toBeInTheDocument();
+
+    context.pendingVoiceRecordingRetrying = { thread: "retrying" };
+    view.rerender(voiceThreadRoute());
+    expect(
+      await screen.findByText("Голосовое сообщение сохранено — отправляем в фоне"),
+    ).toBeInTheDocument();
+
+    // Permanent conflict switches back to explicit error banner + manual actions.
+    context.pendingVoiceRecordingRetrying = {};
+    context.pendingVoiceRecordingErrors = {
+      thread: "The draft changed before voice upload",
+    };
+    view.rerender(voiceThreadRoute());
+    expect(
+      await screen.findByRole("button", { name: "Повторить сохранённую запись" }),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Удалить запись" })).toBeInTheDocument();
+    expect(
+      screen.queryByText("Голосовое сообщение сохранено — отправляем в фоне"),
+    ).not.toBeInTheDocument();
+
+    // Delivery completion clears everything.
+    context.pendingVoiceRecordingThreadIds = [];
+    context.pendingVoiceRecordingIds = [];
+    context.pendingVoiceRecordingErrors = {};
+    context.pendingVoiceRecordingRetrying = {};
+    view.rerender(voiceThreadRoute());
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("button", { name: "Повторить сохранённую запись" }),
+      ).not.toBeInTheDocument(),
+    );
+  });
+
+  it("waits for an in-flight image draft save before queuing voice and skips duplicate draft upload", async () => {
+    installMediaRecorder(
+      async () => ({ getTracks: () => [{ stop: vi.fn() }] }) as unknown as MediaStream,
+    );
+    const api = threadApi();
+    let resolveDraftSave!: (draft: ThreadDraft) => void;
+    api.updateThreadDraft.mockImplementation(
+      () =>
+        new Promise<ThreadDraft>((resolve) => {
+          resolveDraftSave = resolve;
+        }),
+    );
+    api.createVoiceTranscription.mockResolvedValue(null);
+    const context = mockThreadConnection(api, summary, { draft: null });
+    const view = render(voiceThreadRoute());
+
+    // Attach an image — triggers an immediate background PUT /draft.
+    const fileInput = view.container.querySelector('input[type="file"]') as HTMLInputElement;
+    const photo = new File([new Uint8Array([137, 80, 78, 71])], "photo.png", { type: "image/png" });
+    fireEvent.change(fileInput, { target: { files: [photo] } });
+    await waitFor(() => expect(api.updateThreadDraft).toHaveBeenCalledOnce());
+
+    // Record and stop voice while PUT /draft is still in flight.
+    fireEvent.click(screen.getByRole("button", { name: "Начать запись" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Остановить запись" }));
+
+    // queueVoiceRecording must wait for the in-flight draft save rather than racing with it.
+    await new Promise((resolve) => window.setTimeout(resolve, 20));
+    expect(context.queueVoiceRecording).not.toHaveBeenCalled();
+
+    const savedBody = api.updateThreadDraft.mock.calls[0]![1];
+    await act(async () => {
+      resolveDraftSave({ ...savedBody, updatedAt: 500 });
+    });
+
+    await waitFor(() => expect(context.queueVoiceRecording).toHaveBeenCalledOnce());
+    expect(context.queueVoiceRecording).toHaveBeenCalledWith(
+      expect.objectContaining({
+        threadId: "thread",
+        draftUpdatedAt: 500,
+        serverDraftUpdatedAt: 500,
+        draft: expect.objectContaining({
+          images: [expect.objectContaining({ name: "photo.png" })],
+        }),
+      }),
+    );
+    expect(api.updateThreadDraft).toHaveBeenCalledOnce();
+  });
+
+  it("blocks background draft saves while a pending voice recording is queued for the thread", async () => {
+    const api = threadApi();
+    const context = mockThreadConnection(api, summary, { draft: null });
+    context.pendingVoiceRecordingThreadIds = ["thread"];
+    context.pendingVoiceRecordingIds = ["pending-voice"];
+    context.pendingVoiceRecordingRetrying = { thread: "offline" };
+    const view = render(voiceThreadRoute());
+
+    const fileInput = view.container.querySelector('input[type="file"]') as HTMLInputElement;
+    const photo = new File([new Uint8Array([137, 80, 78, 71])], "photo.png", { type: "image/png" });
+    fireEvent.change(fileInput, { target: { files: [photo] } });
+
+    await new Promise((resolve) => window.setTimeout(resolve, 30));
+    expect(api.updateThreadDraft).not.toHaveBeenCalled();
+  });
+
   it("uploads voice for its source session and leaves other sessions usable", async () => {
     installMediaRecorder(async () => {
       return { getTracks: () => [{ stop: vi.fn() }] } as unknown as MediaStream;
@@ -11732,6 +11851,7 @@ function mockThreadConnection(
     pendingVoiceRecordingIds: [] as string[],
     isVoiceRecordingPersisted: vi.fn(() => false),
     pendingVoiceRecordingErrors: {} as Record<string, string>,
+    pendingVoiceRecordingRetrying: {} as Record<string, "offline" | "retrying">,
     steeringAttentionDismissals: [] as SteeringAttentionDismissal[],
     voiceAttentionDismissals: {} as Record<string, VoiceAttentionDismissal>,
     setSteeringAttentionDismissals: vi.fn((update) => {

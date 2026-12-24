@@ -987,7 +987,7 @@ export class ApiClient {
     });
   }
 
-  updateThreadDraft(
+  async updateThreadDraft(
     id: string,
     body: UpdateThreadDraftRequest,
     options?: {
@@ -996,24 +996,46 @@ export class ApiClient {
       expectedUpdatedAt?: number | null;
     },
   ): Promise<ThreadDraft | null> {
-    const expected =
-      options && Object.prototype.hasOwnProperty.call(options, "expectedUpdatedAt")
-        ? `?expectedUpdatedAt=${options.expectedUpdatedAt === null ? "none" : String(options.expectedUpdatedAt)}`
-        : "";
-    return this.request(`/api/v1/threads/${encodeURIComponent(id)}/draft${expected}`, {
-      method: "PUT",
-      body: {
-        input: body.input,
-        ...pastedText(body),
-        images: body.images,
-        ...(body.files?.length ? { files: body.files } : {}),
-        goalMode: body.goalMode,
-        annotations: body.annotations,
+    const params = new URLSearchParams();
+    if (options && Object.prototype.hasOwnProperty.call(options, "expectedUpdatedAt")) {
+      params.set(
+        "expectedUpdatedAt",
+        options.expectedUpdatedAt === null ? "none" : String(options.expectedUpdatedAt),
+      );
+    }
+    params.set("response", "meta");
+    const payload: UpdateThreadDraftRequest = {
+      input: body.input,
+      ...pastedText(body),
+      images: body.images,
+      ...(body.files?.length ? { files: body.files } : {}),
+      goalMode: body.goalMode,
+      annotations: body.annotations,
+    };
+    const response = await this.request<ThreadDraft | { updatedAt: number } | null>(
+      `/api/v1/threads/${encodeURIComponent(id)}/draft?${params}`,
+      {
+        method: "PUT",
+        body: payload,
+        keepalive:
+          Boolean(options?.keepalive) &&
+          new TextEncoder().encode(JSON.stringify(payload)).byteLength < 60_000,
+        timeoutMs: body.images.length ? null : 15_000,
+        retry: options?.retry ?? false,
       },
-      keepalive: options?.keepalive,
-      timeoutMs: body.images.length ? null : 15_000,
-      retry: options?.retry ?? false,
-    });
+    );
+    if (!response || typeof response !== "object") return response;
+    if (
+      "input" in response &&
+      typeof response.input === "string" &&
+      Array.isArray(response.images)
+    ) {
+      return response;
+    }
+    if ("updatedAt" in response && typeof response.updatedAt === "number") {
+      return { ...payload, updatedAt: response.updatedAt };
+    }
+    return response as ThreadDraft | null;
   }
 
   readGitChanges(id: string): Promise<GitChangesSummary> {
@@ -1101,17 +1123,20 @@ export class ApiClient {
     body: UpdateThreadDraftRequest,
     options?: { keepalive?: boolean },
   ): Promise<ThreadDraft | null> {
+    const payload: UpdateThreadDraftRequest = {
+      input: body.input,
+      ...pastedText(body),
+      images: body.images,
+      ...(body.files?.length ? { files: body.files } : {}),
+      goalMode: body.goalMode,
+      annotations: body.annotations,
+    };
     return this.request(`/api/v1/fork-operations/${encodeURIComponent(id)}/draft`, {
       method: "PUT",
-      body: {
-        input: body.input,
-        ...pastedText(body),
-        images: body.images,
-        ...(body.files?.length ? { files: body.files } : {}),
-        goalMode: body.goalMode,
-        annotations: body.annotations,
-      },
-      keepalive: options?.keepalive,
+      body: payload,
+      keepalive:
+        Boolean(options?.keepalive) &&
+        new TextEncoder().encode(JSON.stringify(payload)).byteLength < 60_000,
       timeoutMs: body.images.length ? null : 15_000,
     });
   }
