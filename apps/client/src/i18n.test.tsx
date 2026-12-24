@@ -105,6 +105,51 @@ describe("interface localization", () => {
     expect(translate("en", "Не удалось удалить сохранённую запись")).toBe(
       "Failed to discard the saved recording",
     );
+    expect(translate("en", "Повторяем…")).toBe("Retrying…");
+    expect(translate("en", "Не удалось повторить обработку записи")).toBe(
+      "Failed to retry recording processing",
+    );
+    expect(
+      localizeKnownServerText(
+        "ru",
+        "Voice input is already being queued; manage its message in the queue",
+      ),
+    ).toBe("Голосовое сообщение уже добавляется в очередь. Управляйте им в очереди сообщений.");
+    expect(
+      localizeKnownServerText(
+        "en",
+        "Voice input is already being queued; manage its message in the queue",
+      ),
+    ).toBe("Voice input is already being queued; manage its message in the queue.");
+    expect(
+      localizeKnownServerText(
+        "ru",
+        "Retry or reconcile the previous voice delivery before creating another",
+      ),
+    ).toBe(
+      "Сначала повторите или удалите предыдущую голосовую запись, прежде чем отправлять новую.",
+    );
+    expect(
+      localizeKnownServerText(
+        "en",
+        "Retry or reconcile the previous voice delivery before creating another",
+      ),
+    ).toBe("Retry or discard the previous voice delivery before sending another.");
+    expect(
+      localizeKnownServerText("ru", "Voice transcription failed; the recording is saved for retry"),
+    ).toBe("Не удалось распознать голосовое сообщение; запись сохранена — можно повторить.");
+    expect(
+      localizeKnownServerText("en", "Voice transcription failed; the recording is saved for retry"),
+    ).toBe("Voice transcription failed; the recording is saved for retry.");
+    expect(localizeKnownServerText("ru", "Voice recording is no longer available")).toBe(
+      "Голосовая запись больше недоступна.",
+    );
+    expect(localizeKnownServerText("en", "Voice recording is no longer available")).toBe(
+      "Voice recording is no longer available.",
+    );
+    expect(localizeKnownServerText("ru", "Recording is no longer available")).toBe(
+      "Голосовая запись больше недоступна.",
+    );
   });
 
   it("localizes Fast mode availability and usage", () => {

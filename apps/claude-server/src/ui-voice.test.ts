@@ -740,4 +740,133 @@ describe("durable Claude UI voice jobs", () => {
     expect(state.store.data.voice[orphanId]!.cancelled).toBe(true);
     expect(state.store.data.voice[orphanId]!.sendInput).toBeUndefined();
   });
+
+  it("avoids deadlock when enqueue fails before queuing while still protecting queued/delivered voice messages", async () => {
+    const state = await fixture();
+    const bigImage = "data:image/png;base64,aW1hZ2U=";
+    await state.store.update((data) => {
+      data.threads[state.threadId]!.draft = {
+        ...draft("hello world", 10),
+        images: [{ id: "img-1", name: "photo.png", url: bigImage }],
+      };
+    });
+
+    // 1. enqueue fails BEFORE persisting to thread.queue / thread.deliveries -> retry() still replays saved sendInput
+    state.enqueue.mockRejectedValueOnce(new Error("Network offline"));
+    const first = await state.jobs.create(
+      state.threadId,
+      Buffer.from("audio-1"),
+      "audio/webm",
+      uploadQuery("send"),
+      1000,
+    );
+    await vi.waitFor(() => expect(state.store.data.voice[first!.id]!.job.status).toBe("failed"));
+    expect(state.store.data.threads[state.threadId]!.queue).toHaveLength(0);
+    expect(state.store.data.threads[state.threadId]!.deliveries).toEqual({});
+    expect(state.store.data.voice[first!.id]!.sendInput).toMatchObject({
+      images: [bigImage],
+      clientMessageId: `voice:${first!.id}`,
+    });
+
+    await state.jobs.retry(state.threadId, first!.id);
+    await vi.waitFor(() => expect(state.store.data.voice[first!.id]!.applied).toBe(true));
+    expect(state.enqueue).toHaveBeenCalledTimes(2);
+    expect(state.enqueue.mock.calls[1]![1]).toMatchObject({
+      images: [bigImage],
+      clientMessageId: `voice:${first!.id}`,
+    });
+    expect(state.store.data.threads[state.threadId]!.draft).toBeNull();
+
+    // 2. Failed job with sendInput NOT in queue/deliveries -> cancel() succeeds (no 409 deadlock)
+    state.enqueue.mockRejectedValueOnce(new Error("Router rebooting"));
+    const second = await state.jobs.create(
+      state.threadId,
+      Buffer.from("audio-2"),
+      "audio/webm",
+      { ...uploadQuery("send"), selectionStart: "0", selectionEnd: "0", draftUpdatedAt: "none" },
+      1000,
+    );
+    await vi.waitFor(() => expect(state.store.data.voice[second!.id]!.job.status).toBe("failed"));
+    expect(state.store.data.voice[second!.id]!.sendInput).toBeDefined();
+
+    await state.jobs.cancel(state.threadId);
+    expect(state.store.data.voice[second!.id]!.cancelled).toBe(true);
+    expect(state.store.data.voice[second!.id]!.sendInput).toBeUndefined();
+    await expect(readFile(state.store.data.voice[second!.id]!.audioPath)).rejects.toMatchObject({
+      code: "ENOENT",
+    });
+    expect(
+      state.events.some(
+        (event) =>
+          event.type === "voiceTranscription.removed" &&
+          event.jobId === second!.id &&
+          event.outcome === "cancelled",
+      ),
+    ).toBe(true);
+
+    // 3. Failed job with sendInput NOT in queue/deliveries -> new create() retires it (no 409 deadlock)
+    state.enqueue.mockRejectedValueOnce(new Error("Router rebooting again"));
+    const third = await state.jobs.create(
+      state.threadId,
+      Buffer.from("audio-3"),
+      "audio/webm",
+      { ...uploadQuery("send"), selectionStart: "0", selectionEnd: "0", draftUpdatedAt: "none" },
+      1000,
+    );
+    await vi.waitFor(() => expect(state.store.data.voice[third!.id]!.job.status).toBe("failed"));
+    expect(state.store.data.voice[third!.id]!.sendInput).toBeDefined();
+
+    const replacement = await state.jobs.create(
+      state.threadId,
+      Buffer.from("audio-4"),
+      "audio/webm",
+      { ...uploadQuery("send"), selectionStart: "0", selectionEnd: "0", draftUpdatedAt: "none" },
+      1000,
+    );
+    expect(state.store.data.voice[third!.id]!.cancelled).toBe(true);
+    expect(state.store.data.voice[third!.id]!.sendInput).toBeUndefined();
+    await vi.waitFor(() => expect(state.store.data.voice[replacement!.id]!.applied).toBe(true));
+
+    // 4. Failed job with sendInput THAT ACTUALLY reached queue/deliveries -> cancel() and create() return 409
+    state.failNextEnqueue();
+    const queued = await state.jobs.create(
+      state.threadId,
+      Buffer.from("audio-5"),
+      "audio/webm",
+      { ...uploadQuery("send"), selectionStart: "0", selectionEnd: "0", draftUpdatedAt: "none" },
+      1000,
+    );
+    await vi.waitFor(() => expect(state.store.data.voice[queued!.id]!.job.status).toBe("failed"));
+
+    await expect(state.jobs.cancel(state.threadId)).rejects.toMatchObject({
+      status: 409,
+      message: "Voice input is already being queued; manage its message in the queue",
+    });
+    await expect(
+      state.jobs.create(
+        state.threadId,
+        Buffer.from("audio-6"),
+        "audio/webm",
+        { ...uploadQuery("send"), selectionStart: "0", selectionEnd: "0", draftUpdatedAt: "none" },
+        1000,
+      ),
+    ).rejects.toMatchObject({
+      status: 409,
+      message: "Retry or reconcile the previous voice delivery before creating another",
+    });
+
+    // 5. Restart initialize() reconciles a failed record whose delivery is already accepted
+    await state.store.update((data) => {
+      const thread = data.threads[state.threadId]!;
+      thread.queue = [];
+      thread.deliveries[`voice:${queued!.id}`]!.accepted = true;
+    });
+    await state.jobs.close();
+    const restarted = new UiVoiceJobs(state.ui, state.voice);
+    fixtures.push({ directory: state.directory, jobs: restarted });
+    await restarted.initialize();
+    expect(state.store.data.voice[queued!.id]!.applied).toBe(true);
+    expect(state.store.data.voice[queued!.id]!.job.status).toBe("completed");
+    expect(state.store.data.voice[queued!.id]!.sendInput).toBeUndefined();
+  });
 });

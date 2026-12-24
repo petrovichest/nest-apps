@@ -10,8 +10,8 @@ import {
 } from "@codexnest/protocol";
 import type { QueueMessageRequest, ThreadDraft, VoiceTranscriptionJob } from "@codexnest/protocol";
 
-import type { UiService } from "./ui-service";
-import type { StoredVoice } from "./ui-store";
+import { commandId, type UiService } from "./ui-service";
+import type { StoredVoice, UiThread } from "./ui-store";
 import { AppError } from "./types";
 import {
   MAX_RECORDING_SECONDS,
@@ -67,9 +67,27 @@ export class UiVoiceJobs {
             delete record.sendInput;
             continue;
           }
-          if (!data.threads[record.job.threadId]) {
+          const thread = data.threads[record.job.threadId];
+          if (!thread) {
             record.cancelled = true;
             delete record.sendInput;
+            continue;
+          }
+          if (
+            record.sendInput &&
+            (record.job.status === "failed" || record.job.status === "applying") &&
+            hasDeliveredVoiceMessage(thread, record.sendInput.clientMessageId)
+          ) {
+            record.applied = true;
+            record.job.status = "completed";
+            record.job.error = null;
+            delete record.sendInput;
+            if (
+              record.sendDraftUpdatedAt !== undefined &&
+              (thread.draft?.updatedAt ?? null) === record.sendDraftUpdatedAt
+            ) {
+              thread.draft = null;
+            }
             continue;
           }
           if (record.job.status === "transcribing") {
@@ -241,7 +259,10 @@ export class UiVoiceJobs {
                     "Voice transcription is already active in this session",
                     409,
                   );
-                if (value.sendInput)
+                if (
+                  value.sendInput &&
+                  hasQueuedOrDeliveredVoiceMessage(thread, value.sendInput.clientMessageId)
+                )
                   throw new AppError(
                     "conflict",
                     "Retry or reconcile the previous voice delivery before creating another",
@@ -281,10 +302,18 @@ export class UiVoiceJobs {
   async cancel(threadId: string): Promise<void> {
     const cancelled: VoiceRecord[] = [];
     await this.ui.store.update((data) => {
+      const thread = data.threads[threadId];
       const current = (Object.values(data.voice) as VoiceRecord[]).filter(
         (record) => record.job.threadId === threadId && !record.cancelled && !record.applied,
       );
-      if (current.some((record) => Boolean(record.sendInput)))
+      if (
+        current.some(
+          (record) =>
+            Boolean(record.sendInput) &&
+            (record.job.status === "applying" ||
+              hasQueuedOrDeliveredVoiceMessage(thread, record.sendInput?.clientMessageId)),
+        )
+      )
         throw new AppError(
           "conflict",
           "Voice input is already being queued; manage its message in the queue",
@@ -551,6 +580,32 @@ export class UiVoiceJobs {
       throw error;
     }
   }
+}
+
+function hasDeliveredVoiceMessage(
+  thread: UiThread | undefined,
+  clientMessageId: string | undefined,
+): boolean {
+  if (!thread || !clientMessageId) return false;
+  return Boolean(
+    thread.deliveries &&
+    Object.hasOwn(thread.deliveries, clientMessageId) &&
+    thread.deliveries[clientMessageId]?.accepted,
+  );
+}
+
+function hasQueuedOrDeliveredVoiceMessage(
+  thread: UiThread | undefined,
+  clientMessageId: string | undefined,
+): boolean {
+  if (!thread || !clientMessageId) return false;
+  const delivery =
+    thread.deliveries && Object.hasOwn(thread.deliveries, clientMessageId)
+      ? thread.deliveries[clientMessageId]
+      : undefined;
+  if (delivery) return true;
+  const expectedMessageId = commandId(clientMessageId);
+  return thread.queue.some((item) => item.id === clientMessageId || item.id === expectedMessageId);
 }
 
 function voiceAudioFingerprint(

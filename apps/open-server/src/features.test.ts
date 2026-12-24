@@ -1152,4 +1152,228 @@ describe("common OpenNest features", () => {
     });
     expect(dup.statusCode).toBe(204);
   });
+
+  it("avoids voice deadlock when send fails before queuing while still protecting queued/receipted deliveries", async () => {
+    const state = await setup();
+    const { engine, thread } = state;
+    const headers = { authorization: `Bearer ${state.config.token}` };
+    const app = await buildApp(engine);
+    cleanups.push(() => app.close());
+
+    const stt = createServer(async (request, response) => {
+      for await (const chunk of request) {
+        void chunk;
+      }
+      response.setHeader("content-type", "application/json");
+      response.end(JSON.stringify({ text: "Голос распознан" }));
+    });
+    await new Promise<void>((resolve) => stt.listen(0, "127.0.0.1", resolve));
+    cleanups.push(() => new Promise<void>((resolve) => stt.close(() => resolve())));
+    const speechUrl = `http://127.0.0.1:${(stt.address() as { port: number }).port}/inference`;
+    await app.inject({
+      method: "PUT",
+      url: "/api/v1/settings/transcription",
+      headers,
+      payload: {
+        provider: "local",
+        localUrl: speechUrl,
+        language: "ru",
+        refineLocal: false,
+        refinementModel: "default",
+        openAiModel: "gpt-4o-transcribe",
+      },
+    });
+
+    // Save draft with an image before voice send
+    const draftRes = await app.inject({
+      method: "PUT",
+      url: `/api/v1/threads/${thread.id}/draft?expectedUpdatedAt=none`,
+      headers,
+      payload: {
+        input: "черновик",
+        images: [{ id: "img-open", name: "shot.png", url: image }],
+        annotations: [],
+        goalMode: false,
+      },
+    });
+    expect(draftRes.statusCode).toBe(200);
+    const draftUpdatedAt = draftRes.json().updatedAt as number;
+
+    // 1. send() fails BEFORE adding to receipts/queue -> retry() replays saved sendInput (with image)
+    const sendSpy = vi.spyOn(engine, "send").mockRejectedValueOnce(new Error("Network offline"));
+    const first = await app.inject({
+      method: "POST",
+      url: `/api/v1/threads/${thread.id}/voice-transcriptions?mode=send&selectionStart=0&selectionEnd=0&draftUpdatedAt=${draftUpdatedAt}`,
+      headers: {
+        ...headers,
+        "content-type": "audio/webm",
+        "x-codexnest-audio-duration-ms": "1200",
+      },
+      payload: Buffer.from("open-audio-1"),
+    });
+    expect(first.statusCode).toBe(202);
+    const firstJobId = first.json().id as string;
+    await vi.waitFor(() => expect(engine.data.voice?.[firstJobId]?.job.status).toBe("failed"));
+    expect(engine.data.voice?.[firstJobId]?.sendInput).toMatchObject({
+      images: [image],
+      clientMessageId: `voice:${firstJobId}`,
+    });
+
+    sendSpy.mockResolvedValueOnce({
+      id: `voice:${firstJobId}`,
+      threadId: thread.id,
+      text: "Голос распознан черновик",
+      status: "queued",
+      createdAt: Date.now(),
+      deliveryMode: "steer",
+    });
+    const retryRes = await app.inject({
+      method: "POST",
+      url: `/api/v1/threads/${thread.id}/voice-transcriptions/${firstJobId}/retry`,
+      headers,
+    });
+    expect(retryRes.statusCode).toBe(200);
+    await vi.waitFor(() => expect(engine.data.voice?.[firstJobId]?.applied).toBe(true));
+    expect(sendSpy).toHaveBeenCalledTimes(2);
+    expect(sendSpy.mock.calls[1]![1]).toMatchObject({
+      images: [image],
+      clientMessageId: `voice:${firstJobId}`,
+    });
+
+    // 2. Failed job with sendInput NOT in queue/receipts -> DELETE cancel() succeeds (no 409 deadlock)
+    sendSpy.mockRejectedValueOnce(new Error("Router rebooting"));
+    const second = await app.inject({
+      method: "POST",
+      url: `/api/v1/threads/${thread.id}/voice-transcriptions?mode=send&selectionStart=0&selectionEnd=0&draftUpdatedAt=none`,
+      headers: {
+        ...headers,
+        "content-type": "audio/webm",
+        "x-codexnest-audio-duration-ms": "1000",
+      },
+      payload: Buffer.from("open-audio-2"),
+    });
+    expect(second.statusCode).toBe(202);
+    const secondJobId = second.json().id as string;
+    await vi.waitFor(() => expect(engine.data.voice?.[secondJobId]?.job.status).toBe("failed"));
+    expect(engine.data.voice?.[secondJobId]?.sendInput).toBeDefined();
+
+    const cancelRes = await app.inject({
+      method: "DELETE",
+      url: `/api/v1/threads/${thread.id}/voice-transcriptions`,
+      headers,
+    });
+    expect(cancelRes.statusCode).toBe(200);
+    expect(engine.data.voice?.[secondJobId]?.cancelled).toBe(true);
+    expect(engine.data.voice?.[secondJobId]?.sendInput).toBeUndefined();
+
+    // 3. Failed job with sendInput NOT in queue/receipts -> new POST create() retires it (no 409 deadlock)
+    sendSpy.mockRejectedValueOnce(new Error("Router rebooting again"));
+    const third = await app.inject({
+      method: "POST",
+      url: `/api/v1/threads/${thread.id}/voice-transcriptions?mode=send&selectionStart=0&selectionEnd=0&draftUpdatedAt=none`,
+      headers: {
+        ...headers,
+        "content-type": "audio/webm",
+        "x-codexnest-audio-duration-ms": "1000",
+      },
+      payload: Buffer.from("open-audio-3"),
+    });
+    expect(third.statusCode).toBe(202);
+    const thirdJobId = third.json().id as string;
+    await vi.waitFor(() => expect(engine.data.voice?.[thirdJobId]?.job.status).toBe("failed"));
+    expect(engine.data.voice?.[thirdJobId]?.sendInput).toBeDefined();
+
+    sendSpy.mockResolvedValueOnce({
+      id: "open-replacement",
+      threadId: thread.id,
+      text: "Голос распознан",
+      status: "queued",
+      createdAt: Date.now(),
+      deliveryMode: "steer",
+    });
+    const replacement = await app.inject({
+      method: "POST",
+      url: `/api/v1/threads/${thread.id}/voice-transcriptions?mode=send&selectionStart=0&selectionEnd=0&draftUpdatedAt=none`,
+      headers: {
+        ...headers,
+        "content-type": "audio/webm",
+        "x-codexnest-audio-duration-ms": "1000",
+      },
+      payload: Buffer.from("open-audio-4"),
+    });
+    expect(replacement.statusCode).toBe(202);
+    const replacementJobId = replacement.json().id as string;
+    expect(engine.data.voice?.[thirdJobId]?.cancelled).toBe(true);
+    expect(engine.data.voice?.[thirdJobId]?.sendInput).toBeUndefined();
+    await vi.waitFor(() => expect(engine.data.voice?.[replacementJobId]?.applied).toBe(true));
+
+    // 4. Failed job with sendInput THAT ACTUALLY reached queue/receipts -> cancel() and create() return 409
+    sendSpy.mockImplementationOnce(async (id, input) => {
+      const stored = engine.thread(id);
+      const msg = {
+        id: input.clientMessageId!,
+        threadId: id,
+        text: input.input,
+        status: "queued" as const,
+        createdAt: Date.now(),
+      };
+      stored.receipts[input.clientMessageId!] = {
+        fingerprint: "test",
+        nativeMessageId: "msg_native_voice",
+        status: "prepared",
+        message: msg,
+      };
+      stored.queue.push(msg);
+      throw new Error("Lost ack after enqueue");
+    });
+    const queued = await app.inject({
+      method: "POST",
+      url: `/api/v1/threads/${thread.id}/voice-transcriptions?mode=send&selectionStart=0&selectionEnd=0&draftUpdatedAt=none`,
+      headers: {
+        ...headers,
+        "content-type": "audio/webm",
+        "x-codexnest-audio-duration-ms": "1000",
+      },
+      payload: Buffer.from("open-audio-5"),
+    });
+    expect(queued.statusCode).toBe(202);
+    const queuedJobId = queued.json().id as string;
+    await vi.waitFor(() => expect(engine.data.voice?.[queuedJobId]?.job.status).toBe("failed"));
+
+    const blockedCancel = await app.inject({
+      method: "DELETE",
+      url: `/api/v1/threads/${thread.id}/voice-transcriptions`,
+      headers,
+    });
+    expect(blockedCancel.statusCode).toBe(409);
+    expect(blockedCancel.json().error.message).toBe(
+      "Voice input is already being queued; manage its message in the queue",
+    );
+
+    const blockedCreate = await app.inject({
+      method: "POST",
+      url: `/api/v1/threads/${thread.id}/voice-transcriptions?mode=send&selectionStart=0&selectionEnd=0&draftUpdatedAt=none`,
+      headers: {
+        ...headers,
+        "content-type": "audio/webm",
+        "x-codexnest-audio-duration-ms": "1000",
+      },
+      payload: Buffer.from("open-audio-6"),
+    });
+    expect(blockedCreate.statusCode).toBe(409);
+    expect(blockedCreate.json().error.message).toBe(
+      "Retry or reconcile the previous voice delivery before creating another",
+    );
+
+    // 5. Restart initialize() reconciles a failed record whose receipt was already accepted
+    const storedThread = engine.thread(thread.id);
+    storedThread.queue = [];
+    storedThread.receipts[`voice:${queuedJobId}`]!.status = "accepted";
+    await engine.save();
+    const appAfterRestart = await buildApp(engine);
+    cleanups.push(() => appAfterRestart.close());
+    await vi.waitFor(() => expect(engine.data.voice?.[queuedJobId]?.applied).toBe(true));
+    expect(engine.data.voice?.[queuedJobId]?.job.status).toBe("completed");
+    expect(engine.data.voice?.[queuedJobId]?.sendInput).toBeUndefined();
+  });
 });

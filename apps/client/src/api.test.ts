@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { ThreadDraft, UpdateThreadDraftRequest } from "@codexnest/protocol";
 
-import { ApiClient } from "./api";
+import { ApiClient, ApiClientError, isRetryableVoiceRecoveryError } from "./api";
 
 describe("ApiClient", () => {
   afterEach(() => {
@@ -495,6 +495,89 @@ describe("ApiClient", () => {
       new URL("https://codexnest.example/api/v1/threads/thread%2Fid/voice-transcriptions"),
       expect.objectContaining({ method: "DELETE" }),
     );
+  });
+
+  it("retries a failed voice transcription with encoded thread and job IDs", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(new Response(null, { status: 204 }));
+    vi.stubGlobal("fetch", fetchMock);
+    const api = new ApiClient({ baseUrl: "https://codexnest.example", token: "token" });
+
+    await api.retryVoiceTranscription("thread/id", "job/id");
+
+    expect(fetchMock).toHaveBeenCalledWith(
+      new URL(
+        "https://codexnest.example/api/v1/threads/thread%2Fid/voice-transcriptions/job%2Fid/retry",
+      ),
+      expect.objectContaining({ method: "POST" }),
+    );
+  });
+
+  it("uses a strict whitelist for retryable 409 voice recovery conflicts", () => {
+    expect(isRetryableVoiceRecoveryError(new ApiClientError("connection_failed", "Offline"))).toBe(
+      true,
+    );
+    expect(isRetryableVoiceRecoveryError(new ApiClientError("http_error", "Timeout", 408))).toBe(
+      true,
+    );
+    expect(isRetryableVoiceRecoveryError(new ApiClientError("http_error", "Too Early", 425))).toBe(
+      true,
+    );
+    expect(
+      isRetryableVoiceRecoveryError(new ApiClientError("http_error", "Rate limited", 429)),
+    ).toBe(true);
+    expect(
+      isRetryableVoiceRecoveryError(new ApiClientError("http_error", "Unavailable", 503)),
+    ).toBe(true);
+
+    expect(
+      isRetryableVoiceRecoveryError(
+        new ApiClientError(
+          "conflict",
+          "Voice transcription is already active in this session",
+          409,
+        ),
+      ),
+    ).toBe(true);
+    expect(
+      isRetryableVoiceRecoveryError(
+        new ApiClientError(
+          "conflict",
+          "A voice transcription is already active in this thread",
+          409,
+        ),
+      ),
+    ).toBe(true);
+    expect(
+      isRetryableVoiceRecoveryError(
+        new ApiClientError("conflict", "  Voice transcription queue is full  ", 409),
+      ),
+    ).toBe(true);
+
+    for (const error of [
+      new ApiClientError("draft_conflict", "Draft changed before the recording upload", 409),
+      new ApiClientError(
+        "draft_conflict",
+        "Voice transcription is already active in this session",
+        409,
+      ),
+      new ApiClientError("conflict", "Voice upload ID was reused for a different recording", 409),
+      new ApiClientError("conflict", "Voice upload id belongs to another thread", 409),
+      new ApiClientError(
+        "conflict",
+        "Retry or reconcile the previous voice delivery before creating another",
+        409,
+      ),
+      new ApiClientError(
+        "conflict",
+        "Voice input is already being queued; manage its message in the queue",
+        409,
+      ),
+      new ApiClientError("conflict", "Unexpected conflict", 409),
+      new ApiClientError("invalid_request", "Bad request", 400),
+      new Error("Generic error"),
+    ]) {
+      expect(isRetryableVoiceRecoveryError(error)).toBe(false);
+    }
   });
 
   it("reads semantic artifacts for an encoded thread without caching", async () => {

@@ -1738,6 +1738,8 @@ const ENGLISH: Record<string, string> = {
   "Отменить запись": "Discard recording",
   "Отменить обработку записи": "Cancel recording processing",
   "Не удалось отменить обработку записи": "Failed to cancel recording processing",
+  "Не удалось повторить обработку записи": "Failed to retry recording processing",
+  "Повторяем…": "Retrying…",
   "Отправить сейчас": "Send now",
   "Отправляем запись": "Uploading recording",
   "Отправляем запись — не закрывайте": "Uploading recording — do not close",
@@ -1944,6 +1946,34 @@ export function localizeKnownServerText(
     return language === "ru"
       ? "Сохранённая голосовая запись относится к другой сессии. Удалите её и запишите новую."
       : "This saved voice recording belongs to another session. Discard it and record a new one.";
+  }
+  if (value === "Voice input is already being queued; manage its message in the queue") {
+    return language === "ru"
+      ? "Голосовое сообщение уже добавляется в очередь. Управляйте им в очереди сообщений."
+      : "Voice input is already being queued; manage its message in the queue.";
+  }
+  if (value === "Retry or reconcile the previous voice delivery before creating another") {
+    return language === "ru"
+      ? "Сначала повторите или удалите предыдущую голосовую запись, прежде чем отправлять новую."
+      : "Retry or discard the previous voice delivery before sending another.";
+  }
+  if (value === "Voice transcription failed; the recording is saved for retry") {
+    return language === "ru"
+      ? "Не удалось распознать голосовое сообщение; запись сохранена — можно повторить."
+      : "Voice transcription failed; the recording is saved for retry.";
+  }
+  if (
+    value === "Voice recording is no longer available" ||
+    value === "Recording is no longer available"
+  ) {
+    return language === "ru"
+      ? "Голосовая запись больше недоступна."
+      : "Voice recording is no longer available.";
+  }
+  if (value === "Voice transcription failed") {
+    return language === "ru"
+      ? "Не удалось распознать голосовое сообщение."
+      : "Voice transcription failed.";
   }
   if (
     value === "The draft changed before voice upload" ||

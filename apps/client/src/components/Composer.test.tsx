@@ -18,6 +18,7 @@ import {
   formatSessionCost,
 } from "./Composer";
 import type { PendingAnnotation } from "../annotations";
+import { I18nProvider } from "../i18n";
 
 const connection = vi.hoisted(() => vi.fn());
 
@@ -2225,6 +2226,68 @@ describe("Composer", () => {
       />,
     );
     expect(screen.getByRole("button", { name: "Добавить в очередь" })).toBeEnabled();
+  });
+
+  it("renders Retry and Close buttons for a failed voice transcription banner and locks them while retrying", () => {
+    const onRetryTranscription = vi.fn();
+    const onDismissTranscriptionError = vi.fn();
+    const view = render(
+      <Composer
+        {...composerCards({
+          transcriptionError:
+            "Не удалось распознать голосовое сообщение; запись сохранена — можно повторить.",
+          onRetryTranscription,
+          onDismissTranscriptionError,
+        })}
+      />,
+    );
+
+    const alert = screen.getByRole("alert");
+    expect(alert).toHaveClass("voice-transcription-error");
+    const retry = within(alert).getByRole("button", { name: "Повторить" });
+    const dismiss = within(alert).getByRole("button", { name: "Закрыть" });
+    expect(retry).toBeEnabled();
+    expect(dismiss).toBeEnabled();
+
+    fireEvent.click(retry);
+    expect(onRetryTranscription).toHaveBeenCalledOnce();
+    fireEvent.click(dismiss);
+    expect(onDismissTranscriptionError).toHaveBeenCalledOnce();
+
+    view.rerender(
+      <Composer
+        {...composerCards({
+          transcriptionError:
+            "Не удалось распознать голосовое сообщение; запись сохранена — можно повторить.",
+          onRetryTranscription,
+          voiceRetryPending: true,
+          onDismissTranscriptionError,
+        })}
+      />,
+    );
+    expect(within(alert).getByRole("button", { name: "Повторяем…" })).toBeDisabled();
+    expect(within(alert).getByRole("button", { name: "Закрыть" })).toBeDisabled();
+
+    localStorage.setItem("codexnest.uiLanguage", "en");
+    try {
+      view.rerender(
+        <I18nProvider>
+          <Composer
+            {...composerCards({
+              transcriptionError: "Voice transcription failed; the recording is saved for retry.",
+              onRetryTranscription,
+              voiceRetryPending: false,
+              onDismissTranscriptionError,
+            })}
+          />
+        </I18nProvider>,
+      );
+      const englishAlert = screen.getByRole("alert");
+      expect(within(englishAlert).getByRole("button", { name: "Retry" })).toBeEnabled();
+      expect(within(englishAlert).getByRole("button", { name: "Close" })).toBeEnabled();
+    } finally {
+      localStorage.clear();
+    }
   });
 });
 

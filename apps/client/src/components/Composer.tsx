@@ -50,6 +50,7 @@ import {
   StopIcon,
   XIcon,
 } from "./Icons";
+import { ActionLabel } from "./ActionLabel";
 import { ImageViewer } from "./ImageViewer";
 import { ContextMeter } from "./ContextMeter";
 import { SettingsPicker } from "./SettingsPicker";
@@ -190,6 +191,8 @@ export function Composer({
   voiceCancellationPending = false,
   transcriptionStatus = null,
   transcriptionError = null,
+  onRetryTranscription,
+  voiceRetryPending = false,
   onDismissTranscriptionError,
   pendingVoiceRecordingIds = [],
   isVoiceRecordingPersisted,
@@ -265,6 +268,8 @@ export function Composer({
   voiceCancellationPending?: boolean;
   transcriptionStatus?: ComposerTranscriptionStatus | null;
   transcriptionError?: string | null;
+  onRetryTranscription?(): void;
+  voiceRetryPending?: boolean;
   onDismissTranscriptionError?(): void;
   pendingVoiceRecordingIds?: readonly string[];
   isVoiceRecordingPersisted?(id: string): boolean;
@@ -2070,17 +2075,38 @@ export function Composer({
             role="alert"
           >
             {voiceErrorBannerVisible && <MicrophoneIcon />}
-            <span>{composerError}</span>
-            {voiceTranscriptionErrorVisible && onDismissTranscriptionError && (
-              <button
-                type="button"
-                className="voice-transcription-error-dismiss"
-                aria-label={t("Закрыть")}
-                onClick={onDismissTranscriptionError}
-              >
-                ×
-              </button>
-            )}
+            <span className="voice-transcription-error-text">{composerError}</span>
+            {voiceTranscriptionErrorVisible &&
+              (onRetryTranscription || onDismissTranscriptionError) && (
+                <div className="voice-transcription-error-actions">
+                  {onRetryTranscription && (
+                    <button
+                      type="button"
+                      className="voice-transcription-error-retry"
+                      title={t("Повторить распознавание")}
+                      disabled={voiceRetryPending || voiceCancellationPending}
+                      onClick={onRetryTranscription}
+                    >
+                      <ActionLabel
+                        idle={t("Повторить")}
+                        busy={t("Повторяем…")}
+                        pending={voiceRetryPending}
+                      />
+                    </button>
+                  )}
+                  {onDismissTranscriptionError && (
+                    <button
+                      type="button"
+                      className="voice-transcription-error-dismiss"
+                      aria-label={t("Закрыть")}
+                      disabled={voiceRetryPending || voiceCancellationPending}
+                      onClick={onDismissTranscriptionError}
+                    >
+                      ×
+                    </button>
+                  )}
+                </div>
+              )}
           </div>
         )}
         {creating && projects.length === 0 && (

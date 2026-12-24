@@ -18,7 +18,7 @@ import {
   type UpdateTranscriptionSettingsRequest,
   type VoiceTranscriptionJob,
 } from "@codexnest/protocol";
-import { AppError, blankDraft, type Engine } from "./engine";
+import { AppError, blankDraft, type Engine, type StoredThread } from "./engine";
 
 export const MAX_TRANSCRIPTION_BYTES = 24 * 1024 * 1024;
 export const MAX_RECORDING_SECONDS = 300;
@@ -472,9 +472,31 @@ export class OpenVoiceJobs {
             delete record.sendInput;
             continue;
           }
-          if (!this.engine.data.threads[record.job.threadId]) {
+          const thread = this.engine.data.threads[record.job.threadId];
+          if (!thread) {
             record.cancelled = true;
             delete record.sendInput;
+            continue;
+          }
+          if (
+            record.sendInput &&
+            (record.job.status === "failed" || record.job.status === "applying") &&
+            this.hasDeliveredVoiceMessage(
+              record.job.threadId,
+              thread,
+              record.sendInput.clientMessageId,
+            )
+          ) {
+            record.applied = true;
+            record.job.status = "completed";
+            record.job.error = null;
+            delete record.sendInput;
+            if (
+              record.sendDraftUpdatedAt !== undefined &&
+              (thread.draft?.updatedAt ?? null) === record.sendDraftUpdatedAt
+            ) {
+              thread.draft = null;
+            }
             continue;
           }
           if (record.job.status === "transcribing") {
@@ -644,7 +666,14 @@ export class OpenVoiceJobs {
                     "Voice transcription is already active in this session",
                     409,
                   );
-                if (value.sendInput)
+                if (
+                  value.sendInput &&
+                  this.hasQueuedOrDeliveredVoiceMessage(
+                    threadId,
+                    thread,
+                    value.sendInput.clientMessageId,
+                  )
+                )
                   throw new AppError(
                     "conflict",
                     "Retry or reconcile the previous voice delivery before creating another",
@@ -687,10 +716,22 @@ export class OpenVoiceJobs {
   async cancel(threadId: string): Promise<void> {
     const cancelled: StoredVoice[] = [];
     await this.engine.mutateVoice((voiceMap) => {
+      const thread = this.engine.data.threads[threadId];
       const current = Object.values(voiceMap).filter(
         (record) => record.job.threadId === threadId && !record.cancelled && !record.applied,
       );
-      if (current.some((record) => Boolean(record.sendInput)))
+      if (
+        current.some(
+          (record) =>
+            Boolean(record.sendInput) &&
+            (record.job.status === "applying" ||
+              this.hasQueuedOrDeliveredVoiceMessage(
+                threadId,
+                thread,
+                record.sendInput?.clientMessageId,
+              )),
+        )
+      )
         throw new AppError(
           "conflict",
           "Voice input is already being queued; manage its message in the queue",
@@ -745,6 +786,40 @@ export class OpenVoiceJobs {
         }
       }
     });
+  }
+
+  private hasDeliveredVoiceMessage(
+    threadId: string,
+    thread: StoredThread | undefined,
+    clientMessageId: string | undefined,
+  ): boolean {
+    if (!thread || !clientMessageId) return false;
+    const receipt =
+      thread.receipts && Object.hasOwn(thread.receipts, clientMessageId)
+        ? thread.receipts[clientMessageId]
+        : undefined;
+    if (receipt?.status === "accepted") return true;
+    return this.engine
+      .detail(threadId)
+      .turns.some((turn) =>
+        turn.items.some(
+          (item) =>
+            item.type === "userMessage" &&
+            (item.id === clientMessageId ||
+              (receipt !== undefined && item.id === receipt.nativeMessageId)),
+        ),
+      );
+  }
+
+  private hasQueuedOrDeliveredVoiceMessage(
+    threadId: string,
+    thread: StoredThread | undefined,
+    clientMessageId: string | undefined,
+  ): boolean {
+    if (!thread || !clientMessageId) return false;
+    if (thread.receipts && Object.hasOwn(thread.receipts, clientMessageId)) return true;
+    if (thread.queue.some((message) => message.id === clientMessageId)) return true;
+    return this.hasDeliveredVoiceMessage(threadId, thread, clientMessageId);
   }
 
   private records(): StoredVoice[] {

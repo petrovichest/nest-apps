@@ -5517,13 +5517,41 @@ button.composer-card-filter:active {
 .composer-error.voice-transcription-error {
   box-sizing: border-box;
   display: flex;
+  flex-wrap: wrap;
   align-items: flex-start;
-  gap: var(--space-2);
+  gap: var(--space-1-5) var(--space-2);
   padding: var(--space-2) var(--space-2-5);
   border: 1px solid color-mix(in srgb, var(--danger) 28%, var(--line));
   border-radius: var(--radius-md);
   background: var(--danger-soft);
   line-height: 1.4;
+}
+
+.voice-transcription-error-text {
+  flex: 1 1 140px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.voice-transcription-error-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  flex: 0 0 auto;
+  margin-left: auto;
+}
+
+.voice-transcription-error-retry {
+  min-height: 28px;
+  padding: var(--space-1) var(--space-2-5);
+  border: 1px solid transparent;
+  border-radius: 999px;
+  background: transparent;
+  color: inherit;
+  font-size: var(--text-small);
+  font-weight: var(--weight-regular);
+  line-height: 1;
+  white-space: nowrap;
 }
 
 .voice-transcription-error-dismiss {
@@ -5534,18 +5562,22 @@ button.composer-card-filter:active {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  margin-left: auto;
   padding: 0;
-  border: 0;
+  border: 1px solid transparent;
   border-radius: 999px;
-  background: none;
+  background: transparent;
   color: inherit;
   font-size: var(--text-section);
+  font-weight: var(--weight-regular);
   line-height: 1;
   cursor: pointer;
 }
 
 @media (pointer: coarse) {
+  .voice-transcription-error-retry {
+    min-height: 32px;
+  }
+
   .voice-transcription-error-dismiss {
     width: 32px;
     height: 32px;

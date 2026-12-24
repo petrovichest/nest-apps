@@ -10284,7 +10284,11 @@ describe("Activity", () => {
       context.pendingVoiceRecordingErrors = {};
       context.pendingVoiceRecordingRetrying = { thread: "retrying" };
       rejectRetry(
-        new ApiClientError("conflict", "Another voice transcription is already running", 409),
+        new ApiClientError(
+          "conflict",
+          "Voice transcription is already active in this session",
+          409,
+        ),
       );
       await Promise.resolve();
     });
@@ -10298,6 +10302,50 @@ describe("Activity", () => {
       screen.queryByRole("button", { name: "Повторить сохранённую запись" }),
     ).not.toBeInTheDocument();
   });
+
+  it.each([
+    [
+      "Retry or reconcile the previous voice delivery before creating another",
+      "Сначала повторите или удалите предыдущую голосовую запись, прежде чем отправлять новую.",
+    ],
+    ["Unexpected server conflict", "Unexpected server conflict"],
+  ])(
+    "shows error and manual recovery buttons instead of background spinner on non-whitelisted 409: %s",
+    async (serverMessage, expectedText) => {
+      const api = threadApi();
+      const context = mockThreadConnection(api, summary);
+      context.pendingVoiceRecordingThreadIds = ["thread"];
+      context.pendingVoiceRecordingIds = ["stuck-rec"];
+      context.pendingVoiceRecordingErrors = { thread: "The draft changed before voice upload" };
+      context.pendingVoiceRecordingRetrying = {};
+      let rejectRetry!: (error: unknown) => void;
+      context.retryPendingVoiceRecording.mockImplementation(
+        () =>
+          new Promise<void>((_resolve, reject) => {
+            rejectRetry = reject;
+          }),
+      );
+
+      const view = render(voiceThreadRoute());
+      fireEvent.click(await screen.findByRole("button", { name: "Повторить сохранённую запись" }));
+      await waitFor(() => expect(context.retryPendingVoiceRecording).toHaveBeenCalledOnce());
+
+      await act(async () => {
+        context.pendingVoiceRecordingErrors = { thread: serverMessage };
+        context.pendingVoiceRecordingRetrying = {};
+        rejectRetry(new ApiClientError("conflict", serverMessage, 409));
+        await Promise.resolve();
+      });
+      view.rerender(voiceThreadRoute());
+
+      expect(await screen.findByRole("alert")).toHaveTextContent(expectedText);
+      expect(
+        screen.queryByText("Голосовое сообщение сохранено — отправляем в фоне"),
+      ).not.toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Повторить сохранённую запись" })).toBeEnabled();
+      expect(screen.getByRole("button", { name: "Удалить запись" })).toBeEnabled();
+    },
+  );
 
   it("isolates voiceRecoveryPending, voiceDiscardPending, and voiceRecoveryError per thread across navigation", async () => {
     const api = threadApi();
@@ -11239,6 +11287,66 @@ describe("Activity", () => {
       "readonly",
     );
     expect(screen.getByRole("button", { name: "Начать запись" })).toBeEnabled();
+    expect(within(alert).queryByRole("button", { name: "Повторить" })).toBeNull();
+    expect(within(alert).getByRole("button", { name: "Закрыть" })).toBeEnabled();
+  });
+
+  it("retries a failed server voice job in chat on non-Codex providers with pending lock", async () => {
+    const originalIsCodex = application.isCodex;
+    application.isCodex = false;
+    try {
+      const api = threadApi();
+      let resolveRetry!: () => void;
+      api.retryVoiceTranscription.mockImplementation(
+        () =>
+          new Promise<void>((resolve) => {
+            resolveRetry = resolve;
+          }),
+      );
+      const context = mockThreadConnection(api, summary);
+      context.state.snapshot.voiceTranscriptions = [
+        {
+          id: "voice-failed",
+          threadId: "thread",
+          mode: "send",
+          status: "failed",
+          createdAt: Date.now(),
+          startedAt: Date.now(),
+          audioDurationMs: 2_000,
+          estimatedTotalSeconds: null,
+          error: "Voice transcription failed; the recording is saved for retry",
+        },
+      ];
+      render(voiceThreadRoute());
+
+      const alert = await screen.findByRole("alert");
+      expect(alert).toHaveClass("voice-transcription-error");
+      expect(alert).toHaveTextContent(
+        "Не удалось распознать голосовое сообщение; запись сохранена — можно повторить.",
+      );
+      const retryButton = within(alert).getByRole("button", { name: "Повторить" });
+      const dismissButton = within(alert).getByRole("button", { name: "Закрыть" });
+      expect(retryButton).toBeEnabled();
+      expect(dismissButton).toBeEnabled();
+
+      fireEvent.click(retryButton);
+      await waitFor(() =>
+        expect(api.retryVoiceTranscription).toHaveBeenCalledWith("thread", "voice-failed"),
+      );
+      expect(within(alert).getByRole("button", { name: "Повторяем…" })).toBeDisabled();
+      expect(dismissButton).toBeDisabled();
+
+      await act(async () => {
+        resolveRetry();
+        await Promise.resolve();
+      });
+      await waitFor(() =>
+        expect(within(alert).getByRole("button", { name: "Повторить" })).toBeEnabled(),
+      );
+      expect(dismissButton).toBeEnabled();
+    } finally {
+      application.isCodex = originalIsCodex;
+    }
   });
 
   it("refreshes the draft after a background transcription completes", async () => {
@@ -11856,6 +11964,7 @@ function threadApi() {
       error: null,
     }),
     cancelVoiceTranscription: vi.fn().mockResolvedValue(undefined),
+    retryVoiceTranscription: vi.fn().mockResolvedValue(undefined),
   };
 }
 

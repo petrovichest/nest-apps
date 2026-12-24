@@ -262,11 +262,15 @@ export class ApiClient {
     );
   }
 
-  retryUserInputRecording(threadId: string, jobId: string): Promise<void> {
+  retryVoiceTranscription(threadId: string, jobId: string): Promise<void> {
     return this.request(
       `/api/v1/threads/${encodeURIComponent(threadId)}/voice-transcriptions/${encodeURIComponent(jobId)}/retry`,
       { method: "POST" },
     );
+  }
+
+  retryUserInputRecording(threadId: string, jobId: string): Promise<void> {
+    return this.retryVoiceTranscription(threadId, jobId);
   }
 
   readCodexRateLimits(): Promise<CodexRateLimitsResponse> {
@@ -1467,23 +1471,20 @@ export function isRetryableApiError(error: unknown): boolean {
   );
 }
 
-function isPermanentVoiceUploadConflict(error: ApiClientError): boolean {
-  if (error.status !== 409) return false;
-  if (error.code === "draft_conflict") return true;
-  const message = error.message.trim().toLowerCase();
-  return (
-    message === "voice upload id was reused for a different recording" ||
-    message === "voice upload id belongs to another thread"
-  );
+const RETRYABLE_VOICE_CONFLICT_MESSAGES = new Set([
+  "voice transcription is already active in this session",
+  "a voice transcription is already active in this thread",
+  "voice transcription queue is full",
+]);
+
+function isTemporaryVoiceUploadConflict(error: ApiClientError): boolean {
+  if (error.status !== 409 || error.code === "draft_conflict") return false;
+  return RETRYABLE_VOICE_CONFLICT_MESSAGES.has(error.message.trim().toLowerCase());
 }
 
 export function isRetryableVoiceRecoveryError(error: unknown): boolean {
   if (isRetryableApiError(error)) return true;
-  return (
-    error instanceof ApiClientError &&
-    error.status === 409 &&
-    !isPermanentVoiceUploadConflict(error)
-  );
+  return error instanceof ApiClientError && isTemporaryVoiceUploadConflict(error);
 }
 
 function normalizeVoiceTranscriptionResponse(

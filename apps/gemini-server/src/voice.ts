@@ -18,7 +18,7 @@ import {
   type UpdateTranscriptionSettingsRequest,
   type VoiceTranscriptionJob,
 } from "@codexnest/protocol";
-import { AppError, blankDraft, type Engine } from "./engine";
+import { AppError, blankDraft, type Engine, type StoredThread } from "./engine";
 import type { GeminiPrompt } from "./title";
 
 export const MAX_TRANSCRIPTION_BYTES = 24 * 1024 * 1024;
@@ -461,15 +461,35 @@ export class GeminiVoiceJobs {
     this.initialization ??= (async () => {
       await mkdir(this.directory, { recursive: true, mode: 0o700 });
       await chmod(this.directory, 0o700);
+      const clearedDraftThreads = new Set<string>();
       await this.engine.mutateVoice((voiceMap) => {
         for (const record of Object.values(voiceMap)) {
           if (record.cancelled || record.applied) {
             delete record.sendInput;
             continue;
           }
-          if (!this.engine.data.threads[record.job.threadId]) {
+          const thread = this.engine.data.threads[record.job.threadId];
+          if (!thread) {
             record.cancelled = true;
             delete record.sendInput;
+            continue;
+          }
+          if (
+            record.sendInput &&
+            (record.job.status === "failed" || record.job.status === "applying") &&
+            hasDeliveredVoiceTurn(thread, record.sendInput.clientMessageId)
+          ) {
+            record.applied = true;
+            record.job.status = "completed";
+            record.job.error = null;
+            delete record.sendInput;
+            if (
+              record.sendDraftUpdatedAt !== undefined &&
+              (thread.detail.draft?.updatedAt ?? null) === record.sendDraftUpdatedAt
+            ) {
+              thread.detail.draft = null;
+              clearedDraftThreads.add(record.job.threadId);
+            }
             continue;
           }
           if (record.job.status === "transcribing") {
@@ -479,6 +499,9 @@ export class GeminiVoiceJobs {
           }
         }
       });
+      for (const threadId of clearedDraftThreads) {
+        await this.engine.saveThread(threadId);
+      }
       for (const record of this.records()) {
         if (record.cancelled || record.applied) await this.removeAudio(record);
       }
@@ -639,7 +662,10 @@ export class GeminiVoiceJobs {
                     "Voice transcription is already active in this session",
                     409,
                   );
-                if (value.sendInput)
+                if (
+                  value.sendInput &&
+                  hasQueuedOrDeliveredVoiceMessage(thread, value.sendInput.clientMessageId)
+                )
                   throw new AppError(
                     "conflict",
                     "Retry or reconcile the previous voice delivery before creating another",
@@ -682,10 +708,18 @@ export class GeminiVoiceJobs {
   async cancel(threadId: string): Promise<void> {
     const cancelled: StoredVoice[] = [];
     await this.engine.mutateVoice((voiceMap) => {
+      const thread = this.engine.data.threads[threadId];
       const current = Object.values(voiceMap).filter(
         (record) => record.job.threadId === threadId && !record.cancelled && !record.applied,
       );
-      if (current.some((record) => Boolean(record.sendInput)))
+      if (
+        current.some(
+          (record) =>
+            Boolean(record.sendInput) &&
+            (record.job.status === "applying" ||
+              hasQueuedOrDeliveredVoiceMessage(thread, record.sendInput?.clientMessageId)),
+        )
+      )
         throw new AppError(
           "conflict",
           "Voice input is already being queued; manage its message in the queue",
@@ -981,6 +1015,26 @@ export class GeminiVoiceJobs {
       throw error;
     }
   }
+}
+
+function hasDeliveredVoiceTurn(
+  thread: StoredThread | undefined,
+  clientMessageId: string | undefined,
+): boolean {
+  if (!thread || !clientMessageId) return false;
+  return thread.detail.turns.some((turn) =>
+    turn.items.some((item) => item.type === "userMessage" && item.id === clientMessageId),
+  );
+}
+
+function hasQueuedOrDeliveredVoiceMessage(
+  thread: StoredThread | undefined,
+  clientMessageId: string | undefined,
+): boolean {
+  if (!thread || !clientMessageId) return false;
+  if (thread.receipts && Object.hasOwn(thread.receipts, clientMessageId)) return true;
+  if (thread.detail.queuedMessages.some((message) => message.id === clientMessageId)) return true;
+  return hasDeliveredVoiceTurn(thread, clientMessageId);
 }
 
 function validateSettings(patch: Partial<VoiceSettings>, previous: VoiceSettings): VoiceSettings {

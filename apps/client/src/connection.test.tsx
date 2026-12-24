@@ -1882,7 +1882,10 @@ describe("ConnectionProvider", () => {
   it.each([
     "Voice upload ID was reused for a different recording",
     "Voice upload id belongs to another thread",
-  ])("does not auto-retry permanent upload ID 409 conflict: %s", async (message) => {
+    "Retry or reconcile the previous voice delivery before creating another",
+    "Voice input is already being queued; manage its message in the queue",
+    "Unexpected voice conflict",
+  ])("does not auto-retry non-whitelisted 409 conflict: %s", async (message) => {
     listPendingVoiceRecordings.mockResolvedValue([
       {
         id: "reused-recording",
@@ -1925,10 +1928,14 @@ describe("ConnectionProvider", () => {
     expect(fetchMock).toHaveBeenCalledOnce();
     expect(controls!.pendingVoiceRecordingThreadIds).toEqual(["thread"]);
     expect(controls!.pendingVoiceRecordingErrors).toEqual({ thread: message });
+    expect(controls!.pendingVoiceRecordingRetrying).toEqual({});
     view.unmount();
   });
 
-  it("still auto-retries temporary 409 conflicts during background voice recovery", async () => {
+  it.each([
+    "Voice transcription is already active in this session",
+    "Voice transcription queue is full",
+  ])("still auto-retries whitelisted temporary 409 conflict: %s", async (message) => {
     listPendingVoiceRecordings.mockResolvedValue([
       {
         id: "queued-conflict-recording",
@@ -1955,7 +1962,7 @@ describe("ConnectionProvider", () => {
           JSON.stringify({
             error: {
               code: "conflict",
-              message: "Voice transcription is already active in this session",
+              message,
             },
           }),
           { status: 409 },
