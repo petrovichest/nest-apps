@@ -96,7 +96,12 @@ import {
 } from "../annotations";
 import { copyMarkdown, copyText } from "../clipboard";
 import { useConnection } from "../connection";
-import { type ApiClient, ApiClientError, isRetryableApiError } from "../api";
+import {
+  type ApiClient,
+  ApiClientError,
+  isRetryableApiError,
+  isRetryableVoiceRecoveryError,
+} from "../api";
 import { openDownloadUrl } from "../downloads";
 import { forkOperationsFromSnapshot } from "../forks";
 import { localizeKnownServerText, type Translate, useI18n } from "../i18n";
@@ -1109,18 +1114,33 @@ export function ThreadPage({
   );
   const localVoiceJobIdsRef = useRef(new Set<string>());
   const [voiceCancellationPending, setVoiceCancellationPending] = useState(false);
-  const [voiceRecoveryPending, setVoiceRecoveryPending] = useState(false);
-  const [voiceDiscardPending, setVoiceDiscardPending] = useState(false);
-  const [voiceRecoveryError, setVoiceRecoveryError] = useState<string | null>(null);
+  const [voiceRecoveryPendingThreads, setVoiceRecoveryPendingThreads] = useState<
+    Record<string, boolean>
+  >({});
+  const [voiceDiscardPendingThreads, setVoiceDiscardPendingThreads] = useState<
+    Record<string, boolean>
+  >({});
+  const [voiceRecoveryErrors, setVoiceRecoveryErrors] = useState<Record<string, string>>({});
+  const voiceRecoveryPending = Boolean(threadId && voiceRecoveryPendingThreads[threadId]);
+  const voiceDiscardPending = Boolean(threadId && voiceDiscardPendingThreads[threadId]);
+  const voiceRecoveryError = (threadId && voiceRecoveryErrors[threadId]) || null;
   const hasPendingVoiceRecording = Boolean(
     threadId && pendingVoiceRecordingThreadIds.includes(threadId),
   );
   useEffect(() => {
-    setVoiceRecoveryError(null);
-  }, [threadId]);
-  useEffect(() => {
-    if (!hasPendingVoiceRecording) setVoiceRecoveryError(null);
-  }, [hasPendingVoiceRecording]);
+    setVoiceRecoveryErrors((current) => {
+      let changed = false;
+      const next: Record<string, string> = {};
+      for (const [id, message] of Object.entries(current)) {
+        if (pendingVoiceRecordingThreadIds.includes(id)) {
+          next[id] = message;
+        } else {
+          changed = true;
+        }
+      }
+      return changed ? next : current;
+    });
+  }, [pendingVoiceRecordingThreadIds]);
   const [transcriptionElapsedSeconds, setTranscriptionElapsedSeconds] = useState(0);
   const handledVoiceRemovalsRef = useRef(new Set<string>());
   const [renaming, setRenaming] = useState(false);
@@ -5876,8 +5896,15 @@ export function ThreadPage({
     canUseBackgroundVoice && hasPendingVoiceRecording && !isAutoRetryingVoiceRecording;
 
   async function retryRecoveredVoiceRecording(): Promise<void> {
-    if (!canUseBackgroundVoice || voiceRecoveryPending || voiceDiscardPending) return;
     const targetThreadId = threadId;
+    if (
+      !canUseBackgroundVoice ||
+      !targetThreadId ||
+      voiceRecoveryPendingThreads[targetThreadId] ||
+      voiceDiscardPendingThreads[targetThreadId]
+    ) {
+      return;
+    }
     const retryMode = backgroundVoiceMode;
     const voiceDismissedAttentionIds =
       application.supportsSteering &&
@@ -5906,9 +5933,14 @@ export function ThreadPage({
         },
       }));
     }
-    setVoiceRecoveryPending(true);
-    setError(null);
-    setVoiceRecoveryError(null);
+    setVoiceRecoveryPendingThreads((current) => ({ ...current, [targetThreadId]: true }));
+    if (activeThreadIdRef.current === targetThreadId) setError(null);
+    setVoiceRecoveryErrors((current) => {
+      if (!(targetThreadId in current)) return current;
+      const next = { ...current };
+      delete next[targetThreadId];
+      return next;
+    });
     try {
       await draftSaveChainRef.current.catch(() => undefined);
       const draft = structuredClone(currentComposerDraft(targetThreadId));
@@ -5945,25 +5977,42 @@ export function ThreadPage({
           return next;
         });
       }
-      if (!isRetryableApiError(caught)) {
-        setVoiceRecoveryError(
+      if (!isRetryableVoiceRecoveryError(caught)) {
+        const message =
           caught instanceof Error && caught.message.trim()
             ? caught.message
-            : "Не удалось отправить запись на сервер",
-        );
+            : "Не удалось отправить запись на сервер";
+        setVoiceRecoveryErrors((current) => ({ ...current, [targetThreadId]: message }));
       }
     } finally {
       activeVoiceUploadThreadsRef.current.delete(targetThreadId);
-      setVoiceRecoveryPending(false);
+      setVoiceRecoveryPendingThreads((current) => {
+        if (!(targetThreadId in current)) return current;
+        const next = { ...current };
+        delete next[targetThreadId];
+        return next;
+      });
     }
   }
 
   async function discardRecoveredVoiceRecording(): Promise<void> {
-    if (!canUseBackgroundVoice || voiceRecoveryPending || voiceDiscardPending) return;
     const targetThreadId = threadId;
-    setVoiceDiscardPending(true);
-    setError(null);
-    setVoiceRecoveryError(null);
+    if (
+      !canUseBackgroundVoice ||
+      !targetThreadId ||
+      voiceRecoveryPendingThreads[targetThreadId] ||
+      voiceDiscardPendingThreads[targetThreadId]
+    ) {
+      return;
+    }
+    setVoiceDiscardPendingThreads((current) => ({ ...current, [targetThreadId]: true }));
+    if (activeThreadIdRef.current === targetThreadId) setError(null);
+    setVoiceRecoveryErrors((current) => {
+      if (!(targetThreadId in current)) return current;
+      const next = { ...current };
+      delete next[targetThreadId];
+      return next;
+    });
     try {
       await discardPendingVoiceRecording(targetThreadId);
       updateVoiceAttentionDismissals((current) => {
@@ -5973,13 +6022,18 @@ export function ThreadPage({
         return next;
       });
     } catch (caught) {
-      setVoiceRecoveryError(
+      const message =
         caught instanceof Error && caught.message.trim()
           ? caught.message
-          : "Не удалось удалить сохранённую запись",
-      );
+          : "Не удалось удалить сохранённую запись";
+      setVoiceRecoveryErrors((current) => ({ ...current, [targetThreadId]: message }));
     } finally {
-      setVoiceDiscardPending(false);
+      setVoiceDiscardPendingThreads((current) => {
+        if (!(targetThreadId in current)) return current;
+        const next = { ...current };
+        delete next[targetThreadId];
+        return next;
+      });
     }
   }
 

@@ -88,6 +88,18 @@ describe("interface localization", () => {
     expect(localizeKnownServerText("en", "Draft changed before the recording upload")).toBe(
       "The draft changed before voice upload; your saved recording was not lost. Retry recovery.",
     );
+    expect(localizeKnownServerText("ru", "Draft changed on another device")).toBe(
+      "Черновик изменился; сохранённая запись не была потеряна. Повторите восстановление.",
+    );
+    expect(localizeKnownServerText("en", "Draft changed on another device")).toBe(
+      "The draft changed before voice upload; your saved recording was not lost. Retry recovery.",
+    );
+    expect(localizeKnownServerText("ru", "Черновик изменился на другом устройстве.")).toBe(
+      "Черновик изменился; сохранённая запись не была потеряна. Повторите восстановление.",
+    );
+    expect(localizeKnownServerText("en", "Черновик изменился на другом устройстве.")).toBe(
+      "The draft changed before voice upload; your saved recording was not lost. Retry recovery.",
+    );
     expect(translate("en", "Удалить запись")).toBe("Discard recording");
     expect(translate("en", "Удалить сохранённую запись")).toBe("Discard saved recording");
     expect(translate("en", "Не удалось удалить сохранённую запись")).toBe(

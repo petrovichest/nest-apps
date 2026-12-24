@@ -1467,6 +1467,25 @@ export function isRetryableApiError(error: unknown): boolean {
   );
 }
 
+function isPermanentVoiceUploadConflict(error: ApiClientError): boolean {
+  if (error.status !== 409) return false;
+  if (error.code === "draft_conflict") return true;
+  const message = error.message.trim().toLowerCase();
+  return (
+    message === "voice upload id was reused for a different recording" ||
+    message === "voice upload id belongs to another thread"
+  );
+}
+
+export function isRetryableVoiceRecoveryError(error: unknown): boolean {
+  if (isRetryableApiError(error)) return true;
+  return (
+    error instanceof ApiClientError &&
+    error.status === 409 &&
+    !isPermanentVoiceUploadConflict(error)
+  );
+}
+
 function normalizeVoiceTranscriptionResponse(
   response: VoiceTranscriptionJob | { job?: VoiceTranscriptionJob | null } | null | undefined,
 ): VoiceTranscriptionJob | null {

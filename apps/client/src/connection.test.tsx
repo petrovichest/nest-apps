@@ -1217,6 +1217,144 @@ describe("ConnectionProvider", () => {
     view.unmount();
   });
 
+  it("keeps offline retry status stable without flickering while a background backoff attempt is in flight", async () => {
+    vi.useFakeTimers();
+    let stored: PendingVoiceRecording[] = [];
+    listPendingVoiceRecordings.mockImplementation(async () => stored);
+    loadPendingVoiceRecording.mockImplementation(
+      async (id: string) => stored.find((item) => item.id === id) ?? null,
+    );
+    putPendingVoiceRecording.mockImplementation(async (recording: PendingVoiceRecording) => {
+      stored = [...stored.filter((item) => item.id !== recording.id), recording];
+      return true;
+    });
+    deletePendingVoiceRecording.mockImplementation(async (id: string) => {
+      stored = stored.filter((item) => item.id !== id);
+    });
+    let rejectSecondAttempt!: (error: Error) => void;
+    const fetchMock = vi
+      .fn()
+      .mockRejectedValueOnce(new TypeError("Failed to fetch"))
+      .mockImplementationOnce(
+        () =>
+          new Promise<Response>((_resolve, reject) => {
+            rejectSecondAttempt = reject;
+          }),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+    vi.stubGlobal("WebSocket", FakeWebSocket);
+    const observedStatuses: Array<string | undefined> = [];
+    let controls: ReturnType<typeof useConnection> | undefined;
+
+    function StatusProbe() {
+      const conn = useConnection();
+      controls = conn;
+      observedStatuses.push(conn.pendingVoiceRecordingRetrying?.thread);
+      return null;
+    }
+
+    const view = render(
+      <ConnectionProvider settings={{ baseUrl: "https://codexnest.example", token: "token" }}>
+        <StatusProbe />
+      </ConnectionProvider>,
+    );
+
+    await act(async () => {
+      await expect(
+        controls!.queueVoiceRecording({
+          id: "voice-offline-stable",
+          threadId: "thread",
+          audio: new Blob(["audio"], { type: "audio/webm" }),
+          durationMs: 1_000,
+          mode: "send",
+          selectionStart: 0,
+          selectionEnd: 0,
+          draftUpdatedAt: 10,
+          serverDraftUpdatedAt: 10,
+          draft: { input: "", images: [], goalMode: false, annotations: [] },
+        }),
+      ).rejects.toThrow();
+    });
+
+    expect(controls!.pendingVoiceRecordingRetrying).toEqual({ thread: "offline" });
+    observedStatuses.length = 0;
+
+    // Advance into the in-flight second backoff attempt: status must remain "offline", never flicker to "retrying".
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1_300);
+    });
+    expect(rejectSecondAttempt).toBeTypeOf("function");
+    expect(controls!.pendingVoiceRecordingRetrying).toEqual({ thread: "offline" });
+    expect(observedStatuses.every((status) => status === "offline")).toBe(true);
+
+    await act(async () => {
+      rejectSecondAttempt(new TypeError("Failed to fetch"));
+      await Promise.resolve();
+    });
+    expect(controls!.pendingVoiceRecordingRetrying).toEqual({ thread: "offline" });
+    expect(observedStatuses.every((status) => status === "offline")).toBe(true);
+    view.unmount();
+  });
+
+  it.each(["Draft changed on another device", "Черновик изменился на другом устройстве."])(
+    "rebases directly on manual retry when persisted conflict message is %s",
+    async (conflictMessage) => {
+      const conflicted: PendingVoiceRecording = {
+        id: "legacy-conflict",
+        connectionKey: "saved-connection",
+        threadId: "thread",
+        audio: new Blob(["audio"], { type: "audio/webm" }),
+        durationMs: 1_000,
+        mode: "draft",
+        selectionStart: 0,
+        selectionEnd: 0,
+        draftUpdatedAt: 10,
+        draft: { input: "Старый", images: [], goalMode: false, annotations: [] },
+        localDraftUpdatedAt: 1,
+        createdAt: 1,
+        attempts: 1,
+        lastError: conflictMessage,
+      };
+      // Mount with empty list so initial mount does not auto-upload, then return the persisted conflict on manual retry.
+      listPendingVoiceRecordings.mockResolvedValueOnce([]).mockResolvedValue([conflicted]);
+      const fetchMock = vi
+        .fn()
+        .mockResolvedValueOnce(Response.json({ updatedAt: 21 }))
+        .mockResolvedValueOnce(new Response(null, { status: 204 }));
+      vi.stubGlobal("fetch", fetchMock);
+      vi.stubGlobal("WebSocket", FakeWebSocket);
+      let controls: ReturnType<typeof useConnection> | undefined;
+
+      const view = render(
+        <ConnectionProvider settings={{ baseUrl: "https://codexnest.example", token: "token" }}>
+          <ConnectionProbe
+            onConnection={(value) => {
+              controls = value;
+            }}
+          />
+        </ConnectionProvider>,
+      );
+
+      await act(async () => {
+        await controls!.retryPendingVoiceRecording({
+          threadId: "thread",
+          mode: "draft",
+          draft: { input: "Новый", images: [], goalMode: false, annotations: [] },
+          draftUpdatedAt: 20,
+        });
+      });
+
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect(fetchMock.mock.calls[0]?.[0]).toEqual(
+        new URL(
+          "https://codexnest.example/api/v1/threads/thread/draft?expectedUpdatedAt=20&response=meta",
+        ),
+      );
+      expect(deletePendingVoiceRecording).toHaveBeenCalledWith("legacy-conflict");
+      view.unmount();
+    },
+  );
+
   it("syncs saved draft into client state when uploadVoiceRecording updates the server draft", async () => {
     const draft = {
       input: "Фото с комментарием",

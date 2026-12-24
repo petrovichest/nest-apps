@@ -26,7 +26,13 @@ import {
   type UpdateUserInputDraftRequest,
 } from "@codexnest/protocol";
 
-import { ApiClient, ApiClientError, isRetryableApiError } from "./api";
+import {
+  ApiClient,
+  ApiClientError,
+  isRetryableApiError,
+  isRetryableVoiceRecoveryError,
+} from "./api";
+export { isRetryableVoiceRecoveryError };
 import { BrowserNotificationTracker } from "./browser-notifications";
 import { draftHasContent, sameDraftContent } from "./composer-draft";
 import { translate, useI18n } from "./i18n";
@@ -1091,7 +1097,15 @@ export function ConnectionProvider({
       if (existing) return existing;
       const operation = (async () => {
         let latestPrepared = recording;
-        trackPendingVoiceRecording({ ...recording, lastError: null, lastErrorCode: null });
+        const preserveRetryState = recoveredVoiceRecordingIds.current.has(recording.id);
+        const existingTracked = pendingVoiceRecordings.current.get(recording.id);
+        trackPendingVoiceRecording({
+          ...recording,
+          lastError: null,
+          lastErrorCode: preserveRetryState
+            ? (existingTracked?.lastErrorCode ?? recording.lastErrorCode ?? null)
+            : null,
+        });
         const executeUpload = async (
           currentRecording: PendingVoiceRecording,
           allowDraftConflictAutoResolve: boolean,
@@ -1471,12 +1485,14 @@ export function ConnectionProvider({
       const hadDraftConflict =
         recording.lastErrorCode === "draft_conflict" ||
         previous?.lastErrorCode === "draft_conflict" ||
-        recording.lastError?.trim().toLowerCase() === "the draft changed before voice upload" ||
-        previous?.lastError?.trim().toLowerCase() === "the draft changed before voice upload";
+        isDraftConflictMessage(recording.lastError) ||
+        isDraftConflictMessage(previous?.lastError);
       const hasFreshContext =
         input.draftUpdatedAt !== recording.draftUpdatedAt ||
         !sameDraftContent(input.draft, recording.draft) ||
         input.mode !== recording.mode;
+
+      recoveredVoiceRecordingIds.current.delete(recording.id);
 
       const scheduleIfRetryable = async (error: unknown) => {
         if (
@@ -2159,22 +2175,14 @@ function isLegacyInstanceId(instanceId: string): boolean {
   return instanceId === LEGACY_CACHE_INSTANCE_ID || instanceId.startsWith("legacy:");
 }
 
-function isPermanentVoiceUploadConflict(error: ApiClientError): boolean {
-  if (error.status !== 409) return false;
-  if (error.code === "draft_conflict") return true;
-  const message = error.message.trim().toLowerCase();
+function isDraftConflictMessage(message: string | null | undefined): boolean {
+  const normalized = message?.trim().toLowerCase();
   return (
-    message === "voice upload id was reused for a different recording" ||
-    message === "voice upload id belongs to another thread"
-  );
-}
-
-function isRetryableVoiceRecoveryError(error: unknown): boolean {
-  if (isRetryableApiError(error)) return true;
-  return (
-    error instanceof ApiClientError &&
-    error.status === 409 &&
-    !isPermanentVoiceUploadConflict(error)
+    normalized === "the draft changed before voice upload" ||
+    normalized === "draft changed before the recording upload" ||
+    normalized === "draft changed on another device" ||
+    normalized === "черновик изменился на другом устройстве." ||
+    normalized === "черновик изменился на другом устройстве"
   );
 }
 

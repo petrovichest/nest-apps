@@ -10260,6 +10260,113 @@ describe("Activity", () => {
     expect(api.updateThreadDraft).not.toHaveBeenCalled();
   });
 
+  it("transitions to calm background delivery status without voiceRecoveryError on temporary 409 during manual retry", async () => {
+    const api = threadApi();
+    const context = mockThreadConnection(api, summary);
+    context.pendingVoiceRecordingThreadIds = ["thread"];
+    context.pendingVoiceRecordingIds = ["stuck-rec"];
+    context.pendingVoiceRecordingErrors = { thread: "The draft changed before voice upload" };
+    context.pendingVoiceRecordingRetrying = {};
+    let rejectRetry!: (error: unknown) => void;
+    context.retryPendingVoiceRecording.mockImplementation(
+      () =>
+        new Promise<void>((_resolve, reject) => {
+          rejectRetry = reject;
+        }),
+    );
+
+    const view = render(voiceThreadRoute());
+    const retry = await screen.findByRole("button", { name: "Повторить сохранённую запись" });
+    fireEvent.click(retry);
+    await waitFor(() => expect(context.retryPendingVoiceRecording).toHaveBeenCalledOnce());
+
+    await act(async () => {
+      context.pendingVoiceRecordingErrors = {};
+      context.pendingVoiceRecordingRetrying = { thread: "retrying" };
+      rejectRetry(
+        new ApiClientError("conflict", "Another voice transcription is already running", 409),
+      );
+      await Promise.resolve();
+    });
+    view.rerender(voiceThreadRoute());
+
+    expect(
+      await screen.findByText("Голосовое сообщение сохранено — отправляем в фоне"),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Повторить сохранённую запись" }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("isolates voiceRecoveryPending, voiceDiscardPending, and voiceRecoveryError per thread across navigation", async () => {
+    const api = threadApi();
+    const other = { ...summary, id: "other", title: "Другая задача" };
+    const context = mockThreadConnection(api, summary);
+    const details = context.state.details as Record<string, ThreadDetail>;
+    context.state.snapshot.threads = [summary, other];
+    details.other = {
+      summary: other,
+      turns: [],
+      queuedMessages: [],
+      olderTurnsCursor: null,
+      draft: null,
+    };
+    context.pendingVoiceRecordingThreadIds = ["thread", "other"];
+    context.pendingVoiceRecordingIds = ["rec-a", "rec-b"];
+    context.pendingVoiceRecordingErrors = {};
+    context.pendingVoiceRecordingRetrying = {};
+
+    let rejectRetryA!: (error: Error) => void;
+    context.retryPendingVoiceRecording.mockImplementation(
+      () =>
+        new Promise<void>((_resolve, reject) => {
+          rejectRetryA = reject;
+        }),
+    );
+    let rejectDiscardB!: (error: Error) => void;
+    context.discardPendingVoiceRecording.mockImplementation(
+      () =>
+        new Promise<void>((_resolve, reject) => {
+          rejectDiscardB = reject;
+        }),
+    );
+
+    render(voiceThreadRoute());
+
+    // Start manual retry on thread A, then switch to thread B while A's retry is in flight.
+    fireEvent.click(await screen.findByRole("button", { name: "Повторить сохранённую запись" }));
+    await waitFor(() => expect(context.retryPendingVoiceRecording).toHaveBeenCalledOnce());
+    expect(screen.getByRole("button", { name: "Удалить запись" })).toBeDisabled();
+
+    fireEvent.click(screen.getByRole("link", { name: "Открыть B" }));
+    await screen.findByRole("heading", { name: "Другая задача" });
+
+    // Thread B's buttons must NOT be disabled by thread A's in-flight retry.
+    expect(screen.getByRole("button", { name: "Повторить сохранённую запись" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Удалить запись" })).toBeEnabled();
+
+    // Thread A's late failure must NOT leak into thread B's UI.
+    await act(async () => {
+      rejectRetryA(new Error("Thread A permanent failure"));
+      await Promise.resolve();
+    });
+    expect(screen.queryByText("Thread A permanent failure")).not.toBeInTheDocument();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+
+    // Start discard on thread B, then check its failure stays on B without breaking when switching away.
+    fireEvent.click(screen.getByRole("button", { name: "Удалить запись" }));
+    await waitFor(() => expect(context.discardPendingVoiceRecording).toHaveBeenCalledWith("other"));
+    expect(screen.getByRole("button", { name: "Повторить сохранённую запись" })).toBeDisabled();
+
+    await act(async () => {
+      rejectDiscardB(new Error("Thread B discard failure"));
+      await Promise.resolve();
+    });
+    expect(await screen.findByText("Thread B discard failure")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Удалить запись" })).toBeEnabled();
+  });
+
   it("uploads voice for its source session and leaves other sessions usable", async () => {
     installMediaRecorder(async () => {
       return { getTracks: () => [{ stop: vi.fn() }] } as unknown as MediaStream;

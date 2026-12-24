@@ -1947,7 +1947,10 @@ export function localizeKnownServerText(
   }
   if (
     value === "The draft changed before voice upload" ||
-    value === "Draft changed before the recording upload"
+    value === "Draft changed before the recording upload" ||
+    value === "Draft changed on another device" ||
+    value === "Черновик изменился на другом устройстве." ||
+    value === "Черновик изменился на другом устройстве"
   ) {
     return language === "ru"
       ? "Черновик изменился; сохранённая запись не была потеряна. Повторите восстановление."
