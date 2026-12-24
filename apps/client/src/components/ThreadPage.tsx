@@ -1113,10 +1113,15 @@ export function ThreadPage({
     [connectionSetVoiceAttentionDismissals, managesAttentionDismissals],
   );
   const localVoiceJobIdsRef = useRef(new Set<string>());
-  const [voiceCancellationPending, setVoiceCancellationPending] = useState(false);
+  const [voiceCancellationPendingThreads, setVoiceCancellationPendingThreads] = useState<
+    Record<string, boolean>
+  >({});
   const [voiceRetryPendingThreads, setVoiceRetryPendingThreads] = useState<Record<string, boolean>>(
     {},
   );
+  const [voiceTranscriptionActionErrors, setVoiceTranscriptionActionErrors] = useState<
+    Record<string, { jobId: string; message: string }>
+  >({});
   const [voiceRecoveryPendingThreads, setVoiceRecoveryPendingThreads] = useState<
     Record<string, boolean>
   >({});
@@ -1124,6 +1129,7 @@ export function ThreadPage({
     Record<string, boolean>
   >({});
   const [voiceRecoveryErrors, setVoiceRecoveryErrors] = useState<Record<string, string>>({});
+  const voiceCancellationPending = Boolean(threadId && voiceCancellationPendingThreads[threadId]);
   const voiceRetryPending = Boolean(threadId && voiceRetryPendingThreads[threadId]);
   const voiceRecoveryPending = Boolean(threadId && voiceRecoveryPendingThreads[threadId]);
   const voiceDiscardPending = Boolean(threadId && voiceDiscardPendingThreads[threadId]);
@@ -1131,6 +1137,26 @@ export function ThreadPage({
   const hasPendingVoiceRecording = Boolean(
     threadId && pendingVoiceRecordingThreadIds.includes(threadId),
   );
+  useEffect(() => {
+    const failedJobsByThread = new Map<string, string>();
+    for (const job of state.snapshot?.voiceTranscriptions ?? []) {
+      if (!job.userInput && job.status === "failed") {
+        failedJobsByThread.set(job.threadId, job.id);
+      }
+    }
+    setVoiceTranscriptionActionErrors((current) => {
+      let changed = false;
+      const next: Record<string, { jobId: string; message: string }> = {};
+      for (const [id, entry] of Object.entries(current)) {
+        if (failedJobsByThread.get(id) === entry.jobId) {
+          next[id] = entry;
+        } else {
+          changed = true;
+        }
+      }
+      return changed ? next : current;
+    });
+  }, [state.snapshot?.voiceTranscriptions]);
   useEffect(() => {
     setVoiceRecoveryErrors((current) => {
       let changed = false;
@@ -3043,25 +3069,55 @@ export function ThreadPage({
   }
 
   async function cancelVoiceTranscription(): Promise<void> {
-    if (!voiceJob || voiceCancellationPending || voiceRetryPending) return;
-    setVoiceCancellationPending(true);
-    setError(null);
-    try {
-      await api.cancelVoiceTranscription(threadId);
-      updateVoiceAttentionDismissals((current) => {
-        if (!current[threadId]) return current;
+    const targetThreadId = threadId;
+    const targetJob = voiceJob;
+    if (
+      !targetThreadId ||
+      !targetJob ||
+      voiceCancellationPendingThreads[targetThreadId] ||
+      voiceRetryPendingThreads[targetThreadId]
+    ) {
+      return;
+    }
+    setVoiceCancellationPendingThreads((current) => ({ ...current, [targetThreadId]: true }));
+    if (targetJob.status === "failed") {
+      setVoiceTranscriptionActionErrors((current) => {
+        if (!(targetThreadId in current)) return current;
         const next = { ...current };
-        delete next[threadId];
+        delete next[targetThreadId];
+        return next;
+      });
+    } else if (activeThreadIdRef.current === targetThreadId) {
+      setError(null);
+    }
+    try {
+      await api.cancelVoiceTranscription(targetThreadId);
+      updateVoiceAttentionDismissals((current) => {
+        if (!current[targetThreadId]) return current;
+        const next = { ...current };
+        delete next[targetThreadId];
         return next;
       });
     } catch (caught) {
-      setError(
-        caught instanceof Error
-          ? localizeKnownServerText(language, caught.message)
-          : t("Не удалось отменить обработку записи"),
-      );
+      const rawMessage =
+        caught instanceof Error && caught.message.trim()
+          ? caught.message.trim()
+          : "Не удалось отменить обработку записи";
+      if (targetJob.status === "failed") {
+        setVoiceTranscriptionActionErrors((current) => ({
+          ...current,
+          [targetThreadId]: { jobId: targetJob.id, message: rawMessage },
+        }));
+      } else if (activeThreadIdRef.current === targetThreadId) {
+        setError(localizeKnownServerText(language, rawMessage) ?? rawMessage);
+      }
     } finally {
-      setVoiceCancellationPending(false);
+      setVoiceCancellationPendingThreads((current) => {
+        if (!(targetThreadId in current)) return current;
+        const next = { ...current };
+        delete next[targetThreadId];
+        return next;
+      });
     }
   }
 
@@ -3073,22 +3129,28 @@ export function ThreadPage({
       !targetJob ||
       targetJob.status !== "failed" ||
       voiceRetryPendingThreads[targetThreadId] ||
-      voiceCancellationPending
+      voiceCancellationPendingThreads[targetThreadId]
     ) {
       return;
     }
     setVoiceRetryPendingThreads((current) => ({ ...current, [targetThreadId]: true }));
-    if (activeThreadIdRef.current === targetThreadId) setError(null);
+    setVoiceTranscriptionActionErrors((current) => {
+      if (!(targetThreadId in current)) return current;
+      const next = { ...current };
+      delete next[targetThreadId];
+      return next;
+    });
     try {
       await api.retryVoiceTranscription(targetThreadId, targetJob.id);
     } catch (caught) {
-      if (activeThreadIdRef.current === targetThreadId) {
-        setError(
-          caught instanceof Error && caught.message.trim()
-            ? (localizeKnownServerText(language, caught.message) ?? caught.message)
-            : t("Не удалось повторить обработку записи"),
-        );
-      }
+      const rawMessage =
+        caught instanceof Error && caught.message.trim()
+          ? caught.message.trim()
+          : "Не удалось повторить обработку записи";
+      setVoiceTranscriptionActionErrors((current) => ({
+        ...current,
+        [targetThreadId]: { jobId: targetJob.id, message: rawMessage },
+      }));
     } finally {
       setVoiceRetryPendingThreads((current) => {
         if (!(targetThreadId in current)) return current;
@@ -7150,13 +7212,19 @@ export function ThreadPage({
             }
             voiceRetryPending={voiceRetryPending}
             onDismissTranscriptionError={() => void cancelVoiceTranscription()}
-            transcriptionError={
-              voiceJob?.status === "failed"
-                ? (localizeKnownServerText(language, voiceJob.error) ??
-                  voiceJob.error ??
-                  t("Не удалось распознать запись"))
-                : null
-            }
+            transcriptionError={(() => {
+              if (voiceJob?.status !== "failed") return null;
+              const actionError =
+                threadId && voiceTranscriptionActionErrors[threadId]?.jobId === voiceJob.id
+                  ? voiceTranscriptionActionErrors[threadId].message
+                  : null;
+              const sourceError = actionError ?? (voiceJob.error?.trim() || null);
+              return (
+                localizeKnownServerText(language, sourceError) ??
+                sourceError ??
+                t("Не удалось распознать запись")
+              );
+            })()}
             pendingVoiceRecordingIds={canUseBackgroundVoice ? pendingVoiceRecordingIds : undefined}
             isVoiceRecordingPersisted={
               canUseBackgroundVoice ? isVoiceRecordingPersisted : undefined

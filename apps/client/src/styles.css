@@ -5574,14 +5574,37 @@ button.composer-card-filter:active {
 }
 
 @media (pointer: coarse) {
+  .voice-transcription-error-actions {
+    gap: var(--space-2);
+  }
+
   .voice-transcription-error-retry {
-    min-height: 32px;
+    min-height: var(--control-touch-height);
   }
 
   .voice-transcription-error-dismiss {
-    width: 32px;
-    height: 32px;
-    min-height: 32px;
+    width: var(--control-touch-height);
+    height: var(--control-touch-height);
+    min-width: var(--control-touch-height);
+    min-height: var(--control-touch-height);
+  }
+}
+
+@media (forced-colors: active) {
+  .voice-transcription-error-retry,
+  .voice-transcription-error-dismiss {
+    border-color: ButtonText;
+  }
+
+  .voice-transcription-error-retry:is(:hover, :focus-visible):not(
+      :disabled,
+      [aria-disabled="true"]
+    ),
+  .voice-transcription-error-dismiss:is(:hover, :focus-visible):not(
+      :disabled,
+      [aria-disabled="true"]
+    ) {
+    border-color: Highlight;
   }
 }
 

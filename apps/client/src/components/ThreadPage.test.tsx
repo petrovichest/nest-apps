@@ -11349,6 +11349,181 @@ describe("Activity", () => {
     }
   });
 
+  it("keeps Retry and Close buttons visible and clickable when failed voice job retry or dismiss errors, and handles blank job error", async () => {
+    const originalIsCodex = application.isCodex;
+    application.isCodex = false;
+    try {
+      const api = threadApi();
+      api.retryVoiceTranscription.mockRejectedValueOnce(
+        new ApiClientError("conflict", "Voice recording is no longer available", 409),
+      );
+      api.cancelVoiceTranscription.mockRejectedValueOnce(
+        new ApiClientError(
+          "conflict",
+          "Voice input is already being queued; manage its message in the queue",
+          409,
+        ),
+      );
+      const context = mockThreadConnection(api, summary);
+      context.state.snapshot.voiceTranscriptions = [
+        {
+          id: "voice-failed",
+          threadId: "thread",
+          mode: "send",
+          status: "failed",
+          createdAt: Date.now(),
+          startedAt: Date.now(),
+          audioDurationMs: 2_000,
+          estimatedTotalSeconds: null,
+          error: "   ",
+        },
+      ];
+      const view = render(voiceThreadRoute());
+
+      // Blank/whitespace job error still shows fallback banner and both action buttons.
+      const alert = await screen.findByRole("alert");
+      expect(alert).toHaveClass("voice-transcription-error");
+      expect(alert).toHaveTextContent("Не удалось распознать запись");
+      expect(within(alert).getByRole("button", { name: "Повторить" })).toBeEnabled();
+      expect(within(alert).getByRole("button", { name: "Закрыть" })).toBeEnabled();
+
+      // Failing retry displays localized error inside the same banner without hiding the buttons.
+      fireEvent.click(within(alert).getByRole("button", { name: "Повторить" }));
+      await waitFor(() =>
+        expect(screen.getByRole("alert")).toHaveTextContent("Голосовая запись больше недоступна."),
+      );
+      const alertAfterRetry = screen.getByRole("alert");
+      expect(alertAfterRetry).toHaveClass("voice-transcription-error");
+      expect(within(alertAfterRetry).getByRole("button", { name: "Повторить" })).toBeEnabled();
+      expect(within(alertAfterRetry).getByRole("button", { name: "Закрыть" })).toBeEnabled();
+
+      // Failing dismiss also keeps both buttons visible and enabled.
+      fireEvent.click(within(alertAfterRetry).getByRole("button", { name: "Закрыть" }));
+      await waitFor(() =>
+        expect(screen.getByRole("alert")).toHaveTextContent(
+          "Голосовое сообщение уже добавляется в очередь. Управляйте им в очереди сообщений.",
+        ),
+      );
+      const alertAfterDismiss = screen.getByRole("alert");
+      expect(alertAfterDismiss).toHaveClass("voice-transcription-error");
+      expect(within(alertAfterDismiss).getByRole("button", { name: "Повторить" })).toBeEnabled();
+      expect(within(alertAfterDismiss).getByRole("button", { name: "Закрыть" })).toBeEnabled();
+
+      // When the job changes or exits failed status, the action error clears.
+      context.state.snapshot.voiceTranscriptions = [
+        {
+          id: "voice-failed-2",
+          threadId: "thread",
+          mode: "send",
+          status: "failed",
+          createdAt: Date.now(),
+          startedAt: Date.now(),
+          audioDurationMs: 2_000,
+          estimatedTotalSeconds: null,
+          error: "Voice transcription failed",
+        },
+      ];
+      view.rerender(voiceThreadRoute());
+      await waitFor(() =>
+        expect(screen.getByRole("alert")).toHaveTextContent(
+          "Не удалось распознать голосовое сообщение.",
+        ),
+      );
+    } finally {
+      application.isCodex = originalIsCodex;
+    }
+  });
+
+  it("isolates voiceCancellationPending and failed voice action errors per thread across navigation", async () => {
+    const originalIsCodex = application.isCodex;
+    application.isCodex = false;
+    try {
+      const api = threadApi();
+      const other = { ...summary, id: "other", title: "Другая задача" };
+      const context = mockThreadConnection(api, summary);
+      const details = context.state.details as Record<string, ThreadDetail>;
+      context.state.snapshot.threads = [summary, other];
+      details.other = {
+        summary: other,
+        turns: [],
+        queuedMessages: [],
+        olderTurnsCursor: null,
+        draft: null,
+      };
+      context.state.snapshot.voiceTranscriptions = [
+        {
+          id: "voice-a",
+          threadId: "thread",
+          mode: "send",
+          status: "failed",
+          createdAt: Date.now(),
+          startedAt: Date.now(),
+          audioDurationMs: 2_000,
+          estimatedTotalSeconds: null,
+          error: "Voice transcription failed; the recording is saved for retry",
+        },
+        {
+          id: "voice-b",
+          threadId: "other",
+          mode: "send",
+          status: "failed",
+          createdAt: Date.now(),
+          startedAt: Date.now(),
+          audioDurationMs: 2_000,
+          estimatedTotalSeconds: null,
+          error: "Voice transcription failed; the recording is saved for retry",
+        },
+      ];
+
+      let rejectCancelA!: (error: Error) => void;
+      api.cancelVoiceTranscription.mockImplementationOnce(
+        () =>
+          new Promise<void>((_resolve, reject) => {
+            rejectCancelA = reject;
+          }),
+      );
+
+      render(voiceThreadRoute());
+      const alertA = await screen.findByRole("alert");
+      fireEvent.click(within(alertA).getByRole("button", { name: "Закрыть" }));
+      await waitFor(() => expect(api.cancelVoiceTranscription).toHaveBeenCalledWith("thread"));
+      expect(within(alertA).getByRole("button", { name: "Повторить" })).toBeDisabled();
+      expect(within(alertA).getByRole("button", { name: "Закрыть" })).toBeDisabled();
+
+      // Switch to thread B while thread A's cancellation is still in flight.
+      fireEvent.click(screen.getByRole("link", { name: "Открыть B" }));
+      await screen.findByRole("heading", { name: "Другая задача" });
+
+      const alertB = await screen.findByRole("alert");
+      expect(within(alertB).getByRole("button", { name: "Повторить" })).toBeEnabled();
+      expect(within(alertB).getByRole("button", { name: "Закрыть" })).toBeEnabled();
+
+      // Thread A's late cancellation error must not leak into thread B.
+      await act(async () => {
+        rejectCancelA(
+          new ApiClientError(
+            "conflict",
+            "Voice input is already being queued; manage its message in the queue",
+            409,
+          ),
+        );
+        await Promise.resolve();
+      });
+
+      expect(screen.getByRole("alert")).toHaveTextContent(
+        "Не удалось распознать голосовое сообщение; запись сохранена — можно повторить.",
+      );
+      expect(
+        within(screen.getByRole("alert")).getByRole("button", { name: "Повторить" }),
+      ).toBeEnabled();
+      expect(
+        within(screen.getByRole("alert")).getByRole("button", { name: "Закрыть" }),
+      ).toBeEnabled();
+    } finally {
+      application.isCodex = originalIsCodex;
+    }
+  });
+
   it("refreshes the draft after a background transcription completes", async () => {
     const context = mockThreadConnection(threadApi(), summary);
     const view = render(voiceThreadRoute());

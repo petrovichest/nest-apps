@@ -150,6 +150,12 @@ describe("interface localization", () => {
     expect(localizeKnownServerText("ru", "Recording is no longer available")).toBe(
       "Голосовая запись больше недоступна.",
     );
+    expect(localizeKnownServerText("ru", "Voice transcription failed")).toBe(
+      "Не удалось распознать голосовое сообщение.",
+    );
+    expect(localizeKnownServerText("en", "Voice transcription failed")).toBe(
+      "Voice transcription failed.",
+    );
   });
 
   it("localizes Fast mode availability and usage", () => {
