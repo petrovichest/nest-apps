@@ -10923,7 +10923,7 @@ function ThoughtCollapseBlock({
         aria-controls={bodyId}
         onClick={() => setExpanded((value) => !value)}
       >
-        <span className="sr-only">{t("Ход мыслей")}: </span>
+        <span className="sr-only">{t("Ход мыслей")}: </span>{" "}
         <span className="thought-collapse-header-main">
           {live ? (
             <>
@@ -10942,7 +10942,13 @@ function ThoughtCollapseBlock({
             <span className="thought-collapse-steps-label">{stepsLabel}</span>
           )}
         </span>
-        {hasCompactPreview && <span className="thought-collapse-meta">{stepsLabel}</span>}
+        {hasCompactPreview && (
+          <>
+            {" "}
+            <span className="sr-only">—</span>{" "}
+            <span className="thought-collapse-meta">{stepsLabel}</span>
+          </>
+        )}
         <ChevronDownIcon className="thought-collapse-chevron" />
       </button>
       {live && !expanded && (

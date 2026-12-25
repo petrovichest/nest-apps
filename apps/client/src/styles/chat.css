@@ -2967,18 +2967,33 @@ a.native-subagent-row:hover strong {
   height: 4px;
   border-radius: 50%;
   background: var(--color-muted-strong);
+  opacity: 0.8;
 }
 
 .thought-dots-shuffle > span:nth-child(1) {
-  animation: thought-shuffle-a 2.1s cubic-bezier(0.45, 0.05, 0.55, 0.95) infinite;
+  transform: translate(2px, 0);
 }
 
 .thought-dots-shuffle > span:nth-child(2) {
-  animation: thought-shuffle-b 2.1s cubic-bezier(0.45, 0.05, 0.55, 0.95) infinite;
+  transform: translate(10px, 0);
 }
 
 .thought-dots-shuffle > span:nth-child(3) {
-  animation: thought-shuffle-c 2.1s cubic-bezier(0.45, 0.05, 0.55, 0.95) infinite;
+  transform: translate(18px, 0);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .thought-dots-shuffle > span:nth-child(1) {
+    animation: thought-shuffle-a 2.1s cubic-bezier(0.45, 0.05, 0.55, 0.95) infinite;
+  }
+
+  .thought-dots-shuffle > span:nth-child(2) {
+    animation: thought-shuffle-b 2.1s cubic-bezier(0.45, 0.05, 0.55, 0.95) infinite;
+  }
+
+  .thought-dots-shuffle > span:nth-child(3) {
+    animation: thought-shuffle-c 2.1s cubic-bezier(0.45, 0.05, 0.55, 0.95) infinite;
+  }
 }
 
 @keyframes thought-shuffle-a {
@@ -3369,23 +3384,6 @@ a.native-subagent-row:hover strong {
   .thread-workspace:not(.pending-fork-workspace) button.task-anchor,
   .task-anchor-arrow {
     transition: none;
-  }
-
-  .thought-dots-shuffle > span {
-    animation: none;
-    opacity: 0.8;
-  }
-
-  .thought-dots-shuffle > span:nth-child(1) {
-    transform: translate(2px, 0);
-  }
-
-  .thought-dots-shuffle > span:nth-child(2) {
-    transform: translate(10px, 0);
-  }
-
-  .thought-dots-shuffle > span:nth-child(3) {
-    transform: translate(18px, 0);
   }
 
   .thread-workspace:not(.pending-fork-workspace) button.task-anchor:hover .task-anchor-arrow {

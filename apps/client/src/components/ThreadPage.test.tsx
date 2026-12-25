@@ -12557,6 +12557,7 @@ describe("thought collapse block", () => {
       "Запускаю unit-тесты",
     );
     expect(compactToggle.querySelector(".thought-collapse-meta")).toHaveTextContent("3 шага");
+    expect(compactToggle).toHaveAccessibleName("Ход мыслей: Запускаю unit-тесты — 3 шага");
     expect(screen.getByText("Готово, правки внесены.")).toBeInTheDocument();
 
     // Clicking the compact capsule expands all 3 steps without "сейчас" or shuffling dots.

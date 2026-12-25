@@ -588,7 +588,7 @@ describe("thought collapse and floating task anchor CSS", () => {
     );
   });
 
-  it("defines shuffling dots animation with reduced-motion fallback, forced-colors support, and no legacy thought header classes", () => {
+  it("defines shuffling dots animation only under prefers-reduced-motion: no-preference with static base fallback, forced-colors support, and no legacy thought header classes", () => {
     const containerRule = chatRules.find(({ selector }) => selector === ".thought-dots-shuffle");
     const dotRule = chatRules.find(({ selector }) => selector === ".thought-dots-shuffle > span");
     expect(containerRule).toBeDefined();
@@ -597,24 +597,39 @@ describe("thought collapse and floating task anchor CSS", () => {
     expect(dotRule).toBeDefined();
     expect(dotRule!.body).toMatch(/\bborder-radius:\s*50%;/);
     expect(dotRule!.body).toMatch(/\bbackground:\s*var\(--color-muted-strong\);/);
+    expect(dotRule!.body).toMatch(/\bopacity:\s*0\.8;/);
+    expect(dotRule!.body).not.toMatch(/\banimation\b/);
 
     expect(chatCss).toContain("@keyframes thought-shuffle-a");
     expect(chatCss).toContain("@keyframes thought-shuffle-b");
     expect(chatCss).toContain("@keyframes thought-shuffle-c");
 
-    const reducedMotionBlock = [
-      ...chatCss.matchAll(/@media \(prefers-reduced-motion: reduce\) \{[\s\S]*?\n\}/g),
-    ]
-      .map((match) => match[0])
-      .join("\n");
-    expect(reducedMotionBlock).toMatch(/\.thought-dots-shuffle > span\s*\{[^}]*animation:\s*none;/);
-    expect(reducedMotionBlock).toMatch(
+    const motionBlocks = [
+      ...chatCss.matchAll(/@media \(prefers-reduced-motion: no-preference\) \{[\s\S]*?\n\}/g),
+    ].map((match) => match[0]);
+    const motionBlock = motionBlocks.join("\n");
+    expect(motionBlock).toMatch(
+      /\.thought-dots-shuffle > span:nth-child\(1\)\s*\{[^}]*animation:\s*thought-shuffle-a\b/,
+    );
+    expect(motionBlock).toMatch(
+      /\.thought-dots-shuffle > span:nth-child\(2\)\s*\{[^}]*animation:\s*thought-shuffle-b\b/,
+    );
+    expect(motionBlock).toMatch(
+      /\.thought-dots-shuffle > span:nth-child\(3\)\s*\{[^}]*animation:\s*thought-shuffle-c\b/,
+    );
+
+    const cssWithoutMotionMedia = chatCss.replace(
+      /@media \(prefers-reduced-motion: no-preference\) \{[\s\S]*?\n\}/g,
+      "",
+    );
+    expect(cssWithoutMotionMedia).not.toMatch(/\banimation:\s*thought-shuffle-/);
+    expect(cssWithoutMotionMedia).toMatch(
       /\.thought-dots-shuffle > span:nth-child\(1\)\s*\{[^}]*transform:\s*translate\(2px,\s*0\);/,
     );
-    expect(reducedMotionBlock).toMatch(
+    expect(cssWithoutMotionMedia).toMatch(
       /\.thought-dots-shuffle > span:nth-child\(2\)\s*\{[^}]*transform:\s*translate\(10px,\s*0\);/,
     );
-    expect(reducedMotionBlock).toMatch(
+    expect(cssWithoutMotionMedia).toMatch(
       /\.thought-dots-shuffle > span:nth-child\(3\)\s*\{[^}]*transform:\s*translate\(18px,\s*0\);/,
     );
 
