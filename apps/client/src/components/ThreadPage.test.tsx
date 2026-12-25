@@ -645,13 +645,16 @@ describe("Activity", () => {
     };
     const view = render(<Activity item={item} />);
 
-    expect(screen.getByText("Остановлено").closest("li")).toHaveClass("inProgress");
-    expect(view.container.querySelector(".plan-checklist .spinner")).not.toBeNull();
+    const activeStepText = screen.getByText("Остановлено");
+    expect(activeStepText.closest("li")).toHaveClass("inProgress");
+    expect(activeStepText).toHaveClass("working-text", "working-text-strong");
+    expect(view.container.querySelector(".plan-checklist .spinner")).toBeNull();
 
     view.rerender(<Activity item={{ ...item, status: "completed" }} />);
 
     expect(screen.getByText("Готово").closest("li")).toHaveClass("completed");
     expect(screen.getByText("Остановлено").closest("li")).toHaveClass("pending");
+    expect(screen.getByText("Остановлено")).not.toHaveClass("working-text");
     expect(view.container.querySelector(".plan-checklist .spinner")).toBeNull();
   });
 

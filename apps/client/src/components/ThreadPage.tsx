@@ -8987,7 +8987,6 @@ export function Activity({
                 >
                   {step.step}
                 </span>
-                {status === "inProgress" && <span className="spinner small" />}
               </li>
             );
           })}

@@ -3970,10 +3970,6 @@ button.message-file:hover:not(:disabled) {
   pointer-events: none;
 }
 
-.plan-checklist .spinner {
-  margin-top: var(--space-1);
-}
-
 .message.orchestration-notice {
   padding: var(--space-3) var(--space-4);
   border: 1px solid var(--line);
