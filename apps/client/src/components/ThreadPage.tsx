@@ -10926,7 +10926,7 @@ function ThoughtCollapseBlock({
       >
         <span className="thought-collapse-header-main">
           <span className="thought-collapse-icon" aria-hidden="true">
-            {live ? <span className="spinner small" /> : <MoreIcon />}
+            <MoreIcon />
           </span>
           <span className={`thought-collapse-title${live ? " working-text" : ""}`}>
             {t("Ход мыслей")}

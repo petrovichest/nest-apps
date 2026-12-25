@@ -561,4 +561,30 @@ describe("thought collapse and floating task anchor CSS", () => {
       /\.thought-collapse-toggle\s*\{[\s\S]*?&:focus-visible\s*\{[^}]*outline:\s*2px solid var\(--color-lapis\);[^}]*outline-offset:\s*2px;/,
     );
   });
+
+  it("scopes worker-handoff focus-visible outline to summary and avoids pre-wrap on markdown body", () => {
+    const handoffCardFocus = chatRules.find(
+      ({ selector }) => selector === ".worker-handoff-card:has(> summary:focus-visible)",
+    );
+    const handoffSummaryFocus = chatRules.find(
+      ({ selector }) => selector === ".worker-handoff-card > summary:focus-visible",
+    );
+    expect(handoffCardFocus).toBeDefined();
+    expect(handoffCardFocus!.body).not.toMatch(/\boutline\b/);
+    expect(handoffSummaryFocus).toBeDefined();
+    expect(handoffSummaryFocus!.body).toMatch(/\boutline:\s*2px solid var\(--accent\);/);
+
+    const preWrapBodyRule = chatRules.find(
+      ({ selector, body }) =>
+        selector.includes(".worker-handoff-body") && /\bwhite-space:\s*pre-wrap;/.test(body),
+    );
+    expect(preWrapBodyRule).toBeUndefined();
+
+    const forcedBlock = [...chatCss.matchAll(/@media \(forced-colors: active\) \{[\s\S]*?\n\}/g)]
+      .map((match) => match[0])
+      .join("\n");
+    expect(forcedBlock).toMatch(
+      /\.worker-handoff-card > summary:focus-visible[^{]*\{[^}]*outline-color:\s*Highlight;/,
+    );
+  });
 });

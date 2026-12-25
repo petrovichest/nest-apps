@@ -4,10 +4,37 @@ import { Link } from "react-router";
 import { application } from "../application";
 import { useI18n } from "../i18n";
 import { workerProcessStatus, type WorkerHandoffEvent } from "../worker-handoff";
-import { ArrowDownIcon, ArrowUpIcon, ChevronDownIcon, ChevronRightIcon } from "./Icons";
+import { ArrowDownIcon, ChevronDownIcon, ChevronRightIcon } from "./Icons";
 import { WorkerAvatar } from "./WorkerAvatar";
 
 type RenderReply = (text: string) => ReactNode;
+
+function firstLineFallback(text: string): string {
+  const line =
+    text
+      .split(/\r?\n/)
+      .map((entry) => entry.trim())
+      .find(Boolean) ?? "";
+  return line
+    .replace(/^\s{0,3}(?:#{1,6}\s+|>\s+|[-*+]\s+|\d+\.\s+)/, "")
+    .replace(/`([^`]+)`/g, "$1")
+    .replace(/\*\*([^*]+)\*\*/g, "$1")
+    .replace(/(^|[^\p{L}\p{N}_])__([^_]+)__(?=$|[^\p{L}\p{N}_])/gu, "$1$2")
+    .replace(/(^|[^\p{L}\p{N}_])_([^_]+)_(?=$|[^\p{L}\p{N}_])/gu, "$1$2")
+    .replace(/\*([^*\n]+)\*/g, "$1")
+    .trim();
+}
+
+function workerSessionUrl(session: WorkerProcessSession): string | null {
+  const url =
+    session.sessionUrl ||
+    (session.threadId && session.provider === application.provider
+      ? `/threads/${encodeURIComponent(session.threadId)}`
+      : null);
+  if (!url) return null;
+  if ((url.startsWith("/") && !url.startsWith("//")) || /^https?:\/\//i.test(url)) return url;
+  return null;
+}
 
 function WorkerStatus({ session }: { session: WorkerProcessSession }) {
   const { t } = useI18n();
@@ -21,11 +48,7 @@ function WorkerStatus({ session }: { session: WorkerProcessSession }) {
 
 function WorkerSessionLink({ session }: { session: WorkerProcessSession }) {
   const { t } = useI18n();
-  const url =
-    session.sessionUrl ||
-    (session.threadId && session.provider === application.provider
-      ? `/threads/${encodeURIComponent(session.threadId)}`
-      : null);
+  const url = workerSessionUrl(session);
   if (!url) return null;
   const content = (
     <>
@@ -33,15 +56,78 @@ function WorkerSessionLink({ session }: { session: WorkerProcessSession }) {
       <ChevronRightIcon aria-hidden="true" />
     </>
   );
-  return url.startsWith("/") && !url.startsWith("//") ? (
+  return url.startsWith("/") ? (
     <Link className="worker-handoff-link" to={url}>
       {content}
     </Link>
-  ) : /^https?:\/\//i.test(url) ? (
+  ) : (
     <a className="worker-handoff-link" href={url}>
       {content}
     </a>
-  ) : null;
+  );
+}
+
+function WorkerRequestCard({
+  session,
+  projectKey,
+  renderReply,
+  onReplyLayoutChange,
+}: {
+  session: WorkerProcessSession;
+  projectKey: string | null;
+  renderReply: RenderReply;
+  onReplyLayoutChange: () => void;
+}) {
+  const { t } = useI18n();
+  const [open, setOpen] = useState(false);
+  const wasOpen = useRef(false);
+  useLayoutEffect(() => {
+    if (wasOpen.current === open) return;
+    wasOpen.current = open;
+    onReplyLayoutChange();
+  }, [open, onReplyLayoutChange]);
+
+  const description = (session.description ?? "").trim();
+  const expectedResult = (session.expectedResult ?? "").trim();
+  const hasSessionLink = workerSessionUrl(session) !== null;
+  const hasBody = Boolean(description || expectedResult || hasSessionLink);
+  const heading = session.title.trim() || firstLineFallback(description);
+
+  return (
+    <details
+      className="worker-handoff-card"
+      data-kind={session.kind}
+      open={open}
+      onToggle={(toggleEvent) => setOpen(toggleEvent.currentTarget.open)}
+    >
+      <summary>
+        <WorkerAvatar id={session.workerId} projectKey={projectKey} />
+        <span className="worker-handoff-label">
+          {t(
+            session.kind === "question" ? "Вопрос для «{{worker}}»" : "Поручение для «{{worker}}»",
+            { worker: session.workerName },
+          )}
+        </span>
+        <span className="worker-handoff-title">{heading}</span>
+        <WorkerStatus session={session} />
+        <ChevronDownIcon className="worker-handoff-chevron" aria-hidden="true" />
+      </summary>
+      {open && hasBody && (
+        <div className="worker-handoff-body">
+          {description && (
+            <div className="message worker-handoff-markdown">{renderReply(description)}</div>
+          )}
+          {expectedResult && (
+            <dl>
+              <dt>{t("Ожидаемый результат")}</dt>
+              <dd className="message worker-handoff-markdown">{renderReply(expectedResult)}</dd>
+            </dl>
+          )}
+          <WorkerSessionLink session={session} />
+        </div>
+      )}
+    </details>
+  );
 }
 
 function WorkerReply({
@@ -114,7 +200,6 @@ export function WorkerHandoff({
   renderReply: RenderReply;
   onReplyLayoutChange: () => void;
 }) {
-  const { t } = useI18n();
   if (event.type === "workerReply") {
     return (
       <WorkerReply
@@ -125,45 +210,12 @@ export function WorkerHandoff({
     );
   }
 
-  const { session } = event;
-  if (session.kind === "question") {
-    return (
-      <div className="worker-handoff-event">
-        <ArrowUpIcon aria-hidden="true" />
-        <div>
-          <div className="worker-handoff-caption">
-            {t("Вопрос для «{{worker}}»", { worker: session.workerName })}
-            {(session.status !== "completed" || !session.result?.trim()) && (
-              <WorkerStatus session={session} />
-            )}
-          </div>
-          <div className="worker-handoff-topic">{session.description || session.title}</div>
-        </div>
-      </div>
-    );
-  }
-
   return (
-    <details className="worker-handoff-card">
-      <summary>
-        <WorkerAvatar id={session.workerId} projectKey={projectKey} />
-        <span className="worker-handoff-label">
-          {t("Поручение для «{{worker}}»", { worker: session.workerName })}
-        </span>
-        <span className="worker-handoff-title">{session.title}</span>
-        <WorkerStatus session={session} />
-        <ChevronDownIcon className="worker-handoff-chevron" aria-hidden="true" />
-      </summary>
-      <div className="worker-handoff-body">
-        {session.description && <p>{session.description}</p>}
-        {session.expectedResult && (
-          <dl>
-            <dt>{t("Ожидаемый результат")}</dt>
-            <dd>{session.expectedResult}</dd>
-          </dl>
-        )}
-        <WorkerSessionLink session={session} />
-      </div>
-    </details>
+    <WorkerRequestCard
+      session={event.session}
+      projectKey={projectKey}
+      renderReply={renderReply}
+      onReplyLayoutChange={onReplyLayoutChange}
+    />
   );
 }

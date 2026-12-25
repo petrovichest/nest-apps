@@ -1492,8 +1492,7 @@ a.native-subagent-row:hover strong {
   font-size: var(--text-caption);
 }
 
-.worker-handoff-topic,
-.worker-handoff-body :is(p, dd) {
+.worker-handoff-topic {
   color: var(--text);
   white-space: pre-wrap;
 }
@@ -1619,8 +1618,31 @@ a.native-subagent-row:hover strong {
   border-top: 1px solid var(--line);
 }
 
-.worker-handoff-body :is(p, dl, dd) {
+.worker-handoff-body :is(dl, dd) {
   margin: 0;
+}
+
+.worker-handoff-body dl {
+  display: grid;
+  gap: var(--space-1);
+  min-width: 0;
+}
+
+.worker-handoff-markdown {
+  min-width: 0;
+  color: var(--text);
+  font-size: var(--text-message);
+  font-weight: var(--weight-regular);
+  line-height: var(--leading-message);
+  overflow-wrap: anywhere;
+}
+
+.worker-handoff-markdown > :first-child {
+  margin-block-start: 0;
+}
+
+.worker-handoff-markdown > :last-child {
+  margin-block-end: 0;
 }
 
 .worker-handoff-link {
@@ -1642,12 +1664,11 @@ a.native-subagent-row:hover strong {
 }
 
 .worker-handoff-card > summary:focus-visible {
-  outline: none;
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }
 
 .worker-handoff-card:has(> summary:focus-visible) {
-  outline: 2px solid var(--accent);
-  outline-offset: 2px;
   box-shadow: var(--chat-shadow);
 }
 
@@ -2939,11 +2960,6 @@ a.native-subagent-row:hover strong {
   color: var(--color-muted-strong);
 }
 
-.thought-collapse-icon .spinner.small {
-  width: 14px;
-  height: 14px;
-}
-
 .thought-collapse-icon svg {
   width: 16px;
   height: 16px;
@@ -3275,6 +3291,7 @@ a.native-subagent-row:hover strong {
     outline: 1px solid CanvasText;
   }
 
+  .worker-handoff-card > summary:focus-visible,
   .thread-workspace .timeline .thought-collapse .thought-collapse-toggle:focus-visible,
   .thread-workspace:not(.pending-fork-workspace) button.task-anchor:focus-visible,
   .thread-workspace .message.userMessage[tabindex="-1"]:focus-visible > .message-body {

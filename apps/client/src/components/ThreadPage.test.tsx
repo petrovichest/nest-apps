@@ -12437,9 +12437,13 @@ describe("thought collapse block", () => {
     const view = renderThread(undefined, { collapseThoughts: true });
     const toggle = screen.getByRole("button", { name: /Ход мыслей/ });
     expect(toggle).toHaveAttribute("aria-expanded", "false");
-    expect(toggle.querySelector(".spinner.small")).not.toBeNull();
+    expect(toggle.querySelector(".spinner.small")).toBeNull();
+    expect(toggle.querySelector(".thought-collapse-icon svg")).not.toBeNull();
     expect(toggle.querySelector(".working-text")).toHaveTextContent("Ход мыслей");
     expect(toggle).toHaveTextContent("шаг 1");
+    // Only one spinner runs in the turn — inside TurnActivityStatus below the thought card.
+    expect(view.container.querySelectorAll(".turn .spinner.small")).toHaveLength(1);
+    expect(view.container.querySelector(".turn-activity-row .spinner.small")).not.toBeNull();
     expect(screen.getByText("Сверяю токены поверхности")).toBeInTheDocument();
 
     // Step 2 arrives: visible preview replaces step 1 in place.
@@ -12716,7 +12720,10 @@ describe("thought collapse block", () => {
     const toggles = screen.getAllByRole("button", { name: /Ход мыслей/ });
     expect(toggles).toHaveLength(2);
     expect(toggles[0]!.querySelector(".spinner.small")).toBeNull();
-    expect(toggles[1]!.querySelector(".spinner.small")).not.toBeNull();
+    expect(toggles[0]!.querySelector(".working-text")).toBeNull();
+    expect(toggles[1]!.querySelector(".spinner.small")).toBeNull();
+    expect(toggles[1]!.querySelector(".thought-collapse-icon svg")).not.toBeNull();
+    expect(toggles[1]!.querySelector(".working-text")).toHaveTextContent("Ход мыслей");
     expect(screen.getByText("Продолжаю анализ после вложений")).toBeInTheDocument();
   });
 
@@ -12782,9 +12789,11 @@ describe("thought collapse block", () => {
     expect(toggles).toHaveLength(2);
     // Earlier thought block before plan collapsed into compact capsule preserving snake_case.
     expect(toggles[0]!.querySelector(".spinner.small")).toBeNull();
+    expect(toggles[0]!.querySelector(".working-text")).toBeNull();
     expect(toggles[0]!).toHaveTextContent("Проверяю user_input_response и черновик snake_case_id");
-    // Trailing thought block after plan + steering stays live!
-    expect(toggles[1]!.querySelector(".spinner.small")).not.toBeNull();
+    // Trailing thought block after plan + steering stays live with calm MoreIcon and working-text!
+    expect(toggles[1]!.querySelector(".spinner.small")).toBeNull();
+    expect(toggles[1]!.querySelector(".thought-collapse-icon svg")).not.toBeNull();
     expect(toggles[1]!.querySelector(".working-text")).toHaveTextContent("Ход мыслей");
     expect(toggles[1]!).toHaveTextContent("шаг 1");
     expect(screen.getByText("Перепроверяю ветку после уточнения")).toBeInTheDocument();
