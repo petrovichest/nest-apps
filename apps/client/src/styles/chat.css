@@ -387,6 +387,15 @@
     0 0 24px color-mix(in srgb, var(--color-lapis) 12%, transparent);
 }
 
+.thread-workspace .message.userMessage[tabindex="-1"]:focus {
+  outline: none;
+}
+
+.thread-workspace .message.userMessage[tabindex="-1"]:focus-visible > .message-body {
+  outline: 2px solid var(--color-lapis);
+  outline-offset: 2px;
+}
+
 .thread-workspace .message.userMessage.user-input-response > .message-body {
   padding: var(--chat-padding);
   border-radius: var(--chat-radius);
@@ -2899,7 +2908,7 @@ a.native-subagent-row:hover strong {
   color: var(--color-ink);
   font-size: var(--text-small);
   font-weight: var(--weight-regular);
-  line-height: 20px;
+  line-height: var(--leading-copy);
   text-align: left;
   outline: none;
 
@@ -3011,7 +3020,7 @@ a.native-subagent-row:hover strong {
   padding: var(--space-3) var(--space-4);
 }
 
-.thought-collapse-steps {
+.message.thought-collapse .thought-collapse-steps {
   display: grid;
   gap: 0;
   margin: 0;
@@ -3100,7 +3109,7 @@ a.native-subagent-row:hover strong {
   color: var(--color-ink-strong);
   font-size: var(--text-ui);
   font-weight: var(--weight-regular);
-  line-height: 20px;
+  line-height: 1.4;
 }
 
 .task-anchor-status {
@@ -3111,7 +3120,7 @@ a.native-subagent-row:hover strong {
   color: var(--color-muted);
   font-size: var(--text-caption);
   font-weight: var(--weight-regular);
-  line-height: 16px;
+  line-height: 1.35;
 }
 
 .task-anchor-status-icon {
@@ -3197,6 +3206,20 @@ a.native-subagent-row:hover strong {
   box-shadow: var(--sidebar-pressed-shadow);
 }
 
+@media (min-width: 821px) {
+  .thread-workspace:not(.pending-fork-workspace) button.task-anchor {
+    right: var(--space-5);
+    left: var(--space-5);
+    width: auto;
+    margin: 0;
+    padding-inline: var(--space-4) var(--space-2-5);
+  }
+
+  .thread-workspace:not(.pending-fork-workspace) .task-anchor-arrow {
+    width: 32px;
+  }
+}
+
 @media (max-width: 820px) {
   .thread-workspace .timeline .thought-collapse .thought-collapse-toggle {
     padding: var(--space-2) var(--space-3);
@@ -3251,7 +3274,9 @@ a.native-subagent-row:hover strong {
     outline: 1px solid CanvasText;
   }
 
-  .thread-workspace .timeline .thought-collapse:has(.thought-collapse-toggle:focus-visible) {
+  .thread-workspace .timeline .thought-collapse:has(.thought-collapse-toggle:focus-visible),
+  .thread-workspace:not(.pending-fork-workspace) button.task-anchor:focus-visible,
+  .thread-workspace .message.userMessage[tabindex="-1"]:focus-visible > .message-body {
     outline-color: Highlight;
   }
 

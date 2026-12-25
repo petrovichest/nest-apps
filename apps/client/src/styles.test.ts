@@ -445,3 +445,97 @@ describe("schedules CSS cascade against later base stylesheets", () => {
     expect(segmentedButton.body).toMatch(/\bfont-weight:\s*var\(--weight-regular\)/);
   });
 });
+
+describe("thought collapse and floating task anchor CSS", () => {
+  const chatCss = readFileSync(resolve(root, "apps/client/src/styles/chat.css"), "utf8").replace(
+    /\/\*[\s\S]*?\*\//g,
+    "",
+  );
+  const chatRules = parseCssRules("apps/client/src/styles/chat.css");
+  const stylesRules = parseCssRules("apps/client/src/styles.css");
+
+  it("aligns button.task-anchor on desktop (>=821px) with .workspace-header width and text/icon axes", () => {
+    const desktopBlocks: string[] = [];
+    for (const match of chatCss.matchAll(/@media \(min-width: 821px\)\s*\{/g)) {
+      const start = match.index! + match[0].length - 1;
+      let depth = 0;
+      for (let index = start; index < chatCss.length; index += 1) {
+        if (chatCss[index] === "{") depth += 1;
+        else if (chatCss[index] === "}" && (depth -= 1) === 0) {
+          desktopBlocks.push(chatCss.slice(start + 1, index));
+          break;
+        }
+      }
+    }
+    const desktopCss = desktopBlocks.join("\n");
+    const anchorMatch = desktopCss.match(
+      /\.thread-workspace:not\(\.pending-fork-workspace\) button\.task-anchor\s*\{([^}]*)\}/,
+    );
+    const arrowMatch = desktopCss.match(
+      /\.thread-workspace:not\(\.pending-fork-workspace\) \.task-anchor-arrow\s*\{([^}]*)\}/,
+    );
+    expect(anchorMatch).not.toBeNull();
+    expect(arrowMatch).not.toBeNull();
+    const anchorBody = anchorMatch![1]!;
+    expect(anchorBody).toMatch(/\bright:\s*var\(--space-5\);/);
+    expect(anchorBody).toMatch(/\bleft:\s*var\(--space-5\);/);
+    expect(anchorBody).toMatch(/\bwidth:\s*auto;/);
+    expect(anchorBody).toMatch(/\bmargin:\s*0;/);
+    expect(anchorBody).toMatch(/\bpadding-inline:\s*var\(--space-4\)\s+var\(--space-2-5\);/);
+    expect(arrowMatch![1]!).toMatch(/\bwidth:\s*32px;/);
+  });
+
+  it("resets .thought-collapse-steps padding with higher specificity than .message ol", () => {
+    const messageOl = stylesRules.find(
+      ({ selector, body }) => selector === ".message ol" && /\bpadding-left:\s*22px\b/.test(body),
+    );
+    const thoughtSteps = chatRules.find(
+      ({ selector, body }) =>
+        selector.includes(".thought-collapse-steps") && /\bpadding:\s*0\b/.test(body),
+    );
+    expect(messageOl).toBeDefined();
+    expect(thoughtSteps).toBeDefined();
+    expect(
+      compareSpecificity(
+        selectorSpecificity(thoughtSteps!.selector),
+        selectorSpecificity(messageOl!.selector),
+      ),
+    ).toBeGreaterThan(0);
+  });
+
+  it("keeps .skill-switch checkbox full-bleed inside .settings-row-control", () => {
+    const plainCheckbox = stylesRules.find(
+      ({ selector }) => selector === '.settings-row-control input[type="checkbox"]',
+    );
+    const switchCheckbox = stylesRules.find(
+      ({ selector, body }) =>
+        selector === '.settings-row-control .skill-switch input[type="checkbox"]' &&
+        /\bwidth:\s*100%;/.test(body) &&
+        /\bheight:\s*100%;/.test(body),
+    );
+    expect(plainCheckbox).toBeDefined();
+    expect(switchCheckbox).toBeDefined();
+    expect(
+      compareSpecificity(
+        selectorSpecificity(switchCheckbox!.selector),
+        selectorSpecificity(plainCheckbox!.selector),
+      ),
+    ).toBeGreaterThan(0);
+  });
+
+  it("uses scalable relative line-height and forced-colors focus highlight on thought collapse and task anchor", () => {
+    const relevantRules = chatRules.filter(
+      ({ selector }) => selector.includes(".thought-collapse") || selector.includes(".task-anchor"),
+    );
+    expect(relevantRules.length).toBeGreaterThan(0);
+    for (const rule of relevantRules) {
+      expect(rule.body, rule.selector).not.toMatch(/\bline-height:\s*\d+px\b/);
+    }
+    const forcedBlock = [...chatCss.matchAll(/@media \(forced-colors: active\) \{[\s\S]*?\n\}/g)]
+      .map((match) => match[0])
+      .join("\n");
+    expect(forcedBlock).toMatch(
+      /button\.task-anchor:focus-visible[^{]*\{[^}]*outline-color:\s*Highlight;/,
+    );
+  });
+});

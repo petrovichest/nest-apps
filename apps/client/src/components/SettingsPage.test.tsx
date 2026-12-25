@@ -1156,6 +1156,10 @@ describe("SettingsPage", () => {
 
     const toggle = screen.getByRole("switch", { name: "Сворачивать ход мыслей" });
     expect(toggle).not.toBeChecked();
+    const switchWrapper = toggle.closest(".skill-switch");
+    expect(switchWrapper).not.toBeNull();
+    expect(switchWrapper?.querySelector('span[aria-hidden="true"]')).not.toBeNull();
+    expect(screen.getByLabelText("Сворачивать ход мыслей")).toBe(toggle);
     fireEvent.click(toggle);
     expect(onCollapseThoughtsChange).toHaveBeenCalledWith(true);
 

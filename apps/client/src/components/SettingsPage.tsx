@@ -585,13 +585,16 @@ export function SettingsPage({
                 label={t("Сворачивать ход мыслей")}
                 labelFor="settings-collapse-thoughts"
               >
-                <input
-                  id="settings-collapse-thoughts"
-                  type="checkbox"
-                  role="switch"
-                  checked={collapseThoughts}
-                  onChange={(event) => onCollapseThoughtsChange(event.target.checked)}
-                />
+                <span className="skill-switch">
+                  <input
+                    id="settings-collapse-thoughts"
+                    type="checkbox"
+                    role="switch"
+                    checked={collapseThoughts}
+                    onChange={(event) => onCollapseThoughtsChange(event.target.checked)}
+                  />
+                  <span aria-hidden="true" />
+                </span>
               </SettingsRow>
             </SettingsGroup>
 

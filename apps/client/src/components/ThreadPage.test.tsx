@@ -12643,6 +12643,146 @@ describe("thought collapse block", () => {
     expect(screen.getByText("Concrete plan text")).toBeInTheDocument();
     expect(screen.getByText("Last completed commentary acts as final answer")).toBeInTheDocument();
   });
+
+  it("never collapses intermediate commentary messages that carry images or files", () => {
+    const api = threadApi();
+    mockThreadConnection(
+      api,
+      { ...summary, state: "running", currentTurnId: "turn-attachments" },
+      {
+        turns: [
+          {
+            id: "turn-attachments",
+            status: "inProgress",
+            startedAt: 1,
+            completedAt: null,
+            durationMs: null,
+            progress: progress(),
+            items: [
+              {
+                type: "reasoning",
+                id: "r-before",
+                status: "completed",
+                text: "Готовлю скриншот и отчёт",
+                images: [],
+                timestamp: 1,
+                phase: null,
+              },
+              {
+                type: "agentMessage",
+                id: "c-with-image",
+                status: "completed",
+                text: "Промежуточный скриншот",
+                images: ["data:image/png;base64,AAAA"],
+                timestamp: 2,
+                phase: "commentary",
+              },
+              {
+                type: "agentMessage",
+                id: "c-with-file",
+                status: "completed",
+                text: "Промежуточный файл",
+                images: [],
+                files: [{ name: "report.md", path: "/work/project/report.md" }],
+                timestamp: 3,
+                phase: "commentary",
+              },
+              {
+                type: "reasoning",
+                id: "r-after",
+                status: "inProgress",
+                text: "Продолжаю анализ после вложений",
+                images: [],
+                timestamp: 4,
+                phase: null,
+              },
+            ],
+          },
+        ],
+      },
+    );
+
+    renderThread(undefined, { collapseThoughts: true });
+    expect(screen.getByText("Промежуточный скриншот")).toBeInTheDocument();
+    expect(screen.getByText("Промежуточный файл")).toBeInTheDocument();
+    expect(screen.getByText("report.md")).toBeInTheDocument();
+    // Reasoning before attachments is settled; trailing reasoning after attachments is live.
+    const toggles = screen.getAllByRole("button", { name: /Ход мыслей/ });
+    expect(toggles).toHaveLength(2);
+    expect(toggles[0]!.querySelector(".spinner.small")).toBeNull();
+    expect(toggles[1]!.querySelector(".spinner.small")).not.toBeNull();
+    expect(screen.getByText("Продолжаю анализ после вложений")).toBeInTheDocument();
+  });
+
+  it("keeps trailing thoughts live in an active turn after a plan or earlier final_answer and preserves snake_case in previews", () => {
+    const api = threadApi();
+    mockThreadConnection(
+      api,
+      { ...summary, state: "running", currentTurnId: "turn-steered" },
+      {
+        turns: [
+          {
+            id: "turn-steered",
+            status: "inProgress",
+            startedAt: 1,
+            completedAt: null,
+            durationMs: null,
+            progress: progress(),
+            items: [
+              {
+                type: "reasoning",
+                id: "r-pre-plan",
+                status: "completed",
+                text: "Проверяю **user_input_response** и _черновик_ `snake_case_id`",
+                images: [],
+                timestamp: 1,
+                phase: null,
+              },
+              {
+                type: "plan",
+                id: "plan-1",
+                status: "completed",
+                text: "План доработки",
+                images: [],
+                timestamp: 2,
+                phase: null,
+              },
+              {
+                type: "userMessage",
+                id: "u-steer",
+                status: "completed",
+                text: "Уточни обработку user_input_response",
+                images: [],
+                timestamp: 3,
+                phase: null,
+              },
+              {
+                type: "reasoning",
+                id: "r-post-steer",
+                status: "inProgress",
+                text: "Перепроверяю ветку после уточнения",
+                images: [],
+                timestamp: 4,
+                phase: null,
+              },
+            ],
+          },
+        ],
+      },
+    );
+
+    renderThread(undefined, { collapseThoughts: true });
+    const toggles = screen.getAllByRole("button", { name: /Ход мыслей/ });
+    expect(toggles).toHaveLength(2);
+    // Earlier thought block before plan collapsed into compact capsule preserving snake_case.
+    expect(toggles[0]!.querySelector(".spinner.small")).toBeNull();
+    expect(toggles[0]!).toHaveTextContent("Проверяю user_input_response и черновик snake_case_id");
+    // Trailing thought block after plan + steering stays live!
+    expect(toggles[1]!.querySelector(".spinner.small")).not.toBeNull();
+    expect(toggles[1]!.querySelector(".working-text")).toHaveTextContent("Ход мыслей");
+    expect(toggles[1]!).toHaveTextContent("шаг 1");
+    expect(screen.getByText("Перепроверяю ветку после уточнения")).toBeInTheDocument();
+  });
 });
 
 describe("floating task anchor", () => {
@@ -13017,5 +13157,73 @@ describe("floating task anchor", () => {
     );
     expect(anchor.textContent).not.toContain("Ты работаешь как");
     expect(anchor.textContent).not.toContain("Задача:");
+  });
+
+  it("moves keyboard focus to the target userMessage article when activating the task anchor so focus is not lost on unmount", () => {
+    const api = threadApi();
+    mockThreadConnection(
+      api,
+      { ...summary, state: "completed", currentTurnId: null },
+      {
+        turns: [
+          {
+            id: "turn-focus",
+            status: "completed",
+            startedAt: 1,
+            completedAt: 2,
+            durationMs: 1,
+            progress: progress(),
+            items: [
+              {
+                type: "userMessage",
+                id: "msg-focus-target",
+                status: "completed",
+                text: "Верни фокус на сообщение задачи",
+                images: [],
+                timestamp: 1,
+                phase: null,
+              },
+              {
+                type: "agentMessage",
+                id: "msg-focus-reply",
+                status: "completed",
+                text: "Готово.",
+                images: [],
+                timestamp: 2,
+                phase: "final_answer",
+              },
+            ],
+          },
+        ],
+      },
+    );
+
+    const view = renderThread();
+    const hiddenMock = mockScrollGeometry(view.container, {
+      headerBottom: 52,
+      messageTop: -120,
+      messageBottom: -40,
+      scrollTop: 1_000,
+    });
+    fireEvent.scroll(hiddenMock.scroller);
+    const anchor = view.container.querySelector("button.task-anchor") as HTMLButtonElement;
+    expect(anchor).not.toBeNull();
+    anchor.focus();
+    expect(document.activeElement).toBe(anchor);
+
+    fireEvent.click(anchor);
+    expect(hiddenMock.message).toHaveAttribute("tabindex", "-1");
+    expect(document.activeElement).toBe(hiddenMock.message);
+
+    // After scrolling brings the message back into view, the anchor unmounts while focus stays on the message.
+    const visibleMock = mockScrollGeometry(view.container, {
+      headerBottom: 52,
+      messageTop: 60,
+      messageBottom: 120,
+      scrollTop: 0,
+    });
+    fireEvent.scroll(visibleMock.scroller);
+    expect(view.container.querySelector("button.task-anchor")).toBeNull();
+    expect(document.activeElement).toBe(hiddenMock.message);
   });
 });

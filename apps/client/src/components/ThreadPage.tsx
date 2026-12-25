@@ -1632,12 +1632,6 @@ export function ThreadPage({
               : undefined;
           const protectedAnswerId =
             lastCompletedResponse?.type === "agentMessage" ? lastCompletedResponse.id : null;
-          const hasFinalAnswer = displayed.some(
-            (item) =>
-              (item.type === "agentMessage" &&
-                (item.phase === "final_answer" || item.id === protectedAnswerId)) ||
-              item.type === "plan",
-          );
           const entries = groupActivities(filtered, {
             collapseThoughts,
             protectedAnswerId,
@@ -1656,7 +1650,7 @@ export function ThreadPage({
                       Boolean(item.text.trim()),
                   )?.id
               : undefined;
-          return [turn.id, { entries, completionResponseId, hasFinalAnswer }] as const;
+          return [turn.id, { entries, completionResponseId }] as const;
         }),
       ),
     [
@@ -4476,6 +4470,7 @@ export function ThreadPage({
     } else {
       node.scrollTop = nextTop;
     }
+    target.focus({ preventScroll: true });
     if (highlightTimerRef.current !== null) {
       window.clearTimeout(highlightTimerRef.current);
     }
@@ -7127,7 +7122,6 @@ export function ThreadPage({
                                       live={
                                         active &&
                                         !waitingForUserInput &&
-                                        !display.hasFinalAnswer &&
                                         index === entries.length - 1
                                       }
                                       cwd={workspaceSummary.cwd}
@@ -8790,6 +8784,7 @@ export function Activity({
       <article
         className={`message ${item.type}${item.pasteBlocks?.length ? " message-with-pastes" : ""}${highlighted && item.type === "userMessage" ? " task-anchor-highlighted" : ""}`}
         data-message-id={item.type === "userMessage" ? item.id : undefined}
+        tabIndex={item.type === "userMessage" ? -1 : undefined}
       >
         {item.type === "userMessage" && <PasteBlocks blocks={item.pasteBlocks} />}
         <div className="message-body">
@@ -10736,7 +10731,11 @@ function plainPreviewText(text: string): string {
     .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
     .replace(/`([^`]+)`/g, "$1")
     .replace(/^\s{0,3}(?:#{1,6}\s+|>\s+|[-*+]\s+|\d+\.\s+)/gm, "")
-    .replace(/(\*\*|__|\*|_|~~)/g, "")
+    .replace(/\*\*([^*]+)\*\*/g, "$1")
+    .replace(/(^|[^\p{L}\p{N}_])__([^_]+)__(?=$|[^\p{L}\p{N}_])/gu, "$1$2")
+    .replace(/(^|[^\p{L}\p{N}_])_([^_]+)_(?=$|[^\p{L}\p{N}_])/gu, "$1$2")
+    .replace(/\*([^*\n]+)\*/g, "$1")
+    .replace(/~~([^~]+)~~/g, "$1")
     .replace(/\s+/g, " ")
     .trim();
 }
@@ -10941,6 +10940,8 @@ function isCollapsibleThought(
     item.type === "agentMessage" &&
     item.phase === "commentary" &&
     !item.questions?.length &&
+    !item.images.length &&
+    !(item.files?.length ?? 0) &&
     item.id !== protectedAnswerId
   ) {
     return true;
