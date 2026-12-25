@@ -948,7 +948,7 @@ export class WarmAcpHelperPool {
           await client.start();
         } catch (error) {
           await this.disposeEntry(created);
-          throw classifyHelperError("initialize", error, options.signal);
+          throw classifyHelperError("initialize", error);
         }
         if (this.closed || created.retired || created.closed) {
           await this.disposeEntry(created);
@@ -995,6 +995,17 @@ export class WarmAcpHelperPool {
           this.armIdleTimer(entry);
         }
       }
+    }
+  }
+
+  retire(accountId?: string): void {
+    if (accountId) {
+      const active = this.entries.get(accountId);
+      if (active) this.retireEntry(active);
+      return;
+    }
+    for (const active of [...this.entries.values()]) {
+      this.retireEntry(active);
     }
   }
 

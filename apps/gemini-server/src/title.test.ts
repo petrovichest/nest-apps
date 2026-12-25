@@ -517,6 +517,149 @@ describe("WarmAcpHelperPool", () => {
       },
     ]);
   });
+
+  it("does not classify a client.start() failure as aborted for a second concurrent caller when the first caller aborts", async () => {
+    let rejectStart!: (error: Error) => void;
+    let startCalled = false;
+
+    const pool = new WarmAcpHelperPool({
+      idleMs: 100,
+      inspectKey: async (accountId) => ({
+        ok: true,
+        accountId: accountId ?? "acc-1",
+        fingerprint: "proxy-v1",
+        tokenFingerprint: "tok-v1",
+        tokenExpiryMs: Date.now() + 3_600_000,
+      }),
+      openConnection: async (accountId) => ({
+        ok: true,
+        connection: {
+          accountId: accountId ?? "acc-1",
+          fingerprint: "proxy-v1",
+          tokenFingerprint: "tok-v1",
+          tokenExpiryMs: Date.now() + 3_600_000,
+          native: { agyBin: "/bin/true", nativeDir: "/tmp/unused" },
+          env: {},
+          close: async () => undefined,
+        },
+      }),
+      createClient: () => {
+        const client = new FakeHelperAcp();
+        client.start = () => {
+          startCalled = true;
+          return new Promise((_resolve, reject) => {
+            rejectStart = reject;
+          });
+        };
+        return client;
+      },
+    });
+    cleanups.push(() => pool.close());
+
+    const firstAbort = new AbortController();
+    const first = pool.runPrompt("acc-1", { prompt: "First", signal: firstAbort.signal });
+    const second = pool.runPrompt("acc-1", { prompt: "Second" });
+
+    await vi.waitFor(() => expect(startCalled).toBe(true));
+    firstAbort.abort();
+    await expect(first).rejects.toMatchObject({
+      stage: "initialize",
+      reason: "aborted",
+      retryable: false,
+    });
+
+    rejectStart(new Error("CLI failed during initialize"));
+    await expect(second).rejects.toMatchObject({
+      stage: "initialize",
+      reason: "error",
+      retryable: true,
+    });
+  });
+
+  it("retires a warm client on timeout for future callers without killing a parallel in-flight prompt", async () => {
+    const createdClients: FakeHelperAcp[] = [];
+    const closedConnections: number[] = [];
+    const gates = new Map<string, () => void>();
+    let connSeq = 0;
+
+    const pool = new WarmAcpHelperPool({
+      idleMs: 60_000,
+      inspectKey: async (accountId) => ({
+        ok: true,
+        accountId: accountId ?? "acc-1",
+        fingerprint: "proxy-v1",
+        tokenFingerprint: "tok-v1",
+        tokenExpiryMs: Date.now() + 3_600_000,
+      }),
+      openConnection: async (accountId) => {
+        const id = ++connSeq;
+        return {
+          ok: true,
+          connection: {
+            accountId: accountId ?? "acc-1",
+            fingerprint: "proxy-v1",
+            tokenFingerprint: "tok-v1",
+            tokenExpiryMs: Date.now() + 3_600_000,
+            native: { agyBin: "/bin/true", nativeDir: "/tmp/unused" },
+            env: {},
+            close: async () => {
+              closedConnections.push(id);
+            },
+          },
+        };
+      },
+      createClient: () => {
+        const client = new FakeHelperAcp(undefined, async (sessionId, params, emitChunk) => {
+          const text = String(params.prompt?.[0]?.text ?? "");
+          if (text === "TIMEOUT") {
+            throw new Error("Antigravity did not respond in time");
+          }
+          if (text === "HOLD_S2") {
+            await new Promise<void>((resolve) => gates.set(sessionId, resolve));
+          }
+          emitChunk(JSON.stringify({ title: `Title ${text}` }));
+          return { stopReason: "end_turn" };
+        });
+        createdClients.push(client);
+        return client;
+      },
+    });
+    cleanups.push(() => pool.close());
+
+    const p2 = pool.runPrompt("acc-1", { prompt: "HOLD_S2" });
+    await vi.waitFor(() => expect(gates.size).toBe(1));
+
+    const p1 = pool.runPrompt("acc-1", { prompt: "TIMEOUT" });
+    await expect(p1).rejects.toMatchObject({
+      stage: "prompt",
+      reason: "timeout",
+      retryable: true,
+      invalidateHelper: true,
+    });
+
+    // Soft retire (including pool.retire from caller) must keep client1 alive while p2 is in-flight.
+    const client1 = createdClients[0]!;
+    pool.retire("acc-1");
+    expect(client1.closed).toBe(false);
+    expect(closedConnections).toEqual([]);
+    expect(client1.calls.some((c) => c.method === "session/cancel")).toBe(true);
+
+    // Future caller opens a fresh warm client without waiting for retired client1.
+    const r3 = await pool.runPrompt("acc-1", { prompt: "FRESH_S3" });
+    expect(createdClients).toHaveLength(2);
+    expect(r3.warmReused).toBe(false);
+    expect(r3.output).toBe('{"title":"Title FRESH_S3"}');
+    expect(client1.closed).toBe(false);
+
+    // Once p2 completes, retired client1 disposes cleanly while client2 remains warm.
+    for (const release of gates.values()) release();
+    gates.clear();
+    const r2 = await p2;
+    expect(r2.output).toBe('{"title":"Title HOLD_S2"}');
+    await vi.waitFor(() => expect(client1.closed).toBe(true));
+    expect(closedConnections).toEqual([1]);
+    expect(createdClients[1]!.closed).toBe(false);
+  });
 });
 
 async function setupRootEngine(options?: EngineOptions, envOverrides?: NodeJS.ProcessEnv) {

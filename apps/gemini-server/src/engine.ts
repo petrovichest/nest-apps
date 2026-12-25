@@ -2622,12 +2622,18 @@ export class Engine extends EventEmitter {
         });
         await this.applyGeneratedTitle(id, title).catch(() => undefined);
       } catch (error) {
-        if (this.closing || !this.pendingTitles.has(id) || active.preempted) return;
+        if (
+          this.closing ||
+          !this.pendingTitles.has(id) ||
+          active.preempted ||
+          controller.signal.aborted
+        ) {
+          return;
+        }
         const classified = classifyHelperError("generator", error, controller.signal);
         if (classified.invalidateHelper) {
-          void this.titleHelperPool.invalidate(targetId);
+          this.titleHelperPool.retire(targetId);
         }
-        if (classified.reason === "aborted") return;
         const durationMs = Math.round(performance.now() - startedAt);
         const isSnapshotOrAuth =
           classified.reason === "missing_snapshot" ||
