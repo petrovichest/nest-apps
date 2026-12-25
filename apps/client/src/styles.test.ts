@@ -454,35 +454,68 @@ describe("thought collapse and floating task anchor CSS", () => {
   const chatRules = parseCssRules("apps/client/src/styles/chat.css");
   const stylesRules = parseCssRules("apps/client/src/styles.css");
 
-  it("aligns button.task-anchor on desktop (>=821px) with .workspace-header width and text/icon axes", () => {
-    const desktopBlocks: string[] = [];
-    for (const match of chatCss.matchAll(/@media \(min-width: 821px\)\s*\{/g)) {
-      const start = match.index! + match[0].length - 1;
-      let depth = 0;
-      for (let index = start; index < chatCss.length; index += 1) {
-        if (chatCss[index] === "{") depth += 1;
-        else if (chatCss[index] === "}" && (depth -= 1) === 0) {
-          desktopBlocks.push(chatCss.slice(start + 1, index));
-          break;
+  it("syncs button.task-anchor on desktop (>=821px) with the left .workspace-title capsule while preserving full mobile width (<=820px)", () => {
+    const extractMediaBlocks = (query: string) => {
+      const blocks: string[] = [];
+      const pattern = new RegExp(`@media \\(${query}\\)\\s*\\{`, "g");
+      for (const match of chatCss.matchAll(pattern)) {
+        const start = match.index! + match[0].length - 1;
+        let depth = 0;
+        for (let index = start; index < chatCss.length; index += 1) {
+          if (chatCss[index] === "{") depth += 1;
+          else if (chatCss[index] === "}" && (depth -= 1) === 0) {
+            blocks.push(chatCss.slice(start + 1, index));
+            break;
+          }
         }
       }
-    }
-    const desktopCss = desktopBlocks.join("\n");
+      return blocks.join("\n");
+    };
+
+    const desktopCss = extractMediaBlocks("min-width: 821px");
     const anchorMatch = desktopCss.match(
       /\.thread-workspace:not\(\.pending-fork-workspace\) button\.task-anchor\s*\{([^}]*)\}/,
+    );
+    const compactMatch = desktopCss.match(
+      /\.thread-workspace:not\(\.pending-fork-workspace\) button\.task-anchor\.task-anchor-compact\s*\{([^}]*)\}/,
+    );
+    const bodyMatch = desktopCss.match(
+      /\.thread-workspace:not\(\.pending-fork-workspace\) \.task-anchor-body\s*\{([^}]*)\}/,
     );
     const arrowMatch = desktopCss.match(
       /\.thread-workspace:not\(\.pending-fork-workspace\) \.task-anchor-arrow\s*\{([^}]*)\}/,
     );
     expect(anchorMatch).not.toBeNull();
-    expect(arrowMatch).not.toBeNull();
+    expect(compactMatch).not.toBeNull();
+    expect(bodyMatch).not.toBeNull();
+    expect(arrowMatch).toBeNull();
+
     const anchorBody = anchorMatch![1]!;
-    expect(anchorBody).toMatch(/\bright:\s*var\(--space-5\);/);
+    expect(anchorBody).toMatch(/\bright:\s*auto;/);
     expect(anchorBody).toMatch(/\bleft:\s*var\(--space-5\);/);
-    expect(anchorBody).toMatch(/\bwidth:\s*auto;/);
+    expect(anchorBody).toMatch(/\bwidth:\s*fit-content;/);
+    expect(anchorBody).toMatch(
+      /\bmax-width:\s*var\(\s*--task-anchor-max-width,\s*min\(560px,\s*calc\(100% - 2 \* var\(--space-5\)\)\)\s*\);/,
+    );
     expect(anchorBody).toMatch(/\bmargin:\s*0;/);
-    expect(anchorBody).toMatch(/\bpadding-inline:\s*var\(--space-4\)\s+var\(--space-2-5\);/);
-    expect(arrowMatch![1]!).toMatch(/\bwidth:\s*32px;/);
+    expect(anchorBody).toMatch(/\bpadding-inline:\s*var\(--space-4\)\s+var\(--space-3\);/);
+    expect(compactMatch![1]!).toMatch(/\bborder-radius:\s*999px;/);
+    expect(bodyMatch![1]!).toMatch(/\bflex:\s*0 1 auto;/);
+
+    const mobileCss = extractMediaBlocks("max-width: 820px");
+    const mobileAnchorMatch = mobileCss.match(
+      /\.thread-workspace:not\(\.pending-fork-workspace\) button\.task-anchor\s*\{([^}]*)\}/,
+    );
+    expect(mobileAnchorMatch).not.toBeNull();
+    const mobileBody = mobileAnchorMatch![1]!;
+    expect(mobileBody).toMatch(
+      /\bright:\s*calc\(var\(--space-2\) \+ var\(--app-safe-area-right\)\);/,
+    );
+    expect(mobileBody).toMatch(
+      /\bleft:\s*calc\(var\(--space-2\) \+ var\(--app-safe-area-left\)\);/,
+    );
+    expect(mobileBody).toMatch(/\bwidth:\s*auto;/);
+    expect(mobileBody).toMatch(/\bmax-width:\s*none;/);
   });
 
   it("resets .thought-collapse-steps padding with higher specificity than .message ol", () => {

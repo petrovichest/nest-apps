@@ -3225,7 +3225,7 @@ a.native-subagent-row:hover strong {
   overflow-wrap: anywhere;
 }
 
-/* Full-width floating task anchor capsule directly beneath .workspace-header. */
+/* Floating task anchor capsule directly beneath .workspace-header. */
 .thread-workspace:not(.pending-fork-workspace) button.task-anchor {
   position: absolute;
   z-index: 35;
@@ -3370,15 +3370,21 @@ a.native-subagent-row:hover strong {
 
 @media (min-width: 821px) {
   .thread-workspace:not(.pending-fork-workspace) button.task-anchor {
-    right: var(--space-5);
+    right: auto;
     left: var(--space-5);
-    width: auto;
+    width: fit-content;
+    max-width: var(--task-anchor-max-width, min(560px, calc(100% - 2 * var(--space-5))));
     margin: 0;
-    padding-inline: var(--space-4) var(--space-2-5);
+    padding-inline: var(--space-4) var(--space-3);
+    gap: var(--space-2-5);
   }
 
-  .thread-workspace:not(.pending-fork-workspace) .task-anchor-arrow {
-    width: 32px;
+  .thread-workspace:not(.pending-fork-workspace) button.task-anchor.task-anchor-compact {
+    border-radius: 999px;
+  }
+
+  .thread-workspace:not(.pending-fork-workspace) .task-anchor-body {
+    flex: 0 1 auto;
   }
 }
 
@@ -3412,6 +3418,7 @@ a.native-subagent-row:hover strong {
     right: calc(var(--space-2) + var(--app-safe-area-right));
     left: calc(var(--space-2) + var(--app-safe-area-left));
     width: auto;
+    max-width: none;
     margin: 0;
     padding: var(--space-2) 14px;
     gap: var(--space-2-5);

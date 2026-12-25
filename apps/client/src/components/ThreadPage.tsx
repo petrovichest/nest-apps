@@ -1186,6 +1186,7 @@ export function ThreadPage({
   const highlightTimerRef = useRef<number | null>(null);
   const anchorScrollGuardRef = useRef(false);
   const anchorScrollGuardTimerRef = useRef<number | null>(null);
+  const conversationPaneRef = useRef<HTMLDivElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const initialScrollThread = useRef<string | null>(null);
   const followsTail = useRef(true);
@@ -4267,7 +4268,12 @@ export function ThreadPage({
       const deliveries = handoffTimeline?.deliveries.get(turn.id);
       for (let index = turn.items.length - 1; index >= 0; index -= 1) {
         const item = turn.items[index]!;
-        if (item.type === "userMessage" && hasVisibleActivity(item) && !deliveries?.has(item)) {
+        if (
+          item.type === "userMessage" &&
+          hasVisibleActivity(item) &&
+          !deliveries?.has(item) &&
+          !isAutoContinuationUserMessage(item)
+        ) {
           return item;
         }
       }
@@ -4359,7 +4365,46 @@ export function ThreadPage({
     turnsStart,
   ]);
   const taskAnchorTargetId = taskAnchor?.messageId ?? null;
+  const syncTaskAnchorBounds = useCallback(() => {
+    const pane = conversationPaneRef.current;
+    if (!pane) return;
+    const clearBounds = () => {
+      pane.style.removeProperty("--task-anchor-title-width");
+      pane.style.removeProperty("--task-anchor-max-width");
+    };
+    const header = pane.querySelector<HTMLElement>(".workspace-header");
+    const title = header?.querySelector<HTMLElement>(".workspace-title");
+    if (!header || !title) {
+      clearBounds();
+      return;
+    }
+    const headerRect = header.getBoundingClientRect();
+    const titleRect = title.getBoundingClientRect();
+    if (headerRect.width <= 0 || titleRect.width <= 0) {
+      clearBounds();
+      return;
+    }
+    const actions = header.querySelector<HTMLElement>(".workspace-actions");
+    const actionsRect = actions?.getBoundingClientRect();
+    const actionsWidth = actionsRect && actionsRect.width > 0 ? actionsRect.width : 0;
+    const headerStyle = window.getComputedStyle(header);
+    const parsedGap = Number.parseFloat(headerStyle.columnGap || headerStyle.gap || "");
+    const gap = Number.isFinite(parsedGap) && parsedGap > 0 ? parsedGap : 16;
+    const availableWidth = Math.floor(
+      actionsWidth > 0 ? headerRect.width - actionsWidth - gap : headerRect.width,
+    );
+    if (availableWidth <= 0) {
+      clearBounds();
+      return;
+    }
+    const titleWidth = Math.round(titleRect.width);
+    const minReadableWidth = Math.min(TASK_ANCHOR_MIN_READABLE_WIDTH, availableWidth);
+    const maxWidth = Math.min(availableWidth, Math.max(titleWidth, minReadableWidth));
+    pane.style.setProperty("--task-anchor-title-width", `${titleWidth}px`);
+    pane.style.setProperty("--task-anchor-max-width", `${maxWidth}px`);
+  }, []);
   const updateTaskAnchorVisibility = useCallback(() => {
+    syncTaskAnchorBounds();
     if (!hasConversationView || searchTarget || !taskAnchorTargetId) {
       setShowTaskAnchor(false);
       return;
@@ -4391,13 +4436,40 @@ export function ThreadPage({
         : scrollerRect.top;
     const nextVisible = targetRect.bottom <= visibleTop + 1;
     setShowTaskAnchor((previous) => (previous === nextVisible ? previous : nextVisible));
-  }, [hasConversationView, searchTarget, taskAnchorTargetId]);
+  }, [hasConversationView, searchTarget, syncTaskAnchorBounds, taskAnchorTargetId]);
   const updateTaskAnchorVisibilityRef = useRef(updateTaskAnchorVisibility);
   updateTaskAnchorVisibilityRef.current = updateTaskAnchorVisibility;
 
   useLayoutEffect(() => {
     updateTaskAnchorVisibility();
   }, [detail?.turns, threadId, turnsStart, updateTaskAnchorVisibility]);
+
+  useLayoutEffect(() => {
+    syncTaskAnchorBounds();
+    const pane = conversationPaneRef.current;
+    if (!pane || typeof ResizeObserver === "undefined") return;
+    const header = pane.querySelector<HTMLElement>(".workspace-header");
+    if (!header) return;
+    const title = header.querySelector<HTMLElement>(".workspace-title");
+    const actions = header.querySelector<HTMLElement>(".workspace-actions");
+    const observer = new ResizeObserver(() => {
+      syncTaskAnchorBounds();
+    });
+    observer.observe(header);
+    if (title) observer.observe(title);
+    if (actions) observer.observe(actions);
+    return () => observer.disconnect();
+  }, [
+    hasConversationView,
+    project?.displayName,
+    searchTarget,
+    showTaskAnchor,
+    summary?.scheduledRun?.scheduleName,
+    summary?.title,
+    summary?.workerSession?.name,
+    syncTaskAnchorBounds,
+    threadId,
+  ]);
 
   useEffect(() => {
     if (!hasConversationView || searchTarget) return;
@@ -6419,7 +6491,7 @@ export function ThreadPage({
 
   return (
     <div className="thread-workspace">
-      <div className="conversation-pane">
+      <div className="conversation-pane" ref={conversationPaneRef}>
         <WorkspaceHeader
           focusTitle={(location.state as { focusThreadTitle?: boolean } | null)?.focusThreadTitle}
           title={
@@ -10793,6 +10865,14 @@ function plainPreviewText(text: string): string {
     .trim();
 }
 
+const TASK_ANCHOR_MIN_READABLE_WIDTH = 300;
+const AUTO_CONTINUATION_MESSAGE_PREFIX =
+  "Продолжи последнюю незавершённую задачу из сохранённой истории.";
+
+function isAutoContinuationUserMessage(item: { text: string }): boolean {
+  return item.text.trimStart().startsWith(AUTO_CONTINUATION_MESSAGE_PREFIX);
+}
+
 function taskAnchorText(item: ThoughtGroupItem, t: Translate): string {
   const presented = workerMessagePresentation(item);
   const raw = presented ? presented.text : item.text;
@@ -10838,7 +10918,7 @@ function TaskAnchor({
   return (
     <button
       type="button"
-      className={`task-anchor${showStatus ? " task-anchor-with-status" : ""}`}
+      className={`task-anchor${showStatus ? " task-anchor-with-status" : " task-anchor-compact"}`}
       title={t("Перейти к сообщению задачи")}
       onClick={onJump}
     >

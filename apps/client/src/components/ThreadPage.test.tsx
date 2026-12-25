@@ -13442,6 +13442,8 @@ describe("floating task anchor", () => {
     fireEvent.scroll(mock.scroller);
     const anchor = view.container.querySelector("button.task-anchor") as HTMLButtonElement;
     expect(anchor).not.toBeNull();
+    expect(anchor).toHaveClass("task-anchor-compact");
+    expect(anchor).not.toHaveClass("task-anchor-with-status");
     expect(anchor).toHaveTextContent("Сделай компактный якорь задачи");
     expect(anchor.querySelector(".task-anchor-status")).toBeNull();
     expect(anchor.querySelector(".spinner.small")).toBeNull();
@@ -13471,6 +13473,8 @@ describe("floating task anchor", () => {
     };
     view.rerender(threadRoute());
     const waitingAnchor = view.container.querySelector("button.task-anchor") as HTMLButtonElement;
+    expect(waitingAnchor).toHaveClass("task-anchor-with-status");
+    expect(waitingAnchor).not.toHaveClass("task-anchor-compact");
     expect(waitingAnchor).toHaveTextContent("Ждёт вашего ответа");
     expect(waitingAnchor.querySelector(".spinner.small")).toBeNull();
     expect(waitingAnchor.querySelector(".task-anchor-status-icon svg")).not.toBeNull();
@@ -13634,5 +13638,208 @@ describe("floating task anchor", () => {
     fireEvent.scroll(visibleMock.scroller);
     expect(view.container.querySelector("button.task-anchor")).toBeNull();
     expect(document.activeElement).toBe(hiddenMock.message);
+  });
+
+  it("syncs --task-anchor-max-width with .workspace-title, enforces a readable minimum, and never overlaps .workspace-actions", () => {
+    const api = threadApi();
+    mockThreadConnection(
+      api,
+      { ...summary, state: "completed", currentTurnId: null },
+      {
+        turns: [
+          {
+            id: "turn-bounds",
+            status: "completed",
+            startedAt: 1,
+            completedAt: 2,
+            durationMs: 1,
+            progress: progress(),
+            items: [
+              {
+                type: "userMessage",
+                id: "msg-bounds",
+                status: "completed",
+                text: "Очень длинная задача для проверки синхронизации ширины плавающей капсулы с заголовком",
+                images: [],
+                timestamp: 1,
+                phase: null,
+              },
+            ],
+          },
+        ],
+      },
+    );
+
+    const view = renderThread();
+    const pane = view.container.querySelector(".conversation-pane") as HTMLElement;
+    const header = view.container.querySelector(".workspace-header") as HTMLElement;
+    const title = view.container.querySelector(".workspace-title") as HTMLElement;
+    const actions = view.container.querySelector(".workspace-actions") as HTMLElement;
+    const mock = mockScrollGeometry(view.container, {
+      headerBottom: 52,
+      messageTop: -120,
+      messageBottom: -40,
+    });
+
+    const rect = (width: number, height = 44) => ({
+      top: 8,
+      bottom: 8 + height,
+      left: 20,
+      right: 20 + width,
+      width,
+      height,
+      x: 20,
+      y: 8,
+      toJSON: () => ({}),
+    });
+
+    // 1. Standard title capsule (420px) inside 1000px header with 220px actions -> syncs to 420px.
+    vi.spyOn(header, "getBoundingClientRect").mockReturnValue(rect(1000));
+    vi.spyOn(title, "getBoundingClientRect").mockReturnValue(rect(420));
+    vi.spyOn(actions, "getBoundingClientRect").mockReturnValue(rect(220));
+    fireEvent.scroll(mock.scroller);
+    expect(pane.style.getPropertyValue("--task-anchor-title-width")).toBe("420px");
+    expect(pane.style.getPropertyValue("--task-anchor-max-width")).toBe("420px");
+    const anchor = view.container.querySelector("button.task-anchor") as HTMLButtonElement;
+    expect(anchor).toHaveClass("task-anchor-compact");
+
+    // 2. Tiny title capsule ("Чат", 150px) -> lifts max-width to 300px readability floor while clear of actions.
+    vi.spyOn(title, "getBoundingClientRect").mockReturnValue(rect(150));
+    fireEvent(window, new Event("resize"));
+    expect(pane.style.getPropertyValue("--task-anchor-title-width")).toBe("150px");
+    expect(pane.style.getPropertyValue("--task-anchor-max-width")).toBe("300px");
+
+    // 3. Tighter desktop header (500px) with 240px actions + 16px gap -> capped at availableWidth = 244px.
+    vi.spyOn(header, "getBoundingClientRect").mockReturnValue(rect(500));
+    vi.spyOn(title, "getBoundingClientRect").mockReturnValue(rect(180));
+    vi.spyOn(actions, "getBoundingClientRect").mockReturnValue(rect(240));
+    fireEvent(window, new Event("resize"));
+    expect(pane.style.getPropertyValue("--task-anchor-title-width")).toBe("180px");
+    expect(pane.style.getPropertyValue("--task-anchor-max-width")).toBe("244px");
+  });
+
+  it("skips system auto-continuation user messages in favor of the real user task message", () => {
+    const api = threadApi();
+    const startedAt = Date.now() - 12_000;
+    const activeSummary: ThreadSummary = {
+      ...summary,
+      state: "running",
+      currentTurnId: "turn-resumed",
+    };
+    mockThreadConnection(api, activeSummary, {
+      turns: [
+        {
+          id: "turn-original",
+          status: "failed",
+          startedAt: startedAt - 60_000,
+          completedAt: startedAt - 10_000,
+          durationMs: 50_000,
+          progress: progress(),
+          items: [
+            {
+              type: "userMessage",
+              id: "msg-real-task",
+              status: "completed",
+              text: "Синхронизируй ширину якоря с капсулой заголовка",
+              images: [],
+              timestamp: startedAt - 60_000,
+              phase: null,
+            },
+            {
+              type: "agentMessage",
+              id: "msg-partial",
+              status: "completed",
+              text: "Начал работу…",
+              images: [],
+              timestamp: startedAt - 30_000,
+              phase: "commentary",
+            },
+          ],
+        },
+        {
+          id: "turn-resumed",
+          status: "inProgress",
+          startedAt,
+          completedAt: null,
+          durationMs: null,
+          progress: { ...progress(), startedAt, explanation: "Дописываю тесты" },
+          items: [
+            {
+              type: "userMessage",
+              id: "msg-auto-resume",
+              status: "completed",
+              text:
+                "Продолжи последнюю незавершённую задачу из сохранённой истории. " +
+                "Выполнение остановилось из-за лимита аккаунта. Учитывай уже выполненные действия " +
+                "и результаты инструментов; не повторяй завершённые действия.",
+              images: [],
+              timestamp: startedAt,
+              phase: null,
+            },
+            {
+              type: "userMessage",
+              id: "msg-auth-resume",
+              status: "completed",
+              text:
+                "Продолжи последнюю незавершённую задачу из сохранённой истории. " +
+                "Выполнение остановилось из-за истёкшей авторизации аккаунта.",
+              images: [],
+              timestamp: startedAt + 100,
+              phase: null,
+            },
+          ],
+        },
+      ],
+    });
+
+    const view = renderThread();
+    const scroller = view.container.querySelector(".conversation-scroll") as HTMLDivElement;
+    const header = view.container.querySelector(".workspace-header") as HTMLElement;
+    const realMessage = view.container.querySelector(
+      'article[data-message-id="msg-real-task"]',
+    ) as HTMLElement;
+    vi.spyOn(scroller, "getBoundingClientRect").mockReturnValue({
+      top: 0,
+      bottom: 600,
+      left: 0,
+      right: 880,
+      width: 880,
+      height: 600,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    });
+    vi.spyOn(header, "getBoundingClientRect").mockReturnValue({
+      top: 8,
+      bottom: 52,
+      left: 20,
+      right: 860,
+      width: 840,
+      height: 44,
+      x: 20,
+      y: 8,
+      toJSON: () => ({}),
+    });
+    vi.spyOn(realMessage, "getBoundingClientRect").mockReturnValue({
+      top: -120,
+      bottom: -40,
+      left: 28,
+      right: 600,
+      width: 572,
+      height: 80,
+      x: 28,
+      y: -120,
+      toJSON: () => ({}),
+    });
+
+    fireEvent.scroll(scroller);
+    const anchor = view.container.querySelector("button.task-anchor") as HTMLButtonElement;
+    expect(anchor).not.toBeNull();
+    expect(anchor).toHaveClass("task-anchor-with-status");
+    expect(anchor.querySelector(".task-anchor-title")).toHaveTextContent(
+      "Синхронизируй ширину якоря с капсулой заголовка",
+    );
+    expect(anchor.textContent).not.toContain("Продолжи последнюю незавершённую задачу");
+    expect(anchor).toHaveTextContent("Дописываю тесты");
   });
 });
