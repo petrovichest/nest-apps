@@ -587,4 +587,45 @@ describe("thought collapse and floating task anchor CSS", () => {
       /\.worker-handoff-card > summary:focus-visible[^{]*\{[^}]*outline-color:\s*Highlight;/,
     );
   });
+
+  it("defines shuffling dots animation with reduced-motion fallback, forced-colors support, and no legacy thought header classes", () => {
+    const containerRule = chatRules.find(({ selector }) => selector === ".thought-dots-shuffle");
+    const dotRule = chatRules.find(({ selector }) => selector === ".thought-dots-shuffle > span");
+    expect(containerRule).toBeDefined();
+    expect(containerRule!.body).toMatch(/\bwidth:\s*24px;/);
+    expect(containerRule!.body).toMatch(/\bheight:\s*14px;/);
+    expect(dotRule).toBeDefined();
+    expect(dotRule!.body).toMatch(/\bborder-radius:\s*50%;/);
+    expect(dotRule!.body).toMatch(/\bbackground:\s*var\(--color-muted-strong\);/);
+
+    expect(chatCss).toContain("@keyframes thought-shuffle-a");
+    expect(chatCss).toContain("@keyframes thought-shuffle-b");
+    expect(chatCss).toContain("@keyframes thought-shuffle-c");
+
+    const reducedMotionBlock = [
+      ...chatCss.matchAll(/@media \(prefers-reduced-motion: reduce\) \{[\s\S]*?\n\}/g),
+    ]
+      .map((match) => match[0])
+      .join("\n");
+    expect(reducedMotionBlock).toMatch(/\.thought-dots-shuffle > span\s*\{[^}]*animation:\s*none;/);
+    expect(reducedMotionBlock).toMatch(
+      /\.thought-dots-shuffle > span:nth-child\(1\)\s*\{[^}]*transform:\s*translate\(2px,\s*0\);/,
+    );
+    expect(reducedMotionBlock).toMatch(
+      /\.thought-dots-shuffle > span:nth-child\(2\)\s*\{[^}]*transform:\s*translate\(10px,\s*0\);/,
+    );
+    expect(reducedMotionBlock).toMatch(
+      /\.thought-dots-shuffle > span:nth-child\(3\)\s*\{[^}]*transform:\s*translate\(18px,\s*0\);/,
+    );
+
+    const forcedBlock = [...chatCss.matchAll(/@media \(forced-colors: active\) \{[\s\S]*?\n\}/g)]
+      .map((match) => match[0])
+      .join("\n");
+    expect(forcedBlock).toMatch(/\.thought-dots-shuffle > span\s*\{[^}]*background:\s*CanvasText;/);
+
+    expect(chatCss).not.toContain(".thought-collapse-title");
+    expect(chatCss).not.toContain(".thought-collapse-dot");
+    expect(chatCss).not.toContain(".thought-collapse-dash");
+    expect(chatCss).not.toContain(".thought-collapse-icon");
+  });
 });

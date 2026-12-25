@@ -2913,6 +2913,7 @@ a.native-subagent-row:hover strong {
 }
 
 .thread-workspace .timeline .thought-collapse .thought-collapse-toggle {
+  position: relative;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -2945,37 +2946,126 @@ a.native-subagent-row:hover strong {
 .thought-collapse-header-main {
   display: flex;
   align-items: center;
-  gap: var(--space-1-5);
+  gap: var(--space-2);
   min-width: 0;
   flex: 1 1 auto;
 }
 
-.thought-collapse-icon {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
+.thought-dots-shuffle {
+  position: relative;
+  display: inline-block;
+  width: 24px;
+  height: 14px;
   flex: none;
-  width: 16px;
-  height: 16px;
-  color: var(--color-muted-strong);
 }
 
-.thought-collapse-icon svg {
-  width: 16px;
-  height: 16px;
+.thought-dots-shuffle > span {
+  position: absolute;
+  top: 5px;
+  left: 0;
+  width: 4px;
+  height: 4px;
+  border-radius: 50%;
+  background: var(--color-muted-strong);
 }
 
-.thought-collapse-title {
-  flex: none;
-  color: var(--color-ink-strong);
-  font-size: var(--text-small);
-  font-weight: var(--weight-regular);
-  white-space: nowrap;
+.thought-dots-shuffle > span:nth-child(1) {
+  animation: thought-shuffle-a 2.1s cubic-bezier(0.45, 0.05, 0.55, 0.95) infinite;
 }
 
-.thought-collapse-dot,
-.thought-collapse-meta,
-.thought-collapse-dash {
+.thought-dots-shuffle > span:nth-child(2) {
+  animation: thought-shuffle-b 2.1s cubic-bezier(0.45, 0.05, 0.55, 0.95) infinite;
+}
+
+.thought-dots-shuffle > span:nth-child(3) {
+  animation: thought-shuffle-c 2.1s cubic-bezier(0.45, 0.05, 0.55, 0.95) infinite;
+}
+
+@keyframes thought-shuffle-a {
+  0%,
+  100% {
+    transform: translate(2px, 0);
+    opacity: 0.95;
+  }
+  16% {
+    transform: translate(6px, -3.5px);
+    opacity: 1;
+  }
+  33% {
+    transform: translate(10px, 0);
+    opacity: 0.7;
+  }
+  50% {
+    transform: translate(14px, 3.5px);
+    opacity: 0.85;
+  }
+  66% {
+    transform: translate(18px, 0);
+    opacity: 0.5;
+  }
+  83% {
+    transform: translate(10px, -3.5px);
+    opacity: 0.75;
+  }
+}
+
+@keyframes thought-shuffle-b {
+  0%,
+  100% {
+    transform: translate(10px, 0);
+    opacity: 0.65;
+  }
+  16% {
+    transform: translate(6px, 3.5px);
+    opacity: 0.5;
+  }
+  33% {
+    transform: translate(2px, 0);
+    opacity: 0.95;
+  }
+  50% {
+    transform: translate(10px, -3.5px);
+    opacity: 1;
+  }
+  66% {
+    transform: translate(10px, 0);
+    opacity: 0.75;
+  }
+  83% {
+    transform: translate(14px, 3.5px);
+    opacity: 0.6;
+  }
+}
+
+@keyframes thought-shuffle-c {
+  0%,
+  100% {
+    transform: translate(18px, 0);
+    opacity: 0.45;
+  }
+  16% {
+    transform: translate(18px, 0);
+    opacity: 0.45;
+  }
+  33% {
+    transform: translate(18px, 0);
+    opacity: 0.55;
+  }
+  50% {
+    transform: translate(14px, -3.5px);
+    opacity: 0.9;
+  }
+  66% {
+    transform: translate(2px, 0);
+    opacity: 0.95;
+  }
+  83% {
+    transform: translate(10px, 3.5px);
+    opacity: 0.7;
+  }
+}
+
+.thought-collapse-meta {
   flex: none;
   color: var(--color-muted);
   font-size: var(--text-caption);
@@ -2983,14 +3073,15 @@ a.native-subagent-row:hover strong {
   white-space: nowrap;
 }
 
-.thought-collapse-summary-preview {
+.thought-collapse-summary-preview,
+.thought-collapse-steps-label {
   min-width: 0;
   flex: 1 1 auto;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  color: var(--color-muted);
-  font-size: var(--text-caption);
+  color: var(--color-muted-strong);
+  font-size: var(--text-small);
   font-weight: var(--weight-regular);
 }
 
@@ -3280,6 +3371,23 @@ a.native-subagent-row:hover strong {
     transition: none;
   }
 
+  .thought-dots-shuffle > span {
+    animation: none;
+    opacity: 0.8;
+  }
+
+  .thought-dots-shuffle > span:nth-child(1) {
+    transform: translate(2px, 0);
+  }
+
+  .thought-dots-shuffle > span:nth-child(2) {
+    transform: translate(10px, 0);
+  }
+
+  .thought-dots-shuffle > span:nth-child(3) {
+    transform: translate(18px, 0);
+  }
+
   .thread-workspace:not(.pending-fork-workspace) button.task-anchor:hover .task-anchor-arrow {
     transform: none;
   }
@@ -3289,6 +3397,10 @@ a.native-subagent-row:hover strong {
   .thread-workspace .timeline .message.thought-collapse,
   .thread-workspace:not(.pending-fork-workspace) button.task-anchor {
     outline: 1px solid CanvasText;
+  }
+
+  .thought-dots-shuffle > span {
+    background: CanvasText;
   }
 
   .worker-handoff-card > summary:focus-visible,

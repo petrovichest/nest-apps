@@ -12385,7 +12385,13 @@ describe("thought collapse block", () => {
       },
     );
     const view = renderThread();
-    expect(screen.getByRole("button", { name: /Ход мыслей/ })).toHaveTextContent("шаг 2");
+    const defaultToggle = screen.getByRole("button", { name: /Ход мыслей/ });
+    expect(defaultToggle).toHaveTextContent("Шаг 2");
+    expect(defaultToggle.querySelectorAll(".thought-dots-shuffle > span")).toHaveLength(3);
+    expect(defaultToggle.querySelector(".sr-only")).toHaveTextContent("Ход мыслей:");
+    expect(defaultToggle.querySelector(".thought-collapse-header-main")?.textContent).not.toContain(
+      "Ход мыслей",
+    );
     expect(screen.queryByText("Скрытое рассуждение Codex")).not.toBeInTheDocument();
     expect(screen.getByText("Промежуточный комментарий в ленте")).toBeInTheDocument();
 
@@ -12438,9 +12444,13 @@ describe("thought collapse block", () => {
     const toggle = screen.getByRole("button", { name: /Ход мыслей/ });
     expect(toggle).toHaveAttribute("aria-expanded", "false");
     expect(toggle.querySelector(".spinner.small")).toBeNull();
-    expect(toggle.querySelector(".thought-collapse-icon svg")).not.toBeNull();
-    expect(toggle.querySelector(".working-text")).toHaveTextContent("Ход мыслей");
-    expect(toggle).toHaveTextContent("шаг 1");
+    expect(toggle.querySelector(".thought-dots-shuffle")).toHaveAttribute("aria-hidden", "true");
+    expect(toggle.querySelectorAll(".thought-dots-shuffle > span")).toHaveLength(3);
+    expect(toggle.querySelector(".sr-only")).toHaveTextContent("Ход мыслей:");
+    expect(toggle.querySelector(".thought-collapse-header-main")?.textContent).not.toContain(
+      "Ход мыслей",
+    );
+    expect(toggle.querySelector(".thought-collapse-meta")).toHaveTextContent("Шаг 1");
     // Only one spinner runs in the turn — inside TurnActivityStatus below the thought card.
     expect(view.container.querySelectorAll(".turn .spinner.small")).toHaveLength(1);
     expect(view.container.querySelector(".turn-activity-row .spinner.small")).not.toBeNull();
@@ -12457,16 +12467,16 @@ describe("thought collapse block", () => {
       ],
     };
     view.rerender(threadRoute(undefined, { collapseThoughts: true }));
-    expect(screen.getByRole("button", { name: /Ход мыслей/ })).toHaveTextContent("шаг 2");
+    expect(screen.getByRole("button", { name: /Ход мыслей/ })).toHaveTextContent("Шаг 2");
     expect(screen.queryByText("Сверяю токены поверхности")).not.toBeInTheDocument();
     expect(screen.getByText("Проверяю прокрутку при автозамене текста")).toBeInTheDocument();
 
     // Expand manually and ensure state persists when step 3 arrives.
     fireEvent.click(screen.getByRole("button", { name: /Ход мыслей/ }));
-    expect(screen.getByRole("button", { name: /Ход мыслей/ })).toHaveAttribute(
-      "aria-expanded",
-      "true",
-    );
+    const expandedLiveToggle = screen.getByRole("button", { name: /Ход мыслей/ });
+    expect(expandedLiveToggle).toHaveAttribute("aria-expanded", "true");
+    expect(expandedLiveToggle.querySelectorAll(".thought-dots-shuffle > span")).toHaveLength(3);
+    expect(expandedLiveToggle.querySelector(".thought-collapse-meta")).toHaveTextContent("2 шага");
     expect(screen.getByText("Шаг 1")).toBeInTheDocument();
     expect(screen.getByText("Шаг 2")).toBeInTheDocument();
     expect(screen.getByText("сейчас")).toBeInTheDocument();
@@ -12492,14 +12502,13 @@ describe("thought collapse block", () => {
       ],
     };
     view.rerender(threadRoute(undefined, { collapseThoughts: true }));
-    expect(screen.getByRole("button", { name: /Ход мыслей/ })).toHaveAttribute(
-      "aria-expanded",
-      "true",
-    );
+    const expandedStep3Toggle = screen.getByRole("button", { name: /Ход мыслей/ });
+    expect(expandedStep3Toggle).toHaveAttribute("aria-expanded", "true");
+    expect(expandedStep3Toggle.querySelector(".thought-collapse-meta")).toHaveTextContent("3 шага");
     expect(screen.getByText("Шаг 3")).toBeInTheDocument();
     expect(screen.getByText("Запускаю unit-тесты")).toBeInTheDocument();
 
-    // Collapse manually, then finish turn with final_answer -> compact single-line capsule without spinner.
+    // Collapse manually, then finish turn with final_answer -> compact single-line capsule without dots or spinner.
     fireEvent.click(screen.getByRole("button", { name: /Ход мыслей/ }));
     const doneSummary: ThreadSummary = {
       ...summary,
@@ -12537,13 +12546,25 @@ describe("thought collapse block", () => {
     const compactToggle = screen.getByRole("button", { name: /Ход мыслей/ });
     expect(compactToggle).toHaveAttribute("aria-expanded", "false");
     expect(compactToggle.querySelector(".spinner.small")).toBeNull();
-    expect(compactToggle).toHaveTextContent("3 шага");
-    expect(compactToggle).toHaveTextContent("Запускаю unit-тесты");
+    expect(compactToggle.querySelector(".thought-dots-shuffle")).toBeNull();
+    expect(compactToggle.querySelector(".thought-collapse-header-main")?.textContent).not.toContain(
+      "Ход мыслей",
+    );
+    expect(compactToggle.querySelector(".thought-collapse-summary-preview")).toHaveTextContent(
+      "Запускаю unit-тесты",
+    );
+    expect(compactToggle.querySelector(".thought-collapse-meta")).toHaveTextContent("3 шага");
     expect(screen.getByText("Готово, правки внесены.")).toBeInTheDocument();
 
-    // Clicking the compact capsule expands all 3 steps without "сейчас".
+    // Clicking the compact capsule expands all 3 steps without "сейчас" or shuffling dots.
     fireEvent.click(compactToggle);
     expect(compactToggle).toHaveAttribute("aria-expanded", "true");
+    expect(compactToggle.querySelector(".thought-dots-shuffle")).toBeNull();
+    expect(compactToggle.querySelector(".thought-collapse-steps-label")).toHaveTextContent(
+      "3 шага",
+    );
+    expect(compactToggle.querySelector(".thought-collapse-summary-preview")).toBeNull();
+    expect(compactToggle.querySelector(".thought-collapse-meta")).toBeNull();
     expect(screen.queryByText("сейчас")).not.toBeInTheDocument();
     expect(screen.getByText("Сверяю токены поверхности")).toBeInTheDocument();
     expect(screen.getByText("Проверяю прокрутку при автозамене текста")).toBeInTheDocument();
@@ -12646,7 +12667,12 @@ describe("thought collapse block", () => {
     );
 
     const toggle = screen.getByRole("button", { name: /Thoughts/ });
-    expect(toggle).toHaveTextContent("1 step");
+    expect(toggle.querySelector(".sr-only")).toHaveTextContent("Thoughts:");
+    expect(toggle.querySelector(".thought-dots-shuffle")).toBeNull();
+    expect(toggle.querySelector(".thought-collapse-summary-preview")).toHaveTextContent(
+      "First thought",
+    );
+    expect(toggle.querySelector(".thought-collapse-meta")).toHaveTextContent("1 step");
     expect(screen.getByText("Original question")).toBeInTheDocument();
     expect(screen.getByText("Checklist summary")).toBeInTheDocument();
     expect(screen.getByText("Pick an option")).toBeInTheDocument();
@@ -12720,10 +12746,14 @@ describe("thought collapse block", () => {
     const toggles = screen.getAllByRole("button", { name: /Ход мыслей/ });
     expect(toggles).toHaveLength(2);
     expect(toggles[0]!.querySelector(".spinner.small")).toBeNull();
-    expect(toggles[0]!.querySelector(".working-text")).toBeNull();
+    expect(toggles[0]!.querySelector(".thought-dots-shuffle")).toBeNull();
+    expect(toggles[0]!.querySelector(".thought-collapse-summary-preview")).toHaveTextContent(
+      "Готовлю скриншот и отчёт",
+    );
+    expect(toggles[0]!.querySelector(".thought-collapse-meta")).toHaveTextContent("1 шаг");
     expect(toggles[1]!.querySelector(".spinner.small")).toBeNull();
-    expect(toggles[1]!.querySelector(".thought-collapse-icon svg")).not.toBeNull();
-    expect(toggles[1]!.querySelector(".working-text")).toHaveTextContent("Ход мыслей");
+    expect(toggles[1]!.querySelectorAll(".thought-dots-shuffle > span")).toHaveLength(3);
+    expect(toggles[1]!.querySelector(".thought-collapse-meta")).toHaveTextContent("Шаг 1");
     expect(screen.getByText("Продолжаю анализ после вложений")).toBeInTheDocument();
   });
 
@@ -12789,13 +12819,15 @@ describe("thought collapse block", () => {
     expect(toggles).toHaveLength(2);
     // Earlier thought block before plan collapsed into compact capsule preserving snake_case.
     expect(toggles[0]!.querySelector(".spinner.small")).toBeNull();
-    expect(toggles[0]!.querySelector(".working-text")).toBeNull();
-    expect(toggles[0]!).toHaveTextContent("Проверяю user_input_response и черновик snake_case_id");
-    // Trailing thought block after plan + steering stays live with calm MoreIcon and working-text!
+    expect(toggles[0]!.querySelector(".thought-dots-shuffle")).toBeNull();
+    expect(toggles[0]!.querySelector(".thought-collapse-summary-preview")).toHaveTextContent(
+      "Проверяю user_input_response и черновик snake_case_id",
+    );
+    expect(toggles[0]!.querySelector(".thought-collapse-meta")).toHaveTextContent("1 шаг");
+    // Trailing thought block after plan + steering stays live with shuffling dots and step counter.
     expect(toggles[1]!.querySelector(".spinner.small")).toBeNull();
-    expect(toggles[1]!.querySelector(".thought-collapse-icon svg")).not.toBeNull();
-    expect(toggles[1]!.querySelector(".working-text")).toHaveTextContent("Ход мыслей");
-    expect(toggles[1]!).toHaveTextContent("шаг 1");
+    expect(toggles[1]!.querySelectorAll(".thought-dots-shuffle > span")).toHaveLength(3);
+    expect(toggles[1]!.querySelector(".thought-collapse-meta")).toHaveTextContent("Шаг 1");
     expect(screen.getByText("Перепроверяю ветку после уточнения")).toBeInTheDocument();
   });
 
@@ -13029,6 +13061,54 @@ describe("thought collapse block", () => {
       "~~~js\nfunction f() {\n\n  return 1;\n}",
     );
     expect(latestThoughtBlock("   \n\n  ")).toBe("");
+  });
+
+  it("falls back to a single steps label on the left without duplication when compact preview is empty", () => {
+    const api = threadApi();
+    mockThreadConnection(
+      api,
+      { ...summary, state: "completed", currentTurnId: null },
+      {
+        turns: [
+          {
+            id: "turn-empty-preview",
+            status: "completed",
+            startedAt: 1,
+            completedAt: 10,
+            durationMs: 9,
+            progress: progress(),
+            items: [
+              {
+                type: "reasoning",
+                id: "r-empty",
+                status: "completed",
+                text: "```ts\nconst x = 1;\n```",
+                images: [],
+                timestamp: 1,
+                phase: null,
+              },
+              {
+                type: "agentMessage",
+                id: "a-empty-done",
+                status: "completed",
+                text: "Финальный ответ.",
+                images: [],
+                timestamp: 2,
+                phase: "final_answer",
+              },
+            ],
+          },
+        ],
+      },
+    );
+
+    renderThread();
+    const toggle = screen.getByRole("button", { name: /Ход мыслей/ });
+    expect(toggle.querySelector(".thought-dots-shuffle")).toBeNull();
+    expect(toggle.querySelector(".thought-collapse-summary-preview")).toBeNull();
+    expect(toggle.querySelector(".thought-collapse-meta")).toBeNull();
+    expect(toggle.querySelector(".thought-collapse-steps-label")).toHaveTextContent("1 шаг");
+    expect(toggle.textContent?.match(/1 шаг/g)).toHaveLength(1);
   });
 });
 

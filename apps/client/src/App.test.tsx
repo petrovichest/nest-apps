@@ -6987,7 +6987,13 @@ describe("App routing and navigation", () => {
 
     fireEvent.click(screen.getByRole("link", { name: "Мысли агента" }));
     expect(await screen.findByText("Готово, проверил.")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: /Ход мыслей/ })).toBeInTheDocument();
+    const initialThoughtToggle = screen.getByRole("button", { name: /Ход мыслей/ });
+    expect(initialThoughtToggle.querySelector(".sr-only")).toHaveTextContent("Ход мыслей:");
+    expect(initialThoughtToggle.querySelector(".thought-dots-shuffle")).toBeNull();
+    expect(
+      initialThoughtToggle.querySelector(".thought-collapse-summary-preview"),
+    ).toHaveTextContent("Анализирую структуру настроек");
+    expect(initialThoughtToggle.querySelector(".thought-collapse-meta")).toHaveTextContent("1 шаг");
     initialView.unmount();
 
     // 2. Legacy auto-saved "false" from earlier build migrates to default true without rewriting on mount.

@@ -10910,8 +10910,8 @@ function ThoughtCollapseBlock({
   const compact = !live && !expanded;
   const liveBlockText = latestThoughtBlock(latest.text);
   const latestPreview = plainPreviewText(liveBlockText) || plainPreviewText(latest.text);
-  const metaLabel =
-    live && !expanded ? t("шаг {{count}}", { count }) : thoughtStepsLabel(count, language, t);
+  const stepsLabel = thoughtStepsLabel(count, language, t);
+  const hasCompactPreview = compact && latestPreview.length > 0;
 
   return (
     <article
@@ -10924,26 +10924,26 @@ function ThoughtCollapseBlock({
         aria-controls={bodyId}
         onClick={() => setExpanded((value) => !value)}
       >
+        <span className="sr-only">{t("Ход мыслей")}: </span>
         <span className="thought-collapse-header-main">
-          <span className="thought-collapse-icon" aria-hidden="true">
-            <MoreIcon />
-          </span>
-          <span className={`thought-collapse-title${live ? " working-text" : ""}`}>
-            {t("Ход мыслей")}
-          </span>
-          <span className="thought-collapse-dot" aria-hidden="true">
-            ·
-          </span>
-          <span className="thought-collapse-meta">{metaLabel}</span>
-          {compact && latestPreview && (
+          {live ? (
             <>
-              <span className="thought-collapse-dash" aria-hidden="true">
-                —
+              <span className="thought-dots-shuffle" aria-hidden="true">
+                <span />
+                <span />
+                <span />
               </span>
-              <span className="thought-collapse-summary-preview">{latestPreview}</span>
+              <span className="thought-collapse-meta">
+                {expanded ? stepsLabel : t("Шаг {{count}}", { count })}
+              </span>
             </>
+          ) : hasCompactPreview ? (
+            <span className="thought-collapse-summary-preview">{latestPreview}</span>
+          ) : (
+            <span className="thought-collapse-steps-label">{stepsLabel}</span>
           )}
         </span>
+        {hasCompactPreview && <span className="thought-collapse-meta">{stepsLabel}</span>}
         <ChevronDownIcon className="thought-collapse-chevron" />
       </button>
       {live && !expanded && (

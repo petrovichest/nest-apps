@@ -917,10 +917,14 @@ describe("the shared Claude interface", () => {
 
     const toggle = screen.getByRole("button", { name: /Ход мыслей/ });
     expect(toggle).toHaveAttribute("aria-expanded", "false");
-    expect(toggle).toHaveTextContent("шаг 2");
+    expect(toggle.querySelector(".sr-only")).toHaveTextContent("Ход мыслей:");
+    expect(toggle.querySelector(".thought-collapse-header-main")?.textContent).not.toContain(
+      "Ход мыслей",
+    );
+    expect(toggle.querySelector(".thought-collapse-meta")).toHaveTextContent("Шаг 2");
     expect(toggle.querySelector(".spinner.small")).toBeNull();
-    expect(toggle.querySelector(".thought-collapse-icon svg")).not.toBeNull();
-    expect(toggle.querySelector(".working-text")).toHaveTextContent("Ход мыслей");
+    expect(toggle.querySelector(".thought-dots-shuffle")).toHaveAttribute("aria-hidden", "true");
+    expect(toggle.querySelectorAll(".thought-dots-shuffle > span")).toHaveLength(3);
     expect(context.view.container.querySelectorAll(".turn .spinner.small")).toHaveLength(1);
     expect(
       context.view.container.querySelector(".turn-activity-row .spinner.small"),
