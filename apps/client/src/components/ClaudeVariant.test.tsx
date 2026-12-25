@@ -1005,6 +1005,198 @@ describe("the shared Claude interface", () => {
       "Claude работает",
     );
   });
+
+  it("streams trailing live commentary agentMessage directly in chat and folds it into thoughts only if more work follows", () => {
+    const userMsg: ActivityItem = {
+      type: "userMessage",
+      id: "claude-user-live",
+      text: "Сделай правку и расскажи итог",
+      images: [],
+      timestamp: 1,
+      phase: null,
+      status: "completed",
+    };
+    const reasoning1: ActivityItem = {
+      type: "reasoning",
+      id: "r-live-1",
+      text: "Читаю файлы клиента",
+      images: [],
+      timestamp: 2,
+      phase: null,
+      status: "completed",
+    };
+    const tool1: ActivityItem = {
+      type: "tool",
+      id: "tool-live-1",
+      title: "Чтение ThreadPage.tsx",
+      detail: "ok",
+      status: "completed",
+    };
+    const reasoning2: ActivityItem = {
+      type: "reasoning",
+      id: "r-live-2",
+      text: "Проверяю условие защиты ответа",
+      images: [],
+      timestamp: 3,
+      phase: null,
+      status: "completed",
+    };
+    const emptyTrailingReply: ActivityItem = {
+      type: "agentMessage",
+      id: "msg-live-1",
+      text: "   ",
+      images: [],
+      timestamp: 4,
+      phase: "commentary",
+      status: "inProgress",
+    };
+    const streamingReply1: ActivityItem = {
+      ...emptyTrailingReply,
+      text: "Предварительный текст ответа прямо в чате",
+    };
+
+    const rerenderView = (
+      context: ReturnType<typeof renderActiveClaudeThread>,
+      items: ActivityItem[],
+      completed = false,
+    ) => {
+      const detail = context.state.details.thread;
+      const nextSummary = {
+        ...detail.summary,
+        state: completed ? ("completed" as const) : ("running" as const),
+        currentTurnId: completed ? null : "active",
+      };
+      context.state.snapshot.threads = [nextSummary];
+      context.state.details.thread = {
+        ...detail,
+        summary: nextSummary,
+        turns: detail.turns.map((turn) => ({
+          ...turn,
+          status: completed ? ("completed" as const) : ("inProgress" as const),
+          completedAt: completed ? 10 : null,
+          durationMs: completed ? 9 : null,
+          items,
+        })),
+      };
+      context.view.rerender(
+        <MemoryRouter initialEntries={["/threads/thread"]}>
+          <ThreadPage
+            onOpenNavigation={vi.fn()}
+            transcriptionConfig={transcriptionConfig}
+            transcriptionProvider="local"
+          />
+        </MemoryRouter>,
+      );
+    };
+
+    // 0. Empty trailing agentMessage before the first token does not collapse live thoughts early.
+    const context = renderActiveClaudeThread([], false, "active", [
+      userMsg,
+      reasoning1,
+      tool1,
+      reasoning2,
+      emptyTrailingReply,
+    ]);
+    let toggle = screen.getByRole("button", { name: /Ход мыслей/ });
+    expect(toggle.closest("article")).toHaveClass("thought-collapse-live");
+    expect(toggle.querySelectorAll(".thought-dots-shuffle > span")).toHaveLength(3);
+    expect(context.view.container.querySelector(".message.agentMessage")).toBeNull();
+
+    // 1. Once tokens arrive, agentMessage streams directly into chat while thoughts collapse above it.
+    rerenderView(context, [userMsg, reasoning1, tool1, reasoning2, streamingReply1]);
+    toggle = screen.getByRole("button", { name: /Ход мыслей/ });
+    expect(toggle.closest("article")).toHaveClass("thought-collapse-compact");
+    expect(toggle.querySelector(".thought-dots-shuffle")).toBeNull();
+    expect(toggle.querySelector(".thought-collapse-summary-preview")).toHaveTextContent(
+      "Проверяю условие защиты ответа",
+    );
+    expect(toggle.querySelector(".thought-collapse-meta")).toHaveTextContent("2 шага");
+    const liveBubble1 = context.view.container.querySelector(".message.agentMessage");
+    expect(liveBubble1).not.toBeNull();
+    expect(liveBubble1).toHaveTextContent("Предварительный текст ответа прямо в чате");
+
+    // 2. If a tool and further reasoning follow, the earlier commentary folds into thoughts and live mode resumes.
+    const tool2: ActivityItem = {
+      type: "tool",
+      id: "tool-live-2",
+      title: "Запуск тестов",
+      detail: "ok",
+      status: "completed",
+    };
+    const reasoning3: ActivityItem = {
+      type: "reasoning",
+      id: "r-live-3",
+      text: "Сверяю финальные результаты тестов",
+      images: [],
+      timestamp: 5,
+      phase: null,
+      status: "inProgress",
+    };
+    rerenderView(context, [
+      userMsg,
+      reasoning1,
+      tool1,
+      reasoning2,
+      { ...streamingReply1, status: "completed" },
+      tool2,
+      reasoning3,
+    ]);
+    toggle = screen.getByRole("button", { name: /Ход мыслей/ });
+    expect(toggle.closest("article")).toHaveClass("thought-collapse-live");
+    expect(toggle.querySelectorAll(".thought-dots-shuffle > span")).toHaveLength(3);
+    expect(toggle.querySelector(".thought-collapse-meta")).toHaveTextContent("Шаг 4");
+    expect(context.view.container.querySelector(".message.agentMessage")).toBeNull();
+    expect(screen.getByText("Сверяю финальные результаты тестов")).toBeInTheDocument();
+
+    // 3. Final agentMessage streams directly in chat from the first token.
+    const finalReplyStreaming: ActivityItem = {
+      type: "agentMessage",
+      id: "msg-live-2",
+      text: "Итоговый ответ готов.",
+      images: [],
+      timestamp: 6,
+      phase: "commentary",
+      status: "inProgress",
+    };
+    rerenderView(context, [
+      userMsg,
+      reasoning1,
+      tool1,
+      reasoning2,
+      { ...streamingReply1, status: "completed" },
+      tool2,
+      { ...reasoning3, status: "completed" },
+      finalReplyStreaming,
+    ]);
+    toggle = screen.getByRole("button", { name: /Ход мыслей/ });
+    expect(toggle.closest("article")).toHaveClass("thought-collapse-compact");
+    expect(toggle.querySelector(".thought-dots-shuffle")).toBeNull();
+    expect(toggle.querySelector(".thought-collapse-meta")).toHaveTextContent("4 шага");
+    const liveFinalBubble = context.view.container.querySelector(".message.agentMessage");
+    expect(liveFinalBubble).toHaveTextContent("Итоговый ответ готов.");
+
+    // 4. Turn finishes and transitions phase to final_answer without moving the answer out of thoughts.
+    rerenderView(
+      context,
+      [
+        userMsg,
+        reasoning1,
+        tool1,
+        reasoning2,
+        { ...streamingReply1, status: "completed" },
+        tool2,
+        { ...reasoning3, status: "completed" },
+        { ...finalReplyStreaming, status: "completed", phase: "final_answer" },
+      ],
+      true,
+    );
+    toggle = screen.getByRole("button", { name: /Ход мыслей/ });
+    expect(toggle.closest("article")).toHaveClass("thought-collapse-compact");
+    expect(toggle.querySelector(".thought-collapse-meta")).toHaveTextContent("4 шага");
+    expect(context.view.container.querySelector(".message.agentMessage")).toHaveTextContent(
+      "Итоговый ответ готов.",
+    );
+  });
 });
 
 function claudeUpdateStatus(overrides: Partial<AppUpdateStatus> = {}): AppUpdateStatus {

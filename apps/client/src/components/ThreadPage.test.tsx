@@ -13114,6 +13114,84 @@ describe("thought collapse block", () => {
     expect(toggle.querySelector(".thought-collapse-steps-label")).toHaveTextContent("1 шаг");
     expect(toggle.textContent?.match(/1 шаг/g)).toHaveLength(1);
   });
+
+  it("keeps active commentary collapsed in Codex while streaming final_answer directly in chat", () => {
+    const api = threadApi();
+    const activeSummary: ThreadSummary = {
+      ...summary,
+      state: "running",
+      currentTurnId: "turn-codex-phases",
+    };
+    const reasoning: ActivityItem = {
+      type: "reasoning",
+      id: "r-codex-1",
+      status: "completed",
+      text: "Изучаю код Codex",
+      images: [],
+      timestamp: 1,
+      phase: null,
+    };
+    const commentary: ActivityItem = {
+      type: "agentMessage",
+      id: "c-codex-1",
+      status: "inProgress",
+      text: "Промежуточный комментарий Codex",
+      images: [],
+      timestamp: 2,
+      phase: "commentary",
+    };
+    const conn = mockThreadConnection(api, activeSummary, {
+      turns: [
+        {
+          id: "turn-codex-phases",
+          status: "inProgress",
+          startedAt: 1,
+          completedAt: null,
+          durationMs: null,
+          progress: progress(),
+          items: [reasoning, commentary],
+        },
+      ],
+    });
+
+    const view = renderThread();
+    let toggle = screen.getByRole("button", { name: /Ход мыслей/ });
+    expect(toggle.closest("article")).toHaveClass("thought-collapse-live");
+    expect(toggle.querySelector(".thought-collapse-meta")).toHaveTextContent("Шаг 2");
+    expect(view.container.querySelector(".message.agentMessage")).toBeNull();
+    expect(screen.getByText("Промежуточный комментарий Codex")).toBeInTheDocument();
+
+    // Once Codex begins streaming phase="final_answer", it renders straight into chat and settles thoughts above it.
+    conn.state.details.thread = {
+      ...conn.state.details.thread,
+      turns: [
+        {
+          ...conn.state.details.thread.turns[0]!,
+          items: [
+            reasoning,
+            { ...commentary, status: "completed" },
+            {
+              type: "agentMessage",
+              id: "final-codex-1",
+              status: "inProgress",
+              text: "Финальный ответ Codex стримится сразу в чат",
+              images: [],
+              timestamp: 3,
+              phase: "final_answer",
+            },
+          ],
+        },
+      ],
+    };
+    view.rerender(threadRoute());
+    toggle = screen.getByRole("button", { name: /Ход мыслей/ });
+    expect(toggle.closest("article")).toHaveClass("thought-collapse-compact");
+    expect(toggle.querySelector(".thought-dots-shuffle")).toBeNull();
+    expect(toggle.querySelector(".thought-collapse-meta")).toHaveTextContent("2 шага");
+    expect(view.container.querySelector(".message.agentMessage")).toHaveTextContent(
+      "Финальный ответ Codex стримится сразу в чат",
+    );
+  });
 });
 
 describe("floating task anchor", () => {

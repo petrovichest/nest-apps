@@ -2882,14 +2882,13 @@ a.native-subagent-row:hover strong {
   }
 }
 
-/* Collapsible agent thought block: single floating card with in-place live preview
-   and automatic collapse into a compact one-line capsule once the turn finishes. */
+/* Collapsible agent thought block: rests directly on the canvas aligned with
+   agent text (quiet live rail / compact one-line summary), and surfaces as a
+   floating card on hover, keyboard focus, or expansion. */
 .thread-workspace .timeline .message.thought-collapse {
   min-width: 0;
   border: 0;
   border-radius: var(--chat-radius-card);
-  background: var(--color-floating);
-  box-shadow: var(--chat-inner-shadow);
   color: var(--color-ink);
   font-weight: var(--weight-regular);
   transition:
@@ -2897,17 +2896,45 @@ a.native-subagent-row:hover strong {
     box-shadow var(--motion-fast) var(--motion-ease);
 }
 
+.thread-workspace .timeline .message.thought-collapse:not(.thought-collapse-expanded) {
+  margin-inline: calc(-1 * var(--space-2-5));
+  background: transparent;
+  box-shadow: none;
+}
+
+.thread-workspace .timeline .message.thought-collapse.thought-collapse-expanded {
+  margin-inline: 0;
+  background: var(--color-floating);
+  box-shadow: var(--chat-inner-shadow);
+}
+
 @media (hover: hover) {
-  .thread-workspace .timeline .thought-collapse:has(.thought-collapse-toggle:hover) {
+  .thread-workspace .timeline .message.thought-collapse:has(.thought-collapse-toggle:hover) {
+    background: var(--color-floating);
     box-shadow: var(--chat-shadow);
+  }
+
+  .thread-workspace
+    .timeline
+    .message.thought-collapse.thought-collapse-compact:has(.thought-collapse-toggle:hover)
+    .thought-collapse-summary-preview {
+    color: var(--color-muted-strong);
   }
 }
 
-.thread-workspace .timeline .thought-collapse:has(.thought-collapse-toggle:focus-visible) {
+.thread-workspace .timeline .message.thought-collapse:has(.thought-collapse-toggle:focus-visible) {
+  background: var(--color-floating);
   box-shadow: var(--chat-shadow);
 }
 
-.thread-workspace .timeline .thought-collapse:has(.thought-collapse-toggle:active) {
+.thread-workspace
+  .timeline
+  .message.thought-collapse.thought-collapse-compact:has(.thought-collapse-toggle:focus-visible)
+  .thought-collapse-summary-preview {
+  color: var(--color-muted-strong);
+}
+
+.thread-workspace .timeline .message.thought-collapse:has(.thought-collapse-toggle:active) {
   background: var(--sidebar-control-active);
   box-shadow: var(--sidebar-pressed-shadow);
 }
@@ -2919,8 +2946,8 @@ a.native-subagent-row:hover strong {
   justify-content: space-between;
   gap: var(--space-3);
   width: 100%;
-  min-height: 40px;
-  padding: var(--space-2) var(--space-4);
+  min-height: 36px;
+  padding: var(--space-1-5) var(--space-2-5);
   border: 0;
   border-radius: var(--chat-radius-card);
   background: transparent;
@@ -2941,6 +2968,11 @@ a.native-subagent-row:hover strong {
     outline: 2px solid var(--color-lapis);
     outline-offset: 2px;
   }
+}
+
+.thread-workspace .timeline .thought-collapse.thought-collapse-expanded .thought-collapse-toggle {
+  min-height: 40px;
+  padding: var(--space-2) var(--space-4);
 }
 
 .thought-collapse-header-main {
@@ -3100,6 +3132,11 @@ a.native-subagent-row:hover strong {
   font-weight: var(--weight-regular);
 }
 
+.thought-collapse-compact .thought-collapse-summary-preview {
+  color: var(--color-muted);
+  transition: color var(--motion-fast) var(--motion-ease);
+}
+
 .thought-collapse-chevron {
   flex: none;
   width: 16px;
@@ -3113,8 +3150,10 @@ a.native-subagent-row:hover strong {
 }
 
 .thought-collapse-live-body {
-  padding: 0 var(--space-4) var(--space-3);
-  color: var(--color-ink);
+  margin: 0 var(--space-2-5) var(--space-2);
+  padding: 0 0 0 var(--space-3);
+  border-left: 2px solid var(--color-line-strong);
+  color: var(--color-muted-strong);
   font-size: var(--text-small);
   font-weight: var(--weight-regular);
   line-height: var(--leading-copy);
@@ -3344,13 +3383,22 @@ a.native-subagent-row:hover strong {
 }
 
 @media (max-width: 820px) {
+  .thread-workspace .timeline .message.thought-collapse:not(.thought-collapse-expanded) {
+    margin-inline: calc(-1 * var(--space-2));
+  }
+
   .thread-workspace .timeline .thought-collapse .thought-collapse-toggle {
-    padding: var(--space-2) var(--space-3);
+    padding: var(--space-1-5) var(--space-2);
     gap: var(--space-2);
   }
 
+  .thread-workspace .timeline .thought-collapse.thought-collapse-expanded .thought-collapse-toggle {
+    padding: var(--space-2) var(--space-3);
+  }
+
   .thought-collapse-live-body {
-    padding: 0 var(--space-3) var(--space-3);
+    margin: 0 var(--space-2) var(--space-2);
+    padding: 0 0 0 var(--space-3);
   }
 
   .thought-collapse-body {
@@ -3371,6 +3419,18 @@ a.native-subagent-row:hover strong {
 }
 
 @media (max-width: 360px) {
+  .thread-workspace .timeline .message.thought-collapse:not(.thought-collapse-expanded) {
+    margin-inline: calc(-1 * var(--space-1-5));
+  }
+
+  .thread-workspace .timeline .thought-collapse .thought-collapse-toggle {
+    padding: var(--space-1-5);
+  }
+
+  .thought-collapse-live-body {
+    margin: 0 var(--space-1-5) var(--space-2);
+  }
+
   .thread-workspace:not(.pending-fork-workspace) button.task-anchor {
     padding: var(--space-2) var(--space-3);
     gap: var(--space-2);
@@ -3380,6 +3440,7 @@ a.native-subagent-row:hover strong {
 @media (prefers-reduced-motion: reduce) {
   .thread-workspace .message.userMessage > .message-body,
   .thread-workspace .timeline .message.thought-collapse,
+  .thought-collapse-compact .thought-collapse-summary-preview,
   .thought-collapse-chevron,
   .thread-workspace:not(.pending-fork-workspace) button.task-anchor,
   .task-anchor-arrow {
@@ -3392,9 +3453,13 @@ a.native-subagent-row:hover strong {
 }
 
 @media (forced-colors: active) {
-  .thread-workspace .timeline .message.thought-collapse,
+  .thread-workspace .timeline .message.thought-collapse.thought-collapse-expanded,
   .thread-workspace:not(.pending-fork-workspace) button.task-anchor {
     outline: 1px solid CanvasText;
+  }
+
+  .thought-collapse-live-body {
+    border-left-color: CanvasText;
   }
 
   .thought-dots-shuffle > span {

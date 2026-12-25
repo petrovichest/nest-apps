@@ -553,13 +553,68 @@ describe("thought collapse and floating task anchor CSS", () => {
     const cardFocus = chatRules.find(
       ({ selector }) =>
         selector ===
-        ".thread-workspace .timeline .thought-collapse:has(.thought-collapse-toggle:focus-visible)",
+        ".thread-workspace .timeline .message.thought-collapse:has(.thought-collapse-toggle:focus-visible)",
     );
     expect(cardFocus).toBeDefined();
     expect(cardFocus!.body).not.toMatch(/\boutline\b/);
+    expect(cardFocus!.body).toMatch(/\bbackground:\s*var\(--color-floating\);/);
+    expect(cardFocus!.body).toMatch(/\bbox-shadow:\s*var\(--chat-shadow\);/);
     expect(chatCss).toMatch(
       /\.thought-collapse-toggle\s*\{[\s\S]*?&:focus-visible\s*\{[^}]*outline:\s*2px solid var\(--color-lapis\);[^}]*outline-offset:\s*2px;/,
     );
+  });
+
+  it("renders collapsed thoughts on clean canvas at rest, surfaces a floating card when expanded, and adds a quiet left rail to live body", () => {
+    const restingRule = chatRules.find(
+      ({ selector }) =>
+        selector ===
+        ".thread-workspace .timeline .message.thought-collapse:not(.thought-collapse-expanded)",
+    );
+    const expandedRule = chatRules.find(
+      ({ selector }) =>
+        selector ===
+        ".thread-workspace .timeline .message.thought-collapse.thought-collapse-expanded",
+    );
+    const liveBodyRule = chatRules.find(
+      ({ selector }) => selector === ".thought-collapse-live-body",
+    );
+    const hoverRule = chatRules.find(
+      ({ selector }) =>
+        selector ===
+        ".thread-workspace .timeline .message.thought-collapse:has(.thought-collapse-toggle:hover)",
+    );
+    const activeRule = chatRules.find(
+      ({ selector }) =>
+        selector ===
+        ".thread-workspace .timeline .message.thought-collapse:has(.thought-collapse-toggle:active)",
+    );
+
+    expect(restingRule).toBeDefined();
+    expect(restingRule!.body).toMatch(/\bbackground:\s*transparent;/);
+    expect(restingRule!.body).toMatch(/\bbox-shadow:\s*none;/);
+
+    expect(expandedRule).toBeDefined();
+    expect(expandedRule!.body).toMatch(/\bbackground:\s*var\(--color-floating\);/);
+    expect(expandedRule!.body).toMatch(/\bbox-shadow:\s*var\(--chat-inner-shadow\);/);
+    expect(expandedRule!.body).toMatch(/\bmargin-inline:\s*0;/);
+
+    expect(liveBodyRule).toBeDefined();
+    expect(liveBodyRule!.body).toMatch(/\bborder-left:\s*2px solid var\(--color-line-strong\);/);
+    expect(liveBodyRule!.body).toMatch(/\bcolor:\s*var\(--color-muted-strong\);/);
+
+    expect(hoverRule).toBeDefined();
+    expect(hoverRule!.body).toMatch(/\bbackground:\s*var\(--color-floating\);/);
+    expect(hoverRule!.body).toMatch(/\bbox-shadow:\s*var\(--chat-shadow\);/);
+    expect(
+      compareSpecificity(
+        selectorSpecificity(hoverRule!.selector),
+        selectorSpecificity(restingRule!.selector),
+      ),
+    ).toBeGreaterThanOrEqual(0);
+
+    expect(activeRule).toBeDefined();
+    expect(activeRule!.body).toMatch(/\bbackground:\s*var\(--sidebar-control-active\);/);
+    expect(activeRule!.body).toMatch(/\bbox-shadow:\s*var\(--sidebar-pressed-shadow\);/);
   });
 
   it("scopes worker-handoff focus-visible outline to summary and avoids pre-wrap on markdown body", () => {

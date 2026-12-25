@@ -1588,8 +1588,8 @@ export function ThreadPage({
     () =>
       new Map(
         (detail?.turns ?? []).map((turn) => {
-          const filtered = activitiesForThreadDisplay(turn.items, isSubagent)
-            .map((item): ActivityItem => {
+          const rawForDisplay = activitiesForThreadDisplay(turn.items, isSubagent).map(
+            (item): ActivityItem => {
               if (!showMemoryToolReceipts) return item;
               const memorySave = parseWorkerMemorySave(item);
               if (!memorySave) return item;
@@ -1603,35 +1603,24 @@ export function ThreadPage({
                 ...(memorySave.scope ? { scope: memorySave.scope } : {}),
                 ...(memorySave.changes.length ? { changes: memorySave.changes } : {}),
               };
-            })
-            .filter(
-              (item) =>
-                (!isTechnicalActivity(item) || (collapseThoughts && item.type === "reasoning")) &&
-                !(
-                  item.type === "error" &&
-                  (item.failureKind === "modelCapacity" ||
-                    turn.id === summary?.capacityRetry?.failedTurnId)
-                ),
-            );
+            },
+          );
+          const filtered = rawForDisplay.filter(
+            (item) =>
+              (!isTechnicalActivity(item) || (collapseThoughts && item.type === "reasoning")) &&
+              !(
+                item.type === "error" &&
+                (item.failureKind === "modelCapacity" ||
+                  turn.id === summary?.capacityRetry?.failedTurnId)
+              ),
+          );
           const displayed = activitiesForDisplay(filtered).filter(hasVisibleActivity);
-          const lastCompletedResponse =
-            turn.status === "completed"
-              ? [...displayed]
-                  .reverse()
-                  .find(
-                    (item) =>
-                      (item.type === "agentMessage" || item.type === "plan") &&
-                      item.status === "completed" &&
-                      Boolean(
-                        item.text.trim() ||
-                        item.images.length ||
-                        (item.files?.length ?? 0) ||
-                        item.questions?.length,
-                      ),
-                  )
-              : undefined;
-          const protectedAnswerId =
-            lastCompletedResponse?.type === "agentMessage" ? lastCompletedResponse.id : null;
+          const protectedAnswerId = findProtectedAnswerId(
+            rawForDisplay,
+            displayed,
+            turn.status,
+            application.supportsSteering,
+          );
           const entries = groupActivities(filtered, {
             collapseThoughts,
             protectedAnswerId,
@@ -11000,6 +10989,52 @@ function ThoughtCollapseBlock({
       )}
     </article>
   );
+}
+
+const LIVE_TRAILING_SIGNIFICANT_TYPES = new Set<ActivityItem["type"]>([
+  "agentMessage",
+  "reasoning",
+  "tool",
+  "command",
+  "fileChange",
+  "plan",
+  "subagentLaunch",
+]);
+
+function hasVisibleResponseContent(item: ActivityItem): boolean {
+  if ("text" in item) {
+    return Boolean(
+      item.text.trim() || item.images.length || (item.files?.length ?? 0) || item.questions?.length,
+    );
+  }
+  return true;
+}
+
+function findProtectedAnswerId(
+  rawItems: ActivityItem[],
+  displayed: ActivityItem[],
+  turnStatus: ThreadDetail["turns"][number]["status"],
+  supportsSteering: boolean,
+): string | null {
+  if (turnStatus === "completed") {
+    const lastCompletedResponse = [...displayed]
+      .reverse()
+      .find(
+        (item) =>
+          (item.type === "agentMessage" || item.type === "plan") &&
+          item.status === "completed" &&
+          hasVisibleResponseContent(item),
+      );
+    return lastCompletedResponse?.type === "agentMessage" ? lastCompletedResponse.id : null;
+  }
+  if (!supportsSteering) return null;
+  for (let index = rawItems.length - 1; index >= 0; index -= 1) {
+    const item = rawItems[index]!;
+    if (!LIVE_TRAILING_SIGNIFICANT_TYPES.has(item.type)) continue;
+    if (!hasVisibleResponseContent(item)) continue;
+    return item.type === "agentMessage" ? item.id : null;
+  }
+  return null;
 }
 
 function isCollapsibleThought(
