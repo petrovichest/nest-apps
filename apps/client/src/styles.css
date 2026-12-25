@@ -1937,12 +1937,28 @@
 }
 
 @media (forced-colors: active) {
+  .skill-switch > span:last-child {
+    border-color: CanvasText;
+  }
+
   .skill-switch > span:last-child::after {
     background: CanvasText;
   }
 
+  .skill-switch input:checked + span {
+    border-color: Highlight;
+  }
+
   .skill-switch input:checked + span::after {
     background: Highlight;
+  }
+
+  .skill-switch input:disabled + span {
+    border-color: GrayText;
+  }
+
+  .skill-switch input:disabled + span::after {
+    background: GrayText;
   }
 
   .skill-switch input:focus-visible:enabled + span {

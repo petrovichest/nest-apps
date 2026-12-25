@@ -554,6 +554,26 @@ describe("thought collapse and floating task anchor CSS", () => {
         selectorSpecificity(plainCheckbox!.selector),
       ),
     ).toBeGreaterThan(0);
+
+    const stylesCss = readFileSync(resolve(root, "apps/client/src/styles.css"), "utf8").replace(
+      /\/\*[\s\S]*?\*\//g,
+      "",
+    );
+    const forcedBlocks = [...stylesCss.matchAll(/@media \(forced-colors: active\) \{[\s\S]*?\n\}/g)]
+      .map((match) => match[0])
+      .join("\n");
+    expect(forcedBlocks).toMatch(
+      /\.skill-switch > span:last-child\s*\{[^}]*border-color:\s*CanvasText;/,
+    );
+    expect(forcedBlocks).toMatch(
+      /\.skill-switch input:checked \+ span\s*\{[^}]*border-color:\s*Highlight;/,
+    );
+    expect(forcedBlocks).toMatch(
+      /\.skill-switch input:disabled \+ span\s*\{[^}]*border-color:\s*GrayText;/,
+    );
+    expect(forcedBlocks).toMatch(
+      /\.skill-switch input:focus-visible:enabled \+ span\s*\{[^}]*outline-color:\s*Highlight;/,
+    );
   });
 
   it("uses scalable relative line-height and forced-colors focus highlight on thought collapse and task anchor", () => {

@@ -4368,9 +4368,17 @@ export function ThreadPage({
   const syncTaskAnchorBounds = useCallback(() => {
     const pane = conversationPaneRef.current;
     if (!pane) return;
+    const applyProperty = (name: string, nextValue: string | null) => {
+      const currentValue = pane.style.getPropertyValue(name);
+      if (nextValue === null) {
+        if (currentValue) pane.style.removeProperty(name);
+      } else if (currentValue !== nextValue) {
+        pane.style.setProperty(name, nextValue);
+      }
+    };
     const clearBounds = () => {
-      pane.style.removeProperty("--task-anchor-title-width");
-      pane.style.removeProperty("--task-anchor-max-width");
+      applyProperty("--task-anchor-title-width", null);
+      applyProperty("--task-anchor-max-width", null);
     };
     const header = pane.querySelector<HTMLElement>(".workspace-header");
     const title = header?.querySelector<HTMLElement>(".workspace-title");
@@ -4400,11 +4408,10 @@ export function ThreadPage({
     const titleWidth = Math.round(titleRect.width);
     const minReadableWidth = Math.min(TASK_ANCHOR_MIN_READABLE_WIDTH, availableWidth);
     const maxWidth = Math.min(availableWidth, Math.max(titleWidth, minReadableWidth));
-    pane.style.setProperty("--task-anchor-title-width", `${titleWidth}px`);
-    pane.style.setProperty("--task-anchor-max-width", `${maxWidth}px`);
+    applyProperty("--task-anchor-title-width", `${titleWidth}px`);
+    applyProperty("--task-anchor-max-width", `${maxWidth}px`);
   }, []);
   const updateTaskAnchorVisibility = useCallback(() => {
-    syncTaskAnchorBounds();
     if (!hasConversationView || searchTarget || !taskAnchorTargetId) {
       setShowTaskAnchor(false);
       return;
@@ -4436,7 +4443,7 @@ export function ThreadPage({
         : scrollerRect.top;
     const nextVisible = targetRect.bottom <= visibleTop + 1;
     setShowTaskAnchor((previous) => (previous === nextVisible ? previous : nextVisible));
-  }, [hasConversationView, searchTarget, syncTaskAnchorBounds, taskAnchorTargetId]);
+  }, [hasConversationView, searchTarget, taskAnchorTargetId]);
   const updateTaskAnchorVisibilityRef = useRef(updateTaskAnchorVisibility);
   updateTaskAnchorVisibilityRef.current = updateTaskAnchorVisibility;
 
@@ -4463,7 +4470,6 @@ export function ThreadPage({
     hasConversationView,
     project?.displayName,
     searchTarget,
-    showTaskAnchor,
     summary?.scheduledRun?.scheduleName,
     summary?.title,
     summary?.workerSession?.name,
@@ -4473,10 +4479,13 @@ export function ThreadPage({
 
   useEffect(() => {
     if (!hasConversationView || searchTarget) return;
-    const handleResize = () => updateTaskAnchorVisibilityRef.current();
+    const handleResize = () => {
+      syncTaskAnchorBounds();
+      updateTaskAnchorVisibilityRef.current();
+    };
     window.addEventListener("resize", handleResize);
     return () => window.removeEventListener("resize", handleResize);
-  }, [hasConversationView, searchTarget]);
+  }, [hasConversationView, searchTarget, syncTaskAnchorBounds]);
 
   useEffect(() => {
     setShowTaskAnchor(false);

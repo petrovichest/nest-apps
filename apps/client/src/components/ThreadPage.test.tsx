@@ -13640,7 +13640,7 @@ describe("floating task anchor", () => {
     expect(document.activeElement).toBe(hiddenMock.message);
   });
 
-  it("syncs --task-anchor-max-width with .workspace-title, enforces a readable minimum, and never overlaps .workspace-actions", () => {
+  it("syncs --task-anchor-max-width with .workspace-title via ResizeObserver/resize without scroll thrashing or observer churn", () => {
     const api = threadApi();
     mockThreadConnection(
       api,
@@ -13670,52 +13670,123 @@ describe("floating task anchor", () => {
       },
     );
 
-    const view = renderThread();
-    const pane = view.container.querySelector(".conversation-pane") as HTMLElement;
-    const header = view.container.querySelector(".workspace-header") as HTMLElement;
-    const title = view.container.querySelector(".workspace-title") as HTMLElement;
-    const actions = view.container.querySelector(".workspace-actions") as HTMLElement;
-    const mock = mockScrollGeometry(view.container, {
-      headerBottom: 52,
-      messageTop: -120,
-      messageBottom: -40,
-    });
+    const headerObservers: Array<{
+      callback: ResizeObserverCallback;
+      observed: Element[];
+      disconnected: boolean;
+    }> = [];
+    const OriginalResizeObserver = globalThis.ResizeObserver;
+    class TrackingResizeObserver implements ResizeObserver {
+      private record: {
+        callback: ResizeObserverCallback;
+        observed: Element[];
+        disconnected: boolean;
+      };
+      constructor(callback: ResizeObserverCallback) {
+        this.record = { callback, observed: [], disconnected: false };
+      }
+      observe(target: Element) {
+        this.record.observed.push(target);
+        if (
+          target.classList.contains("workspace-header") &&
+          !headerObservers.includes(this.record)
+        ) {
+          headerObservers.push(this.record);
+        }
+      }
+      unobserve() {}
+      disconnect() {
+        this.record.disconnected = true;
+      }
+    }
+    vi.stubGlobal("ResizeObserver", TrackingResizeObserver);
 
-    const rect = (width: number, height = 44) => ({
-      top: 8,
-      bottom: 8 + height,
-      left: 20,
-      right: 20 + width,
-      width,
-      height,
-      x: 20,
-      y: 8,
-      toJSON: () => ({}),
-    });
+    try {
+      const view = renderThread();
+      const pane = view.container.querySelector(".conversation-pane") as HTMLElement;
+      const header = view.container.querySelector(".workspace-header") as HTMLElement;
+      const title = view.container.querySelector(".workspace-title") as HTMLElement;
+      const actions = view.container.querySelector(".workspace-actions") as HTMLElement;
+      expect(headerObservers).toHaveLength(1);
+      const initialObserver = headerObservers[0]!;
+      expect(initialObserver.observed).toEqual(expect.arrayContaining([header, title, actions]));
 
-    // 1. Standard title capsule (420px) inside 1000px header with 220px actions -> syncs to 420px.
-    vi.spyOn(header, "getBoundingClientRect").mockReturnValue(rect(1000));
-    vi.spyOn(title, "getBoundingClientRect").mockReturnValue(rect(420));
-    vi.spyOn(actions, "getBoundingClientRect").mockReturnValue(rect(220));
-    fireEvent.scroll(mock.scroller);
-    expect(pane.style.getPropertyValue("--task-anchor-title-width")).toBe("420px");
-    expect(pane.style.getPropertyValue("--task-anchor-max-width")).toBe("420px");
-    const anchor = view.container.querySelector("button.task-anchor") as HTMLButtonElement;
-    expect(anchor).toHaveClass("task-anchor-compact");
+      const mock = mockScrollGeometry(view.container, {
+        headerBottom: 52,
+        messageTop: -120,
+        messageBottom: -40,
+      });
 
-    // 2. Tiny title capsule ("Чат", 150px) -> lifts max-width to 300px readability floor while clear of actions.
-    vi.spyOn(title, "getBoundingClientRect").mockReturnValue(rect(150));
-    fireEvent(window, new Event("resize"));
-    expect(pane.style.getPropertyValue("--task-anchor-title-width")).toBe("150px");
-    expect(pane.style.getPropertyValue("--task-anchor-max-width")).toBe("300px");
+      const rect = (width: number, height = 44) => ({
+        top: 8,
+        bottom: 8 + height,
+        left: 20,
+        right: 20 + width,
+        width,
+        height,
+        x: 20,
+        y: 8,
+        toJSON: () => ({}),
+      });
 
-    // 3. Tighter desktop header (500px) with 240px actions + 16px gap -> capped at availableWidth = 244px.
-    vi.spyOn(header, "getBoundingClientRect").mockReturnValue(rect(500));
-    vi.spyOn(title, "getBoundingClientRect").mockReturnValue(rect(180));
-    vi.spyOn(actions, "getBoundingClientRect").mockReturnValue(rect(240));
-    fireEvent(window, new Event("resize"));
-    expect(pane.style.getPropertyValue("--task-anchor-title-width")).toBe("180px");
-    expect(pane.style.getPropertyValue("--task-anchor-max-width")).toBe("244px");
+      const setPropertySpy = vi.spyOn(pane.style, "setProperty");
+      const removePropertySpy = vi.spyOn(pane.style, "removeProperty");
+
+      // 1. Standard title capsule (420px) inside 1000px header with 220px actions -> syncs to 420px via ResizeObserver.
+      vi.spyOn(header, "getBoundingClientRect").mockReturnValue(rect(1000));
+      vi.spyOn(title, "getBoundingClientRect").mockReturnValue(rect(420));
+      vi.spyOn(actions, "getBoundingClientRect").mockReturnValue(rect(220));
+      act(() => {
+        initialObserver.callback([], {} as ResizeObserver);
+      });
+      expect(pane.style.getPropertyValue("--task-anchor-title-width")).toBe("420px");
+      expect(pane.style.getPropertyValue("--task-anchor-max-width")).toBe("420px");
+      expect(setPropertySpy).toHaveBeenCalledTimes(2);
+
+      // Repeated ResizeObserver / resize callback with unchanged dimensions does not rewrite CSS custom properties.
+      setPropertySpy.mockClear();
+      removePropertySpy.mockClear();
+      act(() => {
+        initialObserver.callback([], {} as ResizeObserver);
+      });
+      fireEvent(window, new Event("resize"));
+      expect(setPropertySpy).not.toHaveBeenCalled();
+      expect(removePropertySpy).not.toHaveBeenCalled();
+
+      // Scrolling to show and hide the anchor neither writes style properties nor recreates ResizeObserver.
+      fireEvent.scroll(mock.scroller);
+      const anchor = view.container.querySelector("button.task-anchor") as HTMLButtonElement;
+      expect(anchor).toHaveClass("task-anchor-compact");
+      mockScrollGeometry(view.container, {
+        headerBottom: 52,
+        messageTop: 80,
+        messageBottom: 140,
+      });
+      fireEvent.scroll(mock.scroller);
+      expect(view.container.querySelector("button.task-anchor")).toBeNull();
+      expect(setPropertySpy).not.toHaveBeenCalled();
+      expect(removePropertySpy).not.toHaveBeenCalled();
+      expect(headerObservers).toHaveLength(1);
+      expect(initialObserver.disconnected).toBe(false);
+
+      // 2. Tiny title capsule ("Чат", 150px) -> lifts max-width to 300px readability floor while clear of actions.
+      vi.spyOn(header, "getBoundingClientRect").mockReturnValue(rect(1000));
+      vi.spyOn(title, "getBoundingClientRect").mockReturnValue(rect(150));
+      vi.spyOn(actions, "getBoundingClientRect").mockReturnValue(rect(220));
+      fireEvent(window, new Event("resize"));
+      expect(pane.style.getPropertyValue("--task-anchor-title-width")).toBe("150px");
+      expect(pane.style.getPropertyValue("--task-anchor-max-width")).toBe("300px");
+
+      // 3. Tighter desktop header (500px) with 240px actions + 16px gap -> capped at availableWidth = 244px.
+      vi.spyOn(header, "getBoundingClientRect").mockReturnValue(rect(500));
+      vi.spyOn(title, "getBoundingClientRect").mockReturnValue(rect(180));
+      vi.spyOn(actions, "getBoundingClientRect").mockReturnValue(rect(240));
+      fireEvent(window, new Event("resize"));
+      expect(pane.style.getPropertyValue("--task-anchor-title-width")).toBe("180px");
+      expect(pane.style.getPropertyValue("--task-anchor-max-width")).toBe("244px");
+    } finally {
+      vi.stubGlobal("ResizeObserver", OriginalResizeObserver);
+    }
   });
 
   it("skips system auto-continuation user messages in favor of the real user task message", () => {
