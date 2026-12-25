@@ -23,6 +23,17 @@ const LEGACY_INSTALLATION_KEYS = [
 ];
 
 const ENGLISH: Record<string, string> = {
+  "Сворачивать ход мыслей": "Collapse agent thoughts",
+  "Объединяет промежуточные рассуждения агента в один компактный блок, заменяя шаг на месте и сворачивая его после ответа.":
+    "Groups intermediate agent thoughts into one compact block, replacing each step in place and collapsing it after the reply.",
+  "Ход мыслей": "Thoughts",
+  "шаг {{count}}": "step {{count}}",
+  "{{count}} шаг": "{{count}} step",
+  "{{count}} шага": "{{count}} steps",
+  "{{count}} шагов": "{{count}} steps",
+  "Шаг {{count}}": "Step {{count}}",
+  сейчас: "now",
+  "Перейти к сообщению задачи": "Jump to task message",
   Расписание: "Schedules",
   "Задача по расписанию": "Scheduled task",
   "Задача по расписанию: {{name}}": "Scheduled task: {{name}}",

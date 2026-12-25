@@ -11898,17 +11898,22 @@ function pendingInputRequest(
   };
 }
 
-function renderThread(state?: Record<string, unknown>) {
-  return render(threadRoute(state));
+function renderThread(state?: Record<string, unknown>, options?: { collapseThoughts?: boolean }) {
+  return render(threadRoute(state, options));
 }
 
-function threadRoute(state?: Record<string, unknown>) {
+function threadRoute(state?: Record<string, unknown>, options?: { collapseThoughts?: boolean }) {
   return (
     <MemoryRouter initialEntries={[{ pathname: "/threads/thread", state }]}>
       <Routes>
         <Route
           path="/threads/:threadId"
-          element={<ThreadPage onOpenNavigation={() => undefined} />}
+          element={
+            <ThreadPage
+              collapseThoughts={options?.collapseThoughts}
+              onOpenNavigation={() => undefined}
+            />
+          }
         />
         <Route path="/" element={<div>Нет открытых сессий</div>} />
       </Routes>
@@ -12338,3 +12343,679 @@ function selectText(element: HTMLElement, start: number, end: number) {
   selection.removeAllRanges();
   selection.addRange(range);
 }
+
+describe("thought collapse block", () => {
+  it("preserves legacy behavior when collapseThoughts is false", () => {
+    const api = threadApi();
+    mockThreadConnection(
+      api,
+      { ...summary, state: "running", currentTurnId: "turn-1" },
+      {
+        turns: [
+          {
+            id: "turn-1",
+            status: "inProgress",
+            startedAt: 1,
+            completedAt: null,
+            durationMs: null,
+            progress: progress(),
+            items: [
+              {
+                type: "reasoning",
+                id: "r-1",
+                status: "completed",
+                text: "Скрытое рассуждение Codex",
+                images: [],
+                timestamp: 1,
+                phase: null,
+              },
+              {
+                type: "agentMessage",
+                id: "c-1",
+                status: "completed",
+                text: "Промежуточный комментарий в ленте",
+                images: [],
+                timestamp: 2,
+                phase: "commentary",
+              },
+            ],
+          },
+        ],
+      },
+    );
+    renderThread();
+    expect(screen.queryByRole("button", { name: /Ход мыслей/ })).not.toBeInTheDocument();
+    expect(screen.queryByText("Скрытое рассуждение Codex")).not.toBeInTheDocument();
+    expect(screen.getByText("Промежуточный комментарий в ленте")).toBeInTheDocument();
+  });
+
+  it("replaces live thought steps in place, expands all steps with manual persistence, and auto-collapses after final answer", () => {
+    const api = threadApi();
+    const activeSummary: ThreadSummary = {
+      ...summary,
+      state: "running",
+      currentTurnId: "turn-1",
+    };
+    const step1: ActivityItem = {
+      type: "reasoning",
+      id: "r-1",
+      status: "completed",
+      text: "Сверяю токены поверхности",
+      images: [],
+      timestamp: 1,
+      phase: null,
+    };
+    const step2: ActivityItem = {
+      type: "agentMessage",
+      id: "c-1",
+      status: "inProgress",
+      text: "Проверяю прокрутку при автозамене текста",
+      images: [],
+      timestamp: 2,
+      phase: "commentary",
+    };
+    const conn = mockThreadConnection(api, activeSummary, {
+      turns: [
+        {
+          id: "turn-1",
+          status: "inProgress",
+          startedAt: 1,
+          completedAt: null,
+          durationMs: null,
+          progress: progress(),
+          items: [step1],
+        },
+      ],
+    });
+
+    const view = renderThread(undefined, { collapseThoughts: true });
+    const toggle = screen.getByRole("button", { name: /Ход мыслей/ });
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    expect(toggle.querySelector(".spinner.small")).not.toBeNull();
+    expect(toggle.querySelector(".working-text")).toHaveTextContent("Ход мыслей");
+    expect(toggle).toHaveTextContent("шаг 1");
+    expect(screen.getByText("Сверяю токены поверхности")).toBeInTheDocument();
+
+    // Step 2 arrives: visible preview replaces step 1 in place.
+    conn.state.details.thread = {
+      ...conn.state.details.thread,
+      turns: [
+        {
+          ...conn.state.details.thread.turns[0]!,
+          items: [step1, step2],
+        },
+      ],
+    };
+    view.rerender(threadRoute(undefined, { collapseThoughts: true }));
+    expect(screen.getByRole("button", { name: /Ход мыслей/ })).toHaveTextContent("шаг 2");
+    expect(screen.queryByText("Сверяю токены поверхности")).not.toBeInTheDocument();
+    expect(screen.getByText("Проверяю прокрутку при автозамене текста")).toBeInTheDocument();
+
+    // Expand manually and ensure state persists when step 3 arrives.
+    fireEvent.click(screen.getByRole("button", { name: /Ход мыслей/ }));
+    expect(screen.getByRole("button", { name: /Ход мыслей/ })).toHaveAttribute(
+      "aria-expanded",
+      "true",
+    );
+    expect(screen.getByText("Шаг 1")).toBeInTheDocument();
+    expect(screen.getByText("Шаг 2")).toBeInTheDocument();
+    expect(screen.getByText("сейчас")).toBeInTheDocument();
+    expect(screen.getByText("Сверяю токены поверхности")).toBeInTheDocument();
+    expect(screen.getByText("Проверяю прокрутку при автозамене текста")).toBeInTheDocument();
+
+    const step3: ActivityItem = {
+      type: "reasoning",
+      id: "r-2",
+      status: "inProgress",
+      text: "Запускаю unit-тесты",
+      images: [],
+      timestamp: 3,
+      phase: null,
+    };
+    conn.state.details.thread = {
+      ...conn.state.details.thread,
+      turns: [
+        {
+          ...conn.state.details.thread.turns[0]!,
+          items: [step1, { ...step2, status: "completed" }, step3],
+        },
+      ],
+    };
+    view.rerender(threadRoute(undefined, { collapseThoughts: true }));
+    expect(screen.getByRole("button", { name: /Ход мыслей/ })).toHaveAttribute(
+      "aria-expanded",
+      "true",
+    );
+    expect(screen.getByText("Шаг 3")).toBeInTheDocument();
+    expect(screen.getByText("Запускаю unit-тесты")).toBeInTheDocument();
+
+    // Collapse manually, then finish turn with final_answer -> compact single-line capsule without spinner.
+    fireEvent.click(screen.getByRole("button", { name: /Ход мыслей/ }));
+    const doneSummary: ThreadSummary = {
+      ...summary,
+      state: "completed",
+      currentTurnId: null,
+    };
+    conn.state.snapshot.threads = [doneSummary];
+    conn.state.details.thread = {
+      ...conn.state.details.thread,
+      summary: doneSummary,
+      turns: [
+        {
+          ...conn.state.details.thread.turns[0]!,
+          status: "completed",
+          completedAt: 10,
+          durationMs: 9,
+          items: [
+            step1,
+            { ...step2, status: "completed" },
+            { ...step3, status: "completed" },
+            {
+              type: "agentMessage",
+              id: "final-1",
+              status: "completed",
+              text: "Готово, правки внесены.",
+              images: [],
+              timestamp: 4,
+              phase: "final_answer",
+            },
+          ],
+        },
+      ],
+    };
+    view.rerender(threadRoute(undefined, { collapseThoughts: true }));
+    const compactToggle = screen.getByRole("button", { name: /Ход мыслей/ });
+    expect(compactToggle).toHaveAttribute("aria-expanded", "false");
+    expect(compactToggle.querySelector(".spinner.small")).toBeNull();
+    expect(compactToggle).toHaveTextContent("3 шага");
+    expect(compactToggle).toHaveTextContent("Запускаю unit-тесты");
+    expect(screen.getByText("Готово, правки внесены.")).toBeInTheDocument();
+
+    // Clicking the compact capsule expands all 3 steps without "сейчас".
+    fireEvent.click(compactToggle);
+    expect(compactToggle).toHaveAttribute("aria-expanded", "true");
+    expect(screen.queryByText("сейчас")).not.toBeInTheDocument();
+    expect(screen.getByText("Сверяю токены поверхности")).toBeInTheDocument();
+    expect(screen.getByText("Проверяю прокрутку при автозамене текста")).toBeInTheDocument();
+  });
+
+  it("never collapses final answers, last completed commentary message, questions, plans, or checklists, and localizes in EN", () => {
+    localStorage.setItem("codexnest.uiLanguage", "en");
+    const api = threadApi();
+    mockThreadConnection(
+      api,
+      { ...summary, state: "completed", currentTurnId: null },
+      {
+        turns: [
+          {
+            id: "turn-protected",
+            status: "completed",
+            startedAt: 1,
+            completedAt: 20,
+            durationMs: 19,
+            progress: progress(),
+            items: [
+              {
+                type: "userMessage",
+                id: "u-1",
+                status: "completed",
+                text: "Original question",
+                images: [],
+                timestamp: 1,
+                phase: null,
+              },
+              {
+                type: "reasoning",
+                id: "r-1",
+                status: "completed",
+                text: "First thought",
+                images: [],
+                timestamp: 2,
+                phase: null,
+              },
+              {
+                type: "planChecklist",
+                id: "chk-1",
+                status: "completed",
+                explanation: "Checklist summary",
+                steps: [{ step: "Verify UI", status: "completed" }],
+                timestamp: 3,
+                afterItemId: "r-1",
+              },
+              {
+                type: "agentMessage",
+                id: "q-1",
+                status: "completed",
+                text: "Need clarification",
+                images: [],
+                timestamp: 4,
+                phase: "commentary",
+                questions: [
+                  {
+                    title: "Pick an option",
+                    options: ["Option A"],
+                  },
+                ],
+                questionKey: "q-key-1",
+              },
+              {
+                type: "plan",
+                id: "p-1",
+                status: "completed",
+                text: "Concrete plan text",
+                images: [],
+                timestamp: 5,
+                phase: null,
+              },
+              {
+                type: "agentMessage",
+                id: "last-commentary",
+                status: "completed",
+                text: "Last completed commentary acts as final answer",
+                images: [],
+                timestamp: 6,
+                phase: "commentary",
+              },
+            ],
+          },
+        ],
+      },
+    );
+
+    render(
+      <I18nProvider>
+        <MemoryRouter initialEntries={["/threads/thread"]}>
+          <Routes>
+            <Route
+              path="/threads/:threadId"
+              element={<ThreadPage collapseThoughts onOpenNavigation={() => undefined} />}
+            />
+          </Routes>
+        </MemoryRouter>
+      </I18nProvider>,
+    );
+
+    const toggle = screen.getByRole("button", { name: /Thoughts/ });
+    expect(toggle).toHaveTextContent("1 step");
+    expect(screen.getByText("Original question")).toBeInTheDocument();
+    expect(screen.getByText("Checklist summary")).toBeInTheDocument();
+    expect(screen.getByText("Pick an option")).toBeInTheDocument();
+    expect(screen.getByText("Concrete plan text")).toBeInTheDocument();
+    expect(screen.getByText("Last completed commentary acts as final answer")).toBeInTheDocument();
+  });
+});
+
+describe("floating task anchor", () => {
+  function mockScrollGeometry(
+    container: HTMLElement,
+    options: {
+      headerBottom: number;
+      messageTop: number;
+      messageBottom: number;
+      scrollTop?: number;
+      scrollHeight?: number;
+      clientHeight?: number;
+    },
+  ) {
+    const scroller = container.querySelector(".conversation-scroll") as HTMLDivElement;
+    const header = container.querySelector(".workspace-header") as HTMLElement;
+    const message = container.querySelector("article[data-message-id]") as HTMLElement;
+    Object.defineProperty(scroller, "scrollHeight", {
+      configurable: true,
+      value: options.scrollHeight ?? 2_000,
+    });
+    Object.defineProperty(scroller, "clientHeight", {
+      configurable: true,
+      value: options.clientHeight ?? 600,
+    });
+    let currentScrollTop = options.scrollTop ?? 1_400;
+    Object.defineProperty(scroller, "scrollTop", {
+      configurable: true,
+      get: () => currentScrollTop,
+      set: (value: number) => {
+        currentScrollTop = value;
+      },
+    });
+    const scrollTo = vi.fn((arg?: ScrollToOptions | number) => {
+      if (typeof arg === "number") currentScrollTop = arg;
+      else if (arg && typeof arg.top === "number") currentScrollTop = arg.top;
+    });
+    Object.defineProperty(scroller, "scrollTo", { configurable: true, value: scrollTo });
+    vi.spyOn(scroller, "getBoundingClientRect").mockReturnValue({
+      top: 0,
+      bottom: 600,
+      left: 0,
+      right: 880,
+      width: 880,
+      height: 600,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    });
+    vi.spyOn(header, "getBoundingClientRect").mockReturnValue({
+      top: 8,
+      bottom: options.headerBottom,
+      left: 20,
+      right: 860,
+      width: 840,
+      height: Math.max(0, options.headerBottom - 8),
+      x: 20,
+      y: 8,
+      toJSON: () => ({}),
+    });
+    vi.spyOn(message, "getBoundingClientRect").mockReturnValue({
+      top: options.messageTop,
+      bottom: options.messageBottom,
+      left: 28,
+      right: 600,
+      width: 572,
+      height: Math.max(1, options.messageBottom - options.messageTop),
+      x: 28,
+      y: options.messageTop,
+      toJSON: () => ({}),
+    });
+    return { scroller, message, scrollTo };
+  }
+
+  it("stays hidden when message is visible, appears when scrolled above header, teleports with followsTail pause and 1.2s highlight, and respects reduced motion", () => {
+    vi.useFakeTimers();
+    try {
+      const api = threadApi();
+      const startedAt = Date.now() - 65_000;
+      const activeSummary: ThreadSummary = {
+        ...summary,
+        state: "running",
+        currentTurnId: "turn-1",
+      };
+      const conn = mockThreadConnection(api, activeSummary, {
+        turns: [
+          {
+            id: "turn-1",
+            status: "inProgress",
+            startedAt,
+            completedAt: null,
+            durationMs: null,
+            progress: {
+              ...progress(),
+              startedAt,
+              explanation: "Проверяю доступность и мобильную вёрстку",
+            },
+            items: [
+              {
+                type: "userMessage",
+                id: "msg-task-1",
+                status: "completed",
+                text: "Проверь редизайн как точную рабочую мастерскую",
+                images: [],
+                timestamp: startedAt,
+                phase: null,
+              },
+              {
+                type: "agentMessage",
+                id: "msg-agent-1",
+                status: "inProgress",
+                text: "Начинаю аудит…",
+                images: [],
+                timestamp: startedAt + 1_000,
+                phase: "commentary",
+              },
+            ],
+          },
+        ],
+      });
+
+      const view = renderThread();
+      // Hidden while message is visible below the header.
+      const visibleMock = mockScrollGeometry(view.container, {
+        headerBottom: 52,
+        messageTop: 80,
+        messageBottom: 140,
+      });
+      fireEvent.scroll(visibleMock.scroller);
+      expect(view.container.querySelector(".task-anchor")).toBeNull();
+
+      // Appears once message scrolls above the header bottom edge.
+      const hiddenMock = mockScrollGeometry(view.container, {
+        headerBottom: 52,
+        messageTop: -120,
+        messageBottom: -40,
+        scrollTop: 1_400,
+      });
+      fireEvent.scroll(hiddenMock.scroller);
+      const anchor = view.container.querySelector("button.task-anchor") as HTMLButtonElement;
+      expect(anchor).not.toBeNull();
+      expect(anchor).toHaveTextContent("Проверь редизайн как точную рабочую мастерскую");
+      expect(anchor).toHaveTextContent("Проверяю доступность и мобильную вёрстку");
+      expect(anchor).toHaveTextContent("1м 5с");
+      expect(anchor.querySelector(".spinner.small")).not.toBeNull();
+      expect(anchor.textContent).not.toContain("Задача:");
+      expect(anchor.textContent).not.toContain("Сейчас:");
+
+      // Live timer updates every second.
+      act(() => vi.advanceTimersByTime(1_000));
+      expect(anchor).toHaveTextContent("1м 6с");
+
+      // Clicking the anchor pauses followsTail, scrolls smoothly, and highlights the bubble for 1.2s.
+      fireEvent.click(anchor);
+      expect(hiddenMock.scrollTo).toHaveBeenCalledWith({
+        top: 1220,
+        behavior: "smooth",
+      });
+      expect(hiddenMock.message).toHaveClass("task-anchor-highlighted");
+      expect(view.container.querySelector(".scroll-to-bottom")).not.toBeNull();
+
+      // Streaming updates must NOT snap back to the bottom while followsTail is paused.
+      hiddenMock.scrollTo.mockClear();
+      conn.state.details.thread = {
+        ...conn.state.details.thread,
+        turns: [
+          {
+            ...conn.state.details.thread.turns[0]!,
+            items: [
+              ...conn.state.details.thread.turns[0]!.items,
+              {
+                type: "agentMessage",
+                id: "msg-agent-2",
+                status: "inProgress",
+                text: "Продолжаю проверку…",
+                images: [],
+                timestamp: startedAt + 2_000,
+                phase: "commentary",
+              },
+            ],
+          },
+        ],
+      };
+      view.rerender(threadRoute());
+      expect(hiddenMock.scrollTo).not.toHaveBeenCalled();
+
+      // Highlight clears after ~1.2s.
+      act(() => vi.advanceTimersByTime(1_250));
+      expect(hiddenMock.message).not.toHaveClass("task-anchor-highlighted");
+
+      // Under prefers-reduced-motion: reduce, scroll behavior uses "auto".
+      vi.stubGlobal("matchMedia", vi.fn().mockReturnValue({ matches: true }));
+      fireEvent.click(anchor);
+      expect(hiddenMock.scrollTo).toHaveBeenCalledWith(
+        expect.objectContaining({ behavior: "auto" }),
+      );
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("shows single clean line for completed turn and waiting status with ClockIcon when awaiting input", () => {
+    const api = threadApi();
+    const completedSummary: ThreadSummary = {
+      ...summary,
+      state: "completed",
+      currentTurnId: null,
+    };
+    const conn = mockThreadConnection(api, completedSummary, {
+      turns: [
+        {
+          id: "turn-done",
+          status: "completed",
+          startedAt: 1,
+          completedAt: 10,
+          durationMs: 9,
+          progress: progress(),
+          items: [
+            {
+              type: "userMessage",
+              id: "msg-done-1",
+              status: "completed",
+              text: "Сделай компактный якорь задачи",
+              images: [],
+              timestamp: 1,
+              phase: null,
+            },
+            {
+              type: "agentMessage",
+              id: "msg-done-2",
+              status: "completed",
+              text: "Готово.",
+              images: [],
+              timestamp: 2,
+              phase: "final_answer",
+            },
+          ],
+        },
+      ],
+    });
+
+    const view = renderThread();
+    const mock = mockScrollGeometry(view.container, {
+      headerBottom: 52,
+      messageTop: -100,
+      messageBottom: -30,
+    });
+    fireEvent.scroll(mock.scroller);
+    const anchor = view.container.querySelector("button.task-anchor") as HTMLButtonElement;
+    expect(anchor).not.toBeNull();
+    expect(anchor).toHaveTextContent("Сделай компактный якорь задачи");
+    expect(anchor.querySelector(".task-anchor-status")).toBeNull();
+    expect(anchor.querySelector(".spinner.small")).toBeNull();
+
+    // Waiting for user input shows ClockIcon + waiting copy, no spinner.
+    const waitingSummary: ThreadSummary = {
+      ...summary,
+      state: "needsAttention",
+      currentTurnId: "turn-done",
+    };
+    conn.state.snapshot.threads = [waitingSummary];
+    conn.state.snapshot.attention = [
+      {
+        id: "att-1",
+        threadId: "thread",
+        turnId: "turn-done",
+        itemId: "item-att-1",
+        kind: "userInput",
+        createdAt: 5,
+        autoResolutionMs: null,
+        questions: [],
+      },
+    ];
+    conn.state.details.thread = {
+      ...conn.state.details.thread,
+      summary: waitingSummary,
+    };
+    view.rerender(threadRoute());
+    const waitingAnchor = view.container.querySelector("button.task-anchor") as HTMLButtonElement;
+    expect(waitingAnchor).toHaveTextContent("Ждёт вашего ответа");
+    expect(waitingAnchor.querySelector(".spinner.small")).toBeNull();
+    expect(waitingAnchor.querySelector(".task-anchor-status-icon svg")).not.toBeNull();
+  });
+
+  it("does not render task anchor in searchTarget mode or on empty new session", () => {
+    const api = threadApi();
+    mockThreadConnection(
+      api,
+      { ...summary, state: "completed", currentTurnId: null },
+      {
+        turns: [
+          {
+            id: "turn-1",
+            status: "completed",
+            startedAt: 1,
+            completedAt: 2,
+            durationMs: 1,
+            progress: progress(),
+            items: [
+              {
+                type: "userMessage",
+                id: "msg-1",
+                status: "completed",
+                text: "Сообщение поиска",
+                images: [],
+                timestamp: 1,
+                phase: null,
+              },
+            ],
+          },
+        ],
+      },
+    );
+    const view = renderThread({
+      searchTarget: {
+        threadId: "thread",
+        turnId: "turn-1",
+        itemId: "msg-1",
+        query: "поиска",
+      },
+    });
+    expect(view.container.querySelector(".task-anchor")).toBeNull();
+  });
+
+  it("strips worker launch wrapper text via workerMessagePresentation in the task anchor", () => {
+    const api = threadApi();
+    const workerId = "11111111-2222-3333-4444-555555555555";
+    const wrappedPrompt =
+      `Ты работаешь как «Фронтенд».\n\n` +
+      `Инструмент работников Nest: '/home/hon/.local/share/nest-apps/kanban/capabilities/worker-codex-${workerId}.json' COMMAND JSON\n` +
+      `Используй memory_read для чтения памяти.\n\n` +
+      `Задача:\nСделай чистый плавающий якорь задачи`;
+    mockThreadConnection(
+      api,
+      { ...summary, state: "completed", currentTurnId: null },
+      {
+        turns: [
+          {
+            id: "turn-worker",
+            status: "completed",
+            startedAt: 1,
+            completedAt: 2,
+            durationMs: 1,
+            progress: progress(),
+            items: [
+              {
+                type: "userMessage",
+                id: `kanban:${workerId}:start`,
+                status: "completed",
+                text: wrappedPrompt,
+                images: [],
+                timestamp: 1,
+                phase: null,
+              },
+            ],
+          },
+        ],
+      },
+    );
+
+    const view = renderThread();
+    const mock = mockScrollGeometry(view.container, {
+      headerBottom: 52,
+      messageTop: -120,
+      messageBottom: -40,
+    });
+    fireEvent.scroll(mock.scroller);
+    const anchor = view.container.querySelector("button.task-anchor") as HTMLButtonElement;
+    expect(anchor).not.toBeNull();
+    expect(anchor.querySelector(".task-anchor-title")).toHaveTextContent(
+      "Сделай чистый плавающий якорь задачи",
+    );
+    expect(anchor.textContent).not.toContain("Ты работаешь как");
+    expect(anchor.textContent).not.toContain("Задача:");
+  });
+});

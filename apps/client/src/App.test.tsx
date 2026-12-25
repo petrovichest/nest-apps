@@ -11,6 +11,7 @@ import type {
   Project,
   QueueMessageRequest,
   ServerEvent,
+  ThreadDetail,
   ThreadDraft,
   ThreadSummary,
   UpdateThreadDraftRequest,
@@ -6907,6 +6908,86 @@ describe("App routing and navigation", () => {
     expect(
       await screen.findByRole("heading", { level: 1, name: "Расписание" }),
     ).toBeInTheDocument();
+  });
+
+  it("persists collapseThoughts in localStorage and passes it to ThreadPage", async () => {
+    const thoughtThread: ThreadSummary = {
+      ...baseThread,
+      id: "thought-thread",
+      title: "Мысли агента",
+      state: "completed",
+      currentTurnId: null,
+    };
+    const appSnapshot = snapshot([thoughtThread]);
+    mockConnection(appSnapshot);
+    const conn = connection() as {
+      state: { details: Record<string, ThreadDetail> };
+    };
+    conn.state.details["thought-thread"] = {
+      summary: thoughtThread,
+      queuedMessages: [],
+      olderTurnsCursor: null,
+      draft: null,
+      turns: [
+        {
+          id: "turn-1",
+          status: "completed",
+          startedAt: 1,
+          completedAt: 10,
+          durationMs: 9,
+          progress: {
+            startedAt: 1,
+            explanation: null,
+            steps: [],
+            filesChanged: 0,
+            additions: 0,
+            deletions: 0,
+          },
+          items: [
+            {
+              type: "userMessage",
+              id: "u-1",
+              status: "completed",
+              text: "Проверь сворачивание мыслей",
+              images: [],
+              timestamp: 1,
+              phase: null,
+            },
+            {
+              type: "reasoning",
+              id: "r-1",
+              status: "completed",
+              text: "Анализирую структуру настроек",
+              images: [],
+              timestamp: 2,
+              phase: null,
+            },
+            {
+              type: "agentMessage",
+              id: "a-1",
+              status: "completed",
+              text: "Готово, проверил.",
+              images: [],
+              timestamp: 3,
+              phase: "final_answer",
+            },
+          ],
+        },
+      ],
+    };
+
+    renderApp("/settings");
+    const toggle = await screen.findByRole("switch", { name: "Сворачивать ход мыслей" });
+    expect(toggle).not.toBeChecked();
+    expect(localStorage.getItem("codexnest.collapseThoughts")).toBe("false");
+
+    fireEvent.click(toggle);
+    expect(toggle).toBeChecked();
+    await waitFor(() => expect(localStorage.getItem("codexnest.collapseThoughts")).toBe("true"));
+
+    fireEvent.click(screen.getByRole("link", { name: "Мысли агента" }));
+    expect(await screen.findByText("Готово, проверил.")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Ход мыслей/ })).toBeInTheDocument();
   });
 });
 

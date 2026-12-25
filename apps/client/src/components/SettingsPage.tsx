@@ -134,6 +134,8 @@ export function SettingsPage({
   onSidebarSideChange,
   projectListDirection,
   onProjectListDirectionChange,
+  collapseThoughts = false,
+  onCollapseThoughtsChange = () => undefined,
   transcriptionConfig = null,
   transcriptionConfigError = null,
   onTranscriptionConfigChange = () => undefined,
@@ -148,6 +150,8 @@ export function SettingsPage({
   onSidebarSideChange(side: SidebarSide): void;
   projectListDirection: ProjectListDirection;
   onProjectListDirectionChange(direction: ProjectListDirection): void;
+  collapseThoughts?: boolean;
+  onCollapseThoughtsChange?(value: boolean): void;
   transcriptionConfig?: TranscriptionConfigResponse | null;
   transcriptionConfigError?: string | null;
   onTranscriptionConfigChange?(config: TranscriptionConfigResponse): void;
@@ -573,6 +577,21 @@ export function SettingsPage({
                   <option value="top-down">{t("Сверху вниз")}</option>
                   <option value="bottom-up">{t("Снизу вверх")}</option>
                 </select>
+              </SettingsRow>
+              <SettingsRow
+                description={t(
+                  "Объединяет промежуточные рассуждения агента в один компактный блок, заменяя шаг на месте и сворачивая его после ответа.",
+                )}
+                label={t("Сворачивать ход мыслей")}
+                labelFor="settings-collapse-thoughts"
+              >
+                <input
+                  id="settings-collapse-thoughts"
+                  type="checkbox"
+                  role="switch"
+                  checked={collapseThoughts}
+                  onChange={(event) => onCollapseThoughtsChange(event.target.checked)}
+                />
               </SettingsRow>
             </SettingsGroup>
 

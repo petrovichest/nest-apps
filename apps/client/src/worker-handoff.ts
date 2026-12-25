@@ -36,7 +36,7 @@ export type WorkerHandoffEvent =
 type TimedHandoffEvent = WorkerHandoffEvent & { timestamp: number };
 
 export function isWorkerHandoffEvent(
-  item: ActivityItem | WorkerHandoffEvent,
+  item: ActivityItem | WorkerHandoffEvent | ThoughtGroupEntry,
 ): item is WorkerHandoffEvent {
   return item.type === "workerRequest" || item.type === "workerReply";
 }
@@ -183,7 +183,25 @@ export function workerHandoffTimeline(
   return { deliveries, byTurn, withoutTurn };
 }
 
-type ActivityEntry = ActivityItem | ActivityItem[];
+export type ThoughtGroupItem = Extract<
+  ActivityItem,
+  { type: "userMessage" | "agentMessage" | "reasoning" | "plan" }
+>;
+
+export type ThoughtGroupEntry = {
+  type: "thoughtGroup";
+  id: string;
+  timestamp: number | null;
+  items: ThoughtGroupItem[];
+};
+
+export function isThoughtGroupEntry(
+  entry: ActivityEntry | WorkerHandoffEvent,
+): entry is ThoughtGroupEntry {
+  return !Array.isArray(entry) && entry.type === "thoughtGroup";
+}
+
+type ActivityEntry = ActivityItem | ActivityItem[] | ThoughtGroupEntry;
 export type TurnEntry = ActivityEntry | WorkerHandoffEvent;
 
 export function mergeWorkerHandoffs(
@@ -200,7 +218,7 @@ export function mergeWorkerHandoffs(
         merged.push(events[index++]!);
       }
     }
-    if (!Array.isArray(entry) && deliveries?.has(entry)) {
+    if (!Array.isArray(entry) && !isThoughtGroupEntry(entry) && deliveries?.has(entry)) {
       const reply = deliveries.get(entry);
       if (reply) merged.push(reply);
     } else {

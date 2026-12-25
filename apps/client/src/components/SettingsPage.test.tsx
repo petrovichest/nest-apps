@@ -1124,6 +1124,46 @@ describe("SettingsPage", () => {
       screen.queryByRole("combobox", { name: "Поставщик по умолчанию" }),
     ).not.toBeInTheDocument();
   });
+
+  it("toggles collapsing agent thoughts in the interface settings group in RU and EN", () => {
+    connection.mockReturnValue({
+      api: {
+        readPermissionSettings: vi.fn().mockResolvedValue({
+          preset: "auto",
+          version: "version-1",
+          overridden: false,
+          message: null,
+        }),
+      },
+    });
+    const onCollapseThoughtsChange = vi.fn();
+    const view = render(
+      <MemoryRouter initialEntries={["/settings"]}>
+        <SettingsPage
+          onOpenNavigation={() => undefined}
+          onSwitchServer={() => undefined}
+          theme="system"
+          onThemeChange={() => undefined}
+          sidebarSide="left"
+          onSidebarSideChange={() => undefined}
+          projectListDirection="top-down"
+          onProjectListDirectionChange={() => undefined}
+          collapseThoughts={false}
+          onCollapseThoughtsChange={onCollapseThoughtsChange}
+        />
+      </MemoryRouter>,
+    );
+
+    const toggle = screen.getByRole("switch", { name: "Сворачивать ход мыслей" });
+    expect(toggle).not.toBeChecked();
+    fireEvent.click(toggle);
+    expect(onCollapseThoughtsChange).toHaveBeenCalledWith(true);
+
+    view.unmount();
+    localStorage.setItem("codexnest.uiLanguage", "en");
+    renderLocalizedPage();
+    expect(screen.getByRole("switch", { name: "Collapse agent thoughts" })).not.toBeChecked();
+  });
 });
 
 function openRouterModel() {

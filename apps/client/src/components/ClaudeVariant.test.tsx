@@ -867,6 +867,133 @@ describe("the shared Claude interface", () => {
     );
     expect(api.searchOccurrences).not.toHaveBeenCalled();
   });
+
+  it("collapses Claude reasoning steps into one live block when collapseThoughts is enabled and localizes task anchor status to Claude", () => {
+    const step1: ActivityItem = {
+      type: "reasoning",
+      id: "thinking-1",
+      text: "Сверяю архитектуру клиента",
+      images: [],
+      timestamp: 1,
+      phase: null,
+      status: "completed",
+    };
+    const step2: ActivityItem = {
+      type: "reasoning",
+      id: "thinking-2",
+      text: "Готовлю минимальное изменение",
+      images: [],
+      timestamp: 2,
+      phase: null,
+      status: "inProgress",
+    };
+    const context = renderActiveClaudeThread(
+      [],
+      false,
+      "active",
+      [
+        {
+          type: "userMessage",
+          id: "claude-user-1",
+          text: "Обнови сворачивание мыслей в ClaudeNest",
+          images: [],
+          timestamp: 1,
+          phase: null,
+          status: "completed",
+        },
+        step1,
+        {
+          type: "tool",
+          id: "tool-1",
+          title: "Чтение файла",
+          detail: "Вывод",
+          status: "completed",
+        },
+        step2,
+      ],
+      true,
+    );
+
+    const toggle = screen.getByRole("button", { name: /Ход мыслей/ });
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    expect(toggle).toHaveTextContent("шаг 2");
+    expect(screen.queryByText("Сверяю архитектуру клиента")).not.toBeInTheDocument();
+    expect(screen.getByText("Готовлю минимальное изменение")).toBeInTheDocument();
+
+    // Expand shows both steps while keeping tools in technical details.
+    fireEvent.click(toggle);
+    expect(screen.getByText("Сверяю архитектуру клиента")).toBeInTheDocument();
+    expect(screen.getByText("Готовлю минимальное изменение")).toBeInTheDocument();
+    expect(screen.queryByText("Чтение файла")).not.toBeInTheDocument();
+
+    // Scroll user message above header and verify task anchor shows latest thought preview or Claude status.
+    const scroller = context.view.container.querySelector(".conversation-scroll") as HTMLDivElement;
+    const header = context.view.container.querySelector(".workspace-header") as HTMLElement;
+    const userArticle = context.view.container.querySelector(
+      'article[data-message-id="claude-user-1"]',
+    ) as HTMLElement;
+    vi.spyOn(scroller, "getBoundingClientRect").mockReturnValue({
+      top: 0,
+      bottom: 600,
+      left: 0,
+      right: 880,
+      width: 880,
+      height: 600,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    });
+    vi.spyOn(header, "getBoundingClientRect").mockReturnValue({
+      top: 8,
+      bottom: 52,
+      left: 20,
+      right: 860,
+      width: 840,
+      height: 44,
+      x: 20,
+      y: 8,
+      toJSON: () => ({}),
+    });
+    vi.spyOn(userArticle, "getBoundingClientRect").mockReturnValue({
+      top: -120,
+      bottom: -40,
+      left: 28,
+      right: 600,
+      width: 572,
+      height: 80,
+      x: 28,
+      y: -120,
+      toJSON: () => ({}),
+    });
+    fireEvent.scroll(scroller);
+    const anchor = context.view.container.querySelector("button.task-anchor") as HTMLButtonElement;
+    expect(anchor).not.toBeNull();
+    expect(anchor).toHaveTextContent("Обнови сворачивание мыслей в ClaudeNest");
+    expect(anchor).toHaveTextContent("Готовлю минимальное изменение");
+
+    // When no reasoning or progress explanation exists yet, anchor falls back to "Claude работает".
+    const detail = context.state.details.thread;
+    context.state.details.thread = {
+      ...detail,
+      turns: detail.turns.map((turn) => ({
+        ...turn,
+        items: turn.items.filter((item) => item.type === "userMessage"),
+      })),
+    };
+    context.view.rerender(
+      <MemoryRouter initialEntries={["/threads/thread"]}>
+        <ThreadPage
+          collapseThoughts
+          onOpenNavigation={vi.fn()}
+          transcriptionConfig={transcriptionConfig}
+          transcriptionProvider="local"
+        />
+      </MemoryRouter>,
+    );
+    expect(context.view.container.querySelector("button.task-anchor")).toHaveTextContent(
+      "Claude работает",
+    );
+  });
 });
 
 function claudeUpdateStatus(overrides: Partial<AppUpdateStatus> = {}): AppUpdateStatus {
@@ -890,6 +1017,7 @@ function renderActiveClaudeThread(
   localSteer = false,
   currentTurnId: string | null = "active",
   items: ActivityItem[] = [],
+  collapseThoughts = false,
 ) {
   const thread: ThreadSummary = {
     id: "thread",
@@ -996,6 +1124,7 @@ function renderActiveClaudeThread(
   const view = render(
     <MemoryRouter initialEntries={["/threads/thread"]}>
       <ThreadPage
+        collapseThoughts={collapseThoughts}
         onOpenNavigation={vi.fn()}
         transcriptionConfig={transcriptionConfig}
         transcriptionProvider="local"

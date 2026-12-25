@@ -132,9 +132,12 @@ import {
 import { threadStatusClasses } from "../thread-status";
 import { workerMessagePresentation } from "../worker-message";
 import {
+  isThoughtGroupEntry,
   isWorkerHandoffEvent,
   mergeWorkerHandoffs,
   workerHandoffTimeline,
+  type ThoughtGroupEntry,
+  type ThoughtGroupItem,
   type TurnEntry,
 } from "../worker-handoff";
 import { useWorkerChildren } from "../use-worker-children";
@@ -154,6 +157,7 @@ import { ForkDialog } from "./ForkDialog";
 import {
   ArchiveIcon,
   ArrowDownIcon,
+  ArrowUpIcon,
   BrowserIcon,
   KanbanIcon,
   CheckIcon,
@@ -751,6 +755,7 @@ function sessionIsRunning(summary: ThreadSummary): boolean {
 }
 
 export function ThreadPage({
+  collapseThoughts = false,
   navigationOpen = false,
   projects,
   transcriptionConfig = null,
@@ -758,6 +763,7 @@ export function ThreadPage({
   onTranscriptionTimingEstimateChange,
   onOpenNavigation,
 }: {
+  collapseThoughts?: boolean;
   navigationOpen?: boolean;
   projects?: Project[];
   transcriptionConfig?: TranscriptionConfigResponse | null;
@@ -1175,6 +1181,11 @@ export function ThreadPage({
   const handledVoiceRemovalsRef = useRef(new Set<string>());
   const [renaming, setRenaming] = useState(false);
   const [showScrollToBottom, setShowScrollToBottom] = useState(false);
+  const [showTaskAnchor, setShowTaskAnchor] = useState(false);
+  const [highlightedMessageId, setHighlightedMessageId] = useState<string | null>(null);
+  const highlightTimerRef = useRef<number | null>(null);
+  const anchorScrollGuardRef = useRef(false);
+  const anchorScrollGuardTimerRef = useRef<number | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const initialScrollThread = useRef<string | null>(null);
   const followsTail = useRef(true);
@@ -1577,37 +1588,66 @@ export function ThreadPage({
     () =>
       new Map(
         (detail?.turns ?? []).map((turn) => {
-          const entries = groupActivities(
-            activitiesForThreadDisplay(turn.items, isSubagent)
-              .map((item): ActivityItem => {
-                if (!showMemoryToolReceipts) return item;
-                const memorySave = parseWorkerMemorySave(item);
-                if (!memorySave) return item;
-                return {
-                  type: "workerMemorySaved",
-                  id: `memory-saved:${item.id}`,
-                  status: "completed",
-                  timestamp: turn.startedAt ?? 0,
-                  afterItemId: item.id,
-                  ...(memorySave.target ? { target: memorySave.target } : {}),
-                  ...(memorySave.scope ? { scope: memorySave.scope } : {}),
-                  ...(memorySave.changes.length ? { changes: memorySave.changes } : {}),
-                };
-              })
-              .filter(
-                (item) =>
-                  !isTechnicalActivity(item) &&
-                  !(
-                    item.type === "error" &&
-                    (item.failureKind === "modelCapacity" ||
-                      turn.id === summary?.capacityRetry?.failedTurnId)
-                  ),
-              ),
+          const filtered = activitiesForThreadDisplay(turn.items, isSubagent)
+            .map((item): ActivityItem => {
+              if (!showMemoryToolReceipts) return item;
+              const memorySave = parseWorkerMemorySave(item);
+              if (!memorySave) return item;
+              return {
+                type: "workerMemorySaved",
+                id: `memory-saved:${item.id}`,
+                status: "completed",
+                timestamp: turn.startedAt ?? 0,
+                afterItemId: item.id,
+                ...(memorySave.target ? { target: memorySave.target } : {}),
+                ...(memorySave.scope ? { scope: memorySave.scope } : {}),
+                ...(memorySave.changes.length ? { changes: memorySave.changes } : {}),
+              };
+            })
+            .filter(
+              (item) =>
+                (!isTechnicalActivity(item) || (collapseThoughts && item.type === "reasoning")) &&
+                !(
+                  item.type === "error" &&
+                  (item.failureKind === "modelCapacity" ||
+                    turn.id === summary?.capacityRetry?.failedTurnId)
+                ),
+            );
+          const displayed = activitiesForDisplay(filtered).filter(hasVisibleActivity);
+          const lastCompletedResponse =
+            turn.status === "completed"
+              ? [...displayed]
+                  .reverse()
+                  .find(
+                    (item) =>
+                      (item.type === "agentMessage" || item.type === "plan") &&
+                      item.status === "completed" &&
+                      Boolean(
+                        item.text.trim() ||
+                        item.images.length ||
+                        (item.files?.length ?? 0) ||
+                        item.questions?.length,
+                      ),
+                  )
+              : undefined;
+          const protectedAnswerId =
+            lastCompletedResponse?.type === "agentMessage" ? lastCompletedResponse.id : null;
+          const hasFinalAnswer = displayed.some(
+            (item) =>
+              (item.type === "agentMessage" &&
+                (item.phase === "final_answer" || item.id === protectedAnswerId)) ||
+              item.type === "plan",
           );
+          const entries = groupActivities(filtered, {
+            collapseThoughts,
+            protectedAnswerId,
+          });
           const completionResponseId =
             turn.status === "completed" && !turn.backgroundCommand
               ? entries
-                  .flat()
+                  .flatMap((entry) =>
+                    Array.isArray(entry) ? entry : isThoughtGroupEntry(entry) ? [] : [entry],
+                  )
                   .reverse()
                   .find(
                     (item) =>
@@ -1616,10 +1656,16 @@ export function ThreadPage({
                       Boolean(item.text.trim()),
                   )?.id
               : undefined;
-          return [turn.id, { entries, completionResponseId }] as const;
+          return [turn.id, { entries, completionResponseId, hasFinalAnswer }] as const;
         }),
       ),
-    [detail?.turns, isSubagent, showMemoryToolReceipts, summary?.capacityRetry?.failedTurnId],
+    [
+      collapseThoughts,
+      detail?.turns,
+      isSubagent,
+      showMemoryToolReceipts,
+      summary?.capacityRetry?.failedTurnId,
+    ],
   );
   const loadTurnJournal = useCallback(
     (turnId: string) => loadTurnItems(threadId, turnId),
@@ -4091,8 +4137,17 @@ export function ThreadPage({
     };
   }
 
+  function clearAnchorScrollGuard() {
+    if (anchorScrollGuardTimerRef.current !== null) {
+      window.clearTimeout(anchorScrollGuardTimerRef.current);
+      anchorScrollGuardTimerRef.current = null;
+    }
+    anchorScrollGuardRef.current = false;
+  }
+
   function handleManualScrollDown(node: HTMLDivElement) {
     if (searchTarget) return;
+    clearAnchorScrollGuard();
     const hadIntent = manualScrollIntent.current !== null;
     clearManualScrollIntent();
     if (!followsTail.current && isAtTail(node)) {
@@ -4138,6 +4193,7 @@ export function ThreadPage({
 
   function scrollToBottomFromButton() {
     const node = scrollRef.current;
+    clearAnchorScrollGuard();
     cancelTailCorrection();
     clearManualScrollIntent();
     clearSmoothTailScroll();
@@ -4216,6 +4272,220 @@ export function ThreadPage({
     return () => node.removeEventListener("scrollend", handleScrollEnd);
   }, [hasConversationView, searchTarget, threadId]);
 
+  const taskAnchor = useMemo(() => {
+    if (!hasConversationView || searchTarget || !detail?.turns.length) return null;
+    const renderedTurns = detail.turns.slice(turnsStart);
+    if (!renderedTurns.length) return null;
+    const currentTurnId = summary?.currentTurnId ?? null;
+    const activeTurn = currentTurnId
+      ? renderedTurns.find((turn) => turn.id === currentTurnId)
+      : undefined;
+    const findLastUserMessage = (turn: TurnView) => {
+      const deliveries = handoffTimeline?.deliveries.get(turn.id);
+      for (let index = turn.items.length - 1; index >= 0; index -= 1) {
+        const item = turn.items[index]!;
+        if (item.type === "userMessage" && hasVisibleActivity(item) && !deliveries?.has(item)) {
+          return item;
+        }
+      }
+      return null;
+    };
+    let userMessage = activeTurn ? findLastUserMessage(activeTurn) : null;
+    if (!userMessage) {
+      for (let index = renderedTurns.length - 1; index >= 0; index -= 1) {
+        const candidate = findLastUserMessage(renderedTurns[index]!);
+        if (candidate) {
+          userMessage = candidate;
+          break;
+        }
+      }
+    }
+    if (!userMessage) return null;
+    const text = taskAnchorText(userMessage, t);
+    if (!text) return null;
+    const isActive = Boolean(currentTurnId);
+    const hasBlockingUserInput = Boolean(
+      currentTurnId &&
+      attention.some(
+        (request) =>
+          request.turnId === currentTurnId &&
+          (request.kind !== "userInput" || request.isBlocking !== false),
+      ),
+    );
+    const waitingForCapacity = Boolean(
+      !currentTurnId &&
+      summary?.capacityRetry?.reason !== "account" &&
+      summary?.capacityRetry?.nextAttemptAt !== undefined,
+    );
+    const waiting =
+      hasBlockingUserInput ||
+      waitingForCapacity ||
+      (!isActive && summary?.state === "needsAttention");
+    let statusText: string | null = null;
+    if (waiting) {
+      statusText = waitingForCapacity
+        ? t("Возникла ошибка перегрузки модели. Продолжаем попытки…")
+        : t("Ждёт вашего ответа");
+    } else if (isActive) {
+      const explanation =
+        activeTurn?.progress?.explanation?.trim() || activeProgress?.explanation?.trim();
+      if (explanation) {
+        statusText = explanation;
+      } else {
+        const latestThought = activeTurn
+          ? [...activeTurn.items]
+              .reverse()
+              .find(
+                (item): item is ThoughtGroupItem =>
+                  (item.type === "reasoning" ||
+                    (item.type === "agentMessage" &&
+                      item.phase === "commentary" &&
+                      !item.questions?.length)) &&
+                  Boolean(item.text.trim()),
+              )
+          : undefined;
+        statusText = latestThought ? plainPreviewText(latestThought.text) || null : null;
+      }
+      statusText ||= t("Codex работает");
+    }
+    return {
+      messageId: userMessage.id,
+      text,
+      active: isActive,
+      waiting,
+      statusText,
+      startedAt: activeTurn?.startedAt ?? activeProgress?.startedAt ?? null,
+    };
+  }, [
+    activeProgress?.explanation,
+    activeProgress?.startedAt,
+    attention,
+    detail?.turns,
+    handoffTimeline,
+    hasConversationView,
+    searchTarget,
+    summary?.capacityRetry?.nextAttemptAt,
+    summary?.capacityRetry?.reason,
+    summary?.currentTurnId,
+    summary?.state,
+    t,
+    turnsStart,
+  ]);
+  const taskAnchorTargetId = taskAnchor?.messageId ?? null;
+  const updateTaskAnchorVisibility = useCallback(() => {
+    if (!hasConversationView || searchTarget || !taskAnchorTargetId) {
+      setShowTaskAnchor(false);
+      return;
+    }
+    const scroller = scrollRef.current;
+    if (!scroller) {
+      setShowTaskAnchor(false);
+      return;
+    }
+    const target = [...scroller.querySelectorAll<HTMLElement>("article[data-message-id]")].find(
+      (candidate) => candidate.dataset.messageId === taskAnchorTargetId,
+    );
+    if (!target) {
+      setShowTaskAnchor(false);
+      return;
+    }
+    const scrollerRect = scroller.getBoundingClientRect();
+    const targetRect = target.getBoundingClientRect();
+    const hasGeometry = targetRect.height > 0 || targetRect.top !== 0 || targetRect.bottom !== 0;
+    if (!hasGeometry) {
+      setShowTaskAnchor(false);
+      return;
+    }
+    const header = scroller.parentElement?.querySelector<HTMLElement>(".workspace-header");
+    const headerRect = header?.getBoundingClientRect();
+    const visibleTop =
+      headerRect && headerRect.height > 0
+        ? Math.max(scrollerRect.top, headerRect.bottom)
+        : scrollerRect.top;
+    const nextVisible = targetRect.bottom <= visibleTop + 1;
+    setShowTaskAnchor((previous) => (previous === nextVisible ? previous : nextVisible));
+  }, [hasConversationView, searchTarget, taskAnchorTargetId]);
+  const updateTaskAnchorVisibilityRef = useRef(updateTaskAnchorVisibility);
+  updateTaskAnchorVisibilityRef.current = updateTaskAnchorVisibility;
+
+  useLayoutEffect(() => {
+    updateTaskAnchorVisibility();
+  }, [detail?.turns, threadId, turnsStart, updateTaskAnchorVisibility]);
+
+  useEffect(() => {
+    if (!hasConversationView || searchTarget) return;
+    const handleResize = () => updateTaskAnchorVisibilityRef.current();
+    window.addEventListener("resize", handleResize);
+    return () => window.removeEventListener("resize", handleResize);
+  }, [hasConversationView, searchTarget]);
+
+  useEffect(() => {
+    setShowTaskAnchor(false);
+    setHighlightedMessageId(null);
+    clearAnchorScrollGuard();
+    if (highlightTimerRef.current !== null) {
+      window.clearTimeout(highlightTimerRef.current);
+      highlightTimerRef.current = null;
+    }
+    return () => {
+      clearAnchorScrollGuard();
+      if (highlightTimerRef.current !== null) {
+        window.clearTimeout(highlightTimerRef.current);
+        highlightTimerRef.current = null;
+      }
+    };
+  }, [threadId]);
+
+  function jumpToTaskAnchor() {
+    const messageId = taskAnchor?.messageId;
+    const node = scrollRef.current;
+    if (!messageId || !node) return;
+    const target = [...node.querySelectorAll<HTMLElement>("article[data-message-id]")].find(
+      (candidate) => candidate.dataset.messageId === messageId,
+    );
+    if (!target) return;
+    pauseTailFollowing();
+    clearAnchorScrollGuard();
+    anchorScrollGuardRef.current = true;
+    anchorScrollGuardTimerRef.current = window.setTimeout(() => {
+      anchorScrollGuardTimerRef.current = null;
+      anchorScrollGuardRef.current = false;
+    }, 400);
+    const reducedMotion =
+      typeof window !== "undefined" &&
+      typeof window.matchMedia === "function" &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    const scrollerRect = node.getBoundingClientRect();
+    const targetRect = target.getBoundingClientRect();
+    const computedPaddingTop = Number.parseFloat(
+      window.getComputedStyle(node).scrollPaddingTop || "0",
+    );
+    const header = node.parentElement?.querySelector<HTMLElement>(".workspace-header");
+    const headerRect = header?.getBoundingClientRect();
+    const fallbackPadding =
+      headerRect && headerRect.height > 0
+        ? Math.max(0, headerRect.bottom - scrollerRect.top + 8)
+        : 0;
+    const topOffset =
+      Number.isFinite(computedPaddingTop) && computedPaddingTop > 0
+        ? computedPaddingTop
+        : fallbackPadding;
+    const nextTop = Math.max(0, node.scrollTop + (targetRect.top - scrollerRect.top) - topOffset);
+    if (typeof node.scrollTo === "function") {
+      node.scrollTo({ top: nextTop, behavior: reducedMotion ? "auto" : "smooth" });
+    } else {
+      node.scrollTop = nextTop;
+    }
+    if (highlightTimerRef.current !== null) {
+      window.clearTimeout(highlightTimerRef.current);
+    }
+    setHighlightedMessageId(messageId);
+    highlightTimerRef.current = window.setTimeout(() => {
+      highlightTimerRef.current = null;
+      setHighlightedMessageId((current) => (current === messageId ? null : current));
+    }, 1_200);
+  }
+
   useEffect(() => {
     const scroller = scrollRef.current;
     const timeline = scroller?.querySelector(".timeline");
@@ -4234,6 +4504,7 @@ export function ThreadPage({
     // anchoring preserves the reader above it.
     const observer = new ResizeObserver(() => {
       followTailToEnd(scrollRef.current);
+      updateTaskAnchorVisibilityRef.current();
     });
     observer.observe(timeline);
     observer.observe(scroller);
@@ -6415,6 +6686,16 @@ export function ThreadPage({
             )
           }
         />
+        {!showNewSessionChrome && !showEmptySessionHero && showTaskAnchor && taskAnchor && (
+          <TaskAnchor
+            text={taskAnchor.text}
+            active={taskAnchor.active}
+            waiting={taskAnchor.waiting}
+            statusText={taskAnchor.statusText}
+            startedAt={taskAnchor.startedAt}
+            onJump={jumpToTaskAnchor}
+          />
+        )}
         <div
           className="conversation-scroll"
           ref={scrollRef}
@@ -6540,7 +6821,8 @@ export function ThreadPage({
           onScroll={(event) => {
             if (searchTarget) return;
             const node = event.currentTarget;
-            if (isAtTail(node)) {
+            updateTaskAnchorVisibility();
+            if (isAtTail(node) && !anchorScrollGuardRef.current) {
               // Keep an armed manual-scroll intent alive across a queued scroll event
               // still at the old bottom so the real upward movement right after pauses.
               if (manualScrollIntent.current) {
@@ -6834,6 +7116,26 @@ export function ThreadPage({
                                       onReplyLayoutChange={syncWorkerReplyScroll}
                                     />
                                   </div>
+                                ) : isThoughtGroupEntry(entry) ? (
+                                  <div
+                                    className={responsePieceClass(entries, index)}
+                                    style={{ gridRow: index + leadingPendingRows + 1 }}
+                                    key={`thoughts:${entry.items[0]!.id}`}
+                                  >
+                                    <ThoughtCollapseBlock
+                                      items={entry.items}
+                                      live={
+                                        active &&
+                                        !waitingForUserInput &&
+                                        !display.hasFinalAnswer &&
+                                        index === entries.length - 1
+                                      }
+                                      cwd={workspaceSummary.cwd}
+                                      onDownload={downloadFile}
+                                      onOpenArtifact={openLinkedArtifact}
+                                      onLoadImage={loadLocalImage}
+                                    />
+                                  </div>
                                 ) : (
                                   <div
                                     className={`${responsePieceClass(entries, index)}${isLatestPlan ? " latest-plan" : ""}`}
@@ -6849,6 +7151,7 @@ export function ThreadPage({
                                       threadId={threadId}
                                       turnId={turn.id}
                                       readOnly={isSubagent}
+                                      highlighted={entry.id === highlightedMessageId}
                                       cwd={workspaceSummary.cwd}
                                       onDownload={downloadFile}
                                       onOpenArtifact={openLinkedArtifact}
@@ -8444,6 +8747,7 @@ export function Activity({
   threadId,
   turnId,
   readOnly = true,
+  highlighted = false,
   cwd,
   onDownload,
   onOpenArtifact,
@@ -8462,6 +8766,7 @@ export function Activity({
   threadId?: string;
   turnId?: string;
   readOnly?: boolean;
+  highlighted?: boolean;
   cwd?: string;
   onDownload?(path: string): Promise<void>;
   onOpenArtifact?(artifact: ArtifactDescriptor, opener: HTMLElement | null): void;
@@ -8483,7 +8788,7 @@ export function Activity({
     const messageAnnotations = numberedAnnotations(annotations, item.id);
     const content = (
       <article
-        className={`message ${item.type}${item.pasteBlocks?.length ? " message-with-pastes" : ""}`}
+        className={`message ${item.type}${item.pasteBlocks?.length ? " message-with-pastes" : ""}${highlighted && item.type === "userMessage" ? " task-anchor-highlighted" : ""}`}
         data-message-id={item.type === "userMessage" ? item.id : undefined}
       >
         {item.type === "userMessage" && <PasteBlocks blocks={item.pasteBlocks} />}
@@ -9164,7 +9469,10 @@ function AnnotatableMarkdownContent({
     // The header, the composer and its scroll button float over the history, and the keyboard
     // lifts the composer over the place the editor opened at: stay in the clear between them.
     const pane = surface.closest(".conversation-pane");
-    const headerBottom = pane?.querySelector(".workspace-header")?.getBoundingClientRect().bottom;
+    const headerBottom = Math.max(
+      pane?.querySelector(".workspace-header")?.getBoundingClientRect().bottom ?? viewportTop,
+      pane?.querySelector(".task-anchor")?.getBoundingClientRect().bottom ?? viewportTop,
+    );
     const composerTop = Math.min(
       ...Array.from(
         pane?.querySelectorAll(".composer, .scroll-to-bottom") ?? [],
@@ -10421,25 +10729,267 @@ function responseSurfaceRows(entries: TurnEntry[]): Array<[number, number]> {
   return rows;
 }
 
-function groupActivities(items: ActivityItem[]): Array<ActivityItem | ActivityItem[]> {
-  const result: Array<ActivityItem | ActivityItem[]> = [];
+function plainPreviewText(text: string): string {
+  return text
+    .replace(/```[\s\S]*?```/g, " ")
+    .replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1")
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
+    .replace(/`([^`]+)`/g, "$1")
+    .replace(/^\s{0,3}(?:#{1,6}\s+|>\s+|[-*+]\s+|\d+\.\s+)/gm, "")
+    .replace(/(\*\*|__|\*|_|~~)/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function taskAnchorText(item: ThoughtGroupItem, t: Translate): string {
+  const presented = workerMessagePresentation(item);
+  const raw = presented ? presented.text : item.text;
+  const cleaned = raw.replace(/\s+/g, " ").trim();
+  if (cleaned) return cleaned;
+  if (item.pasteBlocks?.length) {
+    const paste = item.pasteBlocks[0]!.text.replace(/\s+/g, " ").trim();
+    if (paste) return paste;
+  }
+  if (item.files?.length) return item.files[0]!.name;
+  if (item.images.length) return t("Изображений: {{count}}", { count: item.images.length });
+  return "";
+}
+
+function thoughtStepsLabel(count: number, language: UiLanguage, t: Translate): string {
+  const plural = new Intl.PluralRules(language).select(count);
+  return t(
+    plural === "one" ? "{{count}} шаг" : plural === "few" ? "{{count}} шага" : "{{count}} шагов",
+    { count },
+  );
+}
+
+function TaskAnchor({
+  text,
+  active,
+  waiting,
+  statusText,
+  startedAt,
+  onJump,
+}: {
+  text: string;
+  active: boolean;
+  waiting: boolean;
+  statusText: string | null;
+  startedAt: number | null;
+  onJump(): void;
+}) {
+  const { language, t } = useI18n();
+  const showTimer = active && !waiting && startedAt !== null;
+  const elapsed = useElapsed(startedAt ?? 0, showTimer, language);
+  const showStatus = active || waiting;
+
+  return (
+    <button
+      type="button"
+      className={`task-anchor${showStatus ? " task-anchor-with-status" : ""}`}
+      title={t("Перейти к сообщению задачи")}
+      onClick={onJump}
+    >
+      <span className="sr-only">{t("Перейти к сообщению задачи")}: </span>
+      <span className="task-anchor-body">
+        <span className="task-anchor-title">{text}</span>
+        {showStatus && (
+          <span className="task-anchor-status">
+            <span
+              className={`task-anchor-status-icon${waiting ? " waiting" : ""}`}
+              aria-hidden="true"
+            >
+              {waiting ? <ClockIcon /> : <span className="spinner small" />}
+            </span>
+            <span className="task-anchor-status-text">{statusText || t("Codex работает")}</span>
+            {showTimer && (
+              <>
+                <span className="task-anchor-sep" aria-hidden="true">
+                  ·
+                </span>
+                <span className="task-anchor-timer" aria-live="off">
+                  {elapsed}
+                </span>
+              </>
+            )}
+          </span>
+        )}
+      </span>
+      <span className="task-anchor-arrow" aria-hidden="true">
+        <ArrowUpIcon />
+      </span>
+    </button>
+  );
+}
+
+function ThoughtCollapseBlock({
+  items,
+  live,
+  cwd,
+  onDownload,
+  onOpenArtifact,
+  onLoadImage,
+}: {
+  items: ThoughtGroupItem[];
+  live: boolean;
+  cwd?: string;
+  onDownload?(path: string): Promise<void>;
+  onOpenArtifact?(artifact: ArtifactDescriptor, opener: HTMLElement | null): void;
+  onLoadImage?: LocalImageLoader;
+}) {
+  const { language, t } = useI18n();
+  const [expanded, setExpanded] = useState(false);
+  const bodyId = useId();
+  const count = items.length;
+  const latest = items[count - 1];
+  if (!latest) return null;
+  const compact = !live && !expanded;
+  const latestPreview = plainPreviewText(latest.text);
+  const metaLabel =
+    live && !expanded ? t("шаг {{count}}", { count }) : thoughtStepsLabel(count, language, t);
+
+  return (
+    <article
+      className={`message thought-collapse${live ? " thought-collapse-live" : ""}${compact ? " thought-collapse-compact" : ""}${expanded ? " thought-collapse-expanded" : ""}`}
+    >
+      <button
+        type="button"
+        className="thought-collapse-toggle"
+        aria-expanded={expanded}
+        aria-controls={bodyId}
+        onClick={() => setExpanded((value) => !value)}
+      >
+        <span className="thought-collapse-header-main">
+          <span className="thought-collapse-icon" aria-hidden="true">
+            {live ? <span className="spinner small" /> : <MoreIcon />}
+          </span>
+          <span className={`thought-collapse-title${live ? " working-text" : ""}`}>
+            {t("Ход мыслей")}
+          </span>
+          <span className="thought-collapse-dot" aria-hidden="true">
+            ·
+          </span>
+          <span className="thought-collapse-meta">{metaLabel}</span>
+          {compact && latestPreview && (
+            <>
+              <span className="thought-collapse-dash" aria-hidden="true">
+                —
+              </span>
+              <span className="thought-collapse-summary-preview">{latestPreview}</span>
+            </>
+          )}
+        </span>
+        <ChevronDownIcon className="thought-collapse-chevron" />
+      </button>
+      {live && !expanded && (
+        <div className="thought-collapse-live-body" id={bodyId}>
+          <div className="thought-collapse-live-clamp">
+            <MarkdownContent
+              text={latest.text}
+              cwd={cwd}
+              onDownload={onDownload}
+              onOpenArtifact={onOpenArtifact}
+              onLoadImage={onLoadImage}
+            />
+          </div>
+        </div>
+      )}
+      {!live && !expanded && <div id={bodyId} hidden />}
+      {expanded && (
+        <div className="thought-collapse-body" id={bodyId}>
+          <ol className="thought-collapse-steps">
+            {items.map((step, index) => {
+              const isCurrent = live && index === count - 1;
+              return (
+                <li className="thought-collapse-step" key={step.id}>
+                  <div
+                    className={`thought-collapse-step-label${isCurrent ? " thought-collapse-step-current" : ""}`}
+                  >
+                    <span>{t("Шаг {{count}}", { count: index + 1 })}</span>
+                    {isCurrent && (
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <span>{t("сейчас")}</span>
+                      </>
+                    )}
+                  </div>
+                  <div className="thought-collapse-step-content">
+                    <MarkdownContent
+                      text={step.text}
+                      cwd={cwd}
+                      onDownload={onDownload}
+                      onOpenArtifact={onOpenArtifact}
+                      onLoadImage={onLoadImage}
+                    />
+                  </div>
+                </li>
+              );
+            })}
+          </ol>
+        </div>
+      )}
+    </article>
+  );
+}
+
+function isCollapsibleThought(
+  item: ActivityItem,
+  protectedAnswerId: string | null,
+): item is ThoughtGroupItem {
+  if (item.type === "reasoning") return true;
+  if (
+    item.type === "agentMessage" &&
+    item.phase === "commentary" &&
+    !item.questions?.length &&
+    item.id !== protectedAnswerId
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function groupActivities(
+  items: ActivityItem[],
+  options?: { collapseThoughts?: boolean; protectedAnswerId?: string | null },
+): Array<ActivityItem | ActivityItem[] | ThoughtGroupEntry> {
+  const collapseThoughts = options?.collapseThoughts === true;
+  const protectedAnswerId = options?.protectedAnswerId ?? null;
+  const result: Array<ActivityItem | ActivityItem[] | ThoughtGroupEntry> = [];
   const questionOccurrences = new Map<string, number>();
   let group: ActivityItem[] = [];
-  const flush = () => {
+  let thoughts: ThoughtGroupItem[] = [];
+  const flushGroup = () => {
     if (group.length) result.push(group);
     group = [];
   };
+  const flushThoughts = () => {
+    if (thoughts.length) {
+      result.push({
+        type: "thoughtGroup",
+        id: `thoughts:${thoughts[0]!.id}`,
+        timestamp: thoughts[0]!.timestamp ?? null,
+        items: thoughts,
+      });
+    }
+    thoughts = [];
+  };
   for (const item of activitiesForDisplay(items)) {
     if (!hasVisibleActivity(item)) continue;
+    if (collapseThoughts && isCollapsibleThought(item, protectedAnswerId)) {
+      flushGroup();
+      thoughts.push(item);
+      continue;
+    }
+    flushThoughts();
     const nativeLaunch = isNativeSubagentLaunch(item);
     if (
       nativeLaunch ||
       (["command", "fileChange", "tool"].includes(item.type) && isTechnicalActivity(item))
     ) {
-      if (group.length && isNativeSubagentLaunch(group[0]!) !== nativeLaunch) flush();
+      if (group.length && isNativeSubagentLaunch(group[0]!) !== nativeLaunch) flushGroup();
       group.push(item);
     } else {
-      flush();
+      flushGroup();
       if (item.type === "agentMessage" && item.questionKey) {
         // Repeated identical question sets are independent, while live/history
         // ID aliases must keep the same form state and reply identity.
@@ -10453,7 +11003,8 @@ function groupActivities(items: ActivityItem[]): Array<ActivityItem | ActivityIt
       }
     }
   }
-  flush();
+  flushGroup();
+  flushThoughts();
   return result;
 }
 

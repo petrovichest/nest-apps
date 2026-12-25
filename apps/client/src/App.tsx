@@ -119,6 +119,7 @@ const SIDEBAR_TREE_STATE_KEY_PREFIX = `${application.storagePrefix}.sidebarTree.
 const LAST_THREAD_KEY_PREFIX = `${application.storagePrefix}.lastThread.v1:`;
 const SESSION_LIST_MODE_KEY = `${application.storagePrefix}.sessionListMode`;
 const BOARD_PROJECT_KEY = `${application.storagePrefix}.boardProject`;
+const COLLAPSE_THOUGHTS_KEY = `${application.storagePrefix}.collapseThoughts`;
 
 type SessionListMode = "projects" | "active";
 
@@ -207,6 +208,9 @@ export function App({
   const [sidebarWidth, setSidebarWidth] = useState(readSidebarWidth);
   const [projectListDirection, setProjectListDirection] = useState<ProjectListDirection>(
     initialLayout.projectListDirection,
+  );
+  const [collapseThoughts, setCollapseThoughts] = useState(
+    () => localStorage.getItem(COLLAPSE_THOUGHTS_KEY) === "true",
   );
   const [notificationPrompt, setNotificationPrompt] = useState(
     () =>
@@ -397,6 +401,10 @@ export function App({
   }, [projectListDirection]);
 
   useEffect(() => {
+    localStorage.setItem(COLLAPSE_THOUGHTS_KEY, String(collapseThoughts));
+  }, [collapseThoughts]);
+
+  useEffect(() => {
     let cancelled = false;
     setTranscriptionConfigError(null);
     void api
@@ -544,6 +552,7 @@ export function App({
         ) : sessionWorkspace ? (
           <NewSession
             key={sessionWorkspaceKey}
+            collapseThoughts={collapseThoughts}
             navigationOpen={drawer}
             projects={snapshot?.projects ?? []}
             transcriptionProvider={activeTranscriptionProvider(transcriptionConfig)}
@@ -615,6 +624,8 @@ export function App({
                   onSidebarSideChange={setSidebarSide}
                   projectListDirection={projectListDirection}
                   onProjectListDirectionChange={setProjectListDirection}
+                  collapseThoughts={collapseThoughts}
+                  onCollapseThoughtsChange={setCollapseThoughts}
                   transcriptionConfig={transcriptionConfig}
                   transcriptionConfigError={transcriptionConfigError}
                   onTranscriptionConfigChange={setTranscriptionConfig}
