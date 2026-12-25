@@ -1,5 +1,5 @@
 import { fileURLToPath } from "node:url";
-import type { ActivityItem, TurnView } from "@codexnest/protocol";
+import type { ActivityItem, TurnPlanStep, TurnView } from "@codexnest/protocol";
 
 export type SyncedReplayItem =
   | { kind: "reasoning"; text: string; fromTranscript?: boolean }
@@ -40,6 +40,7 @@ type PriorToolEntry = {
 type HistorySnapshot = {
   hasHistory: boolean;
   priorTools: Map<string, PriorToolEntry>;
+  priorPlanStepSignatures: Set<string>;
   longTexts: Record<TextKind, Set<string>>;
   shortCounts: Record<TextKind, Map<string, number>>;
   mergedReasonings: string[];
@@ -249,13 +250,332 @@ export function extractToolContent(tool: any): string {
     .join("\n");
 }
 
+const TOOL_TITLE_MAX_LEN = 140;
+const TOOL_EXPLANATION_MAX_LEN = 100;
+const COMMAND_WAIT_SUFFIX_REGEX =
+  /\)\s*;\s*then\s+status=0\s*;\s*else\s+status=\$\?\s*;\s*fi\s*;\s*\(\s*umask\s+022\s*;\s*set\s+-C\s*;\s*printf\s+(?:'%s\\n'|"%s\\n")\s+(?:"\$status"|\$status)\s*>\s*(?:'[^']*'|"[^"]*")\s*\)\s*;\s*exit\s+(?:"\$status"|\$status)\s*$/;
+const COMMAND_WAIT_MARKER_REGEX = /\)\s*;\s*then\s+status=0\s*;\s*else\s+status=\$\?\s*;\s*fi\b/;
+
+export function parseRawInputObject(rawInput: unknown): Record<string, unknown> | null {
+  if (!rawInput) return null;
+  if (typeof rawInput === "string") {
+    const trimmed = rawInput.trim();
+    if (!trimmed.startsWith("{")) return null;
+    try {
+      const parsed = JSON.parse(trimmed);
+      return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+        ? (parsed as Record<string, unknown>)
+        : null;
+    } catch {
+      return null;
+    }
+  }
+  if (typeof rawInput === "object" && !Array.isArray(rawInput)) {
+    return rawInput as Record<string, unknown>;
+  }
+  return null;
+}
+
+export function isUpdateStepsTool(toolOrName: unknown, title?: unknown): boolean {
+  if (typeof toolOrName === "string") {
+    const normalized = toolOrName.trim().toLowerCase();
+    if (normalized === "update_steps") return true;
+    if (!normalized && typeof title === "string") {
+      const normalizedTitle = title.trim().toLowerCase();
+      return normalizedTitle === "update_steps" || normalizedTitle === "run update_steps";
+    }
+    return false;
+  }
+  if (toolOrName && typeof toolOrName === "object") {
+    const record = toolOrName as Record<string, unknown>;
+    return isUpdateStepsTool(
+      typeof record.name === "string" ? record.name : "",
+      typeof record.title === "string" ? record.title : title,
+    );
+  }
+  return false;
+}
+
+export function normalizePlanStepStatus(status: unknown): TurnPlanStep["status"] {
+  const normalized = typeof status === "string" ? status.trim().toLowerCase() : "";
+  if (normalized === "done" || normalized === "completed") return "completed";
+  if (normalized === "in_progress" || normalized === "inprogress") return "inProgress";
+  return "pending";
+}
+
+export function parseUpdateSteps(input: unknown): TurnPlanStep[] | null {
+  if (input === null || input === undefined) return null;
+  let source: unknown = input;
+  if (typeof source === "string") {
+    const trimmed = source.trim();
+    if (!trimmed) return null;
+    try {
+      source = JSON.parse(trimmed);
+    } catch {
+      return null;
+    }
+  }
+  let rawSteps: unknown;
+  if (Array.isArray(source)) {
+    rawSteps = source;
+  } else if (source && typeof source === "object") {
+    const record = source as Record<string, unknown>;
+    rawSteps = record.steps ?? record.entries;
+    if (typeof rawSteps === "string") {
+      const trimmed = rawSteps.trim();
+      if (!trimmed) return null;
+      try {
+        rawSteps = JSON.parse(trimmed);
+      } catch {
+        return null;
+      }
+    }
+  }
+  if (!Array.isArray(rawSteps)) return null;
+  const steps: TurnPlanStep[] = [];
+  for (const entry of rawSteps) {
+    if (!entry || typeof entry !== "object") continue;
+    const record = entry as Record<string, unknown>;
+    const rawText =
+      typeof record.title === "string"
+        ? record.title
+        : typeof record.step === "string"
+          ? record.step
+          : typeof record.content === "string"
+            ? record.content
+            : "";
+    const step = rawText.trim();
+    if (!step) continue;
+    steps.push({
+      step,
+      status: normalizePlanStepStatus(record.status),
+    });
+  }
+  if (rawSteps.length > 0 && steps.length === 0) return null;
+  return steps;
+}
+
+export function planStepsSignature(steps: TurnPlanStep[]): string {
+  return JSON.stringify(steps.map((step) => [step.step, step.status]));
+}
+
+export function unwrapCommandWait(text: string): string {
+  const trimmed = text.trim();
+  const runPrefixMatch = /^Run\s+/i.exec(trimmed);
+  const body = runPrefixMatch ? trimmed.slice(runPrefixMatch[0].length).trimStart() : trimmed;
+  const prefixMatch = /^if\s*\(\s*/.exec(body);
+  if (!prefixMatch) return text;
+  const suffixMatch = COMMAND_WAIT_SUFFIX_REGEX.exec(body) ?? COMMAND_WAIT_MARKER_REGEX.exec(body);
+  if (suffixMatch && suffixMatch.index > prefixMatch[0].length) {
+    const inner = body.slice(prefixMatch[0].length, suffixMatch.index).trim();
+    if (inner) return inner;
+  }
+  return text;
+}
+
+function firstMeaningfulLine(text: string): string {
+  const lines = text
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+  if (!lines.length) return "";
+  const meaningful = lines.find(
+    (line) => !line.startsWith("#") && !/^set\s+-[a-zA-Z]+(?:\s+(?:-[a-zA-Z]+|\w+))*$/.test(line),
+  );
+  return meaningful ?? lines[0]!;
+}
+
+function truncateSingleLine(text: string, maxLen: number): string {
+  const collapsed = text.replace(/\s+/g, " ").trim();
+  if (collapsed.length <= maxLen) return collapsed;
+  return `${collapsed.slice(0, Math.max(1, maxLen - 1)).trimEnd()}…`;
+}
+
+function extractToolCommand(rawInput: Record<string, unknown> | null): string {
+  if (!rawInput) return "";
+  for (const key of ["CommandLine", "commandLine", "command", "cmd"]) {
+    const value = rawInput[key];
+    if (typeof value === "string" && value.trim()) return value.trim();
+  }
+  return "";
+}
+
+function extractFileBasename(tool: any, rawInput: Record<string, unknown> | null): string {
+  const candidates: unknown[] = [];
+  if (rawInput) {
+    for (const key of [
+      "Path",
+      "path",
+      "file_path",
+      "filePath",
+      "AbsolutePath",
+      "TargetFile",
+      "targetFile",
+    ]) {
+      candidates.push(rawInput[key]);
+    }
+  }
+  if (Array.isArray(tool?.locations)) {
+    for (const loc of tool.locations) {
+      if (loc && typeof loc === "object") candidates.push(loc.path);
+    }
+  }
+  for (const candidate of candidates) {
+    if (typeof candidate !== "string") continue;
+    const trimmed = candidate.trim().replace(/[/\\]+$/, "");
+    if (!trimmed) continue;
+    const base = trimmed.split(/[/\\]/).pop()?.trim() ?? "";
+    if (base) return base;
+  }
+  return "";
+}
+
+export function formatToolProgressExplanation(tool: any): string | null {
+  if (!tool || typeof tool !== "object") return null;
+  if (isUpdateStepsTool(tool)) return null;
+
+  const rawInput = parseRawInputObject(tool.rawInput);
+  const name = typeof tool.name === "string" ? tool.name.trim().toLowerCase() : "";
+  const rawTitle = typeof tool.title === "string" ? tool.title.trim() : "";
+
+  const toolSummary = typeof rawInput?.toolSummary === "string" ? rawInput.toolSummary.trim() : "";
+  if (toolSummary) {
+    return truncateSingleLine(
+      firstMeaningfulLine(toolSummary) || toolSummary,
+      TOOL_EXPLANATION_MAX_LEN,
+    );
+  }
+
+  if (name === "run_command" || tool.kind === "execute") {
+    const command = extractToolCommand(rawInput) || rawTitle;
+    if (command) {
+      const unwrapped = unwrapCommandWait(command);
+      const line = firstMeaningfulLine(unwrapped) || unwrapped;
+      const truncated = truncateSingleLine(line, TOOL_EXPLANATION_MAX_LEN);
+      if (truncated) return truncated;
+    }
+  }
+
+  const normalizedActionTool =
+    name ||
+    (rawTitle &&
+      /^(read_file|view_file|edit_file|write_file|search_web|invoke_subagent)\b/i
+        .exec(rawTitle)?.[1]
+        ?.toLowerCase()) ||
+    "";
+
+  if (normalizedActionTool === "read_file" || normalizedActionTool === "view_file") {
+    const base = extractFileBasename(tool, rawInput);
+    return truncateSingleLine(base ? `Чтение ${base}` : "Чтение файла", TOOL_EXPLANATION_MAX_LEN);
+  }
+  if (normalizedActionTool === "edit_file") {
+    const base = extractFileBasename(tool, rawInput);
+    return truncateSingleLine(
+      base ? `Редактирование ${base}` : "Редактирование файла",
+      TOOL_EXPLANATION_MAX_LEN,
+    );
+  }
+  if (normalizedActionTool === "write_file") {
+    const base = extractFileBasename(tool, rawInput);
+    return truncateSingleLine(base ? `Запись ${base}` : "Запись файла", TOOL_EXPLANATION_MAX_LEN);
+  }
+  if (normalizedActionTool === "search_web") {
+    const query =
+      (typeof rawInput?.query === "string" && rawInput.query.trim()) ||
+      (typeof rawInput?.Query === "string" && rawInput.Query.trim()) ||
+      (typeof rawInput?.q === "string" && rawInput.q.trim()) ||
+      "";
+    return query ? truncateSingleLine(`Поиск: ${query}`, TOOL_EXPLANATION_MAX_LEN) : "Поиск в сети";
+  }
+  if (normalizedActionTool === "invoke_subagent") {
+    const role =
+      (typeof rawInput?.Role === "string" && rawInput.Role.trim()) ||
+      (typeof rawInput?.role === "string" && rawInput.role.trim()) ||
+      "";
+    const typeName =
+      (typeof rawInput?.TypeName === "string" && rawInput.TypeName.trim()) ||
+      (typeof rawInput?.typeName === "string" && rawInput.typeName.trim()) ||
+      "";
+    const label = role || typeName;
+    return label ? truncateSingleLine(label, TOOL_EXPLANATION_MAX_LEN) : "Запуск субагента";
+  }
+
+  if (rawTitle) {
+    const unwrapped = unwrapCommandWait(rawTitle);
+    const line = firstMeaningfulLine(unwrapped) || rawTitle;
+    const truncated = truncateSingleLine(line, TOOL_EXPLANATION_MAX_LEN);
+    if (truncated) return truncated;
+  }
+
+  if (name) return truncateSingleLine(name, TOOL_EXPLANATION_MAX_LEN);
+  if (typeof tool.kind === "string" && tool.kind.trim()) {
+    return truncateSingleLine(tool.kind.trim(), TOOL_EXPLANATION_MAX_LEN);
+  }
+  return null;
+}
+
 export function formatToolDetail(tool: any): string {
   const content = extractToolContent(tool);
-  return content || (tool.rawInput ? JSON.stringify(tool.rawInput, null, 2) : "");
+  if (content) return content;
+  if (!tool?.rawInput) return "";
+  return typeof tool.rawInput === "string" ? tool.rawInput : JSON.stringify(tool.rawInput, null, 2);
+}
+
+function formatReadableToolTitleAndDetail(tool: any): { title: string; detail: string } {
+  const rawInputObj = parseRawInputObject(tool?.rawInput);
+  const toolSummary =
+    typeof rawInputObj?.toolSummary === "string" ? rawInputObj.toolSummary.trim() : "";
+  const rawTitle = typeof tool?.title === "string" ? tool.title.trim() : "";
+  const baseDetail = formatToolDetail(tool);
+
+  if (toolSummary) {
+    const title = truncateSingleLine(
+      firstMeaningfulLine(toolSummary) || toolSummary,
+      TOOL_TITLE_MAX_LEN,
+    );
+    const command = extractToolCommand(rawInputObj);
+    let detail = baseDetail;
+    if (command && !detail.includes(command)) {
+      detail = detail ? `$ ${command}\n\n${detail}` : `$ ${command}`;
+    } else if (
+      !command &&
+      rawTitle &&
+      rawTitle !== title &&
+      (/\r?\n/.test(rawTitle) || rawTitle.length > TOOL_TITLE_MAX_LEN) &&
+      !detail.includes(rawTitle)
+    ) {
+      detail = detail ? `${rawTitle}\n\n${detail}` : rawTitle;
+    }
+    return { title, detail };
+  }
+
+  if (rawTitle) {
+    const unwrapped = unwrapCommandWait(rawTitle);
+    const isMultiline = /\r?\n/.test(rawTitle);
+    const isTooLong = rawTitle.length > TOOL_TITLE_MAX_LEN;
+    const wasUnwrapped = unwrapped !== rawTitle;
+    if (isMultiline || isTooLong || wasUnwrapped) {
+      const compactSource = firstMeaningfulLine(unwrapped) || rawTitle;
+      const title = truncateSingleLine(compactSource, TOOL_TITLE_MAX_LEN);
+      let detail = baseDetail;
+      if (!detail.includes(rawTitle)) {
+        detail = detail ? `${rawTitle}\n\n${detail}` : rawTitle;
+      }
+      return { title, detail };
+    }
+    return { title: rawTitle, detail: baseDetail };
+  }
+
+  const fallbackTitle =
+    (typeof tool?.name === "string" && tool.name.trim()) ||
+    (typeof tool?.kind === "string" && tool.kind.trim()) ||
+    "Инструмент";
+  return { title: fallbackTitle, detail: baseDetail };
 }
 
 export function toToolActivityItem(tool: any): Extract<ActivityItem, { type: "tool" }> {
   const images = extractToolImages(tool);
+  const { title, detail } = formatReadableToolTitleAndDetail(tool);
   return {
     type: "tool",
     id: tool.toolCallId,
@@ -265,8 +585,8 @@ export function toToolActivityItem(tool: any): Extract<ActivityItem, { type: "to
         : tool.status === "failed"
           ? "failed"
           : "inProgress",
-    title: tool.title || tool.kind || "Инструмент",
-    detail: formatToolDetail(tool),
+    title,
+    detail,
     ...(images.length ? { images } : {}),
   };
 }
@@ -300,6 +620,7 @@ function emptyHistorySnapshot(): HistorySnapshot {
   return {
     hasHistory: false,
     priorTools: new Map(),
+    priorPlanStepSignatures: new Set(),
     longTexts: { reasoning: new Set(), agentMessage: new Set() },
     shortCounts: { reasoning: new Map(), agentMessage: new Map() },
     mergedReasonings: [],
@@ -402,7 +723,11 @@ function indexSteerConcatenations(snapshot: HistorySnapshot, kind: TextKind, run
 function buildHistorySnapshot(turns: TurnView[]): HistorySnapshot {
   const snapshot = emptyHistorySnapshot();
   for (let turnIndex = 0; turnIndex < turns.length; turnIndex++) {
-    const items = turns[turnIndex]!.items;
+    const turn = turns[turnIndex]!;
+    if (turn.progress?.steps?.length) {
+      snapshot.priorPlanStepSignatures.add(planStepsSignature(turn.progress.steps));
+    }
+    const items = turn.items;
     let runKind: TextKind | null = null;
     let runTexts: string[] = [];
     const flushRun = () => {
@@ -430,6 +755,12 @@ function buildHistorySnapshot(turns: TurnView[]): HistorySnapshot {
           title: item.title,
           detail: item.detail,
         });
+      } else if (item.type === "planChecklist") {
+        flushRun();
+        snapshot.hasHistory = true;
+        if (item.steps.length > 0) {
+          snapshot.priorPlanStepSignatures.add(planStepsSignature(item.steps));
+        }
       } else if (item.type === "reasoning" && item.text) {
         if (runKind !== "reasoning") {
           flushRun();
@@ -493,8 +824,24 @@ export class SessionReplayGuard {
   private droppedSyncedToolIds = new Set<string>();
   private observedLoadToolIds = new Set<string>();
   private acceptedTurnToolIds = new Set<string>();
+  private priorHiddenToolIds = new Set<string>();
+  private currentTurnHiddenToolIds = new Set<string>();
+
+  private promoteCurrentHiddenTools() {
+    for (const toolCallId of this.currentTurnHiddenToolIds) {
+      this.priorHiddenToolIds.add(toolCallId);
+    }
+    this.currentTurnHiddenToolIds.clear();
+  }
+
+  recordHiddenToolCall(toolCallId: string) {
+    if (toolCallId) {
+      this.currentTurnHiddenToolIds.add(toolCallId);
+    }
+  }
 
   beginLoad(priorTurns: TurnView[], method: "session/load" | "session/resume") {
+    this.promoteCurrentHiddenTools();
     this.snapshot = buildHistorySnapshot(priorTurns);
     this.pendingLoadMethod = method;
     this.sawTruncation = false;
@@ -552,6 +899,7 @@ export class SessionReplayGuard {
 
   /** Arm the guard for a brand-new turn (not steer). */
   beginTurn(priorTurns: TurnView[]) {
+    this.promoteCurrentHiddenTools();
     const loadMethod = this.pendingLoadMethod;
     const sawTruncation = this.sawTruncation;
     const observedShortCounts = this.observedShortCounts;
@@ -610,6 +958,9 @@ export class SessionReplayGuard {
     const kind = update?.sessionUpdate;
     if (kind === "tool_call" || kind === "tool_call_update") {
       return this.handleToolUpdate(update, inActiveTurn);
+    }
+    if (kind === "plan" && !inActiveTurn && this.pendingLoadMethod === "session/load") {
+      return { action: "drop_replay" };
     }
     if (
       (kind === "agent_message_chunk" || kind === "agent_thought_chunk") &&
@@ -832,7 +1183,7 @@ export class SessionReplayGuard {
       if (typeof id !== "string" || !id) return false;
       this.observedLoadToolIds.add(id);
       this.replayPartial = null;
-      return this.snapshot.priorTools.has(id);
+      return this.snapshot.priorTools.has(id) || this.priorHiddenToolIds.has(id);
     }
     if (
       (kind === "agent_message_chunk" || kind === "agent_thought_chunk") &&
@@ -1026,10 +1377,26 @@ export class SessionReplayGuard {
     // Match against synced post-end_turn tool calls (by toolCallId or name+rawInput).
     if (inActiveTurn && this.active && this.syncedOnly && toolCallId) {
       const incomingRawJson = stableJson(update.rawInput);
+      const incomingUpdateStepsSig = isUpdateStepsTool(update)
+        ? (() => {
+            const parsed = parseUpdateSteps(update.rawInput);
+            return parsed ? planStepsSignature(parsed) : null;
+          })()
+        : null;
       for (let i = this.syncedCursor; i < this.syncedCandidates.length; i++) {
         const candidate = this.syncedCandidates[i]!;
         if (candidate.kind !== "tool") continue;
         const idMatch = candidate.toolCallId && candidate.toolCallId === toolCallId;
+        const updateStepsMatch =
+          update.sessionUpdate === "tool_call" &&
+          incomingUpdateStepsSig !== null &&
+          isUpdateStepsTool(candidate.name) &&
+          (() => {
+            const candidateSteps = parseUpdateSteps(candidate.rawInputJson);
+            return candidateSteps
+              ? planStepsSignature(candidateSteps) === incomingUpdateStepsSig
+              : false;
+          })();
         const shapeMatch =
           update.sessionUpdate === "tool_call" &&
           candidate.name &&
@@ -1037,7 +1404,7 @@ export class SessionReplayGuard {
           (!candidate.rawInputJson ||
             !incomingRawJson ||
             candidate.rawInputJson === incomingRawJson);
-        if (idMatch || shapeMatch) {
+        if (idMatch || shapeMatch || updateStepsMatch) {
           this.droppedSyncedToolIds.add(toolCallId);
           this.pendingBuffer = null;
           this.syncedCursor = i + 1;
@@ -1066,7 +1433,8 @@ export class SessionReplayGuard {
           this.pendingBuffer = null;
           this.carryover = null;
         }
-        const item = toToolActivityItem(merged);
+        const mergedForItem = merged.title ? merged : { ...merged, title: prior.title };
+        const item = toToolActivityItem(mergedForItem);
         prior.detail = item.detail;
         prior.status = item.status;
         prior.title = item.title;
@@ -1082,6 +1450,19 @@ export class SessionReplayGuard {
       } else if (inActiveTurn && this.active && !this.syncedOnly) {
         this.replayConfirmed = true;
         // Confirmed prior-tool replay invalidates any partial text prefix held from an earlier step.
+        this.pendingBuffer = null;
+        this.carryover = null;
+      }
+      return { action: "drop_replay" };
+    }
+
+    // Prior hidden tools (e.g. update_steps projected into planChecklist instead of type: "tool")
+    // are still prior tools and must be dropped on replay without triggering a live update.
+    if (toolCallId && this.priorHiddenToolIds.has(toolCallId)) {
+      if (!inActiveTurn && this.pendingLoadMethod === "session/load") {
+        this.observeLoadUpdate(update);
+      } else if (inActiveTurn && this.active && !this.syncedOnly) {
+        this.replayConfirmed = true;
         this.pendingBuffer = null;
         this.carryover = null;
       }
@@ -1122,6 +1503,24 @@ export class SessionReplayGuard {
         this.pendingBuffer = null;
         this.carryover = null;
         return { action: "drop_replay" };
+      }
+      if (
+        update.sessionUpdate === "tool_call" &&
+        isUpdateStepsTool(update) &&
+        this.snapshot.priorPlanStepSignatures.size > 0
+      ) {
+        const steps = parseUpdateSteps(update.rawInput);
+        if (
+          steps &&
+          steps.length > 0 &&
+          this.snapshot.priorPlanStepSignatures.has(planStepsSignature(steps))
+        ) {
+          if (toolCallId) this.observedLoadToolIds.add(toolCallId);
+          this.replayConfirmed = true;
+          this.pendingBuffer = null;
+          this.carryover = null;
+          return { action: "drop_replay" };
+        }
       }
       if (toolCallId && update.sessionUpdate === "tool_call") {
         this.acceptedTurnToolIds.add(toolCallId);

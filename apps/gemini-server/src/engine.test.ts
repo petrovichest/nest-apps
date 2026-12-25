@@ -18,6 +18,7 @@ import { paths } from "./config";
 import type { AcpClient } from "./acp";
 import { DeliverySnapshot } from "./delivery-writer";
 import { SendTiming } from "./send-timing";
+import { toToolActivityItem } from "./replay-guard";
 import { readJson, writeJsonAtomic, writeSerializedJsonAtomic } from "../../claude-server/src/io";
 
 class FakeAcp extends EventEmitter {
@@ -3839,5 +3840,374 @@ describe("automatic session finishing", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+describe("planChecklist projection, live turn progress explanation, and readable tool titles", () => {
+  it("projects live update_steps into a single updating planChecklist without junk tool items and completes it on finish", async () => {
+    const { engine, fake, thread } = await setup();
+    await engine.send(thread.id, { input: "Implement feature", clientMessageId: "plan-1" });
+    const activeTurn = () => engine.detail(thread.id).turns.at(-1)!;
+
+    // First update_steps call (ACP parsed array format)
+    fake.update({
+      sessionUpdate: "tool_call",
+      toolCallId: "steps-1",
+      name: "update_steps",
+      title: "Run update_steps",
+      status: "in_progress",
+      rawInput: {
+        steps: [
+          { title: "Inspect engine", status: "in_progress" },
+          { title: "Write tests", status: "pending" },
+          { title: "Skipped item", status: "skipped" },
+          { title: "Failed item", status: "failed" },
+        ],
+      },
+    });
+
+    expect(activeTurn().progress.steps).toEqual([
+      { step: "Inspect engine", status: "inProgress" },
+      { step: "Write tests", status: "pending" },
+      { step: "Skipped item", status: "pending" },
+      { step: "Failed item", status: "pending" },
+    ]);
+    expect(activeTurn().progress.explanation).toBe("Inspect engine");
+    expect(activeTurn().items.filter((item) => item.type === "tool")).toHaveLength(0);
+    const checklistsAfterFirst = activeTurn().items.filter((item) => item.type === "planChecklist");
+    expect(checklistsAfterFirst).toHaveLength(1);
+    expect(checklistsAfterFirst[0]).toMatchObject({
+      type: "planChecklist",
+      id: `${activeTurn().id}:plan`,
+      status: "inProgress",
+      steps: [
+        { step: "Inspect engine", status: "inProgress" },
+        { step: "Write tests", status: "pending" },
+        { step: "Skipped item", status: "pending" },
+        { step: "Failed item", status: "pending" },
+      ],
+    });
+
+    // Completing the same update_steps call must not duplicate or add a tool item
+    fake.update({
+      sessionUpdate: "tool_call_update",
+      toolCallId: "steps-1",
+      status: "completed",
+      content: [{ type: "content", content: { text: "OK" } }],
+    });
+    expect(activeTurn().items.filter((item) => item.type === "tool")).toHaveLength(0);
+    expect(activeTurn().items.filter((item) => item.type === "planChecklist")).toHaveLength(1);
+
+    // Interleaved tool call followed by second update_steps moves the single checklist forward
+    fake.update({
+      sessionUpdate: "tool_call",
+      toolCallId: "read-1",
+      name: "read_file",
+      title: "read_file",
+      status: "completed",
+      rawInput: { Path: "/repo/apps/gemini-server/src/engine.ts" },
+    });
+    fake.update({
+      sessionUpdate: "tool_call",
+      toolCallId: "steps-2",
+      name: "update_steps",
+      title: "Run update_steps",
+      status: "in_progress",
+      rawInput: {
+        steps: JSON.stringify([
+          { step: "Inspect engine", status: "done" },
+          { content: "Write tests", status: "inProgress" },
+        ]),
+      },
+    });
+    expect(activeTurn().items.filter((item) => item.type === "tool")).toHaveLength(1);
+    const checklistsAfterSecond = activeTurn().items.filter(
+      (item) => item.type === "planChecklist",
+    );
+    expect(checklistsAfterSecond).toHaveLength(1);
+    expect(checklistsAfterSecond[0]).toMatchObject({
+      id: `${activeTurn().id}:plan`,
+      status: "inProgress",
+      afterItemId: "read-1",
+      steps: [
+        { step: "Inspect engine", status: "completed" },
+        { step: "Write tests", status: "inProgress" },
+      ],
+    });
+    expect(activeTurn().progress.explanation).toBe("Write tests");
+
+    // Finishing the turn completes planChecklist and clears explanation
+    fake.pending.shift()!.resolve({ stopReason: "end_turn" });
+    await vi.waitFor(() => expect(engine.summary(thread.id).state).toBe("completed"));
+
+    const finishedTurn = activeTurn();
+    expect(finishedTurn.progress.explanation).toBeNull();
+    const finishedChecklist = finishedTurn.items.find((item) => item.type === "planChecklist");
+    expect(finishedChecklist).toMatchObject({
+      id: `${finishedTurn.id}:plan`,
+      status: "completed",
+    });
+  });
+
+  it("projects sessionUpdate === 'plan' into planChecklist, turn.progress.steps, and explanation", async () => {
+    const { engine, fake, thread } = await setup();
+    await engine.send(thread.id, { input: "Plan task", clientMessageId: "acp-plan-1" });
+    const activeTurn = () => engine.detail(thread.id).turns.at(-1)!;
+
+    fake.update({
+      sessionUpdate: "plan",
+      entries: [
+        { content: "Analyze schema", status: "completed" },
+        { content: "Update projection", status: "in_progress" },
+        { content: "Verify tests", status: "pending" },
+      ],
+    });
+
+    expect(activeTurn().progress.steps).toEqual([
+      { step: "Analyze schema", status: "completed" },
+      { step: "Update projection", status: "inProgress" },
+      { step: "Verify tests", status: "pending" },
+    ]);
+    expect(activeTurn().progress.explanation).toBe("Update projection");
+    expect(activeTurn().items.filter((item) => item.type === "planChecklist")).toHaveLength(1);
+    expect(activeTurn().items.find((item) => item.type === "planChecklist")).toMatchObject({
+      id: `${activeTurn().id}:plan`,
+      status: "inProgress",
+      steps: [
+        { step: "Analyze schema", status: "completed" },
+        { step: "Update projection", status: "inProgress" },
+        { step: "Verify tests", status: "pending" },
+      ],
+    });
+
+    fake.pending.shift()!.resolve({ stopReason: "end_turn" });
+    await vi.waitFor(() => expect(engine.summary(thread.id).state).toBe("completed"));
+    expect(activeTurn().items.find((item) => item.type === "planChecklist")?.status).toBe(
+      "completed",
+    );
+    expect(activeTurn().progress.explanation).toBeNull();
+  });
+
+  it("updates live turn.progress.explanation for tools and reverts to active plan step when tools complete", async () => {
+    const { engine, fake, thread } = await setup();
+    await engine.send(thread.id, { input: "Run diagnostics", clientMessageId: "exp-1" });
+    const activeTurn = () => engine.detail(thread.id).turns.at(-1)!;
+
+    // Set an active plan step first
+    fake.update({
+      sessionUpdate: "tool_call",
+      toolCallId: "exp-steps-1",
+      name: "update_steps",
+      status: "in_progress",
+      rawInput: {
+        steps: [
+          { title: "Check backend code", status: "in_progress" },
+          { title: "Run tests", status: "pending" },
+        ],
+      },
+    });
+    expect(activeTurn().progress.explanation).toBe("Check backend code");
+
+    // 1. read_file -> Чтение <basename>
+    fake.update({
+      sessionUpdate: "tool_call",
+      toolCallId: "exp-read-1",
+      name: "read_file",
+      title: "Read /home/hon/git/nest-apps/apps/client/src/components/ThreadPage.tsx",
+      status: "in_progress",
+      rawInput: { Path: "/home/hon/git/nest-apps/apps/client/src/components/ThreadPage.tsx" },
+    });
+    expect(activeTurn().progress.explanation).toBe("Чтение ThreadPage.tsx");
+
+    // Completing the identical update_steps while read_file is still running does not clobber explanation
+    fake.update({
+      sessionUpdate: "tool_call_update",
+      toolCallId: "exp-steps-1",
+      status: "completed",
+    });
+    expect(activeTurn().progress.explanation).toBe("Чтение ThreadPage.tsx");
+
+    // Completing read_file reverts explanation back to active plan step
+    fake.update({
+      sessionUpdate: "tool_call_update",
+      toolCallId: "exp-read-1",
+      status: "completed",
+    });
+    expect(activeTurn().progress.explanation).toBe("Check backend code");
+
+    // 2. edit_file -> Редактирование <basename>
+    fake.update({
+      sessionUpdate: "tool_call",
+      toolCallId: "exp-edit-1",
+      name: "edit_file",
+      title: "edit_file",
+      status: "in_progress",
+      rawInput: { Path: "/home/hon/git/nest-apps/apps/gemini-server/src/engine.ts" },
+    });
+    expect(activeTurn().progress.explanation).toBe("Редактирование engine.ts");
+    fake.update({
+      sessionUpdate: "tool_call_update",
+      toolCallId: "exp-edit-1",
+      status: "completed",
+    });
+    expect(activeTurn().progress.explanation).toBe("Check backend code");
+
+    // 3. write_file -> Запись <basename>
+    fake.update({
+      sessionUpdate: "tool_call",
+      toolCallId: "exp-write-1",
+      name: "write_file",
+      title: "write_file",
+      status: "in_progress",
+      rawInput: { Path: "/home/hon/git/nest-apps/notes.md" },
+    });
+    expect(activeTurn().progress.explanation).toBe("Запись notes.md");
+    fake.update({
+      sessionUpdate: "tool_call_update",
+      toolCallId: "exp-write-1",
+      status: "completed",
+    });
+
+    // 4. run_command with toolSummary
+    fake.update({
+      sessionUpdate: "tool_call",
+      toolCallId: "exp-cmd-1",
+      name: "run_command",
+      title: "Run cd /repo && npm test\necho done",
+      status: "in_progress",
+      rawInput: {
+        CommandLine: "cd /repo && npm test\necho done",
+        toolSummary: "Unit test execution",
+      },
+    });
+    expect(activeTurn().progress.explanation).toBe("Unit test execution");
+    fake.update({
+      sessionUpdate: "tool_call_update",
+      toolCallId: "exp-cmd-1",
+      status: "completed",
+      rawOutput: { exit_code: 0 },
+      content: [{ type: "content", content: { text: "Command exited with code 0." } }],
+    });
+
+    // 5. run_command without toolSummary and with command-wait wrapper
+    fake.update({
+      sessionUpdate: "tool_call",
+      toolCallId: "exp-cmd-2",
+      name: "run_command",
+      title:
+        "if ( npm run build -w @gemininest/server ); then status=0; else status=$?; fi; (umask 022; set -C; printf '%s\\n' \"$status\" > '/tmp/exit'); exit \"$status\"",
+      status: "in_progress",
+      rawInput: {
+        CommandLine:
+          "if ( npm run build -w @gemininest/server ); then status=0; else status=$?; fi; (umask 022; set -C; printf '%s\\n' \"$status\" > '/tmp/exit'); exit \"$status\"",
+      },
+    });
+    expect(activeTurn().progress.explanation).toBe("npm run build -w @gemininest/server");
+    fake.update({
+      sessionUpdate: "tool_call_update",
+      toolCallId: "exp-cmd-2",
+      status: "completed",
+      rawOutput: { exit_code: 0 },
+      content: [{ type: "content", content: { text: "Command exited with code 0." } }],
+    });
+
+    // 6. search_web -> truncated query
+    fake.update({
+      sessionUpdate: "tool_call",
+      toolCallId: "exp-web-1",
+      name: "search_web",
+      title: "search_web",
+      status: "in_progress",
+      rawInput: { query: "vitest fake timers async" },
+    });
+    expect(activeTurn().progress.explanation).toBe("Поиск: vitest fake timers async");
+    fake.update({
+      sessionUpdate: "tool_call_update",
+      toolCallId: "exp-web-1",
+      status: "completed",
+    });
+
+    // 7. invoke_subagent -> Role / TypeName
+    fake.update({
+      sessionUpdate: "tool_call",
+      toolCallId: "exp-sub-1",
+      name: "invoke_subagent",
+      title: "invoke_subagent",
+      status: "in_progress",
+      rawInput: { Role: "Codebase Researcher", TypeName: "research" },
+    });
+    expect(activeTurn().progress.explanation).toBe("Codebase Researcher");
+    fake.update({
+      sessionUpdate: "tool_call_update",
+      toolCallId: "exp-sub-1",
+      status: "completed",
+      content: [{ type: "content", content: { text: "Subagent finished with final result." } }],
+    });
+    expect(activeTurn().progress.explanation).toBe("Check backend code");
+
+    // Marking all plan steps done clears explanation when no tools are active
+    fake.update({
+      sessionUpdate: "tool_call",
+      toolCallId: "exp-steps-2",
+      name: "update_steps",
+      status: "in_progress",
+      rawInput: {
+        steps: [
+          { title: "Check backend code", status: "done" },
+          { title: "Run tests", status: "done" },
+        ],
+      },
+    });
+    expect(activeTurn().progress.explanation).toBeNull();
+
+    fake.pending.shift()!.resolve({ stopReason: "end_turn" });
+    await vi.waitFor(() => expect(engine.summary(thread.id).state).toBe("completed"));
+  });
+
+  it("formats readable tool titles from toolSummary or multiline scripts without losing full command in detail", () => {
+    const withSummary = toToolActivityItem({
+      toolCallId: "cmd-summary",
+      name: "run_command",
+      title: "Run set -e\ncd /home/hon/git/nest-apps\nnpm run test -w @gemininest/server",
+      status: "completed",
+      rawInput: {
+        CommandLine: "set -e\ncd /home/hon/git/nest-apps\nnpm run test -w @gemininest/server",
+        toolSummary: "Run gemini-server tests",
+      },
+      content: [{ type: "content", content: { text: "Command exited with code 0." } }],
+    });
+    expect(withSummary.title).toBe("Run gemini-server tests");
+    expect(withSummary.detail).toContain(
+      "$ set -e\ncd /home/hon/git/nest-apps\nnpm run test -w @gemininest/server",
+    );
+    expect(withSummary.detail).toContain("Command exited with code 0.");
+
+    const longScript =
+      "#!/usr/bin/env bash\nset -euo pipefail\n# check files\necho " +
+      "x".repeat(200) +
+      "\necho end";
+    const withoutSummary = toToolActivityItem({
+      toolCallId: "cmd-multiline",
+      name: "run_command",
+      title: longScript,
+      status: "completed",
+      content: [{ type: "content", content: { text: "done" } }],
+    });
+    expect(withoutSummary.title.length).toBeLessThanOrEqual(140);
+    expect(withoutSummary.title).toMatch(/^echo x+…$/);
+    expect(withoutSummary.title).not.toContain("\n");
+    expect(withoutSummary.detail).toContain(longScript);
+    expect(withoutSummary.detail).toContain("done");
+
+    const wrappedCmd =
+      "if ( cd /repo && npm run lint ); then status=0; else status=$?; fi; (umask 022; set -C; printf '%s\\n' \"$status\" > '/tmp/exit'); exit \"$status\"";
+    const unwrappedItem = toToolActivityItem({
+      toolCallId: "cmd-wrapped",
+      name: "run_command",
+      title: wrappedCmd,
+      status: "in_progress",
+    });
+    expect(unwrappedItem.title).toBe("cd /repo && npm run lint");
+    expect(unwrappedItem.detail).toContain(wrappedCmd);
   });
 });

@@ -27,6 +27,7 @@ import type {
   ThreadDetail,
   ThreadDraft,
   ThreadSummary,
+  TurnPlanStep,
   TurnView,
   UiLanguage,
   UpdateUserInputDraftRequest,
@@ -125,7 +126,15 @@ import {
 } from "./state-store";
 import { readGeminiModels } from "./models";
 import { readGeminiUsage } from "./rate-limits";
-import { SessionReplayGuard, toToolActivityItem, type SyncedReplayItem } from "./replay-guard";
+import {
+  formatToolProgressExplanation,
+  isUpdateStepsTool,
+  parseUpdateSteps,
+  planStepsSignature,
+  SessionReplayGuard,
+  toToolActivityItem,
+  type SyncedReplayItem,
+} from "./replay-guard";
 import { sendPhase, type SendTiming } from "./send-timing";
 import { ensureGeminiBuiltinSkills, expandGeminiSkill } from "./skills";
 import {
@@ -973,6 +982,12 @@ export class Engine extends EventEmitter {
         if (turn) {
           turn.status = "interrupted";
           turn.completedAt = Date.now();
+          turn.progress = { ...turn.progress, explanation: null };
+          for (const item of turn.items) {
+            if (item.type === "planChecklist" && item.status === "inProgress") {
+              item.status = "failed";
+            }
+          }
           const internal = turn.items.find(
             (item) => item.type === "userMessage" && isWaitMessageId(item.id),
           );
@@ -5869,6 +5884,7 @@ export class Engine extends EventEmitter {
       turn.status = status;
       turn.completedAt = Date.now();
       turn.durationMs = turn.startedAt ? turn.completedAt - turn.startedAt : null;
+      turn.progress = { ...turn.progress, explanation: null };
       for (const item of turn.items)
         if (item.status === "inProgress")
           item.status = status === "completed" ? "completed" : "failed";
@@ -6014,6 +6030,87 @@ export class Engine extends EventEmitter {
     }
   }
 
+  private activePlanStep(steps: TurnPlanStep[]): string | null {
+    return steps.find((step) => step.status === "inProgress")?.step.trim() || null;
+  }
+
+  private applyPlanSteps(turn: TurnView, steps: TurnPlanStep[], timestamp = Date.now()): boolean {
+    const normalizedSteps = steps.map((step) => ({ ...step }));
+    const id = `${turn.id}:plan`;
+    const existingIndex = turn.items.findIndex((item) => item.id === id);
+    const existing = existingIndex >= 0 ? turn.items[existingIndex] : undefined;
+    const status: "inProgress" | "completed" =
+      turn.status === "inProgress" ? "inProgress" : "completed";
+    const sameSteps =
+      existing?.type === "planChecklist" &&
+      planStepsSignature(existing.steps) === planStepsSignature(normalizedSteps);
+
+    turn.progress = { ...turn.progress, steps: normalizedSteps };
+
+    if (normalizedSteps.length === 0) {
+      if (existingIndex >= 0) {
+        turn.items.splice(existingIndex, 1);
+        return true;
+      }
+      return false;
+    }
+
+    if (sameSteps && existing?.type === "planChecklist") {
+      if (existing.status !== status) {
+        turn.items[existingIndex] = { ...existing, status };
+      }
+      return false;
+    }
+
+    if (existingIndex >= 0) turn.items.splice(existingIndex, 1);
+    turn.items.push({
+      type: "planChecklist",
+      id,
+      status,
+      explanation: null,
+      steps: normalizedSteps,
+      timestamp,
+      afterItemId: turn.items.at(-1)?.id ?? null,
+    });
+    return true;
+  }
+
+  private activeToolProgressExplanation(id: string, excludeToolCallId?: string): string | null {
+    const prefix = `${id}:`;
+    let latest: string | null = null;
+    for (const [key, tool] of this.tools.entries()) {
+      if (!key.startsWith(prefix) || key.startsWith(`${id}:bg:`)) continue;
+      if (excludeToolCallId && tool?.toolCallId === excludeToolCallId) continue;
+      if (isUpdateStepsTool(tool)) continue;
+      if (tool?.status === "completed" || tool?.status === "failed") continue;
+      const explanation = formatToolProgressExplanation(tool);
+      if (explanation) latest = explanation;
+    }
+    return latest;
+  }
+
+  private updateTurnProgressForTool(id: string, turn: TurnView, tool: any, sessionUpdate: string) {
+    if (turn.status !== "inProgress") return;
+    const isTerminal = tool?.status === "completed" || tool?.status === "failed";
+    const isRunningStartOrUpdate =
+      !isTerminal &&
+      (sessionUpdate === "tool_call" ||
+        (sessionUpdate === "tool_call_update" && tool?.status === "in_progress"));
+    if (isRunningStartOrUpdate) {
+      const explanation = formatToolProgressExplanation(tool);
+      if (explanation) {
+        turn.progress = { ...turn.progress, explanation };
+      }
+      return;
+    }
+    if (isTerminal) {
+      const nextExplanation =
+        this.activeToolProgressExplanation(id, tool?.toolCallId) ??
+        this.activePlanStep(turn.progress.steps);
+      turn.progress = { ...turn.progress, explanation: nextExplanation };
+    }
+  }
+
   private ensureBackgroundTurn(thread: StoredThread, timestamp = Date.now()): TurnView {
     const id = thread.detail.summary.id;
     const existingId = this.backgroundTurnIds.get(id);
@@ -6024,6 +6121,10 @@ export class Engine extends EventEmitter {
         // DeliverySnapshot caches finished turns by object identity.
         const cloned: TurnView = {
           ...current,
+          progress: {
+            ...current.progress,
+            steps: current.progress.steps.map((step) => ({ ...step })),
+          },
           items: current.items.map((item) => ({ ...item })),
           completedAt: timestamp,
           durationMs: current.startedAt ? Math.max(0, timestamp - current.startedAt) : null,
@@ -6101,17 +6202,39 @@ export class Engine extends EventEmitter {
       update.toolCallId
     ) {
       const key = `${id}:bg:${update.toolCallId}`;
-      const tool = { ...this.tools.get(key), ...update };
+      const previous = this.tools.get(key);
+      const tool = { ...previous, ...update };
       this.tools.set(key, tool);
-      const item = toToolActivityItem(tool);
-      const index = turn.items.findIndex((candidate) => candidate.id === item.id);
-      if (index < 0) {
-        turn.items.push(item);
-        guard.recordSyncedPostTurnItems([{ kind: "tool", toolCallId: update.toolCallId }]);
+      const parsedUpdateSteps = isUpdateStepsTool(tool) ? parseUpdateSteps(tool.rawInput) : null;
+      if (parsedUpdateSteps !== null) {
+        const staleToolIndex = turn.items.findIndex(
+          (candidate) => candidate.type === "tool" && candidate.id === update.toolCallId,
+        );
+        if (staleToolIndex >= 0) turn.items.splice(staleToolIndex, 1);
+        this.applyPlanSteps(turn, parsedUpdateSteps);
+        if (!previous) {
+          guard.recordSyncedPostTurnItems([
+            { kind: "tool", toolCallId: update.toolCallId, name: tool.name },
+          ]);
+        }
+        guard.recordHiddenToolCall(update.toolCallId);
       } else {
-        turn.items[index] = item;
+        const item = toToolActivityItem(tool);
+        const index = turn.items.findIndex((candidate) => candidate.id === item.id);
+        if (index < 0) {
+          turn.items.push(item);
+          guard.recordSyncedPostTurnItems([{ kind: "tool", toolCallId: update.toolCallId }]);
+        } else {
+          turn.items[index] = item;
+        }
       }
       updated = true;
+    } else if (update.sessionUpdate === "plan") {
+      const steps = parseUpdateSteps(update.entries);
+      if (steps !== null) {
+        this.applyPlanSteps(turn, steps);
+        updated = true;
+      }
     }
     if (updated) {
       if (this.backgroundFollowUps.has(id)) {
@@ -6314,13 +6437,25 @@ export class Engine extends EventEmitter {
         syncedForReplay.push({ kind: "reasoning", text: step.thinking, fromTranscript: true });
       }
       for (const tc of step.toolCalls) {
-        turn.items.push({
-          id: randomUUID(),
-          type: "tool",
-          status: "completed",
+        const parsedSteps = isUpdateStepsTool(tc.name) ? parseUpdateSteps(tc.args) : null;
+        if (parsedSteps !== null) {
+          this.applyPlanSteps(turn, parsedSteps, step.createdAtMs);
+          syncedForReplay.push({
+            kind: "tool",
+            name: tc.name,
+            rawInputJson: tc.rawInputJson,
+            fromTranscript: true,
+          });
+          continue;
+        }
+        const item = toToolActivityItem({
+          toolCallId: randomUUID(),
+          name: tc.name,
           title: tc.name,
-          detail: tc.rawInputJson ?? "",
+          status: "completed",
+          rawInput: tc.args,
         });
+        turn.items.push(item);
         syncedForReplay.push({
           kind: "tool",
           name: tc.name,
@@ -6444,6 +6579,13 @@ export class Engine extends EventEmitter {
         }
       }
     } else if (!turn) {
+      if (update.sessionUpdate === "plan") {
+        const decision = guard.handleUpdate(update, false);
+        if (decision.action === "accept") {
+          this.applyIdleUpdate(thread, update);
+          return;
+        }
+      }
       if (metaChanged) this.schedule(id);
       return;
     }
@@ -6456,56 +6598,75 @@ export class Engine extends EventEmitter {
       const key = `${id}:${update.toolCallId}`;
       const previous = this.tools.get(key);
       const tool = { ...previous, ...update };
-      const observed =
-        previous?.observedService ??
-        (update.sessionUpdate === "tool_call" &&
-        tool.name === "run_command" &&
-        typeof tool.toolCallId === "string" &&
-        tool.toolCallId
-          ? serviceObservation(tool.rawInput?.CommandLine)
-          : undefined);
-      tool.observedService = observed;
-      this.tools.set(key, tool);
-      if (
-        observed &&
-        update.sessionUpdate === "tool_call_update" &&
-        tool.status === "completed" &&
-        !previous?.checkedService
-      ) {
-        const reported = reportedRunning(update.rawOutput);
-        if (reported) {
-          tool.checkedService = true;
-          this.verifyServiceWait(thread, turn.id, tool.toolCallId, observed, reported, client);
+      const parsedUpdateSteps = isUpdateStepsTool(tool) ? parseUpdateSteps(tool.rawInput) : null;
+      if (parsedUpdateSteps !== null) {
+        this.tools.set(key, tool);
+        if (typeof tool.toolCallId === "string" && tool.toolCallId) {
+          guard.recordHiddenToolCall(tool.toolCallId);
+          const staleToolIndex = turn.items.findIndex(
+            (i) => i.type === "tool" && i.id === tool.toolCallId,
+          );
+          if (staleToolIndex >= 0) turn.items.splice(staleToolIndex, 1);
         }
+        const stepsChanged = this.applyPlanSteps(turn, parsedUpdateSteps);
+        if (stepsChanged || update.sessionUpdate === "tool_call") {
+          const activeStep = this.activePlanStep(parsedUpdateSteps);
+          turn.progress = {
+            ...turn.progress,
+            explanation: activeStep ?? this.activeToolProgressExplanation(id),
+          };
+        }
+      } else {
+        const observed =
+          previous?.observedService ??
+          (update.sessionUpdate === "tool_call" &&
+          tool.name === "run_command" &&
+          typeof tool.toolCallId === "string" &&
+          tool.toolCallId
+            ? serviceObservation(tool.rawInput?.CommandLine)
+            : undefined);
+        tool.observedService = observed;
+        this.tools.set(key, tool);
+        if (
+          observed &&
+          update.sessionUpdate === "tool_call_update" &&
+          tool.status === "completed" &&
+          !previous?.checkedService
+        ) {
+          const reported = reportedRunning(update.rawOutput);
+          if (reported) {
+            tool.checkedService = true;
+            this.verifyServiceWait(thread, turn.id, tool.toolCallId, observed, reported, client);
+          }
+        }
+        if (tool.name === "run_command" && tool.status === "in_progress")
+          this.registerCommandWait(id, tool, client);
+        const wait = thread.commandWait;
+        if (
+          wait?.turnId === turn.id &&
+          !wait.service &&
+          wait.toolCallId === update.toolCallId &&
+          this.clients.get(this.commandWaitOwnerAccountId(id, wait) ?? "")?.client === client &&
+          (tool.status === "failed" ||
+            (tool.status === "completed" && Number.isInteger(update.rawOutput?.exit_code)))
+        ) {
+          // The original turn already gets the native failure or numeric exit status.
+          this.discardCommandWait(id);
+        }
+        const item = toToolActivityItem(tool);
+        const index = turn.items.findIndex((i) => i.id === item.id);
+        if (index < 0) turn.items.push(item);
+        else turn.items[index] = item;
+        this.updateTurnProgressForTool(id, turn, tool, update.sessionUpdate);
       }
-      if (tool.name === "run_command" && tool.status === "in_progress")
-        this.registerCommandWait(id, tool, client);
-      const wait = thread.commandWait;
-      if (
-        wait?.turnId === turn.id &&
-        !wait.service &&
-        wait.toolCallId === update.toolCallId &&
-        this.clients.get(this.commandWaitOwnerAccountId(id, wait) ?? "")?.client === client &&
-        (tool.status === "failed" ||
-          (tool.status === "completed" && Number.isInteger(update.rawOutput?.exit_code)))
-      ) {
-        // The original turn already gets the native failure or numeric exit status.
-        this.discardCommandWait(id);
-      }
-      const item = toToolActivityItem(tool);
-      const index = turn.items.findIndex((i) => i.id === item.id);
-      if (index < 0) turn.items.push(item);
-      else turn.items[index] = item;
     } else if (update.sessionUpdate === "plan") {
-      turn.progress.steps = (update.entries ?? []).map((e: any) => ({
-        step: e.content,
-        status:
-          e.status === "in_progress"
-            ? "inProgress"
-            : e.status === "completed"
-              ? "completed"
-              : "pending",
-      }));
+      const steps = parseUpdateSteps(update.entries) ?? [];
+      this.applyPlanSteps(turn, steps);
+      const activeStep = this.activePlanStep(steps);
+      turn.progress = {
+        ...turn.progress,
+        explanation: activeStep ?? this.activeToolProgressExplanation(id),
+      };
     }
     this.schedule(id);
   }

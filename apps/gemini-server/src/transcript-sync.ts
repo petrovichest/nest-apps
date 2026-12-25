@@ -44,6 +44,37 @@ const BACKGROUND_TOOL_NAMES = new Set([
 const BACKGROUND_DETAIL_PATTERN =
   /Tool is running as a background task|running in the background|background task with task id/i;
 
+function normalizeTranscriptToolArgs(name: string, rawArgs: unknown): unknown {
+  let value = rawArgs;
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+      try {
+        value = JSON.parse(trimmed);
+      } catch {
+        return rawArgs;
+      }
+    }
+  }
+  if (value && typeof value === "object" && !Array.isArray(value)) {
+    const record = value as Record<string, unknown>;
+    if (name.trim().toLowerCase() === "update_steps" && typeof record.steps === "string") {
+      const trimmedSteps = record.steps.trim();
+      if (trimmedSteps.startsWith("[")) {
+        try {
+          const parsedSteps = JSON.parse(trimmedSteps);
+          if (Array.isArray(parsedSteps)) {
+            return { ...record, steps: parsedSteps };
+          }
+        } catch {
+          // Keep original string if malformed.
+        }
+      }
+    }
+  }
+  return value;
+}
+
 function stableArgsJson(value: unknown): string | undefined {
   if (value === undefined) return undefined;
   if (typeof value === "string") return value;
@@ -110,10 +141,11 @@ export async function readTranscriptSteps(path: string): Promise<ParsedTranscrip
       const record = tc as Record<string, unknown>;
       const name = typeof record.name === "string" ? record.name : "";
       if (!name) continue;
+      const args = normalizeTranscriptToolArgs(name, record.args);
       toolCalls.push({
         name,
-        args: record.args,
-        rawInputJson: stableArgsJson(record.args),
+        args,
+        rawInputJson: stableArgsJson(args),
       });
     }
     steps.push({

@@ -2803,4 +2803,384 @@ describe("Scenario 4: Replay guard leak regressions (unrecorded tools, observedL
       { type: "agentMessage", value: "Root Turn 2 fresh answer." },
     ]);
   });
+
+  it("restores update_steps (with JSON-string args.steps) and toolSummary run_command from transcript.jsonl and deduplicates warm replay", async () => {
+    const { engine, currentClient, thread, config } = await setupHarness({
+      advertiseResume: false,
+    });
+
+    await engine.send(thread.id, { input: "Run background job", clientMessageId: "tr-steps-1" });
+    currentClient().update({
+      sessionUpdate: "tool_call",
+      toolCallId: "call_bg_tr",
+      name: "run_command",
+      title: "bg job",
+      status: "completed",
+      content: [{ type: "content", content: { text: "Tool is running as a background task" } }],
+    });
+    currentClient().update({
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: "Started background work..." },
+    });
+
+    await writeTranscript(config.nativeDir, "native-session", [
+      {
+        step_index: 1,
+        source: "USER_EXPLICIT",
+        type: "USER_INPUT",
+        status: "DONE",
+        created_at: "2026-12-25T10:00:00Z",
+        content: "Run background job",
+      },
+      {
+        step_index: 2,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        created_at: "2026-12-25T10:00:01Z",
+        content: "Started background work...",
+      },
+    ]);
+    currentClient().pending.shift()!.resolve({ stopReason: "end_turn" });
+    await vi.waitFor(() => expect(engine.detail(thread.id).turns[0]?.status).toBe("completed"));
+    await vi.waitFor(() => expect(engine.thread(thread.id).transcriptStepIndex).toBe(2));
+
+    // Background completion writes update_steps (JSON string in args.steps) and run_command (JSON string args with toolSummary)
+    await writeTranscript(config.nativeDir, "native-session", [
+      {
+        step_index: 1,
+        source: "USER_EXPLICIT",
+        type: "USER_INPUT",
+        status: "DONE",
+        created_at: "2026-12-25T10:00:00Z",
+        content: "Run background job",
+      },
+      {
+        step_index: 2,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        created_at: "2026-12-25T10:00:01Z",
+        content: "Started background work...",
+      },
+      {
+        step_index: 3,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        created_at: "2026-12-25T10:00:20Z",
+        tool_calls: [
+          {
+            name: "update_steps",
+            args: {
+              steps: JSON.stringify([
+                { title: "Collect logs", status: "done" },
+                { title: "Verify deployment", status: "in_progress" },
+              ]),
+            },
+          },
+          {
+            name: "run_command",
+            args: JSON.stringify({
+              CommandLine: "systemctl status demo\necho ok",
+              toolSummary: "Check demo service status",
+            }),
+          },
+        ],
+      },
+      {
+        step_index: 4,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        created_at: "2026-12-25T10:00:25Z",
+        tool_calls: [
+          {
+            name: "update_steps",
+            args: JSON.stringify({
+              steps: JSON.stringify([
+                { title: "Collect logs", status: "done" },
+                { title: "Verify deployment", status: "done" },
+              ]),
+            }),
+          },
+        ],
+        content: "Background verification complete.",
+      },
+    ]);
+
+    await vi.waitFor(() => expect(engine.detail(thread.id).turns).toHaveLength(2));
+    await vi.waitFor(() =>
+      expect(
+        engine
+          .detail(thread.id)
+          .turns[1]!.items.some(
+            (i) => i.type === "agentMessage" && i.text === "Background verification complete.",
+          ),
+      ).toBe(true),
+    );
+
+    const bgTurn = engine.detail(thread.id).turns[1]!;
+    const bgChecklists = bgTurn.items.filter((i) => i.type === "planChecklist");
+    expect(bgChecklists).toHaveLength(1);
+    expect(bgChecklists[0]).toMatchObject({
+      type: "planChecklist",
+      id: `${bgTurn.id}:plan`,
+      status: "completed",
+      steps: [
+        { step: "Collect logs", status: "completed" },
+        { step: "Verify deployment", status: "completed" },
+      ],
+    });
+    expect(bgTurn.progress.steps).toEqual([
+      { step: "Collect logs", status: "completed" },
+      { step: "Verify deployment", status: "completed" },
+    ]);
+    const bgTools = bgTurn.items.filter((i) => i.type === "tool");
+    expect(bgTools).toHaveLength(1);
+    expect(bgTools[0]).toMatchObject({
+      type: "tool",
+      title: "Check demo service status",
+    });
+    expect((bgTools[0] as any).detail).toContain("systemctl status demo\necho ok");
+
+    // Next turn on warm client: flushing already-synced update_steps & run_command must be dropped!
+    await engine.send(thread.id, { input: "Follow up", clientMessageId: "tr-steps-2" });
+    currentClient().update({
+      sessionUpdate: "tool_call",
+      toolCallId: "warm_steps_1",
+      name: "update_steps",
+      status: "completed",
+      rawInput: {
+        steps: [
+          { title: "Collect logs", status: "done" },
+          { title: "Verify deployment", status: "in_progress" },
+        ],
+      },
+    });
+    currentClient().update({
+      sessionUpdate: "tool_call",
+      toolCallId: "warm_cmd_1",
+      name: "run_command",
+      title: "systemctl status demo\necho ok",
+      status: "completed",
+      rawInput: {
+        CommandLine: "systemctl status demo\necho ok",
+        toolSummary: "Check demo service status",
+      },
+    });
+    currentClient().update({
+      sessionUpdate: "tool_call",
+      toolCallId: "warm_steps_2",
+      name: "update_steps",
+      status: "completed",
+      rawInput: {
+        steps: [
+          { title: "Collect logs", status: "done" },
+          { title: "Verify deployment", status: "done" },
+        ],
+      },
+    });
+    currentClient().update({
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: "Background verification complete." },
+    });
+    currentClient().update({
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: "Fresh follow-up reply." },
+    });
+    currentClient().pending.shift()!.resolve({ stopReason: "end_turn" });
+    await vi.waitFor(() => expect(engine.summary(thread.id).state).toBe("completed"));
+
+    const turn3 = engine.detail(thread.id).turns[2]!;
+    expect(turn3.items.filter((i) => i.type === "planChecklist")).toHaveLength(0);
+    expect(turn3.items.filter((i) => i.type === "tool")).toHaveLength(0);
+    expect(turn3.progress.steps).toEqual([]);
+    expect(
+      turn3.items.filter((i) => i.type === "agentMessage").map((i) => (i as any).text),
+    ).toEqual(["Fresh follow-up reply."]);
+  });
+
+  it("preserves SessionReplayGuard matching for toolSummary run_command and drops replayed update_steps after session/load cutoff", async () => {
+    const { engine, clients, currentClient, thread } = await setupHarness({
+      advertiseResume: false,
+    });
+
+    // Turn 1 uses both update_steps and a run_command with toolSummary
+    await engine.send(thread.id, { input: "Turn 1", clientMessageId: "rg-plan-1" });
+    currentClient().update({
+      sessionUpdate: "tool_call",
+      toolCallId: "call_steps_t1",
+      name: "update_steps",
+      title: "Run update_steps",
+      status: "completed",
+      rawInput: {
+        steps: [
+          { title: "Step A", status: "done" },
+          { title: "Step B", status: "done" },
+        ],
+      },
+    });
+    currentClient().update({
+      sessionUpdate: "tool_call",
+      toolCallId: "call_cmd_t1",
+      name: "run_command",
+      title: "Run echo line1\necho line2",
+      status: "in_progress",
+      rawInput: {
+        CommandLine: "echo line1\necho line2",
+        toolSummary: "Print greeting lines",
+      },
+      content: [{ type: "content", content: { text: "line1" } }],
+    });
+    currentClient().update({
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: "Turn 1 finished." },
+    });
+    currentClient().pending.shift()!.resolve({ stopReason: "end_turn" });
+    await vi.waitFor(() => expect(engine.detail(thread.id).turns[0]?.status).toBe("completed"));
+
+    const turn1Tool = engine.detail(thread.id).turns[0]!.items.find((i) => i.id === "call_cmd_t1");
+    expect(turn1Tool).toMatchObject({
+      type: "tool",
+      title: "Print greeting lines",
+    });
+
+    // Cold reload where session/load cuts off before Turn 1's tools
+    currentClient().close();
+    const origFactory = (engine as any).clientFactory;
+    const cold = new ReplayFakeAcp(false);
+    cold.onLoad = () => {
+      // Cutoff before Turn 1 tools
+    };
+    (engine as any).clientFactory = () => {
+      clients.push(cold);
+      return cold as unknown as AcpClient;
+    };
+
+    await engine.send(thread.id, { input: "Turn 2", clientMessageId: "rg-plan-2" });
+    (engine as any).clientFactory = origFactory;
+
+    // Replay Turn 1's update_steps -> must be dropped (not leak into Turn 2)
+    cold.update({
+      sessionUpdate: "tool_call",
+      toolCallId: "call_steps_t1",
+      name: "update_steps",
+      title: "Run update_steps",
+      status: "completed",
+      rawInput: {
+        steps: [
+          { title: "Step A", status: "done" },
+          { title: "Step B", status: "done" },
+        ],
+      },
+    });
+    // Replay Turn 1's run_command with same content -> must be dropped, not duplicated or spuriously updated
+    cold.update({
+      sessionUpdate: "tool_call",
+      toolCallId: "call_cmd_t1",
+      name: "run_command",
+      title: "Run echo line1\necho line2",
+      status: "completed",
+      rawInput: {
+        CommandLine: "echo line1\necho line2",
+        toolSummary: "Print greeting lines",
+      },
+      content: [{ type: "content", content: { text: "line1" } }],
+    });
+    // Late progress update with new output for prior Turn 1 run_command -> updates prior tool in place and keeps readable title
+    cold.update({
+      sessionUpdate: "tool_call_update",
+      toolCallId: "call_cmd_t1",
+      status: "completed",
+      content: [{ type: "content", content: { text: "line1\nline2" } }],
+    });
+    // Fresh Turn 2 update_steps and reply
+    cold.update({
+      sessionUpdate: "tool_call",
+      toolCallId: "call_steps_t2",
+      name: "update_steps",
+      title: "Run update_steps",
+      status: "in_progress",
+      rawInput: {
+        steps: [{ title: "Turn 2 step", status: "in_progress" }],
+      },
+    });
+    cold.update({
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: "Turn 2 answer." },
+    });
+    cold.pending.shift()!.resolve({ stopReason: "end_turn" });
+    await vi.waitFor(() => expect(engine.summary(thread.id).state).toBe("completed"));
+
+    const updatedTurn1Tool = engine
+      .detail(thread.id)
+      .turns[0]!.items.find((i) => i.id === "call_cmd_t1");
+    expect(updatedTurn1Tool).toMatchObject({
+      type: "tool",
+      title: "Print greeting lines",
+      status: "completed",
+    });
+    expect((updatedTurn1Tool as any).detail).toContain("line1\nline2");
+
+    const turn2 = engine.detail(thread.id).turns[1]!;
+    expect(turn2.items.filter((i) => i.type === "tool")).toHaveLength(0);
+    expect(turn2.items.filter((i) => i.type === "planChecklist")).toHaveLength(1);
+    expect(turn2.items.find((i) => i.type === "planChecklist")).toMatchObject({
+      status: "completed",
+      steps: [{ step: "Turn 2 step", status: "inProgress" }],
+    });
+  });
+
+  it("handles idle update_steps without creating junk tool items and drops warm flush on next turn", async () => {
+    const { engine, currentClient, thread } = await setupHarness({ advertiseResume: false });
+
+    await engine.send(thread.id, { input: "Turn 1", clientMessageId: "idle-steps-1" });
+    currentClient().update({
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: "Turn 1 done." },
+    });
+    currentClient().pending.shift()!.resolve({ stopReason: "end_turn" });
+    await vi.waitFor(() => expect(engine.summary(thread.id).state).toBe("completed"));
+
+    // Idle update_steps arrives between turns
+    currentClient().update({
+      sessionUpdate: "tool_call",
+      toolCallId: "idle_steps_call",
+      name: "update_steps",
+      status: "completed",
+      rawInput: {
+        steps: [{ title: "Background step", status: "done" }],
+      },
+    });
+    const bgTurn = engine.detail(thread.id).turns[1]!;
+    expect(bgTurn.items.filter((i) => i.type === "tool")).toHaveLength(0);
+    expect(bgTurn.items.filter((i) => i.type === "planChecklist")).toHaveLength(1);
+    expect(bgTurn.items.find((i) => i.type === "planChecklist")).toMatchObject({
+      status: "completed",
+      steps: [{ step: "Background step", status: "completed" }],
+    });
+
+    // Warm flush of the idle update_steps on Turn 2 is dropped cleanly
+    await engine.send(thread.id, { input: "Turn 2", clientMessageId: "idle-steps-2" });
+    currentClient().update({
+      sessionUpdate: "tool_call",
+      toolCallId: "idle_steps_call",
+      name: "update_steps",
+      status: "completed",
+      rawInput: {
+        steps: [{ title: "Background step", status: "done" }],
+      },
+    });
+    currentClient().update({
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: "Turn 2 done." },
+    });
+    currentClient().pending.shift()!.resolve({ stopReason: "end_turn" });
+    await vi.waitFor(() => expect(engine.summary(thread.id).state).toBe("completed"));
+
+    const turn2 = engine.detail(thread.id).turns[2]!;
+    expect(turn2.items.filter((i) => i.type === "planChecklist")).toHaveLength(0);
+    expect(turn2.items.filter((i) => i.type === "tool")).toHaveLength(0);
+  });
 });
