@@ -755,7 +755,7 @@ function sessionIsRunning(summary: ThreadSummary): boolean {
 }
 
 export function ThreadPage({
-  collapseThoughts = false,
+  collapseThoughts = true,
   navigationOpen = false,
   projects,
   transcriptionConfig = null,
@@ -10953,7 +10953,7 @@ function groupActivities(
   items: ActivityItem[],
   options?: { collapseThoughts?: boolean; protectedAnswerId?: string | null },
 ): Array<ActivityItem | ActivityItem[] | ThoughtGroupEntry> {
-  const collapseThoughts = options?.collapseThoughts === true;
+  const collapseThoughts = options?.collapseThoughts !== false;
   const protectedAnswerId = options?.protectedAnswerId ?? null;
   const result: Array<ActivityItem | ActivityItem[] | ThoughtGroupEntry> = [];
   const questionOccurrences = new Map<string, number>();

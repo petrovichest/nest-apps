@@ -210,8 +210,12 @@ export function App({
     initialLayout.projectListDirection,
   );
   const [collapseThoughts, setCollapseThoughts] = useState(
-    () => localStorage.getItem(COLLAPSE_THOUGHTS_KEY) === "true",
+    () => localStorage.getItem(COLLAPSE_THOUGHTS_KEY) !== "expanded",
   );
+  const handleCollapseThoughtsChange = useCallback((next: boolean) => {
+    setCollapseThoughts(next);
+    localStorage.setItem(COLLAPSE_THOUGHTS_KEY, next ? "collapsed" : "expanded");
+  }, []);
   const [notificationPrompt, setNotificationPrompt] = useState(
     () =>
       getBrowserNotificationPermission() === "default" &&
@@ -399,10 +403,6 @@ export function App({
   useEffect(() => {
     localStorage.setItem(PROJECT_LIST_DIRECTION_KEY, projectListDirection);
   }, [projectListDirection]);
-
-  useEffect(() => {
-    localStorage.setItem(COLLAPSE_THOUGHTS_KEY, String(collapseThoughts));
-  }, [collapseThoughts]);
 
   useEffect(() => {
     let cancelled = false;
@@ -625,7 +625,7 @@ export function App({
                   projectListDirection={projectListDirection}
                   onProjectListDirectionChange={setProjectListDirection}
                   collapseThoughts={collapseThoughts}
-                  onCollapseThoughtsChange={setCollapseThoughts}
+                  onCollapseThoughtsChange={handleCollapseThoughtsChange}
                   transcriptionConfig={transcriptionConfig}
                   transcriptionConfigError={transcriptionConfigError}
                   onTranscriptionConfigChange={setTranscriptionConfig}

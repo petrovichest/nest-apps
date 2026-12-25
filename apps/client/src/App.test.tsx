@@ -6910,7 +6910,7 @@ describe("App routing and navigation", () => {
     ).toBeInTheDocument();
   });
 
-  it("persists collapseThoughts in localStorage and passes it to ThreadPage", async () => {
+  it("defaults collapseThoughts to true with legacy migration, persists expanded/collapsed on toggle, and passes it to ThreadPage", async () => {
     const thoughtThread: ThreadSummary = {
       ...baseThread,
       id: "thought-thread",
@@ -6918,76 +6918,118 @@ describe("App routing and navigation", () => {
       state: "completed",
       currentTurnId: null,
     };
-    const appSnapshot = snapshot([thoughtThread]);
-    mockConnection(appSnapshot);
-    const conn = connection() as {
-      state: { details: Record<string, ThreadDetail> };
-    };
-    conn.state.details["thought-thread"] = {
-      summary: thoughtThread,
-      queuedMessages: [],
-      olderTurnsCursor: null,
-      draft: null,
-      turns: [
-        {
-          id: "turn-1",
-          status: "completed",
-          startedAt: 1,
-          completedAt: 10,
-          durationMs: 9,
-          progress: {
+    const setupConnection = () => {
+      const appSnapshot = snapshot([thoughtThread]);
+      mockConnection(appSnapshot);
+      const conn = connection() as {
+        state: { details: Record<string, ThreadDetail> };
+      };
+      conn.state.details["thought-thread"] = {
+        summary: thoughtThread,
+        queuedMessages: [],
+        olderTurnsCursor: null,
+        draft: null,
+        turns: [
+          {
+            id: "turn-1",
+            status: "completed",
             startedAt: 1,
-            explanation: null,
-            steps: [],
-            filesChanged: 0,
-            additions: 0,
-            deletions: 0,
+            completedAt: 10,
+            durationMs: 9,
+            progress: {
+              startedAt: 1,
+              explanation: null,
+              steps: [],
+              filesChanged: 0,
+              additions: 0,
+              deletions: 0,
+            },
+            items: [
+              {
+                type: "userMessage",
+                id: "u-1",
+                status: "completed",
+                text: "Проверь сворачивание мыслей",
+                images: [],
+                timestamp: 1,
+                phase: null,
+              },
+              {
+                type: "reasoning",
+                id: "r-1",
+                status: "completed",
+                text: "Анализирую структуру настроек",
+                images: [],
+                timestamp: 2,
+                phase: null,
+              },
+              {
+                type: "agentMessage",
+                id: "a-1",
+                status: "completed",
+                text: "Готово, проверил.",
+                images: [],
+                timestamp: 3,
+                phase: "final_answer",
+              },
+            ],
           },
-          items: [
-            {
-              type: "userMessage",
-              id: "u-1",
-              status: "completed",
-              text: "Проверь сворачивание мыслей",
-              images: [],
-              timestamp: 1,
-              phase: null,
-            },
-            {
-              type: "reasoning",
-              id: "r-1",
-              status: "completed",
-              text: "Анализирую структуру настроек",
-              images: [],
-              timestamp: 2,
-              phase: null,
-            },
-            {
-              type: "agentMessage",
-              id: "a-1",
-              status: "completed",
-              text: "Готово, проверил.",
-              images: [],
-              timestamp: 3,
-              phase: "final_answer",
-            },
-          ],
-        },
-      ],
+        ],
+      };
     };
 
-    renderApp("/settings");
-    const toggle = await screen.findByRole("switch", { name: "Сворачивать ход мыслей" });
-    expect(toggle).not.toBeChecked();
-    expect(localStorage.getItem("codexnest.collapseThoughts")).toBe("false");
-
-    fireEvent.click(toggle);
-    expect(toggle).toBeChecked();
-    await waitFor(() => expect(localStorage.getItem("codexnest.collapseThoughts")).toBe("true"));
+    // 1. Fresh device (empty localStorage): enabled by default, key is not written on mount.
+    setupConnection();
+    const initialView = renderApp("/settings");
+    const initialToggle = await screen.findByRole("switch", { name: "Сворачивать ход мыслей" });
+    expect(initialToggle).toBeChecked();
+    expect(localStorage.getItem("codexnest.collapseThoughts")).toBeNull();
 
     fireEvent.click(screen.getByRole("link", { name: "Мысли агента" }));
     expect(await screen.findByText("Готово, проверил.")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /Ход мыслей/ })).toBeInTheDocument();
+    initialView.unmount();
+
+    // 2. Legacy auto-saved "false" from earlier build migrates to default true without rewriting on mount.
+    localStorage.setItem("codexnest.collapseThoughts", "false");
+    setupConnection();
+    const migratedView = renderApp("/settings");
+    const migratedToggle = await screen.findByRole("switch", { name: "Сворачивать ход мыслей" });
+    expect(migratedToggle).toBeChecked();
+    expect(localStorage.getItem("codexnest.collapseThoughts")).toBe("false");
+
+    // 3. Explicit opt-out saves "expanded" and restores false after reload.
+    fireEvent.click(migratedToggle);
+    expect(migratedToggle).not.toBeChecked();
+    expect(localStorage.getItem("codexnest.collapseThoughts")).toBe("expanded");
+    migratedView.unmount();
+
+    setupConnection();
+    const expandedView = renderApp("/settings");
+    const expandedToggle = await screen.findByRole("switch", { name: "Сворачивать ход мыслей" });
+    expect(expandedToggle).not.toBeChecked();
+    fireEvent.click(screen.getByRole("link", { name: "Мысли агента" }));
+    expect(await screen.findByText("Готово, проверил.")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Ход мыслей/ })).not.toBeInTheDocument();
+    expandedView.unmount();
+
+    // 4. Re-enabling saves "collapsed" and restores true after reload.
+    setupConnection();
+    const reenableView = renderApp("/settings");
+    const reenableToggle = await screen.findByRole("switch", { name: "Сворачивать ход мыслей" });
+    expect(reenableToggle).not.toBeChecked();
+    fireEvent.click(reenableToggle);
+    expect(reenableToggle).toBeChecked();
+    expect(localStorage.getItem("codexnest.collapseThoughts")).toBe("collapsed");
+    reenableView.unmount();
+
+    setupConnection();
+    const collapsedView = renderApp("/settings");
+    expect(await screen.findByRole("switch", { name: "Сворачивать ход мыслей" })).toBeChecked();
+    fireEvent.click(screen.getByRole("link", { name: "Мысли агента" }));
+    expect(await screen.findByText("Готово, проверил.")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Ход мыслей/ })).toBeInTheDocument();
+    collapsedView.unmount();
   });
 });
 

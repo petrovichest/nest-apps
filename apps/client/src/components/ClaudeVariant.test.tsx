@@ -96,26 +96,32 @@ describe("the shared Claude interface", () => {
         phase: null,
         status: currentTurnId ? "inProgress" : "completed",
       };
-      const context = renderActiveClaudeThread([], false, currentTurnId, [
-        { ...reasoning, id: "empty-thinking", text: " \n " },
-        reasoning,
-        {
-          type: "tool",
-          id: "tool",
-          title: "Чтение файла",
-          detail: "Технический вывод",
-          status: "completed",
-        },
-        { ...reasoning, id: "next-thinking", text: "Нашёл причину" },
-        {
-          ...reasoning,
-          type: "agentMessage",
-          id: "answer",
-          text: "Исправление готово",
-          phase: "final_answer",
-          status: "completed",
-        },
-      ]);
+      const context = renderActiveClaudeThread(
+        [],
+        false,
+        currentTurnId,
+        [
+          { ...reasoning, id: "empty-thinking", text: " \n " },
+          reasoning,
+          {
+            type: "tool",
+            id: "tool",
+            title: "Чтение файла",
+            detail: "Технический вывод",
+            status: "completed",
+          },
+          { ...reasoning, id: "next-thinking", text: "Нашёл причину" },
+          {
+            ...reasoning,
+            type: "agentMessage",
+            id: "answer",
+            text: "Исправление готово",
+            phase: "final_answer",
+            status: "completed",
+          },
+        ],
+        false,
+      );
       const article = screen.getByText("Проверяю причину").closest("article")!;
       expect(article).toHaveClass("message", "agentMessage");
       expect(article.closest("details")).toBeNull();
@@ -149,6 +155,7 @@ describe("the shared Claude interface", () => {
       context.view.rerender(
         <MemoryRouter initialEntries={["/threads/thread"]}>
           <ThreadPage
+            collapseThoughts={false}
             onOpenNavigation={vi.fn()}
             transcriptionConfig={transcriptionConfig}
             transcriptionProvider="local"
@@ -868,7 +875,7 @@ describe("the shared Claude interface", () => {
     expect(api.searchOccurrences).not.toHaveBeenCalled();
   });
 
-  it("collapses Claude reasoning steps into one live block when collapseThoughts is enabled and localizes task anchor status to Claude", () => {
+  it("collapses Claude reasoning steps into one live block by default and localizes task anchor status to Claude", () => {
     const step1: ActivityItem = {
       type: "reasoning",
       id: "thinking-1",
@@ -887,32 +894,26 @@ describe("the shared Claude interface", () => {
       phase: null,
       status: "inProgress",
     };
-    const context = renderActiveClaudeThread(
-      [],
-      false,
-      "active",
-      [
-        {
-          type: "userMessage",
-          id: "claude-user-1",
-          text: "Обнови сворачивание мыслей в ClaudeNest",
-          images: [],
-          timestamp: 1,
-          phase: null,
-          status: "completed",
-        },
-        step1,
-        {
-          type: "tool",
-          id: "tool-1",
-          title: "Чтение файла",
-          detail: "Вывод",
-          status: "completed",
-        },
-        step2,
-      ],
-      true,
-    );
+    const context = renderActiveClaudeThread([], false, "active", [
+      {
+        type: "userMessage",
+        id: "claude-user-1",
+        text: "Обнови сворачивание мыслей в ClaudeNest",
+        images: [],
+        timestamp: 1,
+        phase: null,
+        status: "completed",
+      },
+      step1,
+      {
+        type: "tool",
+        id: "tool-1",
+        title: "Чтение файла",
+        detail: "Вывод",
+        status: "completed",
+      },
+      step2,
+    ]);
 
     const toggle = screen.getByRole("button", { name: /Ход мыслей/ });
     expect(toggle).toHaveAttribute("aria-expanded", "false");
@@ -983,7 +984,6 @@ describe("the shared Claude interface", () => {
     context.view.rerender(
       <MemoryRouter initialEntries={["/threads/thread"]}>
         <ThreadPage
-          collapseThoughts
           onOpenNavigation={vi.fn()}
           transcriptionConfig={transcriptionConfig}
           transcriptionProvider="local"
@@ -1017,7 +1017,7 @@ function renderActiveClaudeThread(
   localSteer = false,
   currentTurnId: string | null = "active",
   items: ActivityItem[] = [],
-  collapseThoughts = false,
+  collapseThoughts?: boolean,
 ) {
   const thread: ThreadSummary = {
     id: "thread",

@@ -134,7 +134,7 @@ export function SettingsPage({
   onSidebarSideChange,
   projectListDirection,
   onProjectListDirectionChange,
-  collapseThoughts = false,
+  collapseThoughts = true,
   onCollapseThoughtsChange = () => undefined,
   transcriptionConfig = null,
   transcriptionConfigError = null,

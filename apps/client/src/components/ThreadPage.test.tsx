@@ -4503,7 +4503,7 @@ describe("Activity", () => {
       title: "Главная сессия",
     });
 
-    const view = renderThread();
+    const view = renderThread(undefined, { collapseThoughts: false });
 
     const input = screen.getByText("Проверь результат").closest("article")!;
     const commentary = screen.getByText("Проверяю результат").closest("article")!;
@@ -7741,7 +7741,7 @@ describe("Activity", () => {
         },
       ],
     });
-    const view = renderThread();
+    const view = renderThread(undefined, { collapseThoughts: false });
     const input = screen.getByRole("textbox", { name: "Свой ответ" }) as HTMLInputElement;
     fireEvent.change(input, { target: { value: "Сохранить мой ответ" } });
     input.focus();
@@ -7764,7 +7764,7 @@ describe("Activity", () => {
         },
       ],
     };
-    view.rerender(threadRoute());
+    view.rerender(threadRoute(undefined, { collapseThoughts: false }));
 
     expect(screen.getByRole("textbox", { name: "Свой ответ" })).toBe(input);
     expect(input).toHaveValue("Сохранить мой ответ");
@@ -7785,7 +7785,7 @@ describe("Activity", () => {
 
     const updated = context.state.details.thread;
     context.state.details.thread = { ...updated, turns: [completedAgentTurn(), ...updated.turns] };
-    view.rerender(threadRoute());
+    view.rerender(threadRoute(undefined, { collapseThoughts: false }));
     expect(screen.getByRole("textbox", { name: "Свой ответ" })).toBe(input);
     expect(input).toHaveFocus();
     expect(input).toHaveValue("Сохранить мой ответ");
@@ -12345,7 +12345,7 @@ function selectText(element: HTMLElement, start: number, end: number) {
 }
 
 describe("thought collapse block", () => {
-  it("preserves legacy behavior when collapseThoughts is false", () => {
+  it("collapses thoughts by default and preserves legacy behavior when collapseThoughts is false", () => {
     const api = threadApi();
     mockThreadConnection(
       api,
@@ -12383,7 +12383,12 @@ describe("thought collapse block", () => {
         ],
       },
     );
-    renderThread();
+    const view = renderThread();
+    expect(screen.getByRole("button", { name: /Ход мыслей/ })).toHaveTextContent("шаг 2");
+    expect(screen.queryByText("Скрытое рассуждение Codex")).not.toBeInTheDocument();
+    expect(screen.getByText("Промежуточный комментарий в ленте")).toBeInTheDocument();
+
+    view.rerender(threadRoute(undefined, { collapseThoughts: false }));
     expect(screen.queryByRole("button", { name: /Ход мыслей/ })).not.toBeInTheDocument();
     expect(screen.queryByText("Скрытое рассуждение Codex")).not.toBeInTheDocument();
     expect(screen.getByText("Промежуточный комментарий в ленте")).toBeInTheDocument();

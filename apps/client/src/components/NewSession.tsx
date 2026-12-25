@@ -13,7 +13,7 @@ import { ThreadPage } from "./ThreadPage";
  * Composer—and every DOM/internal state detail inside it—survives URL replacement.
  */
 export function NewSession({
-  collapseThoughts = false,
+  collapseThoughts = true,
   navigationOpen = false,
   projects,
   transcriptionConfig = null,

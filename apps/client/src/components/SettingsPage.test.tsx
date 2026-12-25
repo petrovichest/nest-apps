@@ -1125,7 +1125,7 @@ describe("SettingsPage", () => {
     ).not.toBeInTheDocument();
   });
 
-  it("toggles collapsing agent thoughts in the interface settings group in RU and EN", () => {
+  it("defaults collapsing agent thoughts to enabled and toggles in RU and EN", () => {
     connection.mockReturnValue({
       api: {
         readPermissionSettings: vi.fn().mockResolvedValue({
@@ -1148,25 +1148,44 @@ describe("SettingsPage", () => {
           onSidebarSideChange={() => undefined}
           projectListDirection="top-down"
           onProjectListDirectionChange={() => undefined}
-          collapseThoughts={false}
           onCollapseThoughtsChange={onCollapseThoughtsChange}
         />
       </MemoryRouter>,
     );
 
     const toggle = screen.getByRole("switch", { name: "Сворачивать ход мыслей" });
-    expect(toggle).not.toBeChecked();
+    expect(toggle).toBeChecked();
     const switchWrapper = toggle.closest(".skill-switch");
     expect(switchWrapper).not.toBeNull();
     expect(switchWrapper?.querySelector('span[aria-hidden="true"]')).not.toBeNull();
     expect(screen.getByLabelText("Сворачивать ход мыслей")).toBe(toggle);
+    fireEvent.click(toggle);
+    expect(onCollapseThoughtsChange).toHaveBeenCalledWith(false);
+
+    view.rerender(
+      <MemoryRouter initialEntries={["/settings"]}>
+        <SettingsPage
+          onOpenNavigation={() => undefined}
+          onSwitchServer={() => undefined}
+          theme="system"
+          onThemeChange={() => undefined}
+          sidebarSide="left"
+          onSidebarSideChange={() => undefined}
+          projectListDirection="top-down"
+          onProjectListDirectionChange={() => undefined}
+          collapseThoughts={false}
+          onCollapseThoughtsChange={onCollapseThoughtsChange}
+        />
+      </MemoryRouter>,
+    );
+    expect(toggle).not.toBeChecked();
     fireEvent.click(toggle);
     expect(onCollapseThoughtsChange).toHaveBeenCalledWith(true);
 
     view.unmount();
     localStorage.setItem("codexnest.uiLanguage", "en");
     renderLocalizedPage();
-    expect(screen.getByRole("switch", { name: "Collapse agent thoughts" })).not.toBeChecked();
+    expect(screen.getByRole("switch", { name: "Collapse agent thoughts" })).toBeChecked();
   });
 });
 
