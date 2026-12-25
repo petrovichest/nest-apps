@@ -1504,6 +1504,7 @@ a.native-subagent-row:hover strong {
   border-radius: var(--chat-radius-card);
   background: var(--color-floating);
   box-shadow: var(--chat-inner-shadow);
+  transition: box-shadow var(--motion-fast) var(--motion-ease);
 }
 
 .worker-handoff-card > summary {
@@ -1516,6 +1517,13 @@ a.native-subagent-row:hover strong {
   border-radius: var(--chat-radius-card);
   list-style: none;
   cursor: pointer;
+  transition:
+    background-color var(--motion-fast) var(--motion-ease),
+    box-shadow var(--motion-fast) var(--motion-ease);
+}
+
+.worker-handoff-card[open] > summary {
+  border-radius: var(--chat-radius-card) var(--chat-radius-card) 0 0;
 }
 
 .worker-handoff-card > summary::-webkit-details-marker {
@@ -1590,6 +1598,9 @@ a.native-subagent-row:hover strong {
   width: 16px;
   height: 16px;
   color: var(--muted-strong);
+  transition:
+    transform var(--motion-standard) var(--motion-ease),
+    color var(--motion-fast) var(--motion-ease);
 }
 
 .worker-handoff-card[open] .worker-handoff-chevron,
@@ -1655,6 +1666,10 @@ a.native-subagent-row:hover strong {
   padding-inline: var(--space-2-5);
   border-radius: 999px;
   color: var(--text-strong);
+  transition:
+    background-color var(--motion-fast) var(--motion-ease),
+    box-shadow var(--motion-fast) var(--motion-ease),
+    color var(--motion-fast) var(--motion-ease);
 }
 
 .worker-handoff-link > svg {
@@ -1666,6 +1681,10 @@ a.native-subagent-row:hover strong {
 .worker-handoff-card > summary:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
+}
+
+.worker-handoff-card > summary:focus-visible .worker-handoff-chevron {
+  color: var(--color-ink-strong);
 }
 
 .worker-handoff-card:has(> summary:focus-visible) {
@@ -1746,6 +1765,10 @@ a.native-subagent-row:hover strong {
 @media (hover: hover) {
   .worker-handoff-card:has(> summary:hover) {
     box-shadow: var(--chat-shadow);
+  }
+
+  .worker-handoff-card > summary:hover .worker-handoff-chevron {
+    color: var(--color-ink-strong);
   }
 
   :is(.worker-handoff-link, .activity-command-row > summary):hover {
@@ -2884,16 +2907,14 @@ a.native-subagent-row:hover strong {
 
 /* Collapsible agent thought block: rests directly on the canvas aligned with
    agent text (quiet live rail / compact one-line summary), and surfaces as a
-   floating card on hover, keyboard focus, or expansion. */
+   floating card only when expanded; collapsed toggle surfaces locally on hover/focus. */
 .thread-workspace .timeline .message.thought-collapse {
   min-width: 0;
   border: 0;
   border-radius: var(--chat-radius-card);
   color: var(--color-ink);
   font-weight: var(--weight-regular);
-  transition:
-    background-color var(--motion-fast) var(--motion-ease),
-    box-shadow var(--motion-fast) var(--motion-ease);
+  transition: box-shadow var(--motion-fast) var(--motion-ease);
 }
 
 .thread-workspace .timeline .message.thought-collapse:not(.thought-collapse-expanded) {
@@ -2902,44 +2923,7 @@ a.native-subagent-row:hover strong {
   box-shadow: none;
 }
 
-.thread-workspace .timeline .message.thought-collapse.thought-collapse-expanded {
-  margin-inline: 0;
-  background: var(--color-floating);
-  box-shadow: var(--chat-inner-shadow);
-}
-
-@media (hover: hover) {
-  .thread-workspace .timeline .message.thought-collapse:has(.thought-collapse-toggle:hover) {
-    background: var(--color-floating);
-    box-shadow: var(--chat-shadow);
-  }
-
-  .thread-workspace
-    .timeline
-    .message.thought-collapse.thought-collapse-compact:has(.thought-collapse-toggle:hover)
-    .thought-collapse-summary-preview {
-    color: var(--color-muted-strong);
-  }
-}
-
-.thread-workspace .timeline .message.thought-collapse:has(.thought-collapse-toggle:focus-visible) {
-  background: var(--color-floating);
-  box-shadow: var(--chat-shadow);
-}
-
-.thread-workspace
-  .timeline
-  .message.thought-collapse.thought-collapse-compact:has(.thought-collapse-toggle:focus-visible)
-  .thought-collapse-summary-preview {
-  color: var(--color-muted-strong);
-}
-
-.thread-workspace .timeline .message.thought-collapse:has(.thought-collapse-toggle:active) {
-  background: var(--sidebar-control-active);
-  box-shadow: var(--sidebar-pressed-shadow);
-}
-
-.thread-workspace .timeline .thought-collapse .thought-collapse-toggle {
+.thread-workspace .timeline .message.thought-collapse > .thought-collapse-toggle {
   position: relative;
   display: flex;
   align-items: center;
@@ -2949,7 +2933,7 @@ a.native-subagent-row:hover strong {
   min-height: 36px;
   padding: var(--space-1-5) var(--space-2-5);
   border: 0;
-  border-radius: var(--chat-radius-card);
+  border-radius: 999px;
   background: transparent;
   box-shadow: none;
   color: var(--color-ink);
@@ -2958,21 +2942,136 @@ a.native-subagent-row:hover strong {
   line-height: var(--leading-copy);
   text-align: left;
   outline: none;
+  transition:
+    background-color var(--motion-fast) var(--motion-ease),
+    box-shadow var(--motion-fast) var(--motion-ease),
+    color var(--motion-fast) var(--motion-ease);
+}
 
-  &:is(:hover, :focus-visible, :active) {
-    background: transparent;
-    box-shadow: none;
+.thread-workspace .timeline .message.thought-collapse > .thought-collapse-toggle:focus-visible {
+  outline: 2px solid var(--color-lapis);
+  outline-offset: 2px;
+}
+
+@media (hover: hover) {
+  .thread-workspace
+    .timeline
+    .message.thought-collapse:not(.thought-collapse-expanded)
+    > .thought-collapse-toggle:hover {
+    background: var(--color-floating);
+    box-shadow: var(--chat-shadow);
   }
 
-  &:focus-visible {
-    outline: 2px solid var(--color-lapis);
-    outline-offset: 2px;
+  .thread-workspace
+    .timeline
+    .message.thought-collapse:not(.thought-collapse-expanded)
+    > .thought-collapse-toggle:hover
+    .thought-collapse-chevron {
+    color: var(--color-ink-strong);
+  }
+
+  .thread-workspace
+    .timeline
+    .message.thought-collapse.thought-collapse-compact
+    > .thought-collapse-toggle:hover
+    .thought-collapse-summary-preview {
+    color: var(--color-muted-strong);
   }
 }
 
-.thread-workspace .timeline .thought-collapse.thought-collapse-expanded .thought-collapse-toggle {
+.thread-workspace
+  .timeline
+  .message.thought-collapse:not(.thought-collapse-expanded)
+  > .thought-collapse-toggle:focus-visible {
+  background: var(--color-floating);
+  box-shadow: var(--chat-shadow);
+}
+
+.thread-workspace
+  .timeline
+  .message.thought-collapse:not(.thought-collapse-expanded)
+  > .thought-collapse-toggle:focus-visible
+  .thought-collapse-chevron {
+  color: var(--color-ink-strong);
+}
+
+.thread-workspace
+  .timeline
+  .message.thought-collapse.thought-collapse-compact
+  > .thought-collapse-toggle:focus-visible
+  .thought-collapse-summary-preview {
+  color: var(--color-muted-strong);
+}
+
+.thread-workspace
+  .timeline
+  .message.thought-collapse:not(.thought-collapse-expanded)
+  > .thought-collapse-toggle:active {
+  background: var(--sidebar-control-active);
+  box-shadow: var(--sidebar-pressed-shadow);
+}
+
+.thread-workspace .timeline .message.thought-collapse.thought-collapse-expanded {
+  margin-inline: 0;
+  background: var(--color-floating);
+  box-shadow: var(--chat-inner-shadow);
+}
+
+.thread-workspace
+  .timeline
+  .message.thought-collapse.thought-collapse-expanded
+  > .thought-collapse-toggle {
   min-height: 40px;
   padding: var(--space-2) var(--space-4);
+  border-radius: var(--chat-radius-card) var(--chat-radius-card) 0 0;
+}
+
+.thread-workspace
+  .timeline
+  .message.thought-collapse.thought-collapse-expanded
+  > .thought-collapse-toggle:is(:hover, :focus-visible) {
+  background: transparent;
+  box-shadow: none;
+}
+
+@media (hover: hover) {
+  .thread-workspace
+    .timeline
+    .message.thought-collapse.thought-collapse-expanded:has(> .thought-collapse-toggle:hover) {
+    box-shadow: var(--chat-shadow);
+  }
+
+  .thread-workspace
+    .timeline
+    .message.thought-collapse.thought-collapse-expanded
+    > .thought-collapse-toggle:hover
+    .thought-collapse-chevron {
+    color: var(--color-ink-strong);
+  }
+}
+
+.thread-workspace
+  .timeline
+  .message.thought-collapse.thought-collapse-expanded:has(
+    > .thought-collapse-toggle:focus-visible
+  ) {
+  box-shadow: var(--chat-shadow);
+}
+
+.thread-workspace
+  .timeline
+  .message.thought-collapse.thought-collapse-expanded
+  > .thought-collapse-toggle:focus-visible
+  .thought-collapse-chevron {
+  color: var(--color-ink-strong);
+}
+
+.thread-workspace
+  .timeline
+  .message.thought-collapse.thought-collapse-expanded
+  > .thought-collapse-toggle:active {
+  background: var(--sidebar-control-active);
+  box-shadow: var(--sidebar-pressed-shadow);
 }
 
 .thought-collapse-header-main {
@@ -3142,7 +3241,9 @@ a.native-subagent-row:hover strong {
   width: 16px;
   height: 16px;
   color: var(--color-muted);
-  transition: transform var(--motion-standard) var(--motion-ease);
+  transition:
+    transform var(--motion-standard) var(--motion-ease),
+    color var(--motion-fast) var(--motion-ease);
 }
 
 .thought-collapse-toggle[aria-expanded="true"] .thought-collapse-chevron {
@@ -3150,7 +3251,7 @@ a.native-subagent-row:hover strong {
 }
 
 .thought-collapse-live-body {
-  margin: 0 var(--space-2-5) var(--space-2);
+  margin: var(--space-1-5) var(--space-2-5) 0;
   padding: 0 0 0 var(--space-3);
   border-left: 2px solid var(--color-line-strong);
   color: var(--color-muted-strong);
@@ -3330,9 +3431,7 @@ a.native-subagent-row:hover strong {
   justify-content: center;
   flex: none;
   color: var(--color-muted-strong);
-  transition:
-    color var(--motion-fast) var(--motion-ease),
-    transform var(--motion-fast) var(--motion-ease);
+  transition: color var(--motion-fast) var(--motion-ease);
 }
 
 .task-anchor-arrow svg {
@@ -3348,7 +3447,6 @@ a.native-subagent-row:hover strong {
 
   .thread-workspace:not(.pending-fork-workspace) button.task-anchor:hover .task-anchor-arrow {
     color: var(--color-ink-strong);
-    transform: translateY(-1px);
   }
 }
 
@@ -3366,6 +3464,10 @@ a.native-subagent-row:hover strong {
 .thread-workspace:not(.pending-fork-workspace) button.task-anchor:active {
   background: var(--sidebar-control-active);
   box-shadow: var(--sidebar-pressed-shadow);
+}
+
+.thread-workspace:not(.pending-fork-workspace) button.task-anchor:active .task-anchor-arrow {
+  color: var(--color-ink-strong);
 }
 
 @media (min-width: 821px) {
@@ -3393,17 +3495,20 @@ a.native-subagent-row:hover strong {
     margin-inline: calc(-1 * var(--space-2));
   }
 
-  .thread-workspace .timeline .thought-collapse .thought-collapse-toggle {
+  .thread-workspace .timeline .message.thought-collapse > .thought-collapse-toggle {
     padding: var(--space-1-5) var(--space-2);
     gap: var(--space-2);
   }
 
-  .thread-workspace .timeline .thought-collapse.thought-collapse-expanded .thought-collapse-toggle {
+  .thread-workspace
+    .timeline
+    .message.thought-collapse.thought-collapse-expanded
+    > .thought-collapse-toggle {
     padding: var(--space-2) var(--space-3);
   }
 
   .thought-collapse-live-body {
-    margin: 0 var(--space-2) var(--space-2);
+    margin: var(--space-1-5) var(--space-2) 0;
     padding: 0 0 0 var(--space-3);
   }
 
@@ -3430,12 +3535,15 @@ a.native-subagent-row:hover strong {
     margin-inline: calc(-1 * var(--space-1-5));
   }
 
-  .thread-workspace .timeline .thought-collapse .thought-collapse-toggle {
+  .thread-workspace
+    .timeline
+    .message.thought-collapse:not(.thought-collapse-expanded)
+    > .thought-collapse-toggle {
     padding: var(--space-1-5);
   }
 
   .thought-collapse-live-body {
-    margin: 0 var(--space-1-5) var(--space-2);
+    margin: var(--space-1-5) var(--space-1-5) 0;
   }
 
   .thread-workspace:not(.pending-fork-workspace) button.task-anchor {
@@ -3446,16 +3554,17 @@ a.native-subagent-row:hover strong {
 
 @media (prefers-reduced-motion: reduce) {
   .thread-workspace .message.userMessage > .message-body,
+  .worker-handoff-card,
+  .worker-handoff-card > summary,
+  .worker-handoff-chevron,
+  .worker-handoff-link,
   .thread-workspace .timeline .message.thought-collapse,
+  .thread-workspace .timeline .message.thought-collapse > .thought-collapse-toggle,
   .thought-collapse-compact .thought-collapse-summary-preview,
   .thought-collapse-chevron,
   .thread-workspace:not(.pending-fork-workspace) button.task-anchor,
   .task-anchor-arrow {
     transition: none;
-  }
-
-  .thread-workspace:not(.pending-fork-workspace) button.task-anchor:hover .task-anchor-arrow {
-    transform: none;
   }
 }
 
@@ -3474,7 +3583,7 @@ a.native-subagent-row:hover strong {
   }
 
   .worker-handoff-card > summary:focus-visible,
-  .thread-workspace .timeline .thought-collapse .thought-collapse-toggle:focus-visible,
+  .thread-workspace .timeline .message.thought-collapse > .thought-collapse-toggle:focus-visible,
   .thread-workspace:not(.pending-fork-workspace) button.task-anchor:focus-visible,
   .thread-workspace .message.userMessage[tabindex="-1"]:focus-visible > .message-body {
     outline-color: Highlight;

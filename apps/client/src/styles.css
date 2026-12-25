@@ -1936,6 +1936,20 @@
   }
 }
 
+@media (forced-colors: active) {
+  .skill-switch > span:last-child::after {
+    background: CanvasText;
+  }
+
+  .skill-switch input:checked + span::after {
+    background: Highlight;
+  }
+
+  .skill-switch input:focus-visible:enabled + span {
+    outline-color: Highlight;
+  }
+}
+
 .skill-switch input:disabled {
   cursor: default;
 }

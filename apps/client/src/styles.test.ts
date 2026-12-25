@@ -583,71 +583,155 @@ describe("thought collapse and floating task anchor CSS", () => {
     expect(liveClamp!.body).toMatch(/\boverflow-y:\s*auto;/);
     expect(liveClamp!.body).toMatch(/\boverscroll-behavior:\s*contain;/);
 
-    const cardFocus = chatRules.find(
+    const expandedCardFocus = chatRules.find(
       ({ selector }) =>
         selector ===
-        ".thread-workspace .timeline .message.thought-collapse:has(.thought-collapse-toggle:focus-visible)",
+          ".thread-workspace .timeline .message.thought-collapse.thought-collapse-expanded:has( > .thought-collapse-toggle:focus-visible )" ||
+        selector ===
+          ".thread-workspace .timeline .message.thought-collapse.thought-collapse-expanded:has(> .thought-collapse-toggle:focus-visible)",
     );
-    expect(cardFocus).toBeDefined();
-    expect(cardFocus!.body).not.toMatch(/\boutline\b/);
-    expect(cardFocus!.body).toMatch(/\bbackground:\s*var\(--color-floating\);/);
-    expect(cardFocus!.body).toMatch(/\bbox-shadow:\s*var\(--chat-shadow\);/);
-    expect(chatCss).toMatch(
-      /\.thought-collapse-toggle\s*\{[\s\S]*?&:focus-visible\s*\{[^}]*outline:\s*2px solid var\(--color-lapis\);[^}]*outline-offset:\s*2px;/,
+    expect(expandedCardFocus).toBeDefined();
+    expect(expandedCardFocus!.body).not.toMatch(/\boutline\b/);
+    expect(expandedCardFocus!.body).toMatch(/\bbox-shadow:\s*var\(--chat-shadow\);/);
+
+    const toggleFocusOutline = chatRules.find(
+      ({ selector }) =>
+        selector ===
+        ".thread-workspace .timeline .message.thought-collapse > .thought-collapse-toggle:focus-visible",
     );
+    expect(toggleFocusOutline).toBeDefined();
+    expect(toggleFocusOutline!.body).toMatch(/\boutline:\s*2px solid var\(--color-lapis\);/);
+    expect(toggleFocusOutline!.body).toMatch(/\boutline-offset:\s*2px;/);
   });
 
-  it("renders collapsed thoughts on clean canvas at rest, surfaces a floating card when expanded, and adds a quiet left rail to live body", () => {
-    const restingRule = chatRules.find(
+  it("keeps collapsed/live thought article transparent, pills the toggle on hover/active, and keeps expanded press local to top header", () => {
+    const restingArticle = chatRules.find(
       ({ selector }) =>
         selector ===
         ".thread-workspace .timeline .message.thought-collapse:not(.thought-collapse-expanded)",
     );
-    const expandedRule = chatRules.find(
+    const expandedArticle = chatRules.find(
       ({ selector }) =>
         selector ===
         ".thread-workspace .timeline .message.thought-collapse.thought-collapse-expanded",
     );
+    const baseToggle = chatRules.find(
+      ({ selector }) =>
+        selector ===
+        ".thread-workspace .timeline .message.thought-collapse > .thought-collapse-toggle",
+    );
+    const canvasToggleHover = chatRules.find(
+      ({ selector }) =>
+        selector ===
+        ".thread-workspace .timeline .message.thought-collapse:not(.thought-collapse-expanded) > .thought-collapse-toggle:hover",
+    );
+    const canvasToggleActive = chatRules.find(
+      ({ selector }) =>
+        selector ===
+        ".thread-workspace .timeline .message.thought-collapse:not(.thought-collapse-expanded) > .thought-collapse-toggle:active",
+    );
+    const expandedToggle = chatRules.find(
+      ({ selector }) =>
+        selector ===
+        ".thread-workspace .timeline .message.thought-collapse.thought-collapse-expanded > .thought-collapse-toggle",
+    );
+    const expandedToggleActive = chatRules.find(
+      ({ selector }) =>
+        selector ===
+        ".thread-workspace .timeline .message.thought-collapse.thought-collapse-expanded > .thought-collapse-toggle:active",
+    );
+    const expandedToggleHoverReset = chatRules.find(
+      ({ selector }) =>
+        selector ===
+        ".thread-workspace .timeline .message.thought-collapse.thought-collapse-expanded > .thought-collapse-toggle:is(:hover, :focus-visible)",
+    );
     const liveBodyRule = chatRules.find(
       ({ selector }) => selector === ".thought-collapse-live-body",
     );
-    const hoverRule = chatRules.find(
-      ({ selector }) =>
-        selector ===
-        ".thread-workspace .timeline .message.thought-collapse:has(.thought-collapse-toggle:hover)",
-    );
-    const activeRule = chatRules.find(
-      ({ selector }) =>
-        selector ===
-        ".thread-workspace .timeline .message.thought-collapse:has(.thought-collapse-toggle:active)",
-    );
 
-    expect(restingRule).toBeDefined();
-    expect(restingRule!.body).toMatch(/\bbackground:\s*transparent;/);
-    expect(restingRule!.body).toMatch(/\bbox-shadow:\s*none;/);
+    expect(restingArticle).toBeDefined();
+    expect(restingArticle!.body).toMatch(/\bbackground:\s*transparent;/);
+    expect(restingArticle!.body).toMatch(/\bbox-shadow:\s*none;/);
 
-    expect(expandedRule).toBeDefined();
-    expect(expandedRule!.body).toMatch(/\bbackground:\s*var\(--color-floating\);/);
-    expect(expandedRule!.body).toMatch(/\bbox-shadow:\s*var\(--chat-inner-shadow\);/);
-    expect(expandedRule!.body).toMatch(/\bmargin-inline:\s*0;/);
+    // Collapsed/live article must never wrap live-body in a hover/focus/active bubble.
+    expect(
+      chatRules.find(
+        ({ selector }) =>
+          selector.includes(".thought-collapse:has(") &&
+          !selector.includes(".thought-collapse-expanded"),
+      ),
+    ).toBeUndefined();
+    expect(
+      chatRules.find(({ selector }) =>
+        selector.includes(".thought-collapse-expanded:has(> .thought-collapse-toggle:active)"),
+      ),
+    ).toBeUndefined();
+
+    expect(baseToggle).toBeDefined();
+    expect(baseToggle!.body).toMatch(/\bborder-radius:\s*999px;/);
+    expect(canvasToggleHover).toBeDefined();
+    expect(canvasToggleHover!.body).toMatch(/\bbackground:\s*var\(--color-floating\);/);
+    expect(canvasToggleHover!.body).toMatch(/\bbox-shadow:\s*var\(--chat-shadow\);/);
+    expect(canvasToggleActive).toBeDefined();
+    expect(canvasToggleActive!.body).toMatch(/\bbackground:\s*var\(--sidebar-control-active\);/);
+    expect(canvasToggleActive!.body).toMatch(/\bbox-shadow:\s*var\(--sidebar-pressed-shadow\);/);
+
+    expect(expandedArticle).toBeDefined();
+    expect(expandedArticle!.body).toMatch(/\bbackground:\s*var\(--color-floating\);/);
+    expect(expandedArticle!.body).toMatch(/\bbox-shadow:\s*var\(--chat-inner-shadow\);/);
+    expect(expandedArticle!.body).toMatch(/\bmargin-inline:\s*0;/);
+
+    expect(expandedToggle).toBeDefined();
+    expect(expandedToggle!.body).toMatch(
+      /\bborder-radius:\s*var\(--chat-radius-card\) var\(--chat-radius-card\) 0 0;/,
+    );
+    expect(expandedToggleHoverReset).toBeDefined();
+    expect(expandedToggleHoverReset!.body).toMatch(/\bbackground:\s*transparent;/);
+    expect(expandedToggleHoverReset!.body).toMatch(/\bbox-shadow:\s*none;/);
+    expect(expandedToggleActive).toBeDefined();
+    expect(expandedToggleActive!.body).toMatch(/\bbackground:\s*var\(--sidebar-control-active\);/);
+    expect(expandedToggleActive!.body).toMatch(/\bbox-shadow:\s*var\(--sidebar-pressed-shadow\);/);
 
     expect(liveBodyRule).toBeDefined();
+    expect(liveBodyRule!.body).toMatch(/\bmargin:\s*var\(--space-1-5\) var\(--space-2-5\) 0;/);
     expect(liveBodyRule!.body).toMatch(/\bborder-left:\s*2px solid var\(--color-line-strong\);/);
     expect(liveBodyRule!.body).toMatch(/\bcolor:\s*var\(--color-muted-strong\);/);
+  });
 
-    expect(hoverRule).toBeDefined();
-    expect(hoverRule!.body).toMatch(/\bbackground:\s*var\(--color-floating\);/);
-    expect(hoverRule!.body).toMatch(/\bbox-shadow:\s*var\(--chat-shadow\);/);
-    expect(
-      compareSpecificity(
-        selectorSpecificity(hoverRule!.selector),
-        selectorSpecificity(restingRule!.selector),
-      ),
-    ).toBeGreaterThanOrEqual(0);
+  it("keeps task-anchor arrow still on hover, rounds open worker-handoff summary on top only, and disables transitions under reduced motion", () => {
+    const taskAnchorHoverArrow = chatRules.find(
+      ({ selector }) =>
+        selector ===
+        ".thread-workspace:not(.pending-fork-workspace) button.task-anchor:hover .task-anchor-arrow",
+    );
+    expect(taskAnchorHoverArrow).toBeDefined();
+    expect(taskAnchorHoverArrow!.body).toMatch(/\bcolor:\s*var\(--color-ink-strong\);/);
+    expect(taskAnchorHoverArrow!.body).not.toMatch(/\btransform\b/);
 
-    expect(activeRule).toBeDefined();
-    expect(activeRule!.body).toMatch(/\bbackground:\s*var\(--sidebar-control-active\);/);
-    expect(activeRule!.body).toMatch(/\bbox-shadow:\s*var\(--sidebar-pressed-shadow\);/);
+    const handoffCard = chatRules.find(({ selector }) => selector === ".worker-handoff-card");
+    const handoffOpenSummary = chatRules.find(
+      ({ selector }) => selector === ".worker-handoff-card[open] > summary",
+    );
+    const handoffChevron = chatRules.find(({ selector }) => selector === ".worker-handoff-chevron");
+    expect(handoffCard).toBeDefined();
+    expect(handoffCard!.body).toMatch(/\btransition:/);
+    expect(handoffOpenSummary).toBeDefined();
+    expect(handoffOpenSummary!.body).toMatch(
+      /\bborder-radius:\s*var\(--chat-radius-card\) var\(--chat-radius-card\) 0 0;/,
+    );
+    expect(handoffChevron).toBeDefined();
+    expect(handoffChevron!.body).toMatch(/\btransition:/);
+
+    const reducedMotionBlock = [
+      ...chatCss.matchAll(/@media \(prefers-reduced-motion: reduce\) \{[\s\S]*?\n\}/g),
+    ]
+      .map((match) => match[0])
+      .join("\n");
+    expect(reducedMotionBlock).toContain(".worker-handoff-card");
+    expect(reducedMotionBlock).toContain(".worker-handoff-card > summary");
+    expect(reducedMotionBlock).toContain(".worker-handoff-chevron");
+    expect(reducedMotionBlock).toContain(".thought-collapse-toggle");
+    expect(reducedMotionBlock).toContain(".task-anchor-arrow");
   });
 
   it("scopes worker-handoff focus-visible outline to summary and avoids pre-wrap on markdown body", () => {
