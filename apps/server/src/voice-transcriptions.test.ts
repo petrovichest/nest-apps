@@ -8,7 +8,11 @@ import type { QueuedMessage } from "@codexnest/protocol";
 
 import { StateStore } from "./state/store";
 import { TranscriptionError } from "./transcription";
-import { insertTranscript, VoiceTranscriptionManager } from "./voice-transcriptions";
+import {
+  insertTranscript,
+  VoiceTranscriptionDraftConflictError,
+  VoiceTranscriptionManager,
+} from "./voice-transcriptions";
 
 const directories: string[] = [];
 
@@ -485,6 +489,71 @@ describe("VoiceTranscriptionManager", () => {
     await expect(
       stat(join(directory, "state.json.voice-transcriptions", `${job.id}.webm`)),
     ).resolves.toMatchObject({ size: 5 });
+  });
+
+  it("accepts expectedDraftUpdatedAt=null when a legacy empty draft object exists and rejects non-empty drafts", async () => {
+    const { store } = await createStore("");
+    await store.update((state) => {
+      state.threadMeta.thread!.draft = {
+        input: "non-empty",
+        images: [],
+        goalMode: false,
+        annotations: [],
+        updatedAt: 500,
+      };
+    });
+    const queue = queueMock(store);
+    const manager = new VoiceTranscriptionManager({
+      store,
+      projection: projectionMock(),
+      transcription: { transcribe: vi.fn(async () => "голос") },
+      queue,
+    });
+    await manager.start();
+    try {
+      await expect(
+        manager.accept({
+          threadId: "thread",
+          mode: "send",
+          audio: Buffer.from("audio-conflict"),
+          contentType: "audio/webm",
+          audioDurationMs: 1_000,
+          estimatedTotalSeconds: 1,
+          selectionStart: 0,
+          selectionEnd: 0,
+          expectedDraftUpdatedAt: null,
+          timingProfile: null,
+        }),
+      ).rejects.toBeInstanceOf(VoiceTranscriptionDraftConflictError);
+
+      await store.update((state) => {
+        state.threadMeta.thread!.draft = {
+          input: "",
+          images: [],
+          goalMode: false,
+          annotations: [],
+          updatedAt: 501,
+        };
+      });
+
+      const job = await manager.accept({
+        threadId: "thread",
+        mode: "send",
+        audio: Buffer.from("audio-legacy-empty"),
+        contentType: "audio/webm",
+        audioDurationMs: 1_000,
+        estimatedTotalSeconds: 1,
+        selectionStart: 0,
+        selectionEnd: 0,
+        expectedDraftUpdatedAt: null,
+        timingProfile: null,
+      });
+      expect(job).not.toBeNull();
+      await vi.waitFor(() => expect(queue.enqueue).toHaveBeenCalledTimes(1));
+      expect(store.snapshot().threadMeta.thread?.draft).toBeUndefined();
+    } finally {
+      manager.stop();
+    }
   });
 });
 

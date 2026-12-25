@@ -13,7 +13,7 @@ import {
   GEMINI_BROWSER_EXTENSION_ORIGIN,
 } from "@codexnest/protocol";
 import { writeJsonAtomic } from "../../claude-server/src/io";
-import { Engine } from "./engine";
+import { blankDraft, Engine } from "./engine";
 import { buildApp } from "./app";
 import { createGateway } from "./gateway";
 import { paths } from "./config";
@@ -1456,7 +1456,7 @@ it("supports PUT /api/v1/threads/:id/draft?response=meta and persists cleaned vo
     method: "PUT",
     url: `/api/v1/threads/${thread.id}/draft?expectedUpdatedAt=none&response=meta`,
     headers,
-    payload: draftPayload,
+    payload: { ...draftPayload, input: "conflicting draft" },
   });
   expect(conflictRes.statusCode).toBe(409);
 
@@ -1795,4 +1795,168 @@ it("avoids voice deadlock when send fails before queuing while still protecting 
   await vi.waitFor(() => expect(engine.data.voice?.[queuedJobId]?.applied).toBe(true));
   expect(engine.data.voice?.[queuedJobId]?.job.status).toBe("completed");
   expect(engine.data.voice?.[queuedJobId]?.sendInput).toBeUndefined();
+});
+
+it("normalizes empty drafts to null, avoids false 409 on unchanged drafts, and accepts voice uploads with legacy empty drafts", async () => {
+  const root = await mkdtemp(join(tmpdir(), "gemininest-empty-draft-voice-"));
+  cleanups.push(() => rm(root, { recursive: true, force: true }));
+  const config = {
+    ...paths({
+      GEMININEST_CONFIG_DIR: root,
+      GEMININEST_STATE_DIR: join(root, "state"),
+      GEMININEST_RUNTIME_DIR: root,
+      GEMININEST_AGY_BIN: "/bin/true",
+    }),
+    token: "t".repeat(48),
+  };
+  await mkdir(config.stateDir, { recursive: true, mode: 0o700 });
+  await writeJsonAtomic(join(config.configDir, "connection.json"), {
+    proxy: "http://unused.example:3128",
+    authenticated: true,
+  });
+
+  const engine = new Engine(config, undefined, { pollRateLimits: false, pollModels: false });
+  await engine.initialize();
+  cleanups.push(() => engine.close());
+  const project = await engine.addProject(root, "EmptyDraft");
+  const { thread } = await engine.createThread(project.id, "empty-draft-thread");
+  const transcribe = vi.fn(async () => "голосовое сообщение");
+  const voice = new GeminiVoiceService({
+    fetch: async () =>
+      new Response(JSON.stringify({ text: "голосовое сообщение" }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      }),
+    settings: { refineLocal: false },
+  });
+  vi.spyOn(voice, "transcribe").mockImplementation(transcribe);
+  const app = await buildApp(engine, { voice });
+  cleanups.push(() => app.close());
+  const headers = { authorization: `Bearer ${config.token}` };
+  const emptyPayload = { input: "", images: [], annotations: [], goalMode: false };
+
+  // 1. Saving empty draft on null returns null (meta and full) and keeps detail.draft === null
+  const emptyMeta = await app.inject({
+    method: "PUT",
+    url: `/api/v1/threads/${thread.id}/draft?expectedUpdatedAt=none&response=meta`,
+    headers,
+    payload: emptyPayload,
+  });
+  expect(emptyMeta.statusCode).toBe(200);
+  expect(emptyMeta.json()).toBeNull();
+  expect(engine.detail(thread.id).draft).toBeNull();
+
+  const emptyFull = await app.inject({
+    method: "PUT",
+    url: `/api/v1/threads/${thread.id}/draft?expectedUpdatedAt=99999`,
+    headers,
+    payload: emptyPayload,
+  });
+  expect(emptyFull.statusCode).toBe(200);
+  expect(emptyFull.json()).toBeNull();
+  expect(engine.detail(thread.id).draft).toBeNull();
+
+  // 2. Saving non-empty draft, then repeating identical content with stale expectedUpdatedAt keeps updatedAt without 409
+  const nonEmptyPayload = { input: "hello", images: [], annotations: [], goalMode: false };
+  const saved = await app.inject({
+    method: "PUT",
+    url: `/api/v1/threads/${thread.id}/draft?expectedUpdatedAt=none`,
+    headers,
+    payload: nonEmptyPayload,
+  });
+  expect(saved.statusCode).toBe(200);
+  const savedUpdatedAt = saved.json().updatedAt as number;
+
+  const unchangedMeta = await app.inject({
+    method: "PUT",
+    url: `/api/v1/threads/${thread.id}/draft?expectedUpdatedAt=none&response=meta`,
+    headers,
+    payload: { ...nonEmptyPayload, files: [], pasteBlocks: [], inlinePastes: [] },
+  });
+  expect(unchangedMeta.statusCode).toBe(200);
+  expect(unchangedMeta.json()).toEqual({ updatedAt: savedUpdatedAt });
+
+  const unchangedFull = await app.inject({
+    method: "PUT",
+    url: `/api/v1/threads/${thread.id}/draft?expectedUpdatedAt=${savedUpdatedAt - 1}`,
+    headers,
+    payload: nonEmptyPayload,
+  });
+  expect(unchangedFull.statusCode).toBe(200);
+  expect(unchangedFull.json().updatedAt).toBe(savedUpdatedAt);
+
+  // 3. Real conflict with non-empty draft still returns 409 (both empty clear and different text)
+  const conflictEmpty = await app.inject({
+    method: "PUT",
+    url: `/api/v1/threads/${thread.id}/draft?expectedUpdatedAt=none&response=meta`,
+    headers,
+    payload: emptyPayload,
+  });
+  expect(conflictEmpty.statusCode).toBe(409);
+  expect(conflictEmpty.json().error.code).toBe("draft_conflict");
+  expect(engine.detail(thread.id).draft?.input).toBe("hello");
+
+  const conflictDifferent = await app.inject({
+    method: "PUT",
+    url: `/api/v1/threads/${thread.id}/draft?expectedUpdatedAt=${savedUpdatedAt - 1}`,
+    headers,
+    payload: { ...nonEmptyPayload, input: "other device" },
+  });
+  expect(conflictDifferent.statusCode).toBe(409);
+  expect(conflictDifferent.json().error.code).toBe("draft_conflict");
+  expect(engine.detail(thread.id).draft?.input).toBe("hello");
+
+  // Voice upload with draftUpdatedAt=none still rejects when server draft is non-empty
+  const voiceConflict = await app.inject({
+    method: "POST",
+    url: `/api/v1/threads/${thread.id}/voice-transcriptions?mode=send&selectionStart=0&selectionEnd=0&draftUpdatedAt=none`,
+    headers: {
+      ...headers,
+      "content-type": "audio/webm",
+      "x-codexnest-audio-duration-ms": "1000",
+    },
+    payload: Buffer.from("audio-conflict"),
+  });
+  expect(voiceConflict.statusCode).toBe(409);
+  expect(voiceConflict.json().error.code).toBe("draft_conflict");
+
+  // Clearing non-empty draft with matching expectedUpdatedAt resets detail.draft to null
+  const cleared = await app.inject({
+    method: "PUT",
+    url: `/api/v1/threads/${thread.id}/draft?expectedUpdatedAt=${savedUpdatedAt}&response=meta`,
+    headers,
+    payload: emptyPayload,
+  });
+  expect(cleared.statusCode).toBe(200);
+  expect(cleared.json()).toBeNull();
+  expect(engine.detail(thread.id).draft).toBeNull();
+
+  // 4. Legacy non-null empty draft on disk: POST /voice-transcriptions?draftUpdatedAt=none succeeds and clears draft to null
+  const legacyDraft = { ...blankDraft(), updatedAt: 123456 };
+  engine.thread(thread.id).detail.draft = legacyDraft;
+  await engine.saveThread(thread.id);
+  const sendSpy = vi.spyOn(engine, "send").mockResolvedValue({
+    id: randomUUID(),
+    threadId: thread.id,
+    text: "голосовое сообщение",
+    status: "queued",
+    createdAt: Date.now(),
+    deliveryMode: "steer",
+  });
+  const legacyVoiceRes = await app.inject({
+    method: "POST",
+    url: `/api/v1/threads/${thread.id}/voice-transcriptions?mode=send&selectionStart=0&selectionEnd=0&draftUpdatedAt=none`,
+    headers: {
+      ...headers,
+      "content-type": "audio/webm",
+      "x-codexnest-audio-duration-ms": "1000",
+    },
+    payload: Buffer.from("audio-legacy-empty"),
+  });
+  expect(legacyVoiceRes.statusCode).toBe(202);
+  const legacyJobId = legacyVoiceRes.json().id as string;
+  expect(engine.data.voice?.[legacyJobId]?.draftUpdatedAt).toBe(123456);
+  await vi.waitFor(() => expect(engine.data.voice?.[legacyJobId]?.applied).toBe(true));
+  expect(sendSpy).toHaveBeenCalledTimes(1);
+  expect(engine.detail(thread.id).draft).toBeNull();
 });

@@ -311,6 +311,49 @@ export const blankDraft = (): ThreadDraft => ({
   updatedAt: Date.now(),
 });
 
+type DraftContent = Pick<
+  ThreadDraft,
+  "input" | "images" | "files" | "pasteBlocks" | "inlinePastes" | "goalMode" | "annotations"
+>;
+
+export function draftHasContent(value: DraftContent | null | undefined): boolean {
+  if (!value) return false;
+  return (
+    value.input !== "" ||
+    value.images.length > 0 ||
+    (value.files?.length ?? 0) > 0 ||
+    (value.pasteBlocks?.length ?? 0) > 0 ||
+    (value.inlinePastes?.length ?? 0) > 0 ||
+    Boolean(value.goalMode) ||
+    value.annotations.length > 0
+  );
+}
+
+export function sameDraftContent(
+  left: DraftContent | null | undefined,
+  right: DraftContent | null | undefined,
+): boolean {
+  if (!left || !right) return !draftHasContent(left) && !draftHasContent(right);
+  return isDeepStrictEqual(
+    {
+      input: left.input,
+      ...pastedText(left),
+      images: left.images,
+      files: left.files ?? [],
+      goalMode: Boolean(left.goalMode),
+      annotations: left.annotations,
+    },
+    {
+      input: right.input,
+      ...pastedText(right),
+      images: right.images,
+      files: right.files ?? [],
+      goalMode: Boolean(right.goalMode),
+      annotations: right.annotations,
+    },
+  );
+}
+
 const fingerprint = (value: unknown) =>
   createHash("sha256").update(JSON.stringify(value)).digest("hex");
 const KANBAN_START_MESSAGE_ID = /^kanban:[\da-f-]{36}:start$/i;
@@ -4584,8 +4627,12 @@ export class Engine extends EventEmitter {
       const projectDraft = input.projectDraft;
       thread.receipts[clientId] = { fingerprint: hash, message };
       thread.detail.queuedMessages.push(message);
-      if (thread.detail.draft && input.draftUpdatedAt === thread.detail.draft.updatedAt)
-        thread.detail.draft = null;
+      const currentDraft = thread.detail.draft;
+      const clearDraft = Boolean(
+        currentDraft &&
+        (input.draftUpdatedAt === currentDraft.updatedAt || !draftHasContent(currentDraft)),
+      );
+      if (clearDraft) thread.detail.draft = null;
       if (
         projectDraft &&
         projectDraft.projectId === thread.detail.summary.projectId &&
@@ -4624,7 +4671,13 @@ export class Engine extends EventEmitter {
             }
           : {}),
         models: this.data.models,
-        draftUpdatedAt: input.draftUpdatedAt === draftUpdatedAt ? draftUpdatedAt : undefined,
+        draftUpdatedAt:
+          clearDraft &&
+          typeof draftUpdatedAt === "number" &&
+          Number.isSafeInteger(draftUpdatedAt) &&
+          draftUpdatedAt >= 0
+            ? draftUpdatedAt
+            : undefined,
         projectDraft: clearedProject,
       };
     };

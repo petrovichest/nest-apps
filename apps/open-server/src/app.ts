@@ -20,7 +20,15 @@ import {
   validPastedText,
 } from "@codexnest/protocol";
 import { readGitChanges } from "../../claude-server/src/git-changes";
-import { AppError, blankDraft, type Engine, object, text } from "./engine";
+import {
+  AppError,
+  blankDraft,
+  draftHasContent,
+  type Engine,
+  object,
+  sameDraftContent,
+  text,
+} from "./engine";
 import { OpenCodeError } from "./opencode";
 import { registerAttachmentRoutes } from "./attachments";
 import { registerArtifactRoutes } from "./artifacts";
@@ -478,17 +486,36 @@ export async function buildApp(engine: Engine) {
     Querystring: { expectedUpdatedAt?: string; response?: string };
   }>("/api/v1/threads/:id/draft", async (request) => {
     const thread = engine.thread(request.params.id);
-    if (
-      request.query.expectedUpdatedAt !== undefined &&
-      (request.query.expectedUpdatedAt === "none"
-        ? null
-        : Number(request.query.expectedUpdatedAt)) !== (thread.draft?.updatedAt ?? null)
-    )
+    const incoming = draft(request.body);
+    const hasExpected = request.query.expectedUpdatedAt !== undefined;
+    const expected =
+      request.query.expectedUpdatedAt === "none" ? null : Number(request.query.expectedUpdatedAt);
+    if (!draftHasContent(incoming)) {
+      if (hasExpected && draftHasContent(thread.draft) && thread.draft!.updatedAt !== expected)
+        throw new AppError("draft_conflict", "Draft changed on another device", 409);
+      if (thread.draft !== null) {
+        thread.draft = null;
+        await engine.save();
+      }
+      return null;
+    }
+    if (thread.draft && sameDraftContent(thread.draft, incoming)) {
+      return request.query.response === "meta"
+        ? { updatedAt: thread.draft.updatedAt }
+        : thread.draft;
+    }
+    const currentUpdatedAt = thread.draft?.updatedAt ?? null;
+    const expectedMatches =
+      expected === currentUpdatedAt || (expected === null && !draftHasContent(thread.draft));
+    if (hasExpected && !expectedMatches)
       throw new AppError("draft_conflict", "Draft changed on another device", 409);
-    thread.draft = draft(request.body);
+    thread.draft = {
+      ...incoming,
+      updatedAt: Math.max(Date.now(), (thread.draft?.updatedAt ?? 0) + 1),
+    };
     await engine.save();
     if (request.query.response === "meta") {
-      return thread.draft ? { updatedAt: thread.draft.updatedAt } : null;
+      return { updatedAt: thread.draft.updatedAt };
     }
     return thread.draft;
   });

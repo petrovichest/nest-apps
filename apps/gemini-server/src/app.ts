@@ -50,7 +50,15 @@ import {
   isLoopbackAddress,
   type BrowserExtensionOptions,
 } from "./browser-extension";
-import { type Engine, AppError, blankDraft, object, text } from "./engine";
+import {
+  type Engine,
+  AppError,
+  blankDraft,
+  draftHasContent,
+  object,
+  sameDraftContent,
+  text,
+} from "./engine";
 import { GeminiAccountError } from "./accounts";
 import { registerGeminiKanban } from "./kanban";
 import { nativeTranscriptPath, threadMessageMatch, turnOccurrences } from "./search";
@@ -865,16 +873,34 @@ export async function buildApp(engine: Engine, options: BuildAppOptions = {}) {
     Querystring: { expectedUpdatedAt?: string; response?: string };
   }>("/api/v1/threads/:id/draft", async (req) => {
     const detail = engine.thread(req.params.id).detail;
-    if (
-      req.query.expectedUpdatedAt !== undefined &&
-      (req.query.expectedUpdatedAt === "none" ? null : Number(req.query.expectedUpdatedAt)) !==
-        (detail.draft?.updatedAt ?? null)
-    )
+    const incoming = draft(req.body);
+    const hasExpected = req.query.expectedUpdatedAt !== undefined;
+    const expected =
+      req.query.expectedUpdatedAt === "none" ? null : Number(req.query.expectedUpdatedAt);
+    if (!draftHasContent(incoming)) {
+      if (hasExpected && draftHasContent(detail.draft) && detail.draft!.updatedAt !== expected)
+        throw new AppError("Черновик изменился на другом устройстве.", 409, "draft_conflict");
+      if (detail.draft != null) {
+        detail.draft = null;
+        await engine.saveThread(req.params.id);
+      }
+      return null;
+    }
+    if (detail.draft && sameDraftContent(detail.draft, incoming)) {
+      return req.query.response === "meta" ? { updatedAt: detail.draft.updatedAt } : detail.draft;
+    }
+    const currentUpdatedAt = detail.draft?.updatedAt ?? null;
+    const expectedMatches =
+      expected === currentUpdatedAt || (expected === null && !draftHasContent(detail.draft));
+    if (hasExpected && !expectedMatches)
       throw new AppError("Черновик изменился на другом устройстве.", 409, "draft_conflict");
-    detail.draft = draft(req.body);
+    detail.draft = {
+      ...incoming,
+      updatedAt: Math.max(Date.now(), (detail.draft?.updatedAt ?? 0) + 1),
+    };
     await engine.saveThread(req.params.id);
     if (req.query.response === "meta") {
-      return detail.draft ? { updatedAt: detail.draft.updatedAt } : null;
+      return { updatedAt: detail.draft.updatedAt };
     }
     return detail.draft;
   });

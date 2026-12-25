@@ -250,8 +250,11 @@ export class VoiceTranscriptionManager {
           }
         } else {
           const threadDraft = draft.threadMeta[input.threadId]?.draft;
+          const emptyDraftCompatible =
+            !draftHasContent(threadDraft) && input.expectedDraftUpdatedAt === null;
           if (
-            (threadDraft?.updatedAt ?? null) !== input.expectedDraftUpdatedAt ||
+            ((threadDraft?.updatedAt ?? null) !== input.expectedDraftUpdatedAt &&
+              !emptyDraftCompatible) ||
             input.selectionStart > (threadDraft?.input.length ?? 0) ||
             input.selectionEnd > (threadDraft?.input.length ?? 0)
           ) {
@@ -799,6 +802,19 @@ export function insertTranscript(
 
 function emptyDraft(): Omit<ThreadDraft, "updatedAt"> {
   return { input: "", images: [], goalMode: false, annotations: [] };
+}
+
+function draftHasContent(value: ThreadDraft | null | undefined): boolean {
+  if (!value) return false;
+  return (
+    value.input !== "" ||
+    value.images.length > 0 ||
+    (value.files?.length ?? 0) > 0 ||
+    (value.pasteBlocks?.length ?? 0) > 0 ||
+    (value.inlinePastes?.length ?? 0) > 0 ||
+    Boolean(value.goalMode) ||
+    value.annotations.length > 0
+  );
 }
 
 function formatDraftMessage(draft: Omit<ThreadDraft, "updatedAt">, language: UiLanguage): string {

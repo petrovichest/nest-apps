@@ -869,4 +869,34 @@ describe("durable Claude UI voice jobs", () => {
     expect(state.store.data.voice[queued!.id]!.job.status).toBe("completed");
     expect(state.store.data.voice[queued!.id]!.sendInput).toBeUndefined();
   });
+
+  it("accepts draftUpdatedAt=none when thread.draft is a legacy empty object and still rejects non-empty drafts", async () => {
+    const state = await fixture();
+    // Non-empty draft with draftUpdatedAt=none still fails with 409 draft_conflict
+    await expect(
+      state.jobs.create(
+        state.threadId,
+        Buffer.from("conflict-audio"),
+        "audio/webm",
+        { ...uploadQuery("send"), selectionStart: "0", selectionEnd: "0", draftUpdatedAt: "none" },
+        1000,
+      ),
+    ).rejects.toMatchObject({ code: "draft_conflict", status: 409 });
+
+    // Legacy non-null empty draft with draftUpdatedAt=none succeeds and clears draft to null on apply
+    await state.store.update((data) => {
+      data.threads[state.threadId]!.draft = draft("", 777);
+    });
+    const job = await state.jobs.create(
+      state.threadId,
+      Buffer.from("legacy-empty-audio"),
+      "audio/webm",
+      { ...uploadQuery("send"), selectionStart: "0", selectionEnd: "0", draftUpdatedAt: "none" },
+      1000,
+    );
+    expect(state.store.data.voice[job!.id]!.draftUpdatedAt).toBe(777);
+    await vi.waitFor(() => expect(state.store.data.voice[job!.id]!.applied).toBe(true));
+    expect(state.enqueue).toHaveBeenCalledTimes(1);
+    expect(state.store.data.threads[state.threadId]!.draft).toBeNull();
+  });
 });

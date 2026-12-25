@@ -1172,11 +1172,13 @@ export function ConnectionProvider({
             }
             const freshDetail = await api.readThread(next.threadId, { fresh: true });
             const serverDraft = freshDetail.draft ?? null;
+            const serverUpdatedAt = serverDraft?.updatedAt ?? null;
             if (
               serverDraft &&
               draftHasContent(serverDraft) &&
               !sameDraftContent(next.draft, serverDraft)
             ) {
+              dispatch({ type: "draft", threadId: next.threadId, draft: serverDraft });
               throw error;
             }
             if (serverDraft && draftHasContent(serverDraft)) {
@@ -1194,17 +1196,22 @@ export function ConnectionProvider({
                 localDraftUpdatedAt: serverDraft.updatedAt,
               };
             } else if (draftHasContent(next.draft)) {
-              dispatch({ type: "draft", threadId: next.threadId, draft: null });
-              const unprepared = { ...next, draftUpdatedAt: null };
+              dispatch({ type: "draft", threadId: next.threadId, draft: serverDraft });
+              const unprepared = { ...next, draftUpdatedAt: serverUpdatedAt };
               delete unprepared.serverDraftUpdatedAt;
               next = unprepared;
             } else {
-              dispatch({ type: "draft", threadId: next.threadId, draft: null });
-              await confirmLocalDraft(settings, next.threadId, null, next.localDraftUpdatedAt);
+              dispatch({ type: "draft", threadId: next.threadId, draft: serverDraft });
+              await confirmLocalDraft(
+                settings,
+                next.threadId,
+                serverDraft,
+                next.localDraftUpdatedAt,
+              );
               next = {
                 ...next,
-                draftUpdatedAt: null,
-                serverDraftUpdatedAt: null,
+                draftUpdatedAt: serverUpdatedAt,
+                serverDraftUpdatedAt: serverUpdatedAt,
               };
             }
             latestPrepared = next;
@@ -1363,7 +1370,10 @@ export function ConnectionProvider({
             translate(languageRef.current, "Не удалось надежно сохранить запись на устройстве"),
           );
         trackPendingVoiceRecording(recording);
-        if (!hasServerDraft || input.serverDraftUpdatedAt !== null) {
+        if (
+          draftHasContent(recording.draft) &&
+          (!hasServerDraft || input.serverDraftUpdatedAt !== null)
+        ) {
           await saveLocalDraft(settings, recording.threadId, recording.draft, localDraftUpdatedAt);
         }
         try {

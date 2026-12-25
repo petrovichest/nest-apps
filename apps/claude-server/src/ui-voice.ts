@@ -240,7 +240,9 @@ export class UiVoiceJobs {
             if (this.closed) throw new AppError("unavailable", "Voice processing is stopping", 503);
             const thread = data.threads[threadId];
             if (!thread) throw new AppError("not_found", "Session not found", 404);
-            if ((thread.draft?.updatedAt ?? null) !== revision)
+            const currentRevision = thread.draft?.updatedAt ?? null;
+            const emptyDraftCompatible = !draftHasContent(thread.draft) && revision === null;
+            if (currentRevision !== revision && !emptyDraftCompatible)
               throw new AppError(
                 "draft_conflict",
                 "Draft changed before the recording upload",
@@ -248,6 +250,7 @@ export class UiVoiceJobs {
               );
             if (selectionEnd > (thread.draft?.input.length ?? 0))
               throw new AppError("invalid_request", "Voice selection is outside the draft");
+            record.draftUpdatedAt = currentRevision;
             let bytes = audio.length;
             for (const value of Object.values(data.voice) as VoiceRecord[]) {
               if (value.cancelled || value.applied) continue;
@@ -643,6 +646,18 @@ function integer(value: unknown, name: string): number {
 }
 function blankDraft(): ThreadDraft {
   return { input: "", images: [], annotations: [], goalMode: false, updatedAt: 0 };
+}
+function draftHasContent(value: ThreadDraft | null | undefined): boolean {
+  if (!value) return false;
+  return (
+    value.input !== "" ||
+    value.images.length > 0 ||
+    (value.files?.length ?? 0) > 0 ||
+    (value.pasteBlocks?.length ?? 0) > 0 ||
+    (value.inlinePastes?.length ?? 0) > 0 ||
+    Boolean(value.goalMode) ||
+    value.annotations.length > 0
+  );
 }
 function insertTranscript(
   draft: ThreadDraft,

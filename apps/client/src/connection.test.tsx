@@ -26,6 +26,21 @@ const discardConsumedLocalDraft = vi.hoisted(() =>
     Promise.resolve(),
   ),
 );
+const confirmLocalDraft = vi.hoisted(() =>
+  vi.fn<
+    (
+      settings: unknown,
+      threadId: string,
+      confirmed: unknown,
+      localUpdatedAt: number,
+    ) => Promise<void>
+  >(() => Promise.resolve()),
+);
+const saveLocalDraft = vi.hoisted(() =>
+  vi.fn<(settings: unknown, threadId: string, value: unknown, updatedAt?: number) => Promise<null>>(
+    () => Promise.resolve(null),
+  ),
+);
 const observeNativeNotificationEvent = vi.hoisted(() => vi.fn());
 const observeNativeNotificationSnapshot = vi.hoisted(() => vi.fn());
 const setNativeNotificationAppActive = vi.hoisted(() => vi.fn());
@@ -60,6 +75,8 @@ vi.mock("./offline-store", async (importOriginal) => ({
   loadPendingVoiceRecording,
   putPendingVoiceRecording,
   discardConsumedLocalDraft,
+  confirmLocalDraft,
+  saveLocalDraft,
   listOutboxMessages,
   putOutboxMessage,
   deleteOutboxMessage,
@@ -98,6 +115,12 @@ describe("ConnectionProvider", () => {
     loadPendingVoiceRecording.mockResolvedValue(null);
     putPendingVoiceRecording.mockReset();
     putPendingVoiceRecording.mockResolvedValue(true);
+    discardConsumedLocalDraft.mockReset();
+    discardConsumedLocalDraft.mockResolvedValue();
+    confirmLocalDraft.mockReset();
+    confirmLocalDraft.mockResolvedValue();
+    saveLocalDraft.mockReset();
+    saveLocalDraft.mockResolvedValue(null);
     observeNativeNotificationEvent.mockReset();
     observeNativeNotificationSnapshot.mockReset();
     setNativeNotificationAppActive.mockReset();
@@ -1619,6 +1642,310 @@ describe("ConnectionProvider", () => {
       thread: "The draft changed before voice upload",
     });
     expect(controls!.pendingVoiceRecordingThreadIds).toEqual(["thread"]);
+    view.unmount();
+  });
+
+  it("auto-resolves draft_conflict on send when local draft is empty and server returns a non-null empty draft", async () => {
+    const emptyServerDraft = {
+      input: "",
+      images: [],
+      goalMode: false,
+      annotations: [],
+      updatedAt: 77,
+    };
+    const freshDetail: ThreadDetail = {
+      version: { instanceId: "server-instance", sequence: 2 },
+      summary,
+      turns: [],
+      queuedMessages: [],
+      olderTurnsCursor: null,
+      draft: emptyServerDraft,
+    };
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            error: { code: "draft_conflict", message: "The draft changed before voice upload" },
+          }),
+          { status: 409 },
+        ),
+      )
+      .mockResolvedValueOnce(Response.json(freshDetail))
+      .mockResolvedValueOnce(new Response(null, { status: 204 }));
+    vi.stubGlobal("fetch", fetchMock);
+    vi.stubGlobal("WebSocket", FakeWebSocket);
+    let controls: ReturnType<typeof useConnection> | undefined;
+
+    const view = render(
+      <ConnectionProvider settings={{ baseUrl: "https://codexnest.example", token: "token" }}>
+        <ConnectionProbe
+          onConnection={(value) => {
+            controls = value;
+          }}
+        />
+      </ConnectionProvider>,
+    );
+    const socket = FakeWebSocket.instances[0]!;
+    act(() => {
+      socket.open();
+      socket.receive({ type: "snapshot", snapshot: snapshot(1) });
+      controls!.dispatch({
+        type: "detail",
+        detail: {
+          version: { instanceId: "server-instance", sequence: 1 },
+          summary,
+          turns: [],
+          queuedMessages: [],
+          olderTurnsCursor: null,
+          draft: null,
+        },
+      });
+    });
+
+    await act(async () => {
+      await controls!.queueVoiceRecording({
+        id: "self-conflict-empty-server-draft",
+        threadId: "thread",
+        audio: new Blob(["audio"], { type: "audio/webm" }),
+        durationMs: 1_200,
+        mode: "send",
+        selectionStart: 0,
+        selectionEnd: 0,
+        draftUpdatedAt: null,
+        serverDraftUpdatedAt: null,
+        draft: { input: "", images: [], goalMode: false, annotations: [] },
+      });
+    });
+
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect((fetchMock.mock.calls[0]?.[0] as URL).pathname).toBe(
+      "/api/v1/threads/thread/voice-transcriptions",
+    );
+    expect((fetchMock.mock.calls[1]?.[0] as URL).pathname).toBe("/api/v1/threads/thread");
+    expect((fetchMock.mock.calls[2]?.[0] as URL).pathname).toBe(
+      "/api/v1/threads/thread/voice-transcriptions",
+    );
+    expect((fetchMock.mock.calls[2]?.[0] as URL).searchParams.get("draftUpdatedAt")).toBe("77");
+    expect(controls!.state.details.thread?.draft).toEqual(emptyServerDraft);
+    expect(confirmLocalDraft).toHaveBeenCalledWith(
+      expect.anything(),
+      "thread",
+      emptyServerDraft,
+      expect.any(Number),
+    );
+    expect(discardConsumedLocalDraft).toHaveBeenCalledWith(expect.anything(), "thread", 77);
+    expect(controls!.pendingVoiceRecordingErrors).toEqual({});
+    expect(controls!.pendingVoiceRecordingThreadIds).toEqual([]);
+    expect(deletePendingVoiceRecording).toHaveBeenCalledWith("self-conflict-empty-server-draft");
+    view.unmount();
+  });
+
+  it("auto-resolves draft_conflict on send when local draft has content and server returns a non-null empty draft", async () => {
+    const draft = {
+      input: "",
+      images: [{ id: "img-1", name: "photo.jpg", url: "data:image/jpeg;base64,AAA=" }],
+      goalMode: false,
+      annotations: [],
+    };
+    const emptyServerDraft = {
+      input: "",
+      images: [],
+      goalMode: false,
+      annotations: [],
+      updatedAt: 77,
+    };
+    const freshDetail: ThreadDetail = {
+      version: { instanceId: "server-instance", sequence: 2 },
+      summary,
+      turns: [],
+      queuedMessages: [],
+      olderTurnsCursor: null,
+      draft: emptyServerDraft,
+    };
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            error: { code: "draft_conflict", message: "The draft changed before voice upload" },
+          }),
+          { status: 409 },
+        ),
+      )
+      .mockResolvedValueOnce(Response.json(freshDetail))
+      .mockResolvedValueOnce(Response.json({ updatedAt: 88 }))
+      .mockResolvedValueOnce(new Response(null, { status: 204 }));
+    vi.stubGlobal("fetch", fetchMock);
+    vi.stubGlobal("WebSocket", FakeWebSocket);
+    let controls: ReturnType<typeof useConnection> | undefined;
+
+    const view = render(
+      <ConnectionProvider settings={{ baseUrl: "https://codexnest.example", token: "token" }}>
+        <ConnectionProbe
+          onConnection={(value) => {
+            controls = value;
+          }}
+        />
+      </ConnectionProvider>,
+    );
+
+    await act(async () => {
+      await controls!.queueVoiceRecording({
+        id: "self-conflict-non-empty-local-empty-server",
+        threadId: "thread",
+        audio: new Blob(["audio"], { type: "audio/webm" }),
+        durationMs: 1_200,
+        mode: "send",
+        selectionStart: 0,
+        selectionEnd: 0,
+        draftUpdatedAt: 10,
+        draft,
+      });
+    });
+
+    expect(fetchMock).toHaveBeenCalledTimes(4);
+    expect(fetchMock.mock.calls[2]?.[0]).toEqual(
+      new URL(
+        "https://codexnest.example/api/v1/threads/thread/draft?expectedUpdatedAt=77&response=meta",
+      ),
+    );
+    expect((fetchMock.mock.calls[3]?.[0] as URL).pathname).toBe(
+      "/api/v1/threads/thread/voice-transcriptions",
+    );
+    expect((fetchMock.mock.calls[3]?.[0] as URL).searchParams.get("draftUpdatedAt")).toBe("88");
+    expect(controls!.pendingVoiceRecordingErrors).toEqual({});
+    expect(deletePendingVoiceRecording).toHaveBeenCalledWith(
+      "self-conflict-non-empty-local-empty-server",
+    );
+    view.unmount();
+  });
+
+  it("updates thread draft state before failing when draft_conflict reveals another device's non-empty draft", async () => {
+    const serverDraft = {
+      input: "Черновик с другого устройства",
+      images: [],
+      goalMode: false,
+      annotations: [],
+      updatedAt: 99,
+    };
+    const freshDetail: ThreadDetail = {
+      version: { instanceId: "server-instance", sequence: 2 },
+      summary,
+      turns: [],
+      queuedMessages: [],
+      olderTurnsCursor: null,
+      draft: serverDraft,
+    };
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            error: { code: "draft_conflict", message: "The draft changed before voice upload" },
+          }),
+          { status: 409 },
+        ),
+      )
+      .mockResolvedValueOnce(Response.json(freshDetail));
+    vi.stubGlobal("fetch", fetchMock);
+    vi.stubGlobal("WebSocket", FakeWebSocket);
+    let controls: ReturnType<typeof useConnection> | undefined;
+
+    const view = render(
+      <ConnectionProvider settings={{ baseUrl: "https://codexnest.example", token: "token" }}>
+        <ConnectionProbe
+          onConnection={(value) => {
+            controls = value;
+          }}
+        />
+      </ConnectionProvider>,
+    );
+    const socket = FakeWebSocket.instances[0]!;
+    act(() => {
+      socket.open();
+      socket.receive({ type: "snapshot", snapshot: snapshot(1) });
+      controls!.dispatch({
+        type: "detail",
+        detail: {
+          version: { instanceId: "server-instance", sequence: 1 },
+          summary,
+          turns: [],
+          queuedMessages: [],
+          olderTurnsCursor: null,
+          draft: {
+            input: "Мой черновик",
+            images: [],
+            goalMode: false,
+            annotations: [],
+            updatedAt: 10,
+          },
+        },
+      });
+    });
+
+    await act(async () => {
+      await expect(
+        controls!.queueVoiceRecording({
+          id: "other-device-conflict-sync-state",
+          threadId: "thread",
+          audio: new Blob(["audio"], { type: "audio/webm" }),
+          durationMs: 1_200,
+          mode: "send",
+          selectionStart: 0,
+          selectionEnd: 0,
+          draftUpdatedAt: 10,
+          draft: { input: "Мой черновик", images: [], goalMode: false, annotations: [] },
+        }),
+      ).rejects.toThrow("The draft changed before voice upload");
+    });
+
+    expect(controls!.state.details.thread?.draft).toEqual(serverDraft);
+    expect(deletePendingVoiceRecording).not.toHaveBeenCalledWith(
+      "other-device-conflict-sync-state",
+    );
+    expect(controls!.pendingVoiceRecordingRetrying).toEqual({});
+    expect(controls!.pendingVoiceRecordingErrors).toEqual({
+      thread: "The draft changed before voice upload",
+    });
+    expect(controls!.pendingVoiceRecordingThreadIds).toEqual(["thread"]);
+    view.unmount();
+  });
+
+  it("does not call saveLocalDraft when queueVoiceRecording receives an empty draft", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(new Response("null", { status: 200 }))
+      .mockResolvedValueOnce(new Response(null, { status: 204 }));
+    vi.stubGlobal("fetch", fetchMock);
+    vi.stubGlobal("WebSocket", FakeWebSocket);
+    let controls: ReturnType<typeof useConnection> | undefined;
+
+    const view = render(
+      <ConnectionProvider settings={{ baseUrl: "https://codexnest.example", token: "token" }}>
+        <ConnectionProbe
+          onConnection={(value) => {
+            controls = value;
+          }}
+        />
+      </ConnectionProvider>,
+    );
+
+    await act(async () => {
+      await controls!.queueVoiceRecording({
+        id: "empty-draft-voice",
+        threadId: "thread",
+        audio: new Blob(["audio"], { type: "audio/webm" }),
+        durationMs: 1_000,
+        mode: "send",
+        selectionStart: 0,
+        selectionEnd: 0,
+        draftUpdatedAt: null,
+        draft: { input: "", images: [], goalMode: false, annotations: [] },
+      });
+    });
+
+    expect(saveLocalDraft).not.toHaveBeenCalled();
     view.unmount();
   });
 

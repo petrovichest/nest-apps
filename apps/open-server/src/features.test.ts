@@ -1092,7 +1092,7 @@ describe("common OpenNest features", () => {
       method: "PUT",
       url: `/api/v1/threads/${thread.id}/draft?expectedUpdatedAt=none&response=meta`,
       headers,
-      payload: draftPayload,
+      payload: { ...draftPayload, input: "conflicting draft" },
     });
     expect(conflictRes.statusCode).toBe(409);
 
@@ -1375,5 +1375,154 @@ describe("common OpenNest features", () => {
     await vi.waitFor(() => expect(engine.data.voice?.[queuedJobId]?.applied).toBe(true));
     expect(engine.data.voice?.[queuedJobId]?.job.status).toBe("completed");
     expect(engine.data.voice?.[queuedJobId]?.sendInput).toBeUndefined();
+  });
+
+  it("normalizes empty drafts to null, avoids false 409 on unchanged drafts, and accepts voice uploads with legacy empty drafts", async () => {
+    const { app, engine, thread, headers } = await api();
+    const stt = createServer(async (request, response) => {
+      for await (const chunk of request) {
+        void chunk;
+      }
+      response.setHeader("content-type", "application/json");
+      response.end(JSON.stringify({ text: "Голос без конфликта" }));
+    });
+    await new Promise<void>((resolve) => stt.listen(0, "127.0.0.1", resolve));
+    cleanups.push(() => new Promise<void>((resolve) => stt.close(() => resolve())));
+    const speechUrl = `http://127.0.0.1:${(stt.address() as { port: number }).port}/inference`;
+    await app.inject({
+      method: "PUT",
+      url: "/api/v1/settings/transcription",
+      headers,
+      payload: {
+        provider: "local",
+        localUrl: speechUrl,
+        language: "ru",
+        refineLocal: false,
+        refinementModel: "default",
+        openAiModel: "gpt-4o-transcribe",
+      },
+    });
+
+    const emptyPayload = { input: "", images: [], annotations: [], goalMode: false };
+
+    // 1. Saving empty draft returns null and keeps thread.draft === null
+    const emptyMeta = await app.inject({
+      method: "PUT",
+      url: `/api/v1/threads/${thread.id}/draft?expectedUpdatedAt=none&response=meta`,
+      headers,
+      payload: emptyPayload,
+    });
+    expect(emptyMeta.statusCode).toBe(200);
+    expect(emptyMeta.json()).toBeNull();
+    expect(engine.thread(thread.id).draft).toBeNull();
+
+    const emptyStale = await app.inject({
+      method: "PUT",
+      url: `/api/v1/threads/${thread.id}/draft?expectedUpdatedAt=99999`,
+      headers,
+      payload: emptyPayload,
+    });
+    expect(emptyStale.statusCode).toBe(200);
+    expect(emptyStale.json()).toBeNull();
+    expect(engine.thread(thread.id).draft).toBeNull();
+
+    // 2. Repeating identical non-empty draft keeps updatedAt without 409
+    const nonEmptyPayload = { input: "open hello", images: [], annotations: [], goalMode: false };
+    const saved = await app.inject({
+      method: "PUT",
+      url: `/api/v1/threads/${thread.id}/draft?expectedUpdatedAt=none`,
+      headers,
+      payload: nonEmptyPayload,
+    });
+    expect(saved.statusCode).toBe(200);
+    const savedUpdatedAt = saved.json().updatedAt as number;
+
+    const unchangedMeta = await app.inject({
+      method: "PUT",
+      url: `/api/v1/threads/${thread.id}/draft?expectedUpdatedAt=none&response=meta`,
+      headers,
+      payload: { ...nonEmptyPayload, files: [], pasteBlocks: [], inlinePastes: [] },
+    });
+    expect(unchangedMeta.statusCode).toBe(200);
+    expect(unchangedMeta.json()).toEqual({ updatedAt: savedUpdatedAt });
+
+    const unchangedFull = await app.inject({
+      method: "PUT",
+      url: `/api/v1/threads/${thread.id}/draft?expectedUpdatedAt=${savedUpdatedAt - 1}`,
+      headers,
+      payload: nonEmptyPayload,
+    });
+    expect(unchangedFull.statusCode).toBe(200);
+    expect(unchangedFull.json().updatedAt).toBe(savedUpdatedAt);
+
+    // 3. Real conflict with non-empty draft still returns 409
+    const conflictEmpty = await app.inject({
+      method: "PUT",
+      url: `/api/v1/threads/${thread.id}/draft?expectedUpdatedAt=none&response=meta`,
+      headers,
+      payload: emptyPayload,
+    });
+    expect(conflictEmpty.statusCode).toBe(409);
+    expect(conflictEmpty.json().error.code).toBe("draft_conflict");
+    expect(engine.thread(thread.id).draft?.input).toBe("open hello");
+
+    const conflictDifferent = await app.inject({
+      method: "PUT",
+      url: `/api/v1/threads/${thread.id}/draft?expectedUpdatedAt=${savedUpdatedAt - 1}`,
+      headers,
+      payload: { ...nonEmptyPayload, input: "other device" },
+    });
+    expect(conflictDifferent.statusCode).toBe(409);
+    expect(conflictDifferent.json().error.code).toBe("draft_conflict");
+    expect(engine.thread(thread.id).draft?.input).toBe("open hello");
+
+    const voiceConflict = await app.inject({
+      method: "POST",
+      url: `/api/v1/threads/${thread.id}/voice-transcriptions?mode=send&selectionStart=0&selectionEnd=0&draftUpdatedAt=none`,
+      headers: {
+        ...headers,
+        "content-type": "audio/webm",
+        "x-codexnest-audio-duration-ms": "1000",
+      },
+      payload: Buffer.from("open-audio-conflict"),
+    });
+    expect(voiceConflict.statusCode).toBe(409);
+    expect(voiceConflict.json().error.code).toBe("draft_conflict");
+
+    // 4. Sending a message clears thread.draft to null (not blankDraft())
+    await engine.send(
+      thread.id,
+      { input: "open hello", draftUpdatedAt: savedUpdatedAt, clientMessageId: "clear-draft-null" },
+      true,
+    );
+    expect(engine.thread(thread.id).draft).toBeNull();
+
+    // 5. Legacy non-null empty draft: voice upload with draftUpdatedAt=none succeeds and clears draft to null
+    engine.thread(thread.id).draft = { ...blankDraft(), updatedAt: 654321 };
+    await engine.save();
+    const sendSpy = vi.spyOn(engine, "send").mockResolvedValue({
+      id: "open-legacy-voice",
+      threadId: thread.id,
+      text: "Голос без конфликта",
+      status: "queued",
+      createdAt: Date.now(),
+      deliveryMode: "steer",
+    });
+    const legacyVoiceRes = await app.inject({
+      method: "POST",
+      url: `/api/v1/threads/${thread.id}/voice-transcriptions?mode=send&selectionStart=0&selectionEnd=0&draftUpdatedAt=none`,
+      headers: {
+        ...headers,
+        "content-type": "audio/webm",
+        "x-codexnest-audio-duration-ms": "1000",
+      },
+      payload: Buffer.from("open-audio-legacy-empty"),
+    });
+    expect(legacyVoiceRes.statusCode).toBe(202);
+    const legacyJobId = legacyVoiceRes.json().id as string;
+    expect(engine.data.voice?.[legacyJobId]?.draftUpdatedAt).toBe(654321);
+    await vi.waitFor(() => expect(engine.data.voice?.[legacyJobId]?.applied).toBe(true));
+    expect(sendSpy).toHaveBeenCalledTimes(1);
+    expect(engine.thread(thread.id).draft).toBeNull();
   });
 });

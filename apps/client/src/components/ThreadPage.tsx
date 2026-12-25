@@ -3812,6 +3812,15 @@ export function ThreadPage({
         void deleteLocalDraft(api.settings, threadId).catch(() => undefined);
         return;
       }
+      if (
+        localDraft &&
+        !composerDraftHasContent(localDraft.value) &&
+        (!detailDraft || !composerDraftHasContent(detailDraft)) &&
+        localAnnotations.length === 0
+      ) {
+        void deleteLocalDraft(api.settings, threadId).catch(() => undefined);
+        return;
+      }
       if (!localDraft || localDraft.updatedAt <= (detailDraft?.updatedAt ?? 0)) return;
       replaceComposerDraft(mergeLegacyAnnotations(localDraft.value), "immediate");
     });

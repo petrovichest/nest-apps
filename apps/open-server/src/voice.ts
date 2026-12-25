@@ -18,7 +18,7 @@ import {
   type UpdateTranscriptionSettingsRequest,
   type VoiceTranscriptionJob,
 } from "@codexnest/protocol";
-import { AppError, blankDraft, type Engine, type StoredThread } from "./engine";
+import { AppError, blankDraft, draftHasContent, type Engine, type StoredThread } from "./engine";
 
 export const MAX_TRANSCRIPTION_BYTES = 24 * 1024 * 1024;
 export const MAX_RECORDING_SECONDS = 300;
@@ -647,7 +647,9 @@ export class OpenVoiceJobs {
             if (this.closed) throw new AppError("unavailable", "Voice processing is stopping", 503);
             const thread = this.engine.data.threads[threadId];
             if (!thread) throw new AppError("not_found", "Session not found", 404);
-            if ((thread.draft?.updatedAt ?? null) !== revision)
+            const currentRevision = thread.draft?.updatedAt ?? null;
+            const emptyDraftCompatible = !draftHasContent(thread.draft) && revision === null;
+            if (currentRevision !== revision && !emptyDraftCompatible)
               throw new AppError(
                 "draft_conflict",
                 "Draft changed before the recording upload",
@@ -655,6 +657,7 @@ export class OpenVoiceJobs {
               );
             if (selectionEnd > (thread.draft?.input.length ?? 0))
               throw new AppError("invalid_request", "Voice selection is outside the draft");
+            record.draftUpdatedAt = currentRevision;
             let bytes = audio.length;
             for (const value of Object.values(voiceMap)) {
               if (value.cancelled || value.applied) continue;

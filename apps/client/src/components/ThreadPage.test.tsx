@@ -4937,6 +4937,27 @@ describe("Activity", () => {
     expect(screen.getByDisplayValue("Черновик без истории")).toBeInTheDocument();
   });
 
+  it.each([
+    ["null detailDraft", null],
+    [
+      "empty server detailDraft",
+      { input: "", images: [], annotations: [], goalMode: false, updatedAt: 10 },
+    ],
+  ])(
+    "deletes an empty localDraft without sending PUT /draft when opening a thread with %s",
+    async (_label, serverDraft) => {
+      const api = threadApi();
+      mockThreadConnection(api, summary, { draft: serverDraft });
+      loadLocalDraft.mockResolvedValue({
+        value: { input: "", images: [], annotations: [], goalMode: false },
+        updatedAt: 50,
+      });
+      renderThread();
+      await waitFor(() => expect(deleteLocalDraft).toHaveBeenCalledWith(api.settings, "thread"));
+      expect(api.updateThreadDraft).not.toHaveBeenCalled();
+    },
+  );
+
   it("shows a preserved failed message with a copy action instead of only a sending spinner", () => {
     mockThreadConnection(threadApi(), summary, {
       queuedMessages: [

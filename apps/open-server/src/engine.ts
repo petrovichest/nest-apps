@@ -4,6 +4,7 @@ import { EventEmitter } from "node:events";
 import { realpath, stat } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { isDeepStrictEqual } from "node:util";
 import type {
   AppCapabilities,
   AppSnapshot,
@@ -100,6 +101,49 @@ export const blankDraft = (): ThreadDraft => ({
   goalMode: false,
   updatedAt: Date.now(),
 });
+
+type DraftContent = Pick<
+  ThreadDraft,
+  "input" | "images" | "files" | "pasteBlocks" | "inlinePastes" | "goalMode" | "annotations"
+>;
+
+export function draftHasContent(value: DraftContent | null | undefined): boolean {
+  if (!value) return false;
+  return (
+    value.input !== "" ||
+    value.images.length > 0 ||
+    (value.files?.length ?? 0) > 0 ||
+    (value.pasteBlocks?.length ?? 0) > 0 ||
+    (value.inlinePastes?.length ?? 0) > 0 ||
+    Boolean(value.goalMode) ||
+    value.annotations.length > 0
+  );
+}
+
+export function sameDraftContent(
+  left: DraftContent | null | undefined,
+  right: DraftContent | null | undefined,
+): boolean {
+  if (!left || !right) return !draftHasContent(left) && !draftHasContent(right);
+  return isDeepStrictEqual(
+    {
+      input: left.input,
+      ...pastedText(left),
+      images: left.images,
+      files: left.files ?? [],
+      goalMode: Boolean(left.goalMode),
+      annotations: left.annotations,
+    },
+    {
+      input: right.input,
+      ...pastedText(right),
+      images: right.images,
+      files: right.files ?? [],
+      goalMode: Boolean(right.goalMode),
+      annotations: right.annotations,
+    },
+  );
+}
 
 // This backend stage is not release-qualified. These are implemented capabilities, not a parity claim.
 export const capabilities: AppCapabilities = {
@@ -1638,8 +1682,12 @@ export class Engine extends EventEmitter {
         message,
       };
       thread.queue.push(message);
-      if (input.draftUpdatedAt !== undefined && input.draftUpdatedAt === thread.draft?.updatedAt)
-        thread.draft = blankDraft();
+      if (
+        thread.draft &&
+        ((input.draftUpdatedAt !== undefined && input.draftUpdatedAt === thread.draft.updatedAt) ||
+          !draftHasContent(thread.draft))
+      )
+        thread.draft = null;
       if (
         input.projectDraft &&
         input.projectDraft.projectId === thread.summary.projectId &&
