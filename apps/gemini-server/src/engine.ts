@@ -152,13 +152,22 @@ import {
   spawnRootWorkingAcp,
 } from "./root-working-acp";
 import {
+  chooseFastGeminiModel,
+  chooseTitleModel,
+  classifyHelperError,
+  extractTitleFromOutput,
   geminiReplyCheck,
   geminiTitleGenerator,
   messageTitleText,
   runOneShotAcpPrompt,
-  type ReplyCheck,
-  type TitleGenerator,
+  runOneShotAcpPromptDetailed,
+  sessionTitlePrompt,
+  TitleHelperError,
+  WarmAcpHelperPool,
   type GeminiPrompt,
+  type ReplyCheck,
+  type TitleDiagnosticEvent,
+  type TitleGenerator,
 } from "./title";
 import {
   computeTurnWatermark,
@@ -173,6 +182,10 @@ import type { StoredVoice, VoiceSettings, VoiceTimingSample } from "./voice";
 const RATE_LIMITS_POLL_MS = 300_000;
 const MODELS_POLL_MS = 30 * 60_000;
 const TRANSCRIPT_POLL_MS = 1_500;
+const DEFAULT_TITLE_RETRY_DELAYS_MS = [1_000, 2_500, 5_000, 10_000];
+const DEFAULT_ORDINARY_TITLE_RETRY_DELAYS_MS = [1_500, 4_000];
+const MAX_CONCURRENT_READONLY_TITLES = 3;
+const TITLE_PROMPT_TIMEOUT_MS = 20_000;
 const TRANSCRIPT_WATCH_DEFAULT_MS = 15 * 60_000;
 const TRANSCRIPT_WATCH_BACKGROUND_MS = 60 * 60_000;
 const BACKGROUND_FOLLOW_UP_DELAYS_MS = [15_000, 30_000, 60_000];
@@ -428,6 +441,14 @@ export function text(value: any, name = "input", limit = 200_000): string {
 
 export interface EngineOptions {
   generateTitle?: TitleGenerator;
+  generateTitleReadOnly?: (
+    prompt: string,
+    model?: string,
+    signal?: AbortSignal,
+    accountId?: string,
+  ) => Promise<string | null>;
+  titleRetryDelaysMs?: number[];
+  titleHelperIdleMs?: number;
   checkReply?: ReplyCheck;
   readRateLimits?: () => Promise<CodexRateLimitsResponse>;
   pollRateLimits?: boolean;
@@ -598,13 +619,44 @@ export class Engine extends EventEmitter {
   private rootQuotaWaiters = new Set<string>();
   private pendingTitles = new Map<
     string,
-    { titleText: string; model?: string; accountId?: string }
+    {
+      titleText: string;
+      model?: string;
+      accountId?: string;
+      readOnlyAttempts: number;
+      ordinaryAttempts: number;
+      awaitingOrdinaryFallback: boolean;
+      retryTimer?: NodeJS.Timeout;
+    }
   >();
   private activeTitleGeneration?: {
+    threadId: string;
     accountId?: string;
     controller: AbortController;
+    preempted: boolean;
     done: Promise<void>;
   };
+  private activeReadOnlyTitles = new Map<
+    string,
+    {
+      threadId: string;
+      accountId?: string;
+      controller: AbortController;
+      preempted: boolean;
+      done: Promise<void>;
+    }
+  >();
+  private readonly hasCustomGenerateTitle: boolean;
+  private readonly customTitleRetryDelaysProvided: boolean;
+  private readonly generateTitleReadOnly?: (
+    prompt: string,
+    model?: string,
+    signal?: AbortSignal,
+    accountId?: string,
+  ) => Promise<string | null>;
+  private readonly useBuiltInTitleRunner: boolean;
+  private readonly titleHelperPool: WarmAcpHelperPool;
+  private readonly titleRetryDelaysMs: number[];
   private flushingTitles = false;
   private flushTitlesAgain = false;
   private changingConnection = false;
@@ -751,19 +803,40 @@ export class Engine extends EventEmitter {
       this.onAccountsChanged(status);
     });
     this.attachments = new AttachmentStore(join(config.stateDir, "attachments"));
+    this.customTitleRetryDelaysProvided = options.titleRetryDelaysMs !== undefined;
+    this.titleRetryDelaysMs = options.titleRetryDelaysMs
+      ? [...options.titleRetryDelaysMs]
+      : [...DEFAULT_TITLE_RETRY_DELAYS_MS];
+    this.hasCustomGenerateTitle = Boolean(options.generateTitle);
+    this.generateTitleReadOnly = options.generateTitleReadOnly;
+    this.useBuiltInTitleRunner =
+      !isTestFake && !options.generateTitle && !options.generateTitleReadOnly;
+    this.titleHelperPool = new WarmAcpHelperPool({
+      inspectKey: (accountId) => this.accounts.readOnlySnapshotKey(accountId),
+      openConnection: (accountId) =>
+        this.accounts.openReadOnlyConnection(accountId, { prefix: "title-readonly-" }),
+      idleMs: options.titleHelperIdleMs,
+    });
     const runPrompt = (prompt: GeminiPrompt) => this.runPrompt(prompt);
     this.generateTitle =
       options.generateTitle ?? (isTestFake ? undefined : geminiTitleGenerator(runPrompt));
     this.checkReply = options.checkReply ?? (isTestFake ? undefined : geminiReplyCheck(runPrompt));
   }
 
-  private chooseWarmupModel(): string {
-    const flash = this.data.models.find(
-      (model) => /gemini/i.test(model.id) && /flash/i.test(model.id),
-    );
-    if (flash) return flash.id;
-    const gemini = this.data.models.find((model) => /gemini/i.test(model.id));
-    return gemini?.id ?? "gemini-3.8-flash";
+  private chooseWarmupModel(): string | undefined {
+    return chooseFastGeminiModel(this.data.models, { allowNonFlashFallback: true });
+  }
+
+  private chooseTitleModel(): string | undefined {
+    return chooseTitleModel(this.data.models, this.data.taskDefaults.titleModel);
+  }
+
+  private hasTitleGenerator(): boolean {
+    return Boolean(this.generateTitle || this.generateTitleReadOnly || this.useBuiltInTitleRunner);
+  }
+
+  private canRunReadOnlyTitle(): boolean {
+    return Boolean(this.generateTitleReadOnly || this.useBuiltInTitleRunner);
   }
 
   private onAccountsChanged(status: GeminiAccountsStatus): void {
@@ -843,7 +916,7 @@ export class Engine extends EventEmitter {
       ) {
         this.pollModels();
       }
-      if (this.config.rootWorkingAcp && !this.isDrainingPaused && this.pendingTitles.size) {
+      if (!this.isDrainingPaused && this.pendingTitles.size) {
         void this.flushPendingTitles();
       }
     }
@@ -949,8 +1022,11 @@ export class Engine extends EventEmitter {
     }
   }
 
-  runPrompt(prompt: GeminiPrompt): Promise<string> {
-    return this.withNativeConnection(({ native, env }) => runOneShotAcpPrompt(native, env, prompt));
+  runPrompt(prompt: GeminiPrompt, accountId?: string): Promise<string> {
+    return this.withNativeConnection(
+      ({ native, env }) => runOneShotAcpPrompt(native, env, prompt),
+      accountId,
+    );
   }
 
   async chooseWorkerModel(prompt: string): Promise<string> {
@@ -1434,7 +1510,7 @@ export class Engine extends EventEmitter {
     if (patch.title !== undefined) {
       summary.title = text(patch.title, "title", 200);
       thread.customTitle = true;
-      this.pendingTitles.delete(id);
+      this.cancelPendingTitle(id);
     }
     if (typeof patch.pinned === "boolean") summary.pinned = patch.pinned;
     if (typeof patch.archived === "boolean") summary.archived = patch.archived;
@@ -1442,7 +1518,7 @@ export class Engine extends EventEmitter {
       this.transcriptWatches.delete(id);
       this.backgroundTurnIds.delete(id);
       this.rootQuotaWaiters.delete(id);
-      this.pendingTitles.delete(id);
+      this.cancelPendingTitle(id);
       const pendingDispatch = this.backgroundDispatches.get(id);
       if (pendingDispatch) pendingDispatch.cancelled = true;
       if (
@@ -2353,6 +2429,10 @@ export class Engine extends EventEmitter {
     return this.accounts.currentAccount()?.id ?? accountId;
   }
 
+  private emitTitleDiagnostic(event: TitleDiagnosticEvent): void {
+    this.emit("titleDiagnostic", event);
+  }
+
   private isRootTitleBlocked(accountId?: string): boolean {
     if (!this.config.rootWorkingAcp) return false;
     if (this.loading.size || this.clientStarts.size || this.changingConnection) return true;
@@ -2365,17 +2445,69 @@ export class Engine extends EventEmitter {
     );
   }
 
-  private async preemptActiveTitleGeneration(accountId?: string): Promise<void> {
+  private cancelPendingTitle(id: string): void {
+    const pending = this.pendingTitles.get(id);
+    if (pending?.retryTimer) {
+      clearTimeout(pending.retryTimer);
+      pending.retryTimer = undefined;
+    }
+    this.pendingTitles.delete(id);
+    const activeRo = this.activeReadOnlyTitles.get(id);
+    if (activeRo) {
+      activeRo.controller.abort();
+    }
+    if (this.activeTitleGeneration?.threadId === id) {
+      this.activeTitleGeneration.controller.abort();
+    }
+  }
+
+  private clearPendingTitleTimer(id: string): void {
+    const pending = this.pendingTitles.get(id);
+    if (pending?.retryTimer) {
+      clearTimeout(pending.retryTimer);
+      pending.retryTimer = undefined;
+    }
+  }
+
+  private async preemptActiveTitleGeneration(
+    accountId?: string,
+    options: { includeReadOnly?: boolean } = {},
+  ): Promise<void> {
+    const tasks: Promise<void>[] = [];
     const active = this.activeTitleGeneration;
-    if (!active) return;
-    if (accountId && active.accountId && active.accountId !== accountId) return;
-    active.controller.abort();
-    await active.done.catch(() => undefined);
+    if (active && (!accountId || !active.accountId || active.accountId === accountId)) {
+      active.preempted = true;
+      active.controller.abort();
+      tasks.push(active.done.catch(() => undefined));
+    }
+    if (options.includeReadOnly) {
+      for (const ro of this.activeReadOnlyTitles.values()) {
+        if (!accountId || !ro.accountId || ro.accountId === accountId) {
+          ro.preempted = true;
+          ro.controller.abort();
+          tasks.push(ro.done.catch(() => undefined));
+        }
+      }
+    }
+    if (tasks.length) {
+      await Promise.all(tasks);
+    }
+    if (options.includeReadOnly) {
+      await this.titleHelperPool.invalidate(accountId);
+    }
   }
 
   private async applyGeneratedTitle(id: string, generated: string | null): Promise<void> {
     const current = this.data.threads[id];
-    if (!generated || !current || current.customTitle || current.generatedTitle) return;
+    if (
+      !generated ||
+      !current ||
+      current.customTitle ||
+      current.generatedTitle ||
+      current.detail.summary.archived
+    ) {
+      return;
+    }
     current.detail.summary.title = generated;
     current.generatedTitle = true;
     await this.saveThread(id);
@@ -2388,30 +2520,383 @@ export class Engine extends EventEmitter {
     model: string | undefined,
     accountId: string | undefined,
   ) {
-    if (!this.generateTitle) return;
-    if (this.config.rootWorkingAcp) {
-      this.pendingTitles.set(id, { titleText, model, accountId });
-      if (!this.isRootTitleBlocked(accountId)) void this.flushPendingTitles();
-      return;
+    if (!this.hasTitleGenerator()) return;
+    this.clearPendingTitleTimer(id);
+    this.pendingTitles.set(id, {
+      titleText,
+      model,
+      accountId,
+      readOnlyAttempts: 0,
+      ordinaryAttempts: 0,
+      awaitingOrdinaryFallback: !this.canRunReadOnlyTitle(),
+    });
+    void this.flushPendingTitles();
+  }
+
+  private scheduleTitleRetry(
+    id: string,
+    pending: {
+      retryTimer?: NodeJS.Timeout;
+    },
+    delayMs: number,
+  ): void {
+    if (pending.retryTimer) clearTimeout(pending.retryTimer);
+    pending.retryTimer = setTimeout(() => {
+      pending.retryTimer = undefined;
+      if (this.closing || !this.pendingTitles.has(id)) return;
+      void this.flushPendingTitles();
+    }, delayMs);
+    pending.retryTimer.unref?.();
+  }
+
+  private startReadOnlyTitleTask(
+    id: string,
+    pending: {
+      titleText: string;
+      model?: string;
+      accountId?: string;
+      readOnlyAttempts: number;
+      ordinaryAttempts: number;
+      awaitingOrdinaryFallback: boolean;
+      retryTimer?: NodeJS.Timeout;
+    },
+    targetId: string | undefined,
+  ): void {
+    const controller = new AbortController();
+    const active = {
+      threadId: id,
+      accountId: targetId,
+      controller,
+      preempted: false,
+      done: Promise.resolve(),
+    };
+    active.done = (async () => {
+      const startedAt = performance.now();
+      const attempt = pending.readOnlyAttempts + 1;
+      const model = pending.model ?? this.chooseTitleModel();
+      let resolvedModel: string | null = model ?? null;
+      let resolvedEffort: string | null = null;
+      let warmReused = false;
+      try {
+        let title: string;
+        if (this.generateTitleReadOnly) {
+          const raw = await this.generateTitleReadOnly(
+            pending.titleText,
+            model,
+            controller.signal,
+            targetId,
+          );
+          if (!raw) {
+            throw new TitleHelperError("generator", "empty_output", true, false);
+          }
+          title = extractTitleFromOutput(raw);
+        } else {
+          const result = await this.titleHelperPool.runPrompt(targetId, {
+            prompt: sessionTitlePrompt(pending.titleText),
+            ...(model ? { model } : {}),
+            timeoutMs: TITLE_PROMPT_TIMEOUT_MS,
+            signal: controller.signal,
+          });
+          resolvedModel = result.model ?? resolvedModel;
+          resolvedEffort = result.effort;
+          warmReused = result.warmReused;
+          title = extractTitleFromOutput(result.output);
+        }
+
+        if (this.closing || !this.pendingTitles.has(id)) return;
+        this.clearPendingTitleTimer(id);
+        this.pendingTitles.delete(id);
+        this.emitTitleDiagnostic({
+          event: "title_generation",
+          outcome: "succeeded",
+          mode: "readonly",
+          threadId: id,
+          accountId: targetId ?? null,
+          stage: "prompt",
+          reason: "ok",
+          attempt,
+          durationMs: Math.round(performance.now() - startedAt),
+          model: resolvedModel,
+          effort: resolvedEffort,
+          warmReused,
+        });
+        await this.applyGeneratedTitle(id, title).catch(() => undefined);
+      } catch (error) {
+        if (this.closing || !this.pendingTitles.has(id) || active.preempted) return;
+        const classified = classifyHelperError("generator", error, controller.signal);
+        if (classified.invalidateHelper) {
+          void this.titleHelperPool.invalidate(targetId);
+        }
+        if (classified.reason === "aborted") return;
+        const durationMs = Math.round(performance.now() - startedAt);
+        const isSnapshotOrAuth =
+          classified.reason === "missing_snapshot" ||
+          classified.reason === "expired_snapshot" ||
+          classified.reason === "auth_error";
+
+        // When no root client is blocking the account and the read-only snapshot is missing or
+        // expired, fall back straight to the ordinary unprivileged connection which can refresh OAuth.
+        if (isSnapshotOrAuth && this.generateTitle && !this.isRootTitleBlocked(targetId)) {
+          pending.readOnlyAttempts++;
+          pending.awaitingOrdinaryFallback = true;
+          this.emitTitleDiagnostic({
+            event: "title_generation",
+            outcome: "deferred_fallback",
+            mode: "readonly",
+            threadId: id,
+            accountId: targetId ?? null,
+            stage: classified.stage,
+            reason: classified.reason,
+            attempt,
+            durationMs,
+            model: resolvedModel,
+            effort: resolvedEffort,
+            warmReused,
+          });
+          return;
+        }
+
+        const retryDelayMs = classified.retryable
+          ? this.titleRetryDelaysMs[pending.readOnlyAttempts]
+          : undefined;
+        pending.readOnlyAttempts++;
+
+        if (retryDelayMs !== undefined) {
+          this.scheduleTitleRetry(id, pending, retryDelayMs);
+          this.emitTitleDiagnostic({
+            event: "title_generation",
+            outcome: "retry_scheduled",
+            mode: "readonly",
+            threadId: id,
+            accountId: targetId ?? null,
+            stage: classified.stage,
+            reason: classified.reason,
+            attempt,
+            durationMs,
+            model: resolvedModel,
+            effort: resolvedEffort,
+            warmReused,
+            retryDelayMs,
+          });
+          return;
+        }
+
+        const canFallbackToOrdinary =
+          Boolean(this.generateTitle) &&
+          classified.reason !== "quota_error" &&
+          classified.reason !== "closed" &&
+          classified.reason !== "no_account" &&
+          classified.reason !== "unauthenticated" &&
+          classified.reason !== "proxy_unconfigured";
+
+        if (canFallbackToOrdinary) {
+          pending.awaitingOrdinaryFallback = true;
+          this.emitTitleDiagnostic({
+            event: "title_generation",
+            outcome: "deferred_fallback",
+            mode: "readonly",
+            threadId: id,
+            accountId: targetId ?? null,
+            stage: classified.stage,
+            reason: classified.reason,
+            attempt,
+            durationMs,
+            model: resolvedModel,
+            effort: resolvedEffort,
+            warmReused,
+          });
+          return;
+        }
+
+        this.clearPendingTitleTimer(id);
+        this.pendingTitles.delete(id);
+        this.emitTitleDiagnostic({
+          event: "title_generation",
+          outcome: "failed",
+          mode: "readonly",
+          threadId: id,
+          accountId: targetId ?? null,
+          stage: classified.stage,
+          reason: classified.reason,
+          attempt,
+          durationMs,
+          model: resolvedModel,
+          effort: resolvedEffort,
+          warmReused,
+        });
+      } finally {
+        if (this.activeReadOnlyTitles.get(id) === active) {
+          this.activeReadOnlyTitles.delete(id);
+        }
+        if (!this.closing && this.pendingTitles.size) {
+          void this.flushPendingTitles();
+        }
+      }
+    })();
+    this.activeReadOnlyTitles.set(id, active);
+  }
+
+  private async runOrdinaryTitleAttempt(
+    id: string,
+    pending: {
+      titleText: string;
+      model?: string;
+      accountId?: string;
+      readOnlyAttempts: number;
+      ordinaryAttempts: number;
+      awaitingOrdinaryFallback: boolean;
+      retryTimer?: NodeJS.Timeout;
+    },
+    targetId: string | undefined,
+  ): Promise<boolean> {
+    if (!this.generateTitle) return false;
+    const controller = new AbortController();
+    const startedAt = performance.now();
+    const attempt = pending.ordinaryAttempts + 1;
+    const model = pending.model ?? this.chooseTitleModel();
+    let resolvedModel: string | null = model ?? null;
+    let resolvedEffort: string | null = null;
+    let generated: string | null = null;
+    let caughtError: unknown = null;
+    const run = (async () => {
+      try {
+        if (this.useBuiltInTitleRunner) {
+          const result = await this.withNativeConnection(
+            ({ native, env }) =>
+              runOneShotAcpPromptDetailed(native, env, {
+                prompt: sessionTitlePrompt(pending.titleText),
+                ...(model ? { model } : {}),
+                timeoutMs: TITLE_PROMPT_TIMEOUT_MS,
+                signal: controller.signal,
+              }),
+            targetId,
+          );
+          resolvedModel = result.model ?? resolvedModel;
+          resolvedEffort = result.effort;
+          generated = extractTitleFromOutput(result.output);
+        } else if (this.hasCustomGenerateTitle && !this.config.rootWorkingAcp) {
+          generated = await this.generateTitle!(pending.titleText, model);
+        } else {
+          generated = await this.generateTitle!(pending.titleText, model, controller.signal);
+        }
+      } catch (error) {
+        caughtError = error;
+        generated = null;
+      }
+    })();
+    const active = {
+      threadId: id,
+      accountId: targetId,
+      controller,
+      preempted: false,
+      done: run,
+    };
+    this.activeTitleGeneration = active;
+    try {
+      await run;
+    } finally {
+      if (this.activeTitleGeneration === active) this.activeTitleGeneration = undefined;
     }
-    void this.generateTitle(titleText, model)
-      .then((generated) => this.applyGeneratedTitle(id, generated))
-      .catch(() => undefined);
+    if (this.closing || !this.pendingTitles.has(id)) return false;
+    if (active.preempted || controller.signal.aborted) {
+      return false;
+    }
+    if (!generated && this.isRootTitleBlocked(targetId)) {
+      return false;
+    }
+    const durationMs = Math.round(performance.now() - startedAt);
+    if (generated) {
+      this.clearPendingTitleTimer(id);
+      this.pendingTitles.delete(id);
+      this.emitTitleDiagnostic({
+        event: "title_generation",
+        outcome: "succeeded",
+        mode: "ordinary",
+        threadId: id,
+        accountId: targetId ?? null,
+        stage: "prompt",
+        reason: "ok",
+        attempt,
+        durationMs,
+        model: resolvedModel,
+        effort: resolvedEffort,
+        warmReused: false,
+      });
+      await this.applyGeneratedTitle(id, generated).catch(() => undefined);
+      return true;
+    }
+
+    const classified =
+      caughtError !== null
+        ? classifyHelperError("generator", caughtError, controller.signal)
+        : new TitleHelperError("parse", "empty_output", true, false);
+    const ordinaryDelays =
+      this.customTitleRetryDelaysProvided || this.hasCustomGenerateTitle
+        ? this.titleRetryDelaysMs
+        : DEFAULT_ORDINARY_TITLE_RETRY_DELAYS_MS;
+    const retryDelayMs = classified.retryable
+      ? ordinaryDelays[pending.ordinaryAttempts]
+      : undefined;
+    pending.ordinaryAttempts++;
+
+    if (retryDelayMs !== undefined) {
+      this.scheduleTitleRetry(id, pending, retryDelayMs);
+      this.emitTitleDiagnostic({
+        event: "title_generation",
+        outcome: "retry_scheduled",
+        mode: "ordinary",
+        threadId: id,
+        accountId: targetId ?? null,
+        stage: classified.stage,
+        reason: classified.reason,
+        attempt,
+        durationMs,
+        model: resolvedModel,
+        effort: resolvedEffort,
+        warmReused: false,
+        retryDelayMs,
+      });
+      return true;
+    }
+
+    this.clearPendingTitleTimer(id);
+    this.pendingTitles.delete(id);
+    this.emitTitleDiagnostic({
+      event: "title_generation",
+      outcome: "failed",
+      mode: "ordinary",
+      threadId: id,
+      accountId: targetId ?? null,
+      stage: classified.stage,
+      reason: classified.reason,
+      attempt,
+      durationMs,
+      model: resolvedModel,
+      effort: resolvedEffort,
+      warmReused: false,
+    });
+    return true;
   }
 
   private async flushPendingTitles(): Promise<void> {
-    if (!this.generateTitle || this.closing || !this.pendingTitles.size) return;
+    if (
+      !this.hasTitleGenerator() ||
+      this.closing ||
+      this.isDrainingPaused ||
+      !this.pendingTitles.size
+    )
+      return;
     if (this.flushingTitles) {
       this.flushTitlesAgain = true;
       return;
     }
     this.flushingTitles = true;
-    let ranAny = false;
+    let ranOrdinary = false;
     try {
       do {
         this.flushTitlesAgain = false;
         for (const [id, pending] of [...this.pendingTitles]) {
-          if (this.closing) return;
+          if (this.closing || this.isDrainingPaused) return;
           const current = this.data.threads[id];
           if (
             !current ||
@@ -2419,46 +2904,45 @@ export class Engine extends EventEmitter {
             current.generatedTitle ||
             current.detail.summary.archived
           ) {
-            this.pendingTitles.delete(id);
+            this.cancelPendingTitle(id);
+            continue;
+          }
+          if (pending.retryTimer) continue;
+          if (this.activeReadOnlyTitles.has(id) || this.activeTitleGeneration?.threadId === id) {
             continue;
           }
           const targetId = this.titleTargetAccountId(pending.accountId);
-          if (this.isRootTitleBlocked(targetId)) continue;
-          ranAny = true;
-          const controller = new AbortController();
-          let generated: string | null = null;
-          const run = (async () => {
-            try {
-              generated = await this.generateTitle!(
-                pending.titleText,
-                pending.model,
-                controller.signal,
-              );
-            } catch {
-              generated = null;
+          if (this.changingConnection || (targetId && this.changingAccounts.has(targetId))) {
+            continue;
+          }
+
+          if (this.canRunReadOnlyTitle() && !pending.awaitingOrdinaryFallback) {
+            if (this.activeReadOnlyTitles.size < MAX_CONCURRENT_READONLY_TITLES) {
+              this.startReadOnlyTitleTask(id, pending, targetId);
             }
-          })();
-          const active = { accountId: targetId, controller, done: run };
-          this.activeTitleGeneration = active;
-          try {
-            await run;
-          } finally {
-            if (this.activeTitleGeneration === active) this.activeTitleGeneration = undefined;
+            continue;
           }
-          if (controller.signal.aborted) {
-            if (this.closing) return;
+
+          if (!this.generateTitle) continue;
+          if (this.isRootTitleBlocked(targetId)) continue;
+          if (this.activeTitleGeneration) continue;
+
+          const ran = await this.runOrdinaryTitleAttempt(id, pending, targetId);
+          ranOrdinary = ranOrdinary || ran;
+          if (this.closing) return;
+          if (!ran && this.isRootTitleBlocked(targetId)) {
             break;
           }
-          if (!generated && this.isRootTitleBlocked(targetId)) {
-            break;
-          }
-          this.pendingTitles.delete(id);
-          await this.applyGeneratedTitle(id, generated).catch(() => undefined);
         }
-      } while (this.flushTitlesAgain && !this.closing && this.pendingTitles.size);
+      } while (
+        this.flushTitlesAgain &&
+        !this.closing &&
+        !this.isDrainingPaused &&
+        this.pendingTitles.size
+      );
     } finally {
       this.flushingTitles = false;
-      if (ranAny && !this.closing) this.accounts.accountActivityChanged();
+      if (ranOrdinary && !this.closing) this.accounts.accountActivityChanged();
     }
   }
 
@@ -2475,7 +2959,7 @@ export class Engine extends EventEmitter {
     this.changingConnection = true;
     let changed = false;
     try {
-      await this.preemptActiveTitleGeneration();
+      await this.preemptActiveTitleGeneration(undefined, { includeReadOnly: true });
       await this.resetConnection();
       await this.accounts.disconnectAll();
       await Promise.all([
@@ -2488,7 +2972,7 @@ export class Engine extends EventEmitter {
     } finally {
       this.changingConnection = false;
       if (changed) this.pollAccount();
-      if (this.config.rootWorkingAcp && this.pendingTitles.size) void this.flushPendingTitles();
+      if (this.pendingTitles.size) void this.flushPendingTitles();
     }
   }
 
@@ -2508,12 +2992,12 @@ export class Engine extends EventEmitter {
     }
     this.changingAccounts.add(accountId);
     try {
-      await this.preemptActiveTitleGeneration(accountId);
+      await this.preemptActiveTitleGeneration(accountId, { includeReadOnly: true });
       await this.resetAccountClient(accountId);
       return await this.accounts.updateProxy(accountId, proxy);
     } finally {
       this.changingAccounts.delete(accountId);
-      if (this.config.rootWorkingAcp && this.pendingTitles.size) void this.flushPendingTitles();
+      if (this.pendingTitles.size) void this.flushPendingTitles();
     }
   }
 
@@ -2527,16 +3011,17 @@ export class Engine extends EventEmitter {
     }
     this.changingAccounts.add(accountId);
     try {
-      await this.preemptActiveTitleGeneration(accountId);
+      await this.preemptActiveTitleGeneration(accountId, { includeReadOnly: true });
       await this.resetAccountClient(accountId);
       return await commit();
     } finally {
       this.changingAccounts.delete(accountId);
-      if (this.config.rootWorkingAcp && this.pendingTitles.size) void this.flushPendingTitles();
+      if (this.pendingTitles.size) void this.flushPendingTitles();
     }
   }
 
   async removeAccount(accountId: string): Promise<GeminiAccountsStatus> {
+    await this.preemptActiveTitleGeneration(accountId, { includeReadOnly: true });
     const status = await this.accounts.remove(accountId);
     if (!this.isAccountBusy(accountId)) {
       await this.resetAccountClient(accountId);
@@ -4725,12 +5210,8 @@ export class Engine extends EventEmitter {
     }
     this.changed(id);
     const scheduleTitle = (ownerAccountId: string | undefined) => {
-      if (titleText && this.generateTitle && !options.isContinuation) {
-        const model =
-          this.data.taskDefaults.titleModel ??
-          thread.detail.summary.settings.model ??
-          this.data.taskDefaults.model;
-        this.scheduleTitleGeneration(id, titleText, model, ownerAccountId);
+      if (titleText && this.hasTitleGenerator() && !options.isContinuation) {
+        this.scheduleTitleGeneration(id, titleText, this.chooseTitleModel(), ownerAccountId);
       }
     };
     if (options.nonBlocking) {
@@ -7047,8 +7528,14 @@ export class Engine extends EventEmitter {
     this.closing = true;
     this.clearRootIdleTimer();
     for (const bg of this.backgroundDispatches.values()) bg.cancelled = true;
+    for (const pending of this.pendingTitles.values()) {
+      if (pending.retryTimer) clearTimeout(pending.retryTimer);
+    }
     this.pendingTitles.clear();
     this.activeTitleGeneration?.controller.abort();
+    for (const ro of this.activeReadOnlyTitles.values()) {
+      ro.controller.abort();
+    }
     if (this.commandWaitTimer) clearTimeout(this.commandWaitTimer);
     for (const id of [...this.backgroundFollowUps.keys()]) {
       this.discardBackgroundFollowUp(id, "interrupted");
@@ -7087,10 +7574,12 @@ export class Engine extends EventEmitter {
       ...this.accountFailureTasks,
       ...Array.from(this.backgroundDispatches.values(), (entry) => entry.promise),
       this.activeTitleGeneration?.done,
+      ...Array.from(this.activeReadOnlyTitles.values(), (entry) => entry.done),
       this.rateLimitsRequest,
       this.modelsRequest,
       this.autoFinishPromise,
     ]);
+    await this.titleHelperPool.close();
     await this.accounts.close();
     for (const entry of this.clients.values()) {
       if (!entry.runtime) await entry.connection.close().catch(() => undefined);

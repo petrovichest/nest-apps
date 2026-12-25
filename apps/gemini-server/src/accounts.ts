@@ -1,5 +1,5 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { access, mkdir, mkdtemp, open, readdir, readFile, rm, stat } from "node:fs/promises";
 import { dirname, join } from "node:path";
@@ -168,6 +168,35 @@ export type GeminiAccountProfile = {
   credentialPath: string | null;
   legacy?: boolean;
 };
+
+export type ReadOnlyAccountSnapshotKey = {
+  accountId: string;
+  fingerprint: string;
+  tokenFingerprint: string;
+  tokenExpiryMs: number | null;
+};
+
+export type ReadOnlyAccountConnection = ReadOnlyAccountSnapshotKey & {
+  native: NativeConfig;
+  env: NodeJS.ProcessEnv;
+  close: () => Promise<void>;
+};
+
+export type ReadOnlySnapshotFailureReason =
+  | "closed"
+  | "no_account"
+  | "unauthenticated"
+  | "proxy_unconfigured"
+  | "missing_snapshot"
+  | "expired_snapshot";
+
+export type ReadOnlySnapshotKeyResult =
+  | ({ ok: true } & ReadOnlyAccountSnapshotKey)
+  | { ok: false; reason: ReadOnlySnapshotFailureReason };
+
+export type ReadOnlyConnectionResult =
+  | { ok: true; connection: ReadOnlyAccountConnection }
+  | { ok: false; reason: ReadOnlySnapshotFailureReason | "config_changed" };
 
 export class GeminiAccountError extends Error {
   constructor(
@@ -652,6 +681,7 @@ export class GeminiAccounts extends EventEmitter {
   private logins = new Map<string, LoginSession>();
   private retired = new Map<string, SavedAccount>();
   private connections = new Map<string, Set<AccountNativeConnection>>();
+  private readOnlyConnections = new Set<() => Promise<void>>();
   private warmAttempts = new Map<string, { at: number; succeeded: boolean }>();
   private warmSchedule = new Map<string, { at: number; resetAt: number | null }>();
   private confirmedQuotaUntil = new Map<string, number>();
@@ -1670,17 +1700,139 @@ export class GeminiAccounts extends EventEmitter {
     return entry.promise;
   }
 
-  private async loadReadOnlyOAuthSnapshot(account: SavedAccount): Promise<StoredOAuthFile | null> {
+  private resolveSavedAccount(accountId?: string): SavedAccount | null {
+    return accountId
+      ? (this.registry.accounts.find((a) => a.id === accountId) ??
+          this.retired.get(accountId) ??
+          null)
+      : this.currentAccount();
+  }
+
+  private async inspectReadOnlyOAuthSnapshot(
+    account: SavedAccount,
+    expirySkewMs = READ_ONLY_USAGE_EXPIRY_SKEW_MS,
+  ): Promise<
+    | {
+        ok: true;
+        snapshot: StoredOAuthFile;
+        tokenFingerprint: string;
+        tokenExpiryMs: number | null;
+      }
+    | { ok: false; reason: "missing_snapshot" | "expired_snapshot" }
+  > {
     const credPath = account.credentialPath ?? nativeCredentialPath(this.config.nativeDir);
     const stored = await readStoredOAuthSnapshot(credPath);
-    if (!stored) return null;
+    if (!stored) return { ok: false, reason: "missing_snapshot" };
     const sanitized = sanitizeReadOnlyOAuthSnapshot(stored);
-    if (!sanitized) return null;
+    if (!sanitized) return { ok: false, reason: "missing_snapshot" };
+    const accessToken = sanitized.token?.access_token;
+    if (!accessToken) return { ok: false, reason: "missing_snapshot" };
     const expiryMs = parseTokenExpiryMs(sanitized.token);
-    if (expiryMs !== null && expiryMs <= this.now() + READ_ONLY_USAGE_EXPIRY_SKEW_MS) {
-      return null;
+    if (expiryMs !== null && expiryMs <= this.now() + expirySkewMs) {
+      return { ok: false, reason: "expired_snapshot" };
     }
-    return sanitized;
+    const tokenFingerprint = createHash("sha256").update(accessToken).digest("hex").slice(0, 16);
+    return { ok: true, snapshot: sanitized, tokenFingerprint, tokenExpiryMs: expiryMs };
+  }
+
+  private async loadReadOnlyOAuthSnapshot(account: SavedAccount): Promise<StoredOAuthFile | null> {
+    const result = await this.inspectReadOnlyOAuthSnapshot(account, READ_ONLY_USAGE_EXPIRY_SKEW_MS);
+    return result.ok ? result.snapshot : null;
+  }
+
+  async readOnlySnapshotKey(
+    accountId?: string,
+    expirySkewMs = READ_ONLY_USAGE_EXPIRY_SKEW_MS,
+  ): Promise<ReadOnlySnapshotKeyResult> {
+    await this.initialize();
+    if (this.closed) return { ok: false, reason: "closed" };
+    const account = this.resolveSavedAccount(accountId);
+    if (!account) return { ok: false, reason: "no_account" };
+    if (!account.proxyConfigured) return { ok: false, reason: "proxy_unconfigured" };
+    if (!account.authenticated) return { ok: false, reason: "unauthenticated" };
+    const inspected = await this.inspectReadOnlyOAuthSnapshot(account, expirySkewMs);
+    if (!inspected.ok) return inspected;
+    return {
+      ok: true,
+      accountId: account.id,
+      fingerprint: proxyFingerprint(account),
+      tokenFingerprint: inspected.tokenFingerprint,
+      tokenExpiryMs: inspected.tokenExpiryMs,
+    };
+  }
+
+  async openReadOnlyConnection(
+    accountId?: string,
+    options: { prefix?: string; expirySkewMs?: number } = {},
+  ): Promise<ReadOnlyConnectionResult> {
+    await this.initialize();
+    if (this.closed) return { ok: false, reason: "closed" };
+    const account = this.resolveSavedAccount(accountId);
+    if (!account) return { ok: false, reason: "no_account" };
+    if (!account.proxyConfigured) return { ok: false, reason: "proxy_unconfigured" };
+    if (!account.authenticated) return { ok: false, reason: "unauthenticated" };
+    const fingerprint = proxyFingerprint(account);
+    const inspected = await this.inspectReadOnlyOAuthSnapshot(
+      account,
+      options.expirySkewMs ?? READ_ONLY_USAGE_EXPIRY_SKEW_MS,
+    );
+    if (!inspected.ok) return inspected;
+
+    await mkdir(this.config.stateDir, { recursive: true, mode: 0o700 });
+    const tempNativeDir = await mkdtemp(
+      join(this.config.stateDir, options.prefix ?? "title-readonly-"),
+    );
+    let raw: Awaited<ReturnType<typeof nativeConnection>> | undefined;
+    try {
+      await writeJsonAtomic(nativeCredentialPath(tempNativeDir), inspected.snapshot);
+      raw = await nativeConnection(
+        account.proxy,
+        { agyBin: this.config.agyBin, nativeDir: tempNativeDir },
+        undefined,
+        {
+          isolateNetwork: false,
+          disableDbus: true,
+          routeMode: "google-only",
+        },
+      );
+      if (this.closed || proxyFingerprint(account) !== fingerprint) {
+        await raw.close().catch(() => undefined);
+        await rm(tempNativeDir, { recursive: true, force: true }).catch(() => undefined);
+        return { ok: false, reason: "config_changed" };
+      }
+    } catch (error) {
+      await raw?.close().catch(() => undefined);
+      await rm(tempNativeDir, { recursive: true, force: true }).catch(() => undefined);
+      throw error;
+    }
+
+    let closing: Promise<void> | undefined;
+    const close = () =>
+      (closing ??= (async () => {
+        this.readOnlyConnections.delete(close);
+        try {
+          await raw!.close().catch(() => undefined);
+        } finally {
+          await rm(tempNativeDir, { recursive: true, force: true }).catch(() => undefined);
+        }
+      })());
+    this.readOnlyConnections.add(close);
+    return {
+      ok: true,
+      connection: {
+        accountId: account.id,
+        fingerprint,
+        tokenFingerprint: inspected.tokenFingerprint,
+        tokenExpiryMs: inspected.tokenExpiryMs,
+        native: raw.native,
+        env: {
+          ...raw.env,
+          DBUS_SESSION_BUS_ADDRESS: "unix:path=/dev/null",
+          AGY_CLI_DISABLE_AUTO_UPDATE: "true",
+        },
+        close,
+      },
+    };
   }
 
   private async readUsageReadOnlyForAccount(
@@ -1879,7 +2031,7 @@ export class GeminiAccounts extends EventEmitter {
               if (!canProceed()) continue;
               await runOneShotAcpPrompt(conn.native, conn.env, {
                 prompt: "Reply with OK only. Do not use tools or change any files.",
-                model: this.options.warmupModel?.() ?? "gemini-3.8-flash",
+                model: this.options.warmupModel?.(),
                 timeoutMs: 30_000,
               });
             } finally {
@@ -3086,6 +3238,8 @@ export class GeminiAccounts extends EventEmitter {
       }
     }
     await this.disconnectAll();
+    await Promise.allSettled([...this.readOnlyConnections].map((close) => close()));
+    this.readOnlyConnections.clear();
     await Promise.allSettled([
       ...[...this.refreshes.values()].map((entry) => entry.promise),
       ...[...this.authVerifications.values()].map((entry) => entry.promise),

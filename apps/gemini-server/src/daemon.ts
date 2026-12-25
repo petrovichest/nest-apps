@@ -46,6 +46,7 @@ else {
 }
 engine.on("storageError", () => process.stderr.write("GeminiNest could not persist its state.\n"));
 engine.on("sendTiming", (event) => process.stderr.write(`${JSON.stringify(event)}\n`));
+engine.on("titleDiagnostic", (event) => process.stderr.write(`${JSON.stringify(event)}\n`));
 let stopping = false;
 const stop = async () => {
   if (stopping) return;
