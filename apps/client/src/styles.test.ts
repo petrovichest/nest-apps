@@ -537,5 +537,28 @@ describe("thought collapse and floating task anchor CSS", () => {
     expect(forcedBlock).toMatch(
       /button\.task-anchor:focus-visible[^{]*\{[^}]*outline-color:\s*Highlight;/,
     );
+    expect(forcedBlock).toMatch(
+      /\.thought-collapse-toggle:focus-visible[^{]*\{[^}]*outline-color:\s*Highlight;/,
+    );
+  });
+
+  it("does not line-clamp live thoughts and scopes focus-visible outline to the header toggle button", () => {
+    const liveClamp = chatRules.find(({ selector }) => selector === ".thought-collapse-live-clamp");
+    expect(liveClamp).toBeDefined();
+    expect(liveClamp!.body).not.toContain("-webkit-line-clamp");
+    expect(liveClamp!.body).toMatch(/\bmax-height:\s*40dvh;/);
+    expect(liveClamp!.body).toMatch(/\boverflow-y:\s*auto;/);
+    expect(liveClamp!.body).toMatch(/\boverscroll-behavior:\s*contain;/);
+
+    const cardFocus = chatRules.find(
+      ({ selector }) =>
+        selector ===
+        ".thread-workspace .timeline .thought-collapse:has(.thought-collapse-toggle:focus-visible)",
+    );
+    expect(cardFocus).toBeDefined();
+    expect(cardFocus!.body).not.toMatch(/\boutline\b/);
+    expect(chatCss).toMatch(
+      /\.thought-collapse-toggle\s*\{[\s\S]*?&:focus-visible\s*\{[^}]*outline:\s*2px solid var\(--color-lapis\);[^}]*outline-offset:\s*2px;/,
+    );
   });
 });

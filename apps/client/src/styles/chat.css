@@ -2884,8 +2884,6 @@ a.native-subagent-row:hover strong {
 
 .thread-workspace .timeline .thought-collapse:has(.thought-collapse-toggle:focus-visible) {
   box-shadow: var(--chat-shadow);
-  outline: 2px solid var(--color-lapis);
-  outline-offset: 2px;
 }
 
 .thread-workspace .timeline .thought-collapse:has(.thought-collapse-toggle:active) {
@@ -2915,6 +2913,11 @@ a.native-subagent-row:hover strong {
   &:is(:hover, :focus-visible, :active) {
     background: transparent;
     box-shadow: none;
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--color-lapis);
+    outline-offset: 2px;
   }
 }
 
@@ -2996,11 +2999,9 @@ a.native-subagent-row:hover strong {
 }
 
 .thought-collapse-live-clamp {
-  display: -webkit-box;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 4;
-  max-height: calc(var(--leading-copy) * 4em);
-  overflow: hidden;
+  max-height: 40dvh;
+  overflow-y: auto;
+  overscroll-behavior: contain;
   min-width: 0;
   overflow-wrap: anywhere;
 }
@@ -3274,7 +3275,7 @@ a.native-subagent-row:hover strong {
     outline: 1px solid CanvasText;
   }
 
-  .thread-workspace .timeline .thought-collapse:has(.thought-collapse-toggle:focus-visible),
+  .thread-workspace .timeline .thought-collapse .thought-collapse-toggle:focus-visible,
   .thread-workspace:not(.pending-fork-workspace) button.task-anchor:focus-visible,
   .thread-workspace .message.userMessage[tabindex="-1"]:focus-visible > .message-body {
     outline-color: Highlight;

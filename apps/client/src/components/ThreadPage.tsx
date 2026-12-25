@@ -4338,7 +4338,11 @@ export function ThreadPage({
                   Boolean(item.text.trim()),
               )
           : undefined;
-        statusText = latestThought ? plainPreviewText(latestThought.text) || null : null;
+        statusText = latestThought
+          ? plainPreviewText(latestThoughtBlock(latestThought.text)) ||
+            plainPreviewText(latestThought.text) ||
+            null
+          : null;
       }
       statusText ||= t("Codex работает");
     }
@@ -10724,6 +10728,67 @@ function responseSurfaceRows(entries: TurnEntry[]): Array<[number, number]> {
   return rows;
 }
 
+function isThoughtHeadingBlock(block: string): boolean {
+  if (block.includes("\n")) return false;
+  const trimmed = block.trim();
+  if (!trimmed || trimmed.length > 120) return false;
+  return (
+    /^#{1,6}\s+\S/.test(trimmed) ||
+    /^\*\*[^*\n]+\*\*:?$/.test(trimmed) ||
+    /^__[^_\n]+__:?$/.test(trimmed)
+  );
+}
+
+export function latestThoughtBlock(text: string): string {
+  const lines = text.split(/\r?\n/);
+  const blocks: string[] = [];
+  let current: string[] = [];
+  let fenceChar: "`" | "~" | null = null;
+  let fenceLength = 0;
+
+  const flush = () => {
+    while (current.length > 0 && current[0]!.trim() === "") current.shift();
+    while (current.length > 0 && current[current.length - 1]!.trim() === "") current.pop();
+    if (current.length > 0) {
+      blocks.push(current.join("\n"));
+    }
+    current = [];
+  };
+
+  for (const line of lines) {
+    if (fenceChar === null) {
+      if (line.trim() === "") {
+        flush();
+        continue;
+      }
+      const openFence = /^\s{0,3}(`{3,}|~{3,})/.exec(line);
+      if (openFence) {
+        fenceChar = openFence[1]![0] as "`" | "~";
+        fenceLength = openFence[1]!.length;
+      }
+      current.push(line);
+    } else {
+      current.push(line);
+      const closeFence = /^\s{0,3}(`{3,}|~{3,})\s*$/.exec(line);
+      if (closeFence && closeFence[1]![0] === fenceChar && closeFence[1]!.length >= fenceLength) {
+        fenceChar = null;
+        fenceLength = 0;
+      }
+    }
+  }
+  flush();
+
+  if (!blocks.length) return "";
+  const last = blocks[blocks.length - 1]!;
+  if (blocks.length >= 2) {
+    const previous = blocks[blocks.length - 2]!;
+    if (isThoughtHeadingBlock(previous) && !isThoughtHeadingBlock(last)) {
+      return `${previous}\n\n${last}`;
+    }
+  }
+  return last;
+}
+
 function plainPreviewText(text: string): string {
   return text
     .replace(/```[\s\S]*?```/g, " ")
@@ -10843,7 +10908,8 @@ function ThoughtCollapseBlock({
   const latest = items[count - 1];
   if (!latest) return null;
   const compact = !live && !expanded;
-  const latestPreview = plainPreviewText(latest.text);
+  const liveBlockText = latestThoughtBlock(latest.text);
+  const latestPreview = plainPreviewText(liveBlockText) || plainPreviewText(latest.text);
   const metaLabel =
     live && !expanded ? t("шаг {{count}}", { count }) : thoughtStepsLabel(count, language, t);
 
@@ -10884,7 +10950,7 @@ function ThoughtCollapseBlock({
         <div className="thought-collapse-live-body" id={bodyId}>
           <div className="thought-collapse-live-clamp">
             <MarkdownContent
-              text={latest.text}
+              text={liveBlockText || latest.text}
               cwd={cwd}
               onDownload={onDownload}
               onOpenArtifact={onOpenArtifact}

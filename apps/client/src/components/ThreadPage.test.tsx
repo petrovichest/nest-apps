@@ -36,6 +36,7 @@ import {
   applySessionSettingsPatch,
   formatMessageTime,
   initialSessionSettings,
+  latestThoughtBlock,
   resolveEndpointOnModelChange,
 } from "./ThreadPage";
 
@@ -12787,6 +12788,238 @@ describe("thought collapse block", () => {
     expect(toggles[1]!.querySelector(".working-text")).toHaveTextContent("Ход мыслей");
     expect(toggles[1]!).toHaveTextContent("шаг 1");
     expect(screen.getByText("Перепроверяю ветку после уточнения")).toBeInTheDocument();
+  });
+
+  it("replaces paragraphs in place within one streaming reasoning item, keeps full text on expand, and uses latest paragraph in compact preview and TaskAnchor", () => {
+    const api = threadApi();
+    const startedAt = Date.now() - 10_000;
+    const activeSummary: ThreadSummary = {
+      ...summary,
+      state: "running",
+      currentTurnId: "turn-multi-para",
+    };
+    const userMsg: ActivityItem = {
+      type: "userMessage",
+      id: "u-multi-para",
+      status: "completed",
+      text: "Проанализируй архитектуру и проверь edge cases",
+      images: [],
+      timestamp: startedAt,
+      phase: null,
+    };
+    const conn = mockThreadConnection(api, activeSummary, {
+      turns: [
+        {
+          id: "turn-multi-para",
+          status: "inProgress",
+          startedAt,
+          completedAt: null,
+          durationMs: null,
+          progress: { ...progress(), startedAt, explanation: null },
+          items: [
+            userMsg,
+            {
+              type: "reasoning",
+              id: "r-stream",
+              status: "inProgress",
+              text: "Первый абзац: открываю ThreadPage и проверяю разметку.",
+              images: [],
+              timestamp: startedAt + 100,
+              phase: null,
+            },
+          ],
+        },
+      ],
+    });
+
+    const view = renderThread();
+    expect(
+      screen.getByText("Первый абзац: открываю ThreadPage и проверяю разметку."),
+    ).toBeInTheDocument();
+
+    // Trailing blank lines while model starts next paragraph must NOT clear the live box.
+    conn.state.details.thread = {
+      ...conn.state.details.thread,
+      turns: [
+        {
+          ...conn.state.details.thread.turns[0]!,
+          items: [
+            userMsg,
+            {
+              type: "reasoning",
+              id: "r-stream",
+              status: "inProgress",
+              text: "Первый абзац: открываю ThreadPage и проверяю разметку.\n\n",
+              images: [],
+              timestamp: startedAt + 200,
+              phase: null,
+            },
+          ],
+        },
+      ],
+    };
+    view.rerender(threadRoute());
+    expect(
+      screen.getByText("Первый абзац: открываю ThreadPage и проверяю разметку."),
+    ).toBeInTheDocument();
+
+    // Paragraph 2 streams in: live box replaces paragraph 1 with full paragraph 2.
+    const twoParagraphs =
+      "Первый абзац: открываю ThreadPage и проверяю разметку.\n\n" +
+      "Второй абзац: нашёл обрезку line-clamp и заменяю вывод на поабзацный рендер целиком.";
+    conn.state.details.thread = {
+      ...conn.state.details.thread,
+      turns: [
+        {
+          ...conn.state.details.thread.turns[0]!,
+          items: [
+            userMsg,
+            {
+              type: "reasoning",
+              id: "r-stream",
+              status: "inProgress",
+              text: twoParagraphs,
+              images: [],
+              timestamp: startedAt + 300,
+              phase: null,
+            },
+          ],
+        },
+      ],
+    };
+    view.rerender(threadRoute());
+    expect(
+      screen.queryByText("Первый абзац: открываю ThreadPage и проверяю разметку."),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.getByText(
+        "Второй абзац: нашёл обрезку line-clamp и заменяю вывод на поабзацный рендер целиком.",
+      ),
+    ).toBeInTheDocument();
+
+    // Scroll user message above header -> TaskAnchor live status uses the latest paragraph, not the first.
+    const scroller = view.container.querySelector(".conversation-scroll") as HTMLDivElement;
+    const header = view.container.querySelector(".workspace-header") as HTMLElement;
+    const userArticle = view.container.querySelector(
+      'article[data-message-id="u-multi-para"]',
+    ) as HTMLElement;
+    vi.spyOn(scroller, "getBoundingClientRect").mockReturnValue({
+      top: 0,
+      bottom: 600,
+      left: 0,
+      right: 880,
+      width: 880,
+      height: 600,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    });
+    vi.spyOn(header, "getBoundingClientRect").mockReturnValue({
+      top: 8,
+      bottom: 52,
+      left: 20,
+      right: 860,
+      width: 840,
+      height: 44,
+      x: 20,
+      y: 8,
+      toJSON: () => ({}),
+    });
+    vi.spyOn(userArticle, "getBoundingClientRect").mockReturnValue({
+      top: -120,
+      bottom: -40,
+      left: 28,
+      right: 600,
+      width: 572,
+      height: 80,
+      x: 28,
+      y: -120,
+      toJSON: () => ({}),
+    });
+    fireEvent.scroll(scroller);
+    const anchor = view.container.querySelector("button.task-anchor") as HTMLButtonElement;
+    expect(anchor).not.toBeNull();
+    expect(anchor).toHaveTextContent(
+      "Второй абзац: нашёл обрезку line-clamp и заменяю вывод на поабзацный рендер целиком.",
+    );
+    expect(anchor.textContent).not.toContain("Первый абзац");
+
+    // Clicking the header expands all paragraphs in full.
+    const toggle = screen.getByRole("button", { name: /Ход мыслей/ });
+    const thoughtCard = toggle.closest("article") as HTMLElement;
+    fireEvent.click(toggle);
+    expect(
+      within(thoughtCard).getByText("Первый абзац: открываю ThreadPage и проверяю разметку."),
+    ).toBeInTheDocument();
+    expect(
+      within(thoughtCard).getByText(
+        "Второй абзац: нашёл обрезку line-clamp и заменяю вывод на поабзацный рендер целиком.",
+      ),
+    ).toBeInTheDocument();
+
+    // Collapse and complete turn -> compact single-line summary preview shows the latest paragraph.
+    fireEvent.click(toggle);
+    const doneSummary: ThreadSummary = {
+      ...summary,
+      state: "completed",
+      currentTurnId: null,
+    };
+    conn.state.snapshot.threads = [doneSummary];
+    conn.state.details.thread = {
+      ...conn.state.details.thread,
+      summary: doneSummary,
+      turns: [
+        {
+          ...conn.state.details.thread.turns[0]!,
+          status: "completed",
+          completedAt: startedAt + 500,
+          durationMs: 500,
+          items: [
+            userMsg,
+            {
+              type: "reasoning",
+              id: "r-stream",
+              status: "completed",
+              text: twoParagraphs,
+              images: [],
+              timestamp: startedAt + 300,
+              phase: null,
+            },
+            {
+              type: "agentMessage",
+              id: "final-multi",
+              status: "completed",
+              text: "Готово.",
+              images: [],
+              timestamp: startedAt + 400,
+              phase: "final_answer",
+            },
+          ],
+        },
+      ],
+    };
+    view.rerender(threadRoute());
+    const compactToggle = screen.getByRole("button", { name: /Ход мыслей/ });
+    expect(compactToggle).toHaveTextContent(
+      "Второй абзац: нашёл обрезку line-clamp и заменяю вывод на поабзацный рендер целиком.",
+    );
+    expect(compactToggle.textContent).not.toContain("Первый абзац");
+  });
+
+  it("extracts latestThoughtBlock keeping short preceding headings and intact fenced code blocks", () => {
+    expect(latestThoughtBlock("Первый абзац\n\n## Проверка стилей\n\nСмотрю chat.css")).toBe(
+      "## Проверка стилей\n\nСмотрю chat.css",
+    );
+    expect(latestThoughtBlock("Первый абзац\n\n**Проверка стилей**\n\nСмотрю chat.css\n\n")).toBe(
+      "**Проверка стилей**\n\nСмотрю chat.css",
+    );
+    expect(latestThoughtBlock("Вводный абзац\n\n```ts\nconst a = 1;\n\nconst b = 2;\n```")).toBe(
+      "```ts\nconst a = 1;\n\nconst b = 2;\n```",
+    );
+    expect(latestThoughtBlock("Вводный абзац\n\n~~~js\nfunction f() {\n\n  return 1;\n}")).toBe(
+      "~~~js\nfunction f() {\n\n  return 1;\n}",
+    );
+    expect(latestThoughtBlock("   \n\n  ")).toBe("");
   });
 });
 
