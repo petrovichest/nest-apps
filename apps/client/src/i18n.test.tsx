@@ -322,6 +322,65 @@ describe("interface localization", () => {
     expect(translate("en", "Показать предыдущие")).toBe("Show previous");
     expect(translate("en", "Скрыть предыдущие")).toBe("Hide previous");
   });
+
+  it("localizes Telegram bot server messages in both RU and EN without raw field names", () => {
+    expect(
+      localizeKnownServerText(
+        "ru",
+        "Bot token and chat ID are required to enable the Telegram bot",
+      ),
+    ).toBe("Чтобы включить Telegram-бота, укажите токен бота и Chat ID.");
+    expect(
+      localizeKnownServerText(
+        "en",
+        "Bot token and chat ID are required to enable the Telegram bot",
+      ),
+    ).toBe("Enter a bot token and Chat ID to enable the Telegram bot.");
+
+    expect(localizeKnownServerText("ru", "botToken must be a valid non-empty token")).toBe(
+      "Укажите корректный токен Telegram-бота.",
+    );
+    expect(localizeKnownServerText("en", "botToken must be a valid non-empty token")).toBe(
+      "Enter a valid Telegram bot token.",
+    );
+    expect(localizeKnownServerText("en", "Укажите корректный токен Telegram-бота.")).toBe(
+      "Enter a valid Telegram bot token.",
+    );
+
+    expect(
+      localizeKnownServerText(
+        "ru",
+        "chatId must be a numeric Telegram chat ID (1 to 20 digits, optional leading minus)",
+      ),
+    ).toBe("Chat ID должен состоять из цифр (от 1 до 20, для групп — со знаком минус).");
+    expect(
+      localizeKnownServerText(
+        "en",
+        "chatId must be a numeric Telegram chat ID (1 to 20 digits, optional leading minus)",
+      ),
+    ).toBe("Chat ID must contain 1 to 20 digits (with an optional leading minus for groups).");
+
+    expect(localizeKnownServerText("ru", "Укажите корректный числовой chatId.")).toBe(
+      "Укажите корректный числовой Chat ID.",
+    );
+    expect(localizeKnownServerText("en", "Укажите корректный числовой chatId.")).toBe(
+      "Enter a valid numeric Chat ID.",
+    );
+
+    expect(localizeKnownServerText("ru", "Тестовое сообщение успешно отправлено.")).toBe(
+      "Тестовое сообщение успешно отправлено.",
+    );
+    expect(localizeKnownServerText("en", "Тестовое сообщение успешно отправлено.")).toBe(
+      "Test message sent successfully.",
+    );
+
+    expect(localizeKnownServerText("ru", "Тестовое сообщение отправлено от @my_nest_bot.")).toBe(
+      "Тестовое сообщение отправлено от @my_nest_bot.",
+    );
+    expect(localizeKnownServerText("en", "Тестовое сообщение отправлено от @my_nest_bot.")).toBe(
+      "Test message sent from @my_nest_bot.",
+    );
+  });
 });
 
 function LanguageProbe() {

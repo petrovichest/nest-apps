@@ -51,6 +51,14 @@ const ENGLISH: Record<string, string> = {
   "Токен бота удалён.": "Bot token removed.",
   "Подключение к {{bot}} проверено.": "Connection to {{bot}} verified.",
   "Подключение к Telegram проверено.": "Telegram connection verified.",
+  "Чтобы включить Telegram-бота, укажите токен бота и Chat ID.":
+    "Enter a bot token and Chat ID to enable the Telegram bot.",
+  "Укажите корректный токен Telegram-бота.": "Enter a valid Telegram bot token.",
+  "Chat ID должен состоять из цифр (от 1 до 20, для групп — со знаком минус).":
+    "Chat ID must contain 1 to 20 digits (with an optional leading minus for groups).",
+  "Укажите корректный числовой Chat ID.": "Enter a valid numeric Chat ID.",
+  "Тестовое сообщение успешно отправлено.": "Test message sent successfully.",
+  "Тестовое сообщение отправлено от {{bot}}.": "Test message sent from {{bot}}.",
   "Chat ID должен быть целым числом, например 123456789.":
     "Chat ID must be an integer, for example 123456789.",
   "Не удалось загрузить настройки Telegram-бота.": "Could not load Telegram bot settings.",
@@ -2041,6 +2049,47 @@ export function localizeKnownServerText(
     return language === "ru"
       ? "Словарь терминов слишком большой (максимум 16 КБ). Сократите список и сохраните снова."
       : "Term dictionary is too large (maximum 16 KiB). Shorten the list and save again.";
+  }
+  if (value === "Bot token and chat ID are required to enable the Telegram bot") {
+    return language === "ru"
+      ? "Чтобы включить Telegram-бота, укажите токен бота и Chat ID."
+      : "Enter a bot token and Chat ID to enable the Telegram bot.";
+  }
+  if (
+    value === "botToken must be a valid non-empty token" ||
+    value === "Укажите корректный токен Telegram-бота."
+  ) {
+    return language === "ru"
+      ? "Укажите корректный токен Telegram-бота."
+      : "Enter a valid Telegram bot token.";
+  }
+  if (
+    value === "chatId must be a numeric Telegram chat ID (1 to 20 digits, optional leading minus)"
+  ) {
+    return language === "ru"
+      ? "Chat ID должен состоять из цифр (от 1 до 20, для групп — со знаком минус)."
+      : "Chat ID must contain 1 to 20 digits (with an optional leading minus for groups).";
+  }
+  if (value === "Укажите корректный числовой chatId.") {
+    return language === "ru"
+      ? "Укажите корректный числовой Chat ID."
+      : "Enter a valid numeric Chat ID.";
+  }
+  if (value === "Тестовое сообщение успешно отправлено.") {
+    return language === "ru"
+      ? "Тестовое сообщение успешно отправлено."
+      : "Test message sent successfully.";
+  }
+  const telegramTestSent = /^Тестовое сообщение отправлено от (@.+)\.$/u.exec(value);
+  if (telegramTestSent) {
+    return language === "ru"
+      ? `Тестовое сообщение отправлено от ${telegramTestSent[1]}.`
+      : `Test message sent from ${telegramTestSent[1]}.`;
+  }
+  if (value === "Telegram settings operation failed") {
+    return language === "ru"
+      ? "Не удалось выполнить операцию с настройками Telegram-бота."
+      : "Telegram settings operation failed";
   }
   if (language === "ru") {
     if (value === "Search result changed; search again")

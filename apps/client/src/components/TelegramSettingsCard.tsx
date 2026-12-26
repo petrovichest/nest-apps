@@ -17,7 +17,7 @@ import { SettingsGroup, SettingsRow } from "./SettingsPresentation";
 type BusyAction = "save" | "test" | "clear" | null;
 type Feedback = { kind: "success" | "error"; message: string } | null;
 
-const CHAT_ID_PATTERN = /^-?\d+$/;
+const CHAT_ID_PATTERN = /^-?\d{1,20}$/;
 const STARTING_POLL_MS = 1_500;
 
 export function TelegramSettingsCard({ active = true }: { active?: boolean }) {
@@ -43,9 +43,10 @@ export function TelegramSettingsCard({ active = true }: { active?: boolean }) {
   const mountedRef = useRef(true);
   const prevApiRef = useRef(api);
   const loadedApiRef = useRef<typeof api | null>(null);
+  const tokenInputRef = useRef<HTMLInputElement>(null);
   const clearButtonRef = useRef<HTMLButtonElement>(null);
   const cancelClearButtonRef = useRef<HTMLButtonElement>(null);
-  const restoreClearFocusRef = useRef(false);
+  const pendingFocusRef = useRef<"cancel" | "clear-button" | "token-input" | null>(null);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -53,15 +54,6 @@ export function TelegramSettingsCard({ active = true }: { active?: boolean }) {
       mountedRef.current = false;
     };
   }, []);
-
-  useEffect(() => {
-    if (confirmClear) {
-      cancelClearButtonRef.current?.focus();
-    } else if (restoreClearFocusRef.current) {
-      restoreClearFocusRef.current = false;
-      clearButtonRef.current?.focus();
-    }
-  }, [confirmClear]);
 
   useEffect(() => {
     const apiChanged = prevApiRef.current !== api;
@@ -73,7 +65,7 @@ export function TelegramSettingsCard({ active = true }: { active?: boolean }) {
       setBotToken("");
       setChatId("");
       setBusy(null);
-      restoreClearFocusRef.current = false;
+      pendingFocusRef.current = null;
       setConfirmClear(false);
       setChatIdInvalid(false);
       setFeedback(null);
@@ -167,6 +159,22 @@ export function TelegramSettingsCard({ active = true }: { active?: boolean }) {
     (enabled !== config.enabled || trimmedChatId !== savedChatId || Boolean(trimmedToken));
   const canTest = !controlsDisabled && (tokenConfigured || Boolean(trimmedToken));
 
+  useEffect(() => {
+    if (controlsDisabled) return;
+    const target = pendingFocusRef.current;
+    if (!target) return;
+    if (target === "cancel" && confirmClear) {
+      pendingFocusRef.current = null;
+      cancelClearButtonRef.current?.focus();
+    } else if (target === "clear-button" && !confirmClear) {
+      pendingFocusRef.current = null;
+      clearButtonRef.current?.focus();
+    } else if (target === "token-input" && !confirmClear) {
+      pendingFocusRef.current = null;
+      tokenInputRef.current?.focus();
+    }
+  }, [confirmClear, controlsDisabled]);
+
   function validateChatId(value: string): boolean {
     if (!value || CHAT_ID_PATTERN.test(value)) {
       setChatIdInvalid(false);
@@ -175,7 +183,7 @@ export function TelegramSettingsCard({ active = true }: { active?: boolean }) {
     setChatIdInvalid(true);
     setFeedback({
       kind: "error",
-      message: t("Chat ID должен быть целым числом, например 123456789."),
+      message: t("Chat ID должен состоять из цифр (от 1 до 20, для групп — со знаком минус)."),
     });
     return false;
   }
@@ -190,6 +198,7 @@ export function TelegramSettingsCard({ active = true }: { active?: boolean }) {
   async function save(event: FormEvent) {
     event.preventDefault();
     if (controlsDisabled || config === null) return;
+    pendingFocusRef.current = null;
     setConfirmClear(false);
     if (!validateChatId(trimmedChatId)) return;
 
@@ -227,6 +236,7 @@ export function TelegramSettingsCard({ active = true }: { active?: boolean }) {
 
   async function testConnection() {
     if (!canTest) return;
+    pendingFocusRef.current = null;
     setConfirmClear(false);
     if (trimmedChatId && trimmedChatId !== savedChatId && !validateChatId(trimmedChatId)) return;
 
@@ -289,6 +299,7 @@ export function TelegramSettingsCard({ active = true }: { active?: boolean }) {
         current.trim() === previousSavedChatId ? (updated.chatId ?? "") : current,
       );
       setBotToken("");
+      pendingFocusRef.current = "token-input";
       setConfirmClear(false);
       setFeedback({
         kind: "success",
@@ -395,6 +406,7 @@ export function TelegramSettingsCard({ active = true }: { active?: boolean }) {
           disabled={controlsDisabled}
           id="settings-telegram-token"
           placeholder="123456789:AA…"
+          ref={tokenInputRef}
           spellCheck={false}
           type="password"
           value={botToken}
@@ -441,6 +453,7 @@ export function TelegramSettingsCard({ active = true }: { active?: boolean }) {
             ref={clearButtonRef}
             type="button"
             onClick={() => {
+              pendingFocusRef.current = "cancel";
               setConfirmClear(true);
               setFeedback(null);
             }}
@@ -476,7 +489,7 @@ export function TelegramSettingsCard({ active = true }: { active?: boolean }) {
               ref={cancelClearButtonRef}
               type="button"
               onClick={() => {
-                restoreClearFocusRef.current = true;
+                pendingFocusRef.current = "clear-button";
                 setConfirmClear(false);
               }}
             >

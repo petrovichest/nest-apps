@@ -2285,6 +2285,8 @@
 .telegram-confirm-clear {
   display: grid;
   gap: var(--space-3);
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .telegram-confirm-clear p {
@@ -2305,6 +2307,12 @@
 
 .telegram-feedback-region {
   min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.telegram-feedback-region .settings-notice {
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 @media (forced-colors: active) {

@@ -356,7 +356,7 @@ describe("TelegramSettingsCard", () => {
     expect(screen.getByRole("button", { name: "Удалить токен" })).toHaveFocus();
     expect(chatInput).toHaveValue("-100555666");
 
-    // Confirming sends PATCH and preserves the unsaved chatId draft.
+    // Confirming sends PATCH, preserves the unsaved chatId draft, and focuses the bot token field.
     fireEvent.click(screen.getByRole("button", { name: "Удалить токен" }));
     fireEvent.click(screen.getByRole("button", { name: "Удалить" }));
 
@@ -370,6 +370,7 @@ describe("TelegramSettingsCard", () => {
     expect(screen.getByRole("switch", { name: "Включить Telegram-бота" })).not.toBeChecked();
     expect(chatInput).toHaveValue("-100555666");
     expect(screen.queryByRole("button", { name: "Удалить токен" })).not.toBeInTheDocument();
+    expect(screen.getByLabelText("Токен бота")).toHaveFocus();
   });
 
   it("tests saved and unsaved credentials and displays success or error status", async () => {
@@ -439,7 +440,7 @@ describe("TelegramSettingsCard", () => {
 
     const validationAlert = await screen.findByRole("alert");
     expect(validationAlert).toHaveTextContent(
-      "Chat ID должен быть целым числом, например 123456789.",
+      "Chat ID должен состоять из цифр (от 1 до 20, для групп — со знаком минус).",
     );
     expect(validationAlert).toHaveAttribute("id", "settings-telegram-chat-id-error");
     expect(chatInput).toHaveAttribute("aria-invalid", "true");
@@ -449,6 +450,12 @@ describe("TelegramSettingsCard", () => {
     );
     expect(api.updateTelegramSettings).not.toHaveBeenCalled();
 
+    // Rejects chat IDs exceeding 20 digits locally before hitting the server.
+    fireEvent.change(chatInput, { target: { value: "123456789012345678901" } });
+    fireEvent.click(screen.getByRole("button", { name: "Сохранить" }));
+    expect(chatInput).toHaveAttribute("aria-invalid", "true");
+    expect(api.updateTelegramSettings).not.toHaveBeenCalled();
+
     fireEvent.change(chatInput, { target: { value: "-100123456" } });
     expect(chatInput).not.toHaveAttribute("aria-invalid");
     fireEvent.click(screen.getByRole("button", { name: "Сохранить" }));
@@ -456,6 +463,48 @@ describe("TelegramSettingsCard", () => {
     expect(await screen.findByRole("alert")).toHaveTextContent("Invalid bot token format");
     expect(tokenInput).toHaveValue("bad-token");
     expect(chatInput).toHaveValue("-100123456");
+  });
+
+  it("localizes server validation and test errors without exposing raw field names", async () => {
+    api.readTelegramSettings.mockResolvedValue({
+      enabled: false,
+      tokenConfigured: true,
+      chatId: null,
+      botUsername: null,
+      status: "disabled",
+      lastError: null,
+    });
+    api.testTelegramSettings.mockResolvedValue({
+      ok: false,
+      botUsername: null,
+      message: "Укажите корректный числовой chatId.",
+    });
+
+    const ruView = renderCard("ru");
+    await screen.findByText("Отключён");
+    fireEvent.click(screen.getByRole("button", { name: "Проверить" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Укажите корректный числовой Chat ID.",
+    );
+    ruView.unmount();
+
+    api.updateTelegramSettings.mockRejectedValueOnce(
+      new ApiClientError(
+        "validation_failed",
+        "Bot token and chat ID are required to enable the Telegram bot",
+        400,
+      ),
+    );
+    renderCard("en");
+    await screen.findByText("Disabled");
+    fireEvent.click(screen.getByRole("button", { name: "Test" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Enter a valid numeric Chat ID.");
+
+    fireEvent.click(screen.getByRole("switch", { name: "Enable Telegram bot" }));
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Enter a bot token and Chat ID to enable the Telegram bot.",
+    );
   });
 
   it("blocks PATCH and offers Retry on initial load failure, and resets state when api changes", async () => {
