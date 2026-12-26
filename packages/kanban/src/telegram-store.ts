@@ -7,6 +7,12 @@ export const MAX_TELEGRAM_TRACKED_THREADS = 50;
 export const MAX_TELEGRAM_DELIVERED_TURNS = 100;
 const MAX_TELEGRAM_TOKEN_LENGTH = 512;
 
+export type TelegramPendingUpdate = {
+  requestedAt: number;
+  previousVersion: string;
+  targetVersion: string | null;
+};
+
 export type TelegramBotState = {
   version: 1;
   enabled: boolean;
@@ -16,6 +22,7 @@ export type TelegramBotState = {
   lastUpdateId: number | null;
   trackedThreadIds: string[];
   deliveredTurns: Record<string, string>;
+  pendingUpdate: TelegramPendingUpdate | null;
 };
 
 export function isValidTelegramChatId(value: string): boolean {
@@ -43,6 +50,7 @@ function defaultState(): TelegramBotState {
     lastUpdateId: null,
     trackedThreadIds: [],
     deliveredTurns: {},
+    pendingUpdate: null,
   };
 }
 
@@ -87,6 +95,30 @@ function normalizeDeliveredTurns(raw: unknown): Record<string, string> {
   return Object.fromEntries(sliced);
 }
 
+function normalizePendingUpdate(raw: unknown): TelegramPendingUpdate | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const data = raw as Record<string, unknown>;
+  if (
+    typeof data.requestedAt !== "number" ||
+    !Number.isFinite(data.requestedAt) ||
+    data.requestedAt < 0
+  ) {
+    return null;
+  }
+  if (typeof data.previousVersion !== "string" || !data.previousVersion.trim()) {
+    return null;
+  }
+  const targetVersion =
+    typeof data.targetVersion === "string" && data.targetVersion.trim()
+      ? data.targetVersion.trim()
+      : null;
+  return {
+    requestedAt: Math.trunc(data.requestedAt),
+    previousVersion: data.previousVersion.trim(),
+    targetVersion,
+  };
+}
+
 function normalizeState(raw: unknown): TelegramBotState {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return defaultState();
   const data = raw as Record<string, unknown>;
@@ -112,6 +144,7 @@ function normalizeState(raw: unknown): TelegramBotState {
     selectedThreadId,
   );
   const deliveredTurns = normalizeDeliveredTurns(data.deliveredTurns);
+  const pendingUpdate = normalizePendingUpdate(data.pendingUpdate);
   return {
     version: 1,
     enabled,
@@ -121,6 +154,7 @@ function normalizeState(raw: unknown): TelegramBotState {
     lastUpdateId,
     trackedThreadIds,
     deliveredTurns,
+    pendingUpdate,
   };
 }
 

@@ -1,5 +1,8 @@
 import { randomUUID } from "node:crypto";
 import type {
+  AppUpdateOperation,
+  AppUpdateResult,
+  AppUpdateStatus,
   AttentionRequest,
   AttentionResponse,
   Project,
@@ -29,16 +32,25 @@ import {
   type TelegramUpdate,
 } from "./telegram-api.js";
 import {
+  escapeTelegramHtml,
+  markdownToTelegramHtml,
+  splitMarkdownForTelegram,
+  TELEGRAM_DEFAULT_MARKDOWN_CHUNK_CHARS,
+} from "./telegram-format.js";
+import {
   isValidTelegramBotToken,
   isValidTelegramChatId,
   TelegramBotStore,
   type TelegramBotState,
+  type TelegramPendingUpdate,
 } from "./telegram-store.js";
 
 const PAGE_SIZE = 8;
 const MAX_CALLBACK_ENTRIES = 2000;
 const DEFAULT_POLL_RETRY_DELAY_MS = 2_000;
 const MAX_POLL_RETRY_DELAY_MS = 15_000;
+const DEFAULT_UPDATE_POLL_INTERVAL_MS = 5_000;
+const MAX_UPDATE_WATCH_TIMEOUT_MS = 10 * 60_000;
 
 const BOT_COMMANDS: TelegramBotCommand[] = [
   { command: "menu", description: "Главное меню" },
@@ -46,12 +58,19 @@ const BOT_COMMANDS: TelegramBotCommand[] = [
   { command: "new", description: "Новая сессия" },
   { command: "status", description: "Статус текущей сессии" },
   { command: "stop", description: "Остановить текущий ход" },
+  { command: "update", description: "Проверить и установить обновление" },
 ];
 
 export type TelegramLastReply = {
   turnId: string;
   text: string;
 };
+
+export interface TelegramBotAppUpdates {
+  status(): Promise<AppUpdateStatus>;
+  check(): Promise<AppUpdateStatus>;
+  update(): Promise<AppUpdateStatus>;
+}
 
 export interface TelegramBotAdapter {
   appName: string;
@@ -65,6 +84,7 @@ export interface TelegramBotAdapter {
   listAttention(): AttentionRequest[];
   respondAttention(id: string, response: AttentionResponse): Promise<void>;
   transcribe?(audio: Buffer, contentType: string, durationMs?: number): Promise<string>;
+  appUpdates?: TelegramBotAppUpdates;
 }
 
 export type TelegramBotKanban = Pick<KanbanService, "workers" | "startWorker">;
@@ -77,6 +97,7 @@ export interface TelegramBotServiceOptions {
   apiBaseUrl?: string;
   pollTimeoutSeconds?: number;
   pollRetryDelayMs?: number;
+  updatePollIntervalMs?: number;
   onError?: (error: unknown) => void;
 }
 
@@ -188,6 +209,81 @@ function formatPermissionsSummary(
   return parts.join("\n");
 }
 
+function updateOperationLabel(operation: AppUpdateOperation): string {
+  switch (operation) {
+    case "checking":
+      return "проверка обновлений";
+    case "preparing":
+      return "подготовка";
+    case "building":
+      return "сборка";
+    case "switching":
+      return "переключение версии";
+    case "restarting":
+      return "перезапуск";
+    default:
+      return "ожидание";
+  }
+}
+
+function updateResultLabel(result: AppUpdateResult): string {
+  switch (result) {
+    case "updated":
+      return "обновлено";
+    case "rolled_back":
+      return "выполнен откат";
+    case "failed":
+      return "ошибка";
+    default:
+      return "нет данных";
+  }
+}
+
+function formatUpdateTimestamp(iso: string): string {
+  const parsed = new Date(iso);
+  if (Number.isNaN(parsed.getTime())) return iso;
+  return `${parsed.toISOString().replace("T", " ").slice(0, 16)} UTC`;
+}
+
+function formatUpdateOutcomeMessage(
+  appName: string,
+  pending: TelegramPendingUpdate,
+  status: AppUpdateStatus,
+): string {
+  const detail = status.message?.trim() ?? "";
+  if (status.result === "rolled_back") {
+    const base = `⚠️ Обновление ${appName} откатилось (активна версия ${status.currentVersion}).`;
+    return detail ? `${base} ${detail}` : base;
+  }
+  if (status.result === "failed") {
+    const base = `❌ Обновление ${appName} не удалось (активна версия ${status.currentVersion}).`;
+    return detail ? `${base} ${detail}` : base;
+  }
+  if (status.result === "updated" || status.currentVersion !== pending.previousVersion) {
+    const base = `✅ ${appName} обновлён: ${pending.previousVersion} → ${status.currentVersion}.`;
+    const lower = detail.toLowerCase();
+    if (
+      detail &&
+      !lower.includes(status.currentVersion.toLowerCase()) &&
+      !lower.includes("обновл") &&
+      !lower.includes("updated")
+    ) {
+      return `${base} ${detail}`;
+    }
+    return base;
+  }
+  const base = `ℹ️ Обновление ${appName} завершено (версия ${status.currentVersion}).`;
+  return detail ? `${base} ${detail}` : base;
+}
+
+function truncateMarkdownPreview(markdown: string, maxChars: number): string {
+  const trimmed = markdown.replace(/\r\n?/g, "\n").trim();
+  if (trimmed.length <= maxChars) return trimmed;
+  const chunks = splitMarkdownForTelegram(trimmed, Math.max(64, maxChars - 2));
+  const first = chunks[0] ?? trimmed.slice(0, Math.max(1, maxChars - 1)).trimEnd();
+  return `${first}\n…`;
+}
+
 function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
   if (signal.aborted || ms <= 0) return Promise.resolve();
   return new Promise((resolve) => {
@@ -212,6 +308,7 @@ export class TelegramBotService {
   private readonly apiBaseUrl?: string;
   private readonly pollTimeoutSeconds: number;
   private readonly pollRetryDelayMs: number;
+  private readonly updatePollIntervalMs: number;
   private readonly onError?: (error: unknown) => void;
 
   private state: TelegramBotState | null = null;
@@ -222,6 +319,9 @@ export class TelegramBotService {
   private api: TelegramApiClient | null = null;
   private pollController: AbortController | null = null;
   private pollTask: Promise<void> | null = null;
+  private updateWatchController: AbortController | null = null;
+  private updateWatchTask: Promise<void> | null = null;
+  private updateStarting = false;
   private closed = false;
   private lifecycleLock: Promise<unknown> = Promise.resolve();
 
@@ -242,6 +342,10 @@ export class TelegramBotService {
     this.apiBaseUrl = options.apiBaseUrl;
     this.pollTimeoutSeconds = options.pollTimeoutSeconds ?? TELEGRAM_DEFAULT_POLL_TIMEOUT_SECONDS;
     this.pollRetryDelayMs = options.pollRetryDelayMs ?? DEFAULT_POLL_RETRY_DELAY_MS;
+    this.updatePollIntervalMs = Math.max(
+      10,
+      options.updatePollIntervalMs ?? DEFAULT_UPDATE_POLL_INTERVAL_MS,
+    );
     this.onError = options.onError;
   }
 
@@ -593,11 +697,104 @@ export class TelegramBotService {
   private async stopPollingLocked(): Promise<void> {
     const controller = this.pollController;
     const task = this.pollTask;
+    const watchController = this.updateWatchController;
+    const watchTask = this.updateWatchTask;
     this.pollController = null;
     this.pollTask = null;
+    this.updateWatchController = null;
+    this.updateWatchTask = null;
     if (controller) controller.abort();
+    if (watchController) watchController.abort();
     if (task) await task.catch(() => undefined);
+    if (watchTask) await watchTask.catch(() => undefined);
     this.api = null;
+  }
+
+  private startUpdateWatcher(
+    api: TelegramApiClient,
+    chatId: string,
+    parentSignal?: AbortSignal,
+    initialDelay = false,
+  ): void {
+    if (this.closed || !this.adapter.appUpdates || this.updateWatchTask) return;
+    if (parentSignal?.aborted) return;
+
+    const controller = new AbortController();
+    const onParentAbort = () => controller.abort();
+    parentSignal?.addEventListener("abort", onParentAbort, { once: true });
+    this.updateWatchController = controller;
+
+    const task = this.reconcilePendingUpdate(api, chatId, controller.signal, initialDelay)
+      .catch((error) => {
+        if (!controller.signal.aborted && !this.closed) {
+          this.reportError(error);
+        }
+      })
+      .finally(() => {
+        parentSignal?.removeEventListener("abort", onParentAbort);
+        if (this.updateWatchController === controller) {
+          this.updateWatchController = null;
+        }
+        if (this.updateWatchTask === task) {
+          this.updateWatchTask = null;
+        }
+      });
+    this.updateWatchTask = task;
+  }
+
+  private async reconcilePendingUpdate(
+    api: TelegramApiClient,
+    chatId: string,
+    signal: AbortSignal,
+    initialDelay: boolean,
+  ): Promise<void> {
+    const appUpdates = this.adapter.appUpdates;
+    if (!appUpdates) return;
+
+    const initialState = await this.ensureLoaded();
+    if (!initialState.pendingUpdate || signal.aborted || this.closed) return;
+
+    const deadline = Date.now() + MAX_UPDATE_WATCH_TIMEOUT_MS;
+    if (initialDelay) {
+      await sleepAbortable(this.updatePollIntervalMs, signal);
+    }
+
+    while (!signal.aborted && !this.closed) {
+      const currentState = await this.ensureLoaded();
+      if (!currentState.pendingUpdate) return;
+
+      let status: AppUpdateStatus;
+      try {
+        status = await appUpdates.status();
+      } catch (error) {
+        if (signal.aborted || this.closed) return;
+        this.reportError(error);
+        if (Date.now() >= deadline) return;
+        await sleepAbortable(this.updatePollIntervalMs, signal);
+        continue;
+      }
+
+      if (signal.aborted || this.closed) return;
+
+      if (status.operation !== "idle") {
+        if (Date.now() >= deadline) return;
+        await sleepAbortable(this.updatePollIntervalMs, signal);
+        continue;
+      }
+
+      const { state, result: pending } = await this.store.update((draft) => {
+        if (!draft.pendingUpdate) return null;
+        const claimed = draft.pendingUpdate;
+        draft.pendingUpdate = null;
+        return claimed;
+      });
+      this.state = state;
+      if (!pending || signal.aborted || this.closed) return;
+
+      const text = formatUpdateOutcomeMessage(this.adapter.appName, pending, status);
+      await api.sendMessage({ chat_id: chatId, text }, signal);
+      return;
+    }
   }
 
   private async runPollingLoop(
@@ -619,6 +816,10 @@ export class TelegramBotService {
           this.status = "connected";
           this.lastError = null;
           backoffMs = this.pollRetryDelayMs;
+          const loaded = await this.ensureLoaded();
+          if (!signal.aborted && loaded.pendingUpdate && loaded.chatId && this.adapter.appUpdates) {
+            this.startUpdateWatcher(api, loaded.chatId, signal, false);
+          }
         }
 
         if (!commandsRegistered) {
@@ -744,6 +945,11 @@ export class TelegramBotService {
       }
       if (command === "/stop") {
         await this.stopSelectedSession(chatId);
+        return;
+      }
+      if (command === "/update") {
+        this.awaitingOtherInput = null;
+        await this.handleUpdateCheck(chatId);
         return;
       }
       if (command === "/cancel") {
@@ -951,6 +1157,28 @@ export class TelegramBotService {
     if (data === "m:stop") {
       await answer();
       await this.stopSelectedSession(chatId);
+      return;
+    }
+    if (data === "m:update" || data === "m:update_check") {
+      this.pendingNewSession = null;
+      this.awaitingOtherInput = null;
+      await answer();
+      await this.handleUpdateCheck(chatId, messageId);
+      return;
+    }
+    if (data === "m:update_confirm") {
+      await answer();
+      await this.handleUpdateConfirm(chatId, messageId);
+      return;
+    }
+    if (data === "m:update_start") {
+      await answer();
+      await this.handleUpdateStart(chatId, messageId);
+      return;
+    }
+    if (data === "m:update_cancel") {
+      await answer("Отменено");
+      await this.sendMenu(chatId, messageId);
       return;
     }
     if (data.startsWith("m:s:")) {
@@ -1628,12 +1856,6 @@ export class TelegramBotService {
     if (!api) return;
 
     const isSelected = state.selectedThreadId === thread.id;
-    const fullText = isSelected
-      ? reply.text.trim()
-      : `💬 ${thread.title || "Сессия"}\n\n${reply.text.trim()}`;
-    const chunks = splitTelegramText(fullText, TELEGRAM_MAX_MESSAGE_LENGTH);
-    if (chunks.length === 0) return;
-
     const switchMarkup: TelegramInlineKeyboardMarkup | undefined = isSelected
       ? undefined
       : {
@@ -1650,19 +1872,67 @@ export class TelegramBotService {
           ],
         };
 
-    for (let i = 0; i < chunks.length; i++) {
-      const isLast = i === chunks.length - 1;
-      await api.sendMessage({
-        chat_id: state.chatId,
-        text: chunks[i]!,
-        ...(isLast && switchMarkup ? { reply_markup: switchMarkup } : {}),
-      });
-    }
+    await this.sendMarkdownChunks(state.chatId, reply.text.trim(), {
+      ...(isSelected ? {} : { header: `💬 ${thread.title || "Сессия"}` }),
+      ...(switchMarkup ? { replyMarkup: switchMarkup } : {}),
+    });
 
     const { state: updated } = await this.store.update((draft) => {
       this.store.recordDeliveredTurn(draft, thread.id, reply.turnId);
     });
     this.state = updated;
+  }
+
+  private async sendMarkdownChunks(
+    chatId: string,
+    markdown: string,
+    options: {
+      replyMarkup?: TelegramInlineKeyboardMarkup;
+      header?: string;
+    } = {},
+  ): Promise<void> {
+    const api = this.activeApi();
+    if (!api) return;
+
+    const headerText = options.header?.trim() ?? "";
+    const headerHtml = headerText ? `<b>${escapeTelegramHtml(headerText)}</b>\n\n` : "";
+    const chunkBudget = Math.max(200, TELEGRAM_DEFAULT_MARKDOWN_CHUNK_CHARS - headerHtml.length);
+    const htmlBudget = Math.max(256, TELEGRAM_MAX_MESSAGE_LENGTH - headerHtml.length);
+    const chunks = splitMarkdownForTelegram(markdown, chunkBudget, htmlBudget);
+    if (chunks.length === 0) return;
+
+    for (let i = 0; i < chunks.length; i++) {
+      const isFirst = i === 0;
+      const isLast = i === chunks.length - 1;
+      const rawChunk = chunks[i]!;
+      const htmlBody = markdownToTelegramHtml(rawChunk);
+      const htmlText = isFirst && headerHtml ? `${headerHtml}${htmlBody}` : htmlBody;
+      const markup = isLast && options.replyMarkup ? { reply_markup: options.replyMarkup } : {};
+
+      try {
+        await api.sendMessage({
+          chat_id: chatId,
+          text: htmlText,
+          parse_mode: "HTML",
+          link_preview_options: { is_disabled: true },
+          ...markup,
+        });
+      } catch (error) {
+        if (!(error instanceof TelegramApiError && error.isParseEntitiesError())) {
+          throw error;
+        }
+        const fallbackRaw = isFirst && headerText ? `${headerText}\n\n${rawChunk}` : rawChunk;
+        const plainPieces = splitTelegramText(fallbackRaw, TELEGRAM_MAX_MESSAGE_LENGTH);
+        for (let p = 0; p < plainPieces.length; p++) {
+          const isLastPiece = p === plainPieces.length - 1;
+          await api.sendMessage({
+            chat_id: chatId,
+            text: plainPieces[p]!,
+            ...(isLastPiece ? markup : {}),
+          });
+        }
+      }
+    }
   }
 
   private projectNameForThread(thread: ThreadSummary): string | null {
@@ -1711,18 +1981,22 @@ export class TelegramBotService {
     if (selected && isThreadBusy(selected)) {
       row2.push({ text: "⏹ Стоп", callback_data: "m:stop" });
     }
+    const inlineKeyboard: TelegramInlineKeyboardButton[][] = [
+      [
+        { text: "📋 Сессии", callback_data: "m:s:0" },
+        { text: "➕ Новая сессия", callback_data: "m:p:0" },
+      ],
+      row2,
+    ];
+    if (this.adapter.appUpdates) {
+      inlineKeyboard.push([{ text: "🔄 Обновление", callback_data: "m:update" }]);
+    }
 
     await this.sendOrEdit(
       chatId,
       lines.join("\n"),
       {
-        inline_keyboard: [
-          [
-            { text: "📋 Сессии", callback_data: "m:s:0" },
-            { text: "➕ Новая сессия", callback_data: "m:p:0" },
-          ],
-          row2,
-        ],
+        inline_keyboard: inlineKeyboard,
       },
       editMessageId,
     );
@@ -1851,21 +2125,33 @@ export class TelegramBotService {
       .listAttention()
       .filter((item) => item.threadId === threadId);
 
-    const lines: string[] = [`💬 ${thread.title || thread.id}`];
-    if (projectName) lines.push(`Проект: ${projectName}`);
-    if (thread.workerSession?.name) {
-      lines.push(`Работник: ${thread.workerSession.name}`);
+    const plainLines: string[] = [`💬 ${thread.title || thread.id}`];
+    const htmlLines: string[] = [`<b>💬 ${escapeTelegramHtml(thread.title || thread.id)}</b>`];
+    if (projectName) {
+      plainLines.push(`Проект: ${projectName}`);
+      htmlLines.push(`Проект: ${escapeTelegramHtml(projectName)}`);
     }
-    lines.push(`Статус: ${threadStatusLabel(thread)}`);
+    if (thread.workerSession?.name) {
+      plainLines.push(`Работник: ${thread.workerSession.name}`);
+      htmlLines.push(`Работник: ${escapeTelegramHtml(thread.workerSession.name)}`);
+    }
+    const statusText = threadStatusLabel(thread);
+    plainLines.push(`Статус: ${statusText}`);
+    htmlLines.push(`Статус: ${escapeTelegramHtml(statusText)}`);
     if (thread.queuedMessageCount > 0) {
-      lines.push(`В очереди сообщений: ${thread.queuedMessageCount}`);
+      plainLines.push(`В очереди сообщений: ${thread.queuedMessageCount}`);
+      htmlLines.push(`В очереди сообщений: ${thread.queuedMessageCount}`);
     }
     if (activeAttentions.length > 0) {
-      lines.push(`🔔 Ожидает ответов/разрешений: ${activeAttentions.length}`);
+      plainLines.push(`🔔 Ожидает ответов/разрешений: ${activeAttentions.length}`);
+      htmlLines.push(`🔔 Ожидает ответов/разрешений: ${activeAttentions.length}`);
     }
     if (last?.text.trim()) {
-      lines.push("");
-      lines.push(`Последний ответ:\n${truncate(last.text.trim(), 700)}`);
+      const previewMarkdown = truncateMarkdownPreview(last.text.trim(), 700);
+      plainLines.push("");
+      plainLines.push(`Последний ответ:\n${previewMarkdown}`);
+      htmlLines.push("");
+      htmlLines.push(`<b>Последний ответ:</b>\n${markdownToTelegramHtml(previewMarkdown)}`);
     }
 
     const row1: TelegramInlineKeyboardButton[] = [{ text: "📊 Статус", callback_data: "m:status" }];
@@ -1882,7 +2168,13 @@ export class TelegramBotService {
       ],
     };
 
-    await this.sendOrEdit(chatId, lines.join("\n"), markup, editMessageId);
+    await this.sendOrEditHtml(
+      chatId,
+      htmlLines.join("\n"),
+      plainLines.join("\n"),
+      markup,
+      editMessageId,
+    );
 
     // Push any active attention cards for this thread that haven't been shown yet.
     for (const item of activeAttentions) {
@@ -2060,6 +2352,351 @@ export class TelegramBotService {
     );
   }
 
+  private hasRunningSessions(): boolean {
+    return this.adapter
+      .listSessions()
+      .some(
+        (thread) =>
+          !thread.archived && (thread.state === "running" || Boolean(thread.currentTurnId)),
+      );
+  }
+
+  private async sendUnsupportedUpdate(
+    chatId: string,
+    status: AppUpdateStatus,
+    editMessageId?: number,
+  ): Promise<void> {
+    const lines = [
+      `🔄 Обновление — ${this.adapter.appName}`,
+      "",
+      `Текущая версия: ${status.currentVersion}`,
+      status.message?.trim() || "Обновления не поддерживаются в этой установке.",
+    ];
+    await this.sendOrEdit(
+      chatId,
+      lines.join("\n"),
+      { inline_keyboard: [[{ text: "◀ Меню", callback_data: "m:menu" }]] },
+      editMessageId,
+    );
+  }
+
+  private async sendUpdateInProgress(
+    chatId: string,
+    status: AppUpdateStatus,
+    editMessageId?: number,
+  ): Promise<void> {
+    const lines = [
+      `🔄 Обновление — ${this.adapter.appName}`,
+      "",
+      `Текущая версия: ${status.currentVersion}`,
+      `Стадия: ${updateOperationLabel(status.operation)} (${status.operation})`,
+      ...(status.message?.trim() ? [status.message.trim()] : []),
+    ];
+    await this.sendOrEdit(
+      chatId,
+      lines.join("\n"),
+      {
+        inline_keyboard: [
+          [
+            { text: "🔄 Обновить статус", callback_data: "m:update" },
+            { text: "◀ Меню", callback_data: "m:menu" },
+          ],
+        ],
+      },
+      editMessageId,
+    );
+  }
+
+  private async sendUpdateStatusCard(
+    chatId: string,
+    status: AppUpdateStatus,
+    editMessageId?: number,
+  ): Promise<void> {
+    const lines = [
+      `🔄 Обновление — ${this.adapter.appName}`,
+      "",
+      `Текущая версия: ${status.currentVersion}`,
+      `Доступная версия: ${status.latestVersion ?? "—"}`,
+    ];
+    if (status.checkedAt) {
+      lines.push(`Проверено: ${formatUpdateTimestamp(status.checkedAt)}`);
+    }
+    if (status.result !== "none") {
+      lines.push(`Последний результат: ${updateResultLabel(status.result)}`);
+    }
+    if (status.updateAvailable === true) {
+      lines.push("");
+      lines.push("Доступно обновление.");
+      if (this.hasRunningSessions() && !status.canUpdateWithActiveTurns) {
+        lines.push("⚠️ Есть активные сессии — при перезапуске они будут прерваны.");
+      }
+    } else if (status.updateAvailable === false) {
+      lines.push("");
+      lines.push("✅ Установлена актуальная версия.");
+    }
+    if (status.message?.trim()) {
+      lines.push(status.message.trim());
+    }
+
+    const rows: TelegramInlineKeyboardButton[][] = [];
+    if (status.updateAvailable === true) {
+      rows.push([{ text: "⬆️ Обновить", callback_data: "m:update_confirm" }]);
+    }
+    rows.push([
+      { text: "🔄 Проверить", callback_data: "m:update_check" },
+      { text: "◀ Меню", callback_data: "m:menu" },
+    ]);
+
+    await this.sendOrEdit(chatId, lines.join("\n"), { inline_keyboard: rows }, editMessageId);
+  }
+
+  private async handleUpdateCheck(chatId: string, editMessageId?: number): Promise<void> {
+    const appUpdates = this.adapter.appUpdates;
+    if (!appUpdates) {
+      await this.sendOrEdit(
+        chatId,
+        "Обновления недоступны в этом режиме.",
+        { inline_keyboard: [[{ text: "◀ Меню", callback_data: "m:menu" }]] },
+        editMessageId,
+      );
+      return;
+    }
+
+    let status: AppUpdateStatus;
+    try {
+      status = await appUpdates.status();
+    } catch (error) {
+      const reason = sanitizeTelegramError(error, this.state?.botToken);
+      await this.sendOrEdit(
+        chatId,
+        `❌ Не удалось получить статус обновлений ${this.adapter.appName}: ${reason}`,
+        {
+          inline_keyboard: [
+            [
+              { text: "🔄 Проверить снова", callback_data: "m:update_check" },
+              { text: "◀ Меню", callback_data: "m:menu" },
+            ],
+          ],
+        },
+        editMessageId,
+      );
+      return;
+    }
+
+    if (!status.supported) {
+      await this.sendUnsupportedUpdate(chatId, status, editMessageId);
+      return;
+    }
+    if (status.operation !== "idle") {
+      await this.sendUpdateInProgress(chatId, status, editMessageId);
+      return;
+    }
+
+    const api = this.activeApi();
+    if (api) {
+      void api.sendChatAction({ chat_id: chatId, action: "typing" }).catch(() => undefined);
+    }
+
+    try {
+      status = await appUpdates.check();
+    } catch (error) {
+      const reason = sanitizeTelegramError(error, this.state?.botToken);
+      await this.sendOrEdit(
+        chatId,
+        `❌ Не удалось проверить обновления ${this.adapter.appName}: ${reason}`,
+        {
+          inline_keyboard: [
+            [
+              { text: "🔄 Проверить снова", callback_data: "m:update_check" },
+              { text: "◀ Меню", callback_data: "m:menu" },
+            ],
+          ],
+        },
+        editMessageId,
+      );
+      return;
+    }
+
+    if (!status.supported) {
+      await this.sendUnsupportedUpdate(chatId, status, editMessageId);
+      return;
+    }
+    if (status.operation !== "idle") {
+      await this.sendUpdateInProgress(chatId, status, editMessageId);
+      return;
+    }
+
+    await this.sendUpdateStatusCard(chatId, status, editMessageId);
+  }
+
+  private async handleUpdateConfirm(chatId: string, editMessageId?: number): Promise<void> {
+    const appUpdates = this.adapter.appUpdates;
+    if (!appUpdates) {
+      await this.sendOrEdit(
+        chatId,
+        "Обновления недоступны в этом режиме.",
+        { inline_keyboard: [[{ text: "◀ Меню", callback_data: "m:menu" }]] },
+        editMessageId,
+      );
+      return;
+    }
+
+    let status: AppUpdateStatus;
+    try {
+      status = await appUpdates.status();
+    } catch (error) {
+      const reason = sanitizeTelegramError(error, this.state?.botToken);
+      await this.sendOrEdit(
+        chatId,
+        `❌ Не удалось получить статус обновлений ${this.adapter.appName}: ${reason}`,
+        {
+          inline_keyboard: [
+            [
+              { text: "🔄 Проверить снова", callback_data: "m:update_check" },
+              { text: "◀ Меню", callback_data: "m:menu" },
+            ],
+          ],
+        },
+        editMessageId,
+      );
+      return;
+    }
+
+    if (!status.supported) {
+      await this.sendUnsupportedUpdate(chatId, status, editMessageId);
+      return;
+    }
+    if (status.operation !== "idle") {
+      await this.sendUpdateInProgress(chatId, status, editMessageId);
+      return;
+    }
+    if (status.updateAvailable === false) {
+      await this.sendUpdateStatusCard(chatId, status, editMessageId);
+      return;
+    }
+
+    const target = status.latestVersion ?? "новой версии";
+    const lines = [
+      `Обновить ${this.adapter.appName} с ${status.currentVersion} до ${target}? Приложение ненадолго перезапустится, после старта я пришлю результат.`,
+    ];
+    if (this.hasRunningSessions() && !status.canUpdateWithActiveTurns) {
+      lines.push("", "⚠️ Есть активные сессии — при перезапуске они будут прерваны.");
+    }
+
+    await this.sendOrEdit(
+      chatId,
+      lines.join("\n"),
+      {
+        inline_keyboard: [
+          [
+            { text: "✅ Да, обновить", callback_data: "m:update_start" },
+            { text: "❌ Отмена", callback_data: "m:update_cancel" },
+          ],
+        ],
+      },
+      editMessageId,
+    );
+  }
+
+  private async handleUpdateStart(chatId: string, editMessageId?: number): Promise<void> {
+    const appUpdates = this.adapter.appUpdates;
+    if (!appUpdates) {
+      await this.sendOrEdit(
+        chatId,
+        "Обновления недоступны в этом режиме.",
+        { inline_keyboard: [[{ text: "◀ Меню", callback_data: "m:menu" }]] },
+        editMessageId,
+      );
+      return;
+    }
+    if (this.updateStarting) return;
+    this.updateStarting = true;
+
+    try {
+      let current: AppUpdateStatus;
+      try {
+        current = await appUpdates.status();
+      } catch (error) {
+        const reason = sanitizeTelegramError(error, this.state?.botToken);
+        await this.sendOrEdit(
+          chatId,
+          `❌ Не удалось получить статус обновлений ${this.adapter.appName}: ${reason}`,
+          {
+            inline_keyboard: [
+              [
+                { text: "🔄 Проверить снова", callback_data: "m:update_check" },
+                { text: "◀ Меню", callback_data: "m:menu" },
+              ],
+            ],
+          },
+          editMessageId,
+        );
+        return;
+      }
+
+      if (!current.supported) {
+        await this.sendUnsupportedUpdate(chatId, current, editMessageId);
+        return;
+      }
+      if (current.operation !== "idle") {
+        await this.sendUpdateInProgress(chatId, current, editMessageId);
+        return;
+      }
+
+      let started: AppUpdateStatus;
+      try {
+        started = await appUpdates.update();
+      } catch (error) {
+        const reason = sanitizeTelegramError(error, this.state?.botToken);
+        await this.sendOrEdit(
+          chatId,
+          `❌ Не удалось запустить обновление ${this.adapter.appName}: ${reason}`,
+          {
+            inline_keyboard: [
+              [
+                { text: "🔄 Проверить", callback_data: "m:update_check" },
+                { text: "◀ Меню", callback_data: "m:menu" },
+              ],
+            ],
+          },
+          editMessageId,
+        );
+        return;
+      }
+
+      const targetVersion = current.latestVersion ?? started.latestVersion ?? null;
+      const { state } = await this.store.update((draft) => {
+        draft.pendingUpdate = {
+          requestedAt: Date.now(),
+          previousVersion: current.currentVersion,
+          targetVersion,
+        };
+      });
+      this.state = state;
+
+      await this.sendOrEdit(
+        chatId,
+        `🚀 Обновление ${this.adapter.appName} запущено. После перезапуска пришлю итог.`,
+        {
+          inline_keyboard: [
+            [
+              { text: "🔄 Обновить статус", callback_data: "m:update" },
+              { text: "◀ Меню", callback_data: "m:menu" },
+            ],
+          ],
+        },
+        editMessageId,
+      );
+
+      const api = this.activeApi();
+      if (api) {
+        this.startUpdateWatcher(api, chatId, this.pollController?.signal, true);
+      }
+    } finally {
+      this.updateStarting = false;
+    }
+  }
+
   private async stopSelectedSession(chatId: string): Promise<void> {
     const api = this.activeApi();
     if (!api) return;
@@ -2084,6 +2721,65 @@ export class TelegramBotService {
         chat_id: chatId,
         text: `❌ Не удалось остановить сессию: ${sanitizeTelegramError(error, this.state?.botToken)}`,
       });
+    }
+  }
+
+  private async sendOrEditHtml(
+    chatId: string,
+    htmlText: string,
+    plainFallbackText: string,
+    replyMarkup?: TelegramInlineKeyboardMarkup,
+    editMessageId?: number,
+  ): Promise<void> {
+    const api = this.activeApi();
+    if (!api) return;
+    if (htmlText.length > TELEGRAM_MAX_MESSAGE_LENGTH) {
+      await this.sendOrEdit(
+        chatId,
+        truncate(plainFallbackText, TELEGRAM_MAX_MESSAGE_LENGTH),
+        replyMarkup,
+        editMessageId,
+      );
+      return;
+    }
+    if (editMessageId !== undefined) {
+      try {
+        await api.editMessageText({
+          chat_id: chatId,
+          message_id: editMessageId,
+          text: htmlText,
+          parse_mode: "HTML",
+          link_preview_options: { is_disabled: true },
+          ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
+        });
+        return;
+      } catch (error) {
+        if (error instanceof TelegramApiError && error.isNotModified()) return;
+        if (error instanceof TelegramApiError && error.isParseEntitiesError()) {
+          await this.sendOrEdit(chatId, plainFallbackText, replyMarkup, editMessageId);
+          return;
+        }
+        // Fall through to sendMessage if original message cannot be edited.
+      }
+    }
+    try {
+      await api.sendMessage({
+        chat_id: chatId,
+        text: htmlText,
+        parse_mode: "HTML",
+        link_preview_options: { is_disabled: true },
+        ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
+      });
+    } catch (error) {
+      if (error instanceof TelegramApiError && error.isParseEntitiesError()) {
+        await api.sendMessage({
+          chat_id: chatId,
+          text: plainFallbackText,
+          ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
+        });
+        return;
+      }
+      throw error;
     }
   }
 

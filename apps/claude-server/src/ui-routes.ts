@@ -18,6 +18,7 @@ import type {
   UpdateTranscriptionSettingsRequest,
   UpdateUserInputDraftRequest,
 } from "@codexnest/protocol";
+import type { AppManager } from "./app-management";
 import type { UiService } from "./ui-service";
 import type { ScheduledTaskService } from "@nest-apps/kanban";
 import { registerClaudeKanban } from "./kanban";
@@ -224,6 +225,7 @@ export async function registerUiRoutes(
   ui: UiService,
   browser?: BrowserExtensionServer,
   onSchedules?: (schedules: ScheduledTaskService) => void,
+  updates?: Pick<AppManager, "status" | "check" | "update">,
 ): Promise<() => Promise<void>> {
   const accounts = ui.manager.accounts;
   const voice = new ClaudeVoiceService({
@@ -247,7 +249,7 @@ export async function registerUiRoutes(
     },
   });
   await voice.readSettings();
-  const kanban = await registerClaudeKanban(app, ui, voice, onSchedules);
+  const kanban = await registerClaudeKanban(app, ui, voice, onSchedules, updates);
   const jobs = new UiVoiceJobs(ui, voice);
   await jobs.initialize();
   const syncTranscriptions = new AbortController();

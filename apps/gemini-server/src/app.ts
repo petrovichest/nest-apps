@@ -185,9 +185,15 @@ export async function buildApp(engine: Engine, options: BuildAppOptions = {}) {
     ...options.browserTimeouts,
   });
   browser.registerRoutes();
-  const kanban = await registerGeminiKanban(app, engine, voice, (schedules) => {
-    messaging.setScheduleTools(schedules);
-  });
+  const kanban = await registerGeminiKanban(
+    app,
+    engine,
+    voice,
+    (schedules) => {
+      messaging.setScheduleTools(schedules);
+    },
+    appManager,
+  );
 
   app.setErrorHandler((error, _req, reply) => {
     if (error instanceof KanbanError)

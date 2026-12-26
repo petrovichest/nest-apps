@@ -15,6 +15,7 @@ import {
   TelegramBotService,
   kanbanResumeMessageId,
 } from "@nest-apps/kanban";
+import type { AppManager } from "./app-management";
 import type { Engine } from "./engine";
 import { listGeminiSkills } from "./skills";
 import type { GeminiVoiceService } from "./voice";
@@ -30,6 +31,7 @@ export async function registerGeminiKanban(
   engine: Engine,
   voice?: Pick<GeminiVoiceService, "transcribe">,
   onSchedules?: (schedules: ScheduledTaskService) => void,
+  appManager?: Pick<AppManager, "status" | "check" | "update">,
 ) {
   const service = new KanbanService({
     onWorkerSessionChanged: (id) => {
@@ -216,6 +218,15 @@ export async function registerGeminiKanban(
               voice.transcribe(audio, contentType, undefined, {
                 ...(durationMs !== undefined ? { audioDurationMs: durationMs } : {}),
               }),
+          }
+        : {}),
+      ...(appManager
+        ? {
+            appUpdates: {
+              status: () => appManager.status(),
+              check: () => appManager.check(),
+              update: () => appManager.update(),
+            },
           }
         : {}),
     },

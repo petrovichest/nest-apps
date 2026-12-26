@@ -1,10 +1,11 @@
-import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
+import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import Fastify from "fastify";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   DEFAULT_SESSION_SETTINGS,
+  type AppUpdateStatus,
   type AttentionRequest,
   type AttentionResponse,
   type Project,
@@ -49,6 +50,7 @@ function createFakeTelegramFetch(
   options: {
     botUsername?: string;
     failMethod?: { method: string; status?: number; description?: string; errorCode?: number };
+    failHtmlParseEntities?: boolean;
     filePath?: string;
     fileBytes?: Buffer;
     updatesQueue?: TelegramUpdate[][];
@@ -83,6 +85,22 @@ function createFakeTelegramFetch(
           description: options.failMethod.description ?? "Bad Request: chat not found",
         },
         { status: options.failMethod.status ?? 400 },
+      );
+    }
+
+    if (
+      options.failHtmlParseEntities &&
+      (method === "sendMessage" || method === "editMessageText") &&
+      body.parse_mode === "HTML"
+    ) {
+      return Response.json(
+        {
+          ok: false,
+          error_code: 400,
+          description:
+            "Bad Request: can't parse entities: Can't find end of the entity starting at byte offset 4",
+        },
+        { status: 400 },
       );
     }
 
@@ -199,6 +217,8 @@ async function createHarness(
     attention?: AttentionRequest[];
     replies?: Record<string, TelegramLastReply>;
     transcribe?: TelegramBotAdapter["transcribe"];
+    appUpdates?: TelegramBotAdapter["appUpdates"];
+    updatePollIntervalMs?: number;
     fetchOptions?: Parameters<typeof createFakeTelegramFetch>[0];
   } = {},
 ) {
@@ -263,6 +283,7 @@ async function createHarness(
       if (idx >= 0) attentionList.splice(idx, 1);
     }),
     ...(options.transcribe ? { transcribe: options.transcribe } : {}),
+    ...(options.appUpdates ? { appUpdates: options.appUpdates } : {}),
   };
 
   const workers = options.workers ?? [
@@ -308,6 +329,9 @@ async function createHarness(
     fetch: fake.fetchMock,
     pollTimeoutSeconds: 1,
     pollRetryDelayMs: 50,
+    ...(options.updatePollIntervalMs !== undefined
+      ? { updatePollIntervalMs: options.updatePollIntervalMs }
+      : {}),
   });
   cleanups.push(() => service.close());
 
@@ -1110,5 +1134,509 @@ describe("TelegramBotService reply delivery and interactive attention", () => {
     });
 
     assertCallbackDataWithinLimit(h.calls);
+  });
+});
+
+function makeUpdateStatus(overrides: Partial<AppUpdateStatus> = {}): AppUpdateStatus {
+  return {
+    supported: true,
+    canUpdateWithActiveTurns: true,
+    currentVersion: "0.1.0",
+    latestVersion: "0.1.0",
+    updateAvailable: false,
+    operation: "idle",
+    result: "none",
+    message: null,
+    checkedAt: "2026-12-26T12:00:00.000Z",
+    updatedAt: null,
+    ...overrides,
+  };
+}
+
+describe("TelegramBotService /update flow and outcome notifications", () => {
+  it("normalizes legacy telegram.json without pendingUpdate to null", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "nest-tg-legacy-"));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+    const statePath = join(dir, "telegram.json");
+    const store = new TelegramBotStore(statePath);
+    await store.update((draft) => {
+      draft.enabled = true;
+      draft.botToken = "111:TOKEN";
+      draft.chatId = "777";
+    });
+    const raw = JSON.parse(await readFile(statePath, "utf8")) as Record<string, unknown>;
+    delete raw.pendingUpdate;
+    await writeFile(statePath, JSON.stringify(raw, null, 2), { mode: 0o600 });
+
+    const reloaded = await new TelegramBotStore(statePath).read();
+    expect(reloaded.pendingUpdate).toBeNull();
+  });
+
+  it("handles /update when appUpdates is absent, unsupported, up-to-date, and available (cancel + start)", async () => {
+    // 1. Without appUpdates adapter -> hidden from /menu and /update explains unavailability.
+    const noUpdates = await createHarness();
+    await noUpdates.service.initialize();
+    await noUpdates.service.updateConfig({ enabled: true, botToken: "111:TOKEN", chatId: "777" });
+    await noUpdates.service.processUpdate({
+      update_id: 100,
+      message: { message_id: 100, chat: { id: 777, type: "private" }, text: "/menu" },
+    });
+    const menuWithoutUpdate = noUpdates.calls.findLast((c) => c.method === "sendMessage")!;
+    expect(buttonsFromCall(menuWithoutUpdate).some((b) => b.callback_data === "m:update")).toBe(
+      false,
+    );
+    await noUpdates.service.processUpdate({
+      update_id: 101,
+      message: { message_id: 101, chat: { id: 777, type: "private" }, text: "/update" },
+    });
+    expect(
+      String(noUpdates.calls.findLast((c) => c.method === "sendMessage")!.body.text),
+    ).toContain("Обновления недоступны в этом режиме.");
+
+    // 2. With appUpdates configured.
+    let currentStatus = makeUpdateStatus({
+      supported: false,
+      currentVersion: "0.1.0",
+      message: "Обновления доступны только для управляемой установки.",
+    });
+    const appUpdates = {
+      status: vi.fn(async () => ({ ...currentStatus })),
+      check: vi.fn(async () => ({ ...currentStatus })),
+      update: vi.fn(async () => {
+        currentStatus = {
+          ...currentStatus,
+          operation: "preparing",
+          result: "none",
+          message: "Обновление запущено.",
+        };
+        return { ...currentStatus };
+      }),
+    };
+
+    const h = await createHarness({
+      threads: [
+        makeThread({
+          id: "t-active",
+          title: "Running Task",
+          state: "running",
+          currentTurnId: "turn-active",
+        }),
+      ],
+      appUpdates,
+      updatePollIntervalMs: 5_000,
+    });
+    await h.service.initialize();
+    await h.service.updateConfig({ enabled: true, botToken: "111:TOKEN", chatId: "777" });
+    await vi.waitFor(() => {
+      const cmdCall = h.calls.find((c) => c.method === "setMyCommands");
+      expect(cmdCall).toBeDefined();
+      const commands = cmdCall!.body.commands as Array<{ command: string }>;
+      expect(commands.some((c) => c.command === "update")).toBe(true);
+    });
+
+    // /menu includes 🔄 Обновление button.
+    await h.service.processUpdate({
+      update_id: 102,
+      message: { message_id: 102, chat: { id: 777, type: "private" }, text: "/menu" },
+    });
+    const menuCall = h.calls.findLast((c) => c.method === "sendMessage")!;
+    expect(buttonsFromCall(menuCall).some((b) => b.callback_data === "m:update")).toBe(true);
+
+    // Case A: supported: false.
+    await h.service.processUpdate({
+      update_id: 103,
+      message: { message_id: 103, chat: { id: 777, type: "private" }, text: "/update" },
+    });
+    const unsupportedCall = h.calls.findLast((c) => c.method === "sendMessage")!;
+    expect(String(unsupportedCall.body.text)).toContain("0.1.0");
+    expect(String(unsupportedCall.body.text)).toContain("управляемой установки");
+    expect(buttonsFromCall(unsupportedCall).some((b) => b.callback_data === "m:menu")).toBe(true);
+    expect(appUpdates.check).not.toHaveBeenCalled();
+
+    // Case B: updateAvailable: false.
+    currentStatus = makeUpdateStatus({
+      supported: true,
+      currentVersion: "0.1.0",
+      latestVersion: "0.1.0",
+      updateAvailable: false,
+    });
+    await h.service.processUpdate({
+      update_id: 104,
+      message: { message_id: 104, chat: { id: 777, type: "private" }, text: "/update" },
+    });
+    expect(appUpdates.check).toHaveBeenCalledTimes(1);
+    const upToDateCall = h.calls.findLast((c) => c.method === "sendMessage")!;
+    expect(String(upToDateCall.body.text)).toContain("0.1.0");
+    expect(String(upToDateCall.body.text)).toContain("актуальная версия");
+    expect(buttonsFromCall(upToDateCall).some((b) => b.callback_data === "m:update_confirm")).toBe(
+      false,
+    );
+    expect(buttonsFromCall(upToDateCall).some((b) => b.callback_data === "m:update_check")).toBe(
+      true,
+    );
+
+    // Case C: updateAvailable: true with active sessions and canUpdateWithActiveTurns: false.
+    currentStatus = makeUpdateStatus({
+      supported: true,
+      canUpdateWithActiveTurns: false,
+      currentVersion: "0.1.0",
+      latestVersion: "0.2.0",
+      updateAvailable: true,
+    });
+    await h.service.processUpdate({
+      update_id: 105,
+      message: { message_id: 105, chat: { id: 777, type: "private" }, text: "/update" },
+    });
+    const availCall = h.calls.findLast((c) => c.method === "sendMessage")!;
+    expect(String(availCall.body.text)).toContain("0.1.0");
+    expect(String(availCall.body.text)).toContain("0.2.0");
+    expect(String(availCall.body.text)).toContain("активные сессии");
+    expect(buttonsFromCall(availCall).some((b) => b.callback_data === "m:update_confirm")).toBe(
+      true,
+    );
+
+    // Confirm step -> Cancel.
+    await h.service.processUpdate({
+      update_id: 106,
+      callback_query: {
+        id: "cb-upd-confirm-1",
+        from: { id: 777, is_bot: false, first_name: "U" },
+        message: { message_id: 120, chat: { id: 777, type: "private" } },
+        data: "m:update_confirm",
+      },
+    });
+    const confirmCall = h.calls.findLast((c) => c.method === "editMessageText")!;
+    expect(String(confirmCall.body.text)).toContain("Обновить TestNest с 0.1.0 до 0.2.0?");
+    expect(buttonsFromCall(confirmCall).some((b) => b.callback_data === "m:update_start")).toBe(
+      true,
+    );
+    expect(buttonsFromCall(confirmCall).some((b) => b.callback_data === "m:update_cancel")).toBe(
+      true,
+    );
+
+    await h.service.processUpdate({
+      update_id: 107,
+      callback_query: {
+        id: "cb-upd-cancel",
+        from: { id: 777, is_bot: false, first_name: "U" },
+        message: { message_id: 120, chat: { id: 777, type: "private" } },
+        data: "m:update_cancel",
+      },
+    });
+    expect(appUpdates.update).not.toHaveBeenCalled();
+    const cancelCall = h.calls.findLast((c) => c.method === "editMessageText")!;
+    expect(String(cancelCall.body.text)).toContain("🤖 TestNest");
+
+    // Confirm step -> Start update.
+    await h.service.processUpdate({
+      update_id: 108,
+      callback_query: {
+        id: "cb-upd-confirm-2",
+        from: { id: 777, is_bot: false, first_name: "U" },
+        message: { message_id: 120, chat: { id: 777, type: "private" } },
+        data: "m:update_confirm",
+      },
+    });
+    await h.service.processUpdate({
+      update_id: 109,
+      callback_query: {
+        id: "cb-upd-start",
+        from: { id: 777, is_bot: false, first_name: "U" },
+        message: { message_id: 120, chat: { id: 777, type: "private" } },
+        data: "m:update_start",
+      },
+    });
+
+    expect(appUpdates.update).toHaveBeenCalledTimes(1);
+    const startCall = h.calls.findLast((c) => c.method === "editMessageText")!;
+    expect(String(startCall.body.text)).toContain("🚀 Обновление TestNest запущено.");
+
+    // Verify pendingUpdate persisted in telegram.json.
+    const saved = await new TelegramBotStore(h.statePath).read();
+    expect(saved.pendingUpdate).toMatchObject({
+      previousVersion: "0.1.0",
+      targetVersion: "0.2.0",
+    });
+    expect(typeof saved.pendingUpdate?.requestedAt).toBe("number");
+
+    assertCallbackDataWithinLimit(h.calls);
+  });
+
+  it("notifies user after restart when pendingUpdate finishes successfully and clears pendingUpdate", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "nest-tg-restart-"));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+    const statePath = join(dir, "telegram.json");
+
+    // Persist state as if update was triggered right before process restart.
+    const store = new TelegramBotStore(statePath);
+    await store.update((draft) => {
+      draft.enabled = true;
+      draft.botToken = "111:TOKEN";
+      draft.chatId = "777";
+      draft.pendingUpdate = {
+        requestedAt: Date.now() - 10_000,
+        previousVersion: "0.1.0",
+        targetVersion: "0.2.0",
+      };
+    });
+
+    const fake = createFakeTelegramFetch();
+    const statusMock = vi.fn(async () =>
+      makeUpdateStatus({
+        supported: true,
+        currentVersion: "0.2.0",
+        latestVersion: "0.2.0",
+        updateAvailable: false,
+        operation: "idle",
+        result: "updated",
+        message: "TestNest обновлён до 0.2.0",
+      }),
+    );
+    const adapter: TelegramBotAdapter = {
+      appName: "TestNest",
+      projects: () => [],
+      listSessions: () => [],
+      threadSummary: () => undefined,
+      createSession: vi.fn(async () => makeThread({ id: "t-1" })),
+      sendMessage: vi.fn(async () => undefined),
+      interrupt: vi.fn(async () => undefined),
+      readLastReply: vi.fn(async () => null),
+      listAttention: () => [],
+      respondAttention: vi.fn(async () => undefined),
+      appUpdates: {
+        status: statusMock,
+        check: statusMock,
+        update: statusMock,
+      },
+    };
+
+    const restartedService = new TelegramBotService({
+      statePath,
+      adapter,
+      fetch: fake.fetchMock,
+      pollTimeoutSeconds: 1,
+      pollRetryDelayMs: 50,
+      updatePollIntervalMs: 20,
+    });
+    cleanups.push(() => restartedService.close());
+
+    await restartedService.initialize();
+
+    await vi.waitFor(() => {
+      expect(
+        fake.calls.some(
+          (c) =>
+            c.method === "sendMessage" &&
+            String(c.body.text).includes("✅ TestNest обновлён: 0.1.0 → 0.2.0."),
+        ),
+      ).toBe(true);
+    });
+
+    const sentOutcomeCalls = fake.calls.filter(
+      (c) => c.method === "sendMessage" && String(c.body.text).includes("обновлён"),
+    );
+    expect(sentOutcomeCalls).toHaveLength(1);
+
+    const afterState = await new TelegramBotStore(statePath).read();
+    expect(afterState.pendingUpdate).toBeNull();
+  });
+
+  it("notifies user without restart when update rolls back or fails via background watcher", async () => {
+    for (const outcome of [
+      {
+        result: "rolled_back" as const,
+        message: "Проверка готовности не пройдена.",
+        expectedText: "⚠️ Обновление TestNest откатилось (активна версия 0.1.0).",
+      },
+      {
+        result: "failed" as const,
+        message: "Сборка завершилась с ошибкой.",
+        expectedText: "❌ Обновление TestNest не удалось (активна версия 0.1.0).",
+      },
+    ]) {
+      let pollCount = 0;
+      let currentStatus = makeUpdateStatus({
+        supported: true,
+        currentVersion: "0.1.0",
+        latestVersion: "0.2.0",
+        updateAvailable: true,
+        operation: "idle",
+        result: "none",
+      });
+      const appUpdates = {
+        status: vi.fn(async () => {
+          if (currentStatus.operation !== "idle") {
+            pollCount += 1;
+            if (pollCount >= 2) {
+              currentStatus = {
+                ...currentStatus,
+                operation: "idle",
+                result: outcome.result,
+                message: outcome.message,
+              };
+            }
+          }
+          return { ...currentStatus };
+        }),
+        check: vi.fn(async () => ({ ...currentStatus })),
+        update: vi.fn(async () => {
+          currentStatus = {
+            ...currentStatus,
+            operation: "building",
+            result: "none",
+            message: "Идёт сборка.",
+          };
+          return { ...currentStatus };
+        }),
+      };
+
+      const h = await createHarness({
+        appUpdates,
+        updatePollIntervalMs: 20,
+      });
+      await h.service.initialize();
+      await h.service.updateConfig({ enabled: true, botToken: "111:TOKEN", chatId: "777" });
+      await vi.waitFor(() => expect(h.calls.some((c) => c.method === "getMe")).toBe(true));
+
+      await h.service.processUpdate({
+        update_id: 200,
+        callback_query: {
+          id: `cb-start-${outcome.result}`,
+          from: { id: 777, is_bot: false, first_name: "U" },
+          message: { message_id: 150, chat: { id: 777, type: "private" } },
+          data: "m:update_start",
+        },
+      });
+
+      await vi.waitFor(() => {
+        expect(
+          h.calls.some(
+            (c) =>
+              c.method === "sendMessage" &&
+              String(c.body.text).includes(outcome.expectedText) &&
+              String(c.body.text).includes(outcome.message),
+          ),
+        ).toBe(true);
+      });
+
+      const saved = await new TelegramBotStore(h.statePath).read();
+      expect(saved.pendingUpdate).toBeNull();
+      await h.service.close();
+    }
+  });
+});
+
+describe("TelegramBotService HTML formatting and fallback", () => {
+  it("sends formatted Markdown replies with parse_mode HTML and link_preview_options disabled", async () => {
+    const selected = makeThread({ id: "t-md", title: "Markdown Session" });
+    const markdownReply = [
+      "## Готово",
+      "",
+      "- Проверен [telegram-service.ts](file:///repo/packages/kanban/src/telegram-service.ts)",
+      "- См. [документацию](https://example.com/docs?x=1&y=2)",
+      "",
+      "```ts",
+      "const ok = a < b && c > d;",
+      "```",
+    ].join("\n");
+
+    const h = await createHarness({
+      threads: [selected],
+      replies: {
+        "t-md": { turnId: "turn-md-1", text: markdownReply },
+      },
+    });
+    await h.service.initialize();
+    await h.service.updateConfig({ enabled: true, botToken: "111:TOKEN", chatId: "777" });
+
+    // Select thread while running so reply isn't marked delivered yet, and verify preview uses HTML on idle selection.
+    await h.service.processUpdate({
+      update_id: 300,
+      message: { message_id: 300, chat: { id: 777, type: "private" }, text: "/sessions" },
+    });
+    const pickBtn = buttonsFromCall(h.calls.findLast((c) => c.method === "sendMessage")!)[0]!;
+    await h.service.processUpdate({
+      update_id: 301,
+      callback_query: {
+        id: "cb-md-preview",
+        from: { id: 777, is_bot: false, first_name: "U" },
+        message: { message_id: 101, chat: { id: 777, type: "private" } },
+        data: pickBtn.callback_data!,
+      },
+    });
+    const previewCall = h.calls.findLast((c) => c.method === "editMessageText")!;
+    expect(previewCall.body.parse_mode).toBe("HTML");
+    expect(previewCall.body.link_preview_options).toEqual({ is_disabled: true });
+    expect(String(previewCall.body.text)).toContain("<b>Готово</b>");
+    expect(String(previewCall.body.text)).toContain("<code>telegram-service.ts</code>");
+
+    // Deliver a new turn reply.
+    h.replies.set("t-md", { turnId: "turn-md-2", text: markdownReply });
+    const beforeDeliver = h.calls.length;
+    await h.service.notifyThread({ ...selected, state: "completed", currentTurnId: null });
+
+    const sent = h.calls.slice(beforeDeliver).filter((c) => c.method === "sendMessage");
+    expect(sent).toHaveLength(1);
+    expect(sent[0]!.body.parse_mode).toBe("HTML");
+    expect(sent[0]!.body.link_preview_options).toEqual({ is_disabled: true });
+    expect(String(sent[0]!.body.text)).toContain("<b>Готово</b>");
+    expect(String(sent[0]!.body.text)).toContain(
+      '<a href="https://example.com/docs?x=1&amp;y=2">документацию</a>',
+    );
+    expect(String(sent[0]!.body.text)).toContain(
+      '<pre><code class="language-ts">const ok = a &lt; b &amp;&amp; c &gt; d;</code></pre>',
+    );
+  });
+
+  it("falls back to plain text without parse_mode when Telegram returns can't parse entities", async () => {
+    const selected = makeThread({
+      id: "t-fb",
+      title: "Fallback Session",
+      state: "running",
+      currentTurnId: "turn-fb-1",
+    });
+    const rawReply = "**Важный ответ** с `кодом`";
+    const h = await createHarness({
+      threads: [selected],
+      replies: {
+        "t-fb": { turnId: "turn-fb-1", text: rawReply },
+      },
+      fetchOptions: {
+        failHtmlParseEntities: true,
+      },
+    });
+    await h.service.initialize();
+    await h.service.updateConfig({ enabled: true, botToken: "111:TOKEN", chatId: "777" });
+
+    // Select t-fb while running.
+    await h.service.processUpdate({
+      update_id: 310,
+      message: { message_id: 310, chat: { id: 777, type: "private" }, text: "/sessions" },
+    });
+    const pickBtn = buttonsFromCall(h.calls.findLast((c) => c.method === "sendMessage")!)[0]!;
+    await h.service.processUpdate({
+      update_id: 311,
+      callback_query: {
+        id: "cb-fb-pick",
+        from: { id: 777, is_bot: false, first_name: "U" },
+        message: { message_id: 101, chat: { id: 777, type: "private" } },
+        data: pickBtn.callback_data!,
+      },
+    });
+
+    const beforeDeliver = h.calls.length;
+    await h.service.notifyThread({ ...selected, state: "completed", currentTurnId: null });
+
+    const sent = h.calls.slice(beforeDeliver).filter((c) => c.method === "sendMessage");
+    // First attempt with HTML fails with 400 can't parse entities; second attempt succeeds in plain text.
+    expect(sent).toHaveLength(2);
+    expect(sent[0]!.body.parse_mode).toBe("HTML");
+    expect(sent[1]!.body.parse_mode).toBeUndefined();
+    expect(String(sent[1]!.body.text)).toBe(rawReply);
+
+    // Turn is still recorded as delivered so duplicate notifyThread is ignored.
+    const afterDeliver = h.calls.length;
+    await h.service.notifyThread({ ...selected, state: "completed", currentTurnId: null });
+    expect(h.calls.slice(afterDeliver).filter((c) => c.method === "sendMessage")).toHaveLength(0);
   });
 });

@@ -15,6 +15,7 @@ import {
   TelegramBotService,
   kanbanResumeMessageId,
 } from "@nest-apps/kanban";
+import type { AppManager } from "./app-management";
 import { listClaudeSkills } from "./skills";
 import { AppError } from "./types";
 import { commandId, type UiService } from "./ui-service";
@@ -35,6 +36,7 @@ export async function registerClaudeKanban(
   ui: UiService,
   voice?: Pick<ClaudeVoiceService, "transcribe">,
   onSchedules?: (schedules: ScheduledTaskService) => void,
+  updates?: Pick<AppManager, "status" | "check" | "update">,
 ) {
   const { openRouter, stateDir, configDir } = ui.manager.config;
   const provider = openRouter ? "open" : "claude";
@@ -234,6 +236,15 @@ export async function registerClaudeKanban(
               voice.transcribe(audio, contentType, undefined, {
                 ...(durationMs !== undefined ? { audioDurationMs: durationMs } : {}),
               }),
+          }
+        : {}),
+      ...(updates
+        ? {
+            appUpdates: {
+              status: () => updates.status(),
+              check: () => updates.check(),
+              update: () => updates.update(),
+            },
           }
         : {}),
     },

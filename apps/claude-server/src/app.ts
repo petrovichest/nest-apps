@@ -423,9 +423,15 @@ export async function buildApp(
     });
     manager.setBrowserLaunch((id) => browserExtension.launchConfig(id));
     browserExtension.registerRoutes();
-    stopVoice = await registerUiRoutes(app, ui, browserExtension, (schedules) => {
-      messaging.setScheduleTools(schedules);
-    });
+    stopVoice = await registerUiRoutes(
+      app,
+      ui,
+      browserExtension,
+      (schedules) => {
+        messaging.setScheduleTools(schedules);
+      },
+      updates,
+    );
     if (openRouter) app.addHook("onListen", async () => ui.startDispatch());
     app.get("/api/v1/ui/events", { websocket: true }, (socket) => {
       let authenticated = false;

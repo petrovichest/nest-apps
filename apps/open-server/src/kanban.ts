@@ -17,6 +17,7 @@ import {
   kanbanResumeMessageId,
 } from "@nest-apps/kanban";
 import { parseReplyOutcome } from "../../gemini-server/src/title";
+import type { AppManager } from "./app-management";
 import type { Engine } from "./engine";
 import { effectiveOpenSkills } from "./skills";
 import type { OpenVoiceService } from "./voice";
@@ -26,6 +27,7 @@ export async function registerOpenKanban(
   engine: Engine,
   voice: Pick<OpenVoiceService, "transcribe">,
   onSchedules?: (schedules: ScheduledTaskService) => void,
+  appManager?: Pick<AppManager, "status" | "check" | "update">,
 ) {
   const service = new KanbanService({
     onWorkerSessionChanged: (id) => {
@@ -208,6 +210,15 @@ export async function registerOpenKanban(
         voice.transcribe(audio, contentType, undefined, {
           ...(durationMs !== undefined ? { audioDurationMs: durationMs } : {}),
         }),
+      ...(appManager
+        ? {
+            appUpdates: {
+              status: () => appManager.status(),
+              check: () => appManager.check(),
+              update: () => appManager.update(),
+            },
+          }
+        : {}),
     },
     onError: (error) => {
       app.log.warn({ err: error }, "OpenNest Telegram bot error");

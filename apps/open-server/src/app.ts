@@ -211,9 +211,15 @@ export async function buildApp(engine: Engine) {
   });
   await registerWorkflows(app, engine, messaging.send, messaging.callScheduleTool);
   const { voice } = await registerVoiceRoutes(app, engine);
-  const kanban = await registerOpenKanban(app, engine, voice, (schedules) => {
-    messaging.setScheduleTools(schedules);
-  });
+  const kanban = await registerOpenKanban(
+    app,
+    engine,
+    voice,
+    (schedules) => {
+      messaging.setScheduleTools(schedules);
+    },
+    appManager,
+  );
   engine.enableCapabilities({
     browserIntegration: true,
     artifacts: true,

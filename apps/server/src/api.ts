@@ -4933,6 +4933,15 @@ export function registerApi(app: FastifyInstance, services: ApiServices): void {
               services.transcription!.transcribe(audio, contentType),
           }
         : {}),
+      ...(appManager
+        ? {
+            appUpdates: {
+              status: () => appManager.status(),
+              check: () => appManager.check(),
+              update: () => appManager.update(),
+            },
+          }
+        : {}),
     },
     onError: (error) => {
       app.log.warn({ err: safeError(error) }, "CodexNest Telegram bot error");

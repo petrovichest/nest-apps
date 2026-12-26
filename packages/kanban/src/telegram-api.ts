@@ -66,6 +66,12 @@ export type TelegramBotCommand = {
   description: string;
 };
 
+export type TelegramParseMode = "HTML";
+
+export type TelegramLinkPreviewOptions = {
+  is_disabled?: boolean;
+};
+
 export type TelegramFile = {
   file_id: string;
   file_unique_id: string;
@@ -99,6 +105,14 @@ export class TelegramApiError extends Error {
       typeof this.options.description === "string" &&
       this.options.description.toLowerCase().includes("message is not modified")
     );
+  }
+
+  isParseEntitiesError(): boolean {
+    const isBadRequest = this.options.errorCode === 400 || this.options.statusCode === 400;
+    if (!isBadRequest) return false;
+    const text =
+      typeof this.options.description === "string" ? this.options.description : this.message;
+    return text.toLowerCase().includes("can't parse entities");
   }
 }
 
@@ -311,6 +325,8 @@ export class TelegramApiClient {
     params: {
       chat_id: string | number;
       text: string;
+      parse_mode?: TelegramParseMode;
+      link_preview_options?: TelegramLinkPreviewOptions;
       reply_markup?: TelegramInlineKeyboardMarkup;
       reply_to_message_id?: number;
       disable_web_page_preview?: boolean;
@@ -325,6 +341,8 @@ export class TelegramApiClient {
       chat_id: string | number;
       message_id: number;
       text: string;
+      parse_mode?: TelegramParseMode;
+      link_preview_options?: TelegramLinkPreviewOptions;
       reply_markup?: TelegramInlineKeyboardMarkup;
       disable_web_page_preview?: boolean;
     },
