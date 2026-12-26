@@ -357,6 +357,7 @@ export type QueueAction = {
 export type QueuedMessageView = QueuedMessage & {
   confirmed: boolean;
   serverAccepted?: boolean;
+  readOnly?: boolean;
 };
 
 type SubmittedMessageIdentity = PastedText & {
@@ -943,7 +944,11 @@ export function ThreadPage({
     state.snapshot?.sequence,
   );
   const workerJournal = Boolean(summary?.workerSession);
-  const { children: workerChildren, projectKey: workerProjectKey } = useWorkerChildren(
+  const {
+    children: workerChildren,
+    queuedFollowUps: workerQueuedFollowUps,
+    projectKey: workerProjectKey,
+  } = useWorkerChildren(
     threadId,
     searchTarget ? undefined : summary?.workerSession,
     summary?.currentTurnId,
@@ -1393,16 +1398,59 @@ export function ThreadPage({
   const optimisticQueuedMessages = optimisticMessages.filter(
     (message) => message.destination === "queue",
   );
-  const queuedMessages = preparationRef.current.active
+  const workerFollowUpMessages = useMemo<QueuedMessageView[]>(() => {
+    if (!workerQueuedFollowUps.length) return [];
+    const existingIds = new Set<string>();
+    for (const message of detail?.queuedMessages ?? []) {
+      existingIds.add(message.id);
+    }
+    for (const turn of detail?.turns ?? []) {
+      for (const item of turn.items) {
+        if (item.type !== "userMessage") continue;
+        existingIds.add(item.id);
+        if (item.deliveryReceipt?.clientId) existingIds.add(item.deliveryReceipt.clientId);
+      }
+    }
+    const projected: QueuedMessageView[] = [];
+    for (const followUp of workerQueuedFollowUps) {
+      const id = `kanban:${followUp.id}:resume`;
+      if (existingIds.has(id)) continue;
+      existingIds.add(id);
+      projected.push({
+        id,
+        threadId,
+        text: followUp.senderName
+          ? `${t("Продолжение от «{{worker}}»", { worker: followUp.senderName })}\n${followUp.message}`
+          : followUp.message,
+        createdAt: followUp.createdAt,
+        status: "queued",
+        confirmed: true,
+        serverAccepted: true,
+        readOnly: true,
+      });
+    }
+    return projected;
+  }, [detail?.queuedMessages, detail?.turns, t, threadId, workerQueuedFollowUps]);
+  const userQueuedMessages = preparationRef.current.active
     ? []
     : mergeOptimisticQueue(detail?.queuedMessages ?? [], optimisticQueuedMessages).filter(
         (message) =>
           message.deliveryMode !== "steer" &&
           (!isQuestionReplyDelivery(message) || Boolean(message.deliveryError)),
       );
+  const queuedMessages = preparationRef.current.active
+    ? []
+    : workerFollowUpMessages.length
+      ? [...userQueuedMessages, ...workerFollowUpMessages].sort(
+          (left, right) => left.createdAt - right.createdAt,
+        )
+      : userQueuedMessages;
   const queuedShortcutMessage =
-    queueAction === null && queuedMessages[0]?.confirmed && queuedMessages[0].status === "queued"
-      ? queuedMessages[0]
+    queueAction === null &&
+    userQueuedMessages[0]?.confirmed &&
+    userQueuedMessages[0].status === "queued" &&
+    !userQueuedMessages[0].readOnly
+      ? userQueuedMessages[0]
       : null;
   const dismissalReferences = [
     ...queuedMessages
@@ -4648,6 +4696,7 @@ export function ThreadPage({
     summary?.unread,
     threadId,
     threadOptimisticMessages,
+    workerFollowUpMessages,
   ]);
 
   useLayoutEffect(() => {
@@ -10076,7 +10125,10 @@ export function QueuedMessages({
       editor &&
       !messages.some(
         (message) =>
-          message.id === editor.messageId && message.confirmed && message.status === "queued",
+          message.id === editor.messageId &&
+          !message.readOnly &&
+          message.confirmed &&
+          message.status === "queued",
       )
     ) {
       setEditor(null);
@@ -10103,8 +10155,9 @@ export function QueuedMessages({
           const worker = workerMessagePresentation(message);
           const visibleMessage = worker ?? message;
           const prefix = worker?.prefix ?? "";
+          const readOnly = Boolean(message.readOnly);
           const startingWorker = worker?.prefix === null;
-          const editing = editor?.messageId === message.id;
+          const editing = !readOnly && editor?.messageId === message.id;
           const busy = action?.messageId === message.id;
           const actionsDisabled =
             action !== null || !message.confirmed || message.status === "dispatching";
@@ -10243,80 +10296,84 @@ export function QueuedMessages({
                     </span>
                   )}
                 </div>
-                <div className="queued-message-actions">
-                  {(message.deliveryError || !message.confirmed) &&
-                    (visibleMessage.text || visibleMessage.pasteBlocks?.length) && (
-                      <button
-                        type="button"
-                        className="icon-button"
-                        aria-label={t("Скопировать сообщение")}
-                        title={t("Скопировать сообщение")}
-                        onClick={() =>
-                          void copyText(copyPastedMessage(visibleMessage.text, visibleMessage))
-                        }
-                      >
-                        <CopyIcon />
-                      </button>
-                    )}
-                  {onRetry &&
-                    !message.confirmed &&
-                    !message.serverAccepted &&
-                    message.deliveryError && (
-                      <button
-                        type="button"
-                        className="icon-button"
-                        aria-label={t("Повторить отправку")}
-                        disabled={!canSendNow}
-                        onClick={() => void onRetry(message.id)}
-                      >
-                        <RefreshIcon />
-                      </button>
-                    )}
-                  <span className="queued-action-slot">
-                    {!editing && !startingWorker && (
-                      <button
-                        type="button"
-                        className="icon-button"
-                        aria-label={t("Изменить сообщение в очереди")}
-                        title={t("Изменить сообщение в очереди")}
-                        disabled={actionsDisabled}
-                        onClick={() =>
-                          setEditor({
-                            messageId: message.id,
-                            value: visibleMessage.text,
-                            ...pastedText(visibleMessage),
-                          })
-                        }
-                      >
-                        <PencilIcon />
-                      </button>
-                    )}
-                  </span>
-                  <button
-                    type="button"
-                    className="icon-button danger"
-                    aria-label={t("Удалить сообщение из очереди")}
-                    title={t("Удалить сообщение из очереди")}
-                    disabled={actionsDisabled}
-                    onClick={() => void onDelete(message.id)}
-                  >
-                    <TrashIcon />
-                  </button>
-                  <span className="queued-action-slot">
-                    {canSendNow && (
-                      <button
-                        type="button"
-                        className="icon-button queued-message-send"
-                        aria-label={t(retryUnconfirmed ? "Повторить отправку" : "Отправить сейчас")}
-                        title={t(retryUnconfirmed ? "Повторить отправку" : "Отправить сейчас")}
-                        disabled={retryUnconfirmed ? action !== null : actionsDisabled}
-                        onClick={() => void onSendNow(message.id)}
-                      >
-                        {retryUnconfirmed ? <RefreshIcon /> : <SendIcon />}
-                      </button>
-                    )}
-                  </span>
-                </div>
+                {!readOnly && (
+                  <div className="queued-message-actions">
+                    {(message.deliveryError || !message.confirmed) &&
+                      (visibleMessage.text || visibleMessage.pasteBlocks?.length) && (
+                        <button
+                          type="button"
+                          className="icon-button"
+                          aria-label={t("Скопировать сообщение")}
+                          title={t("Скопировать сообщение")}
+                          onClick={() =>
+                            void copyText(copyPastedMessage(visibleMessage.text, visibleMessage))
+                          }
+                        >
+                          <CopyIcon />
+                        </button>
+                      )}
+                    {onRetry &&
+                      !message.confirmed &&
+                      !message.serverAccepted &&
+                      message.deliveryError && (
+                        <button
+                          type="button"
+                          className="icon-button"
+                          aria-label={t("Повторить отправку")}
+                          disabled={!canSendNow}
+                          onClick={() => void onRetry(message.id)}
+                        >
+                          <RefreshIcon />
+                        </button>
+                      )}
+                    <span className="queued-action-slot">
+                      {!editing && !startingWorker && (
+                        <button
+                          type="button"
+                          className="icon-button"
+                          aria-label={t("Изменить сообщение в очереди")}
+                          title={t("Изменить сообщение в очереди")}
+                          disabled={actionsDisabled}
+                          onClick={() =>
+                            setEditor({
+                              messageId: message.id,
+                              value: visibleMessage.text,
+                              ...pastedText(visibleMessage),
+                            })
+                          }
+                        >
+                          <PencilIcon />
+                        </button>
+                      )}
+                    </span>
+                    <button
+                      type="button"
+                      className="icon-button danger"
+                      aria-label={t("Удалить сообщение из очереди")}
+                      title={t("Удалить сообщение из очереди")}
+                      disabled={actionsDisabled}
+                      onClick={() => void onDelete(message.id)}
+                    >
+                      <TrashIcon />
+                    </button>
+                    <span className="queued-action-slot">
+                      {canSendNow && (
+                        <button
+                          type="button"
+                          className="icon-button queued-message-send"
+                          aria-label={t(
+                            retryUnconfirmed ? "Повторить отправку" : "Отправить сейчас",
+                          )}
+                          title={t(retryUnconfirmed ? "Повторить отправку" : "Отправить сейчас")}
+                          disabled={retryUnconfirmed ? action !== null : actionsDisabled}
+                          onClick={() => void onSendNow(message.id)}
+                        >
+                          {retryUnconfirmed ? <RefreshIcon /> : <SendIcon />}
+                        </button>
+                      )}
+                    </span>
+                  </div>
+                )}
               </footer>
             </article>
           );

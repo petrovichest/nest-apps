@@ -222,6 +222,7 @@ const ENGLISH: Record<string, string> = {
   "Поручение для «{{worker}}»": "Assignment for {{worker}}",
   "Вопрос для «{{worker}}»": "Question for {{worker}}",
   "Ответ от «{{worker}}»": "Reply from {{worker}}",
+  "Продолжение от «{{worker}}»": "Follow-up from {{worker}}",
   "Результат от «{{worker}}»": "Result from {{worker}}",
   "Ошибка в ответе от «{{worker}}»": "Error from {{worker}}",
   "Ожидаемый результат": "Expected result",

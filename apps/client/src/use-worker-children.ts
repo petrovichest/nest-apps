@@ -1,6 +1,7 @@
 import type {
   WorkerProcess,
   WorkerProcessSession,
+  WorkerQueuedFollowUp,
   WorkerSessionSummary,
 } from "@codexnest/protocol";
 import { useEffect, useMemo, useRef, useState } from "react";
@@ -12,10 +13,11 @@ const REFRESH_INTERVAL_MS = 4_000;
 
 type WorkerChildren = {
   children: readonly WorkerProcessSession[];
+  queuedFollowUps: readonly WorkerQueuedFollowUp[];
   projectKey: WorkerProcess["projectKey"];
 };
 
-const emptyView: WorkerChildren = { children: [], projectKey: null };
+const emptyView: WorkerChildren = { children: [], queuedFollowUps: [], projectKey: null };
 
 export function useWorkerChildren(
   threadId: string,
@@ -84,10 +86,12 @@ export function useWorkerChildren(
           process?.sessions.filter(
             ({ parentId, kind }) => parentId === scope.sessionId && kind !== "session",
           ) ?? [];
-        setView({ scope, children, projectKey: process?.projectKey ?? null });
+        const queuedFollowUps = own?.queuedFollowUps ?? [];
+        setView({ scope, children, queuedFollowUps, projectKey: process?.projectKey ?? null });
         active = Boolean(
           currentTurnId ||
           (own && (workerSessionActive(own) || own.waitingFor.length)) ||
+          own?.queuedFollowUps?.length ||
           children.some(workerSessionActive),
         );
         retry = true;

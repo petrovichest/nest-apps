@@ -13914,3 +13914,336 @@ describe("floating task anchor", () => {
     expect(anchor).toHaveTextContent("Дописываю тесты");
   });
 });
+
+describe("worker queued follow-ups", () => {
+  const childSummary: ThreadSummary = {
+    ...summary,
+    state: "running",
+    currentTurnId: "turn-1",
+    workerSession: {
+      name: "Фронтенд",
+      delegated: true,
+      parentThreadId: "parent-thread",
+      workerId: "frontend",
+      projectKey: "proj",
+      processId: "proc-1",
+      sessionId: "sess-child",
+    },
+  };
+
+  function makeChildProcess(
+    queuedFollowUps?: WorkerProcess["sessions"][number]["queuedFollowUps"],
+  ): WorkerProcess[] {
+    return [
+      {
+        id: "proc-1",
+        projectKey: "proj",
+        projectName: "Проект",
+        sessions: [
+          {
+            id: "sess-parent",
+            parentId: null,
+            kind: "session",
+            workerId: "lead",
+            workerName: "Тимлид",
+            provider: "codex",
+            threadId: "parent-thread",
+            title: "Координация",
+            status: "waiting",
+            waitingFor: ["sess-child"],
+            createdAt: 100,
+            updatedAt: 150,
+          },
+          {
+            id: "sess-child",
+            parentId: "sess-parent",
+            kind: "assignment",
+            workerId: "frontend",
+            workerName: "Фронтенд",
+            provider: "codex",
+            threadId: "thread",
+            title: "Очередь дополнений",
+            status: "running",
+            waitingFor: [],
+            ...(queuedFollowUps ? { queuedFollowUps } : {}),
+            createdAt: 120,
+            updatedAt: 200,
+          },
+        ],
+      },
+    ];
+  }
+
+  it("renders queuedFollowUps in the queue block as read-only without control buttons", async () => {
+    const api = {
+      ...threadApi(),
+      workerProcesses: vi.fn().mockResolvedValue(
+        makeChildProcess([
+          {
+            id: "fu-1",
+            senderName: "Тимлид",
+            message: "Добавь дедупликацию и тесты",
+            createdAt: 300,
+          },
+          {
+            id: "fu-2",
+            senderName: "",
+            message: "Сообщение без имени отправителя",
+            createdAt: 310,
+          },
+        ]),
+      ),
+    };
+    mockThreadConnection(api, childSummary, {
+      turns: [
+        {
+          id: "turn-1",
+          status: "inProgress",
+          startedAt: 120,
+          completedAt: null,
+          durationMs: null,
+          progress: progress(),
+          items: [
+            {
+              type: "agentMessage",
+              id: "agent-1",
+              status: "inProgress",
+              text: "Работаю над задачей",
+              images: [],
+              timestamp: 125,
+              phase: "commentary",
+            },
+          ],
+        },
+      ],
+    });
+
+    renderThread();
+
+    const queue = await screen.findByRole("region", { name: "Очередь сообщений" });
+    expect(
+      Array.from(queue.querySelectorAll("[data-message-id]")).map((node) =>
+        node.getAttribute("data-message-id"),
+      ),
+    ).toEqual(["kanban:fu-1:resume", "kanban:fu-2:resume"]);
+    expect(queue).toHaveTextContent("Продолжение от «Тимлид»");
+    expect(queue).toHaveTextContent("Добавь дедупликацию и тесты");
+    expect(queue).toHaveTextContent("Сообщение без имени отправителя");
+    expect(screen.getAllByText("В очереди")).toHaveLength(2);
+    expect(queue.querySelector(".queued-message-actions")).toBeNull();
+    expect(
+      screen.queryByRole("button", { name: "Изменить сообщение в очереди" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Удалить сообщение из очереди" }),
+    ).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Отправить сейчас" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Повторить отправку" })).not.toBeInTheDocument();
+
+    // Keyboard shortcut must not send a read-only worker follow-up.
+    const composer = screen.getByRole("textbox", { name: "Направить текущую задачу" });
+    fireEvent.keyDown(composer, { key: "Enter", ctrlKey: true });
+    expect(api.sendQueuedNow).not.toHaveBeenCalled();
+  });
+
+  it("deduplicates queuedFollowUps already present in detail.queuedMessages or materialized in turns", async () => {
+    const api = {
+      ...threadApi(),
+      workerProcesses: vi.fn().mockResolvedValue(
+        makeChildProcess([
+          {
+            id: "in-server-queue",
+            senderName: "Тимлид",
+            message: "Уже в серверной очереди",
+            createdAt: 200,
+          },
+          {
+            id: "materialized-by-id",
+            senderName: "Тимлид",
+            message: "Уже в ленте по id",
+            createdAt: 210,
+          },
+          {
+            id: "materialized-by-receipt",
+            senderName: "Тимлид",
+            message: "Уже в ленте по deliveryReceipt",
+            createdAt: 220,
+          },
+          {
+            id: "still-waiting",
+            senderName: "Тимлид",
+            message: "Ещё ждёт окончания хода",
+            createdAt: 230,
+          },
+        ]),
+      ),
+    };
+    mockThreadConnection(api, childSummary, {
+      queuedMessages: [
+        {
+          id: "kanban:in-server-queue:resume",
+          threadId: "thread",
+          text: "Продолжение от «Тимлид»\nУже в серверной очереди",
+          createdAt: 200,
+          status: "queued",
+        },
+      ],
+      turns: [
+        {
+          id: "turn-1",
+          status: "inProgress",
+          startedAt: 120,
+          completedAt: null,
+          durationMs: null,
+          progress: progress(),
+          items: [
+            {
+              type: "userMessage",
+              id: "kanban:materialized-by-id:resume",
+              status: "completed",
+              text: "Продолжение от «Тимлид»\nУже в ленте по id",
+              images: [],
+              timestamp: 210,
+              phase: null,
+            },
+            {
+              type: "userMessage",
+              id: "native-item-1",
+              status: "completed",
+              text: "Продолжение от «Тимлид»\nУже в ленте по deliveryReceipt",
+              images: [],
+              timestamp: 220,
+              phase: null,
+              deliveryReceipt: {
+                version: 1,
+                clientId: "kanban:materialized-by-receipt:resume",
+                threadId: "thread",
+                turnId: "turn-1",
+              },
+            },
+          ],
+        },
+      ],
+    });
+
+    renderThread();
+
+    await waitFor(() => {
+      const queue = screen.getByRole("region", { name: "Очередь сообщений" });
+      expect(
+        Array.from(queue.querySelectorAll("[data-message-id]")).map((node) =>
+          node.getAttribute("data-message-id"),
+        ),
+      ).toEqual(["kanban:in-server-queue:resume", "kanban:still-waiting:resume"]);
+    });
+
+    const queue = screen.getByRole("region", { name: "Очередь сообщений" });
+    expect(queue).not.toHaveTextContent("Уже в ленте по id");
+    expect(queue).not.toHaveTextContent("Уже в ленте по deliveryReceipt");
+    expect(queue).toHaveTextContent("Ещё ждёт окончания хода");
+  });
+
+  it("keeps user queued message actions and shortcut working alongside read-only worker follow-ups", async () => {
+    const api = {
+      ...threadApi(),
+      workerProcesses: vi.fn().mockResolvedValue(
+        makeChildProcess([
+          {
+            id: "fu-early",
+            senderName: "Тимлид",
+            message: "Дополнение от тимлида",
+            createdAt: 100,
+          },
+        ]),
+      ),
+    };
+    mockThreadConnection(api, childSummary, {
+      queuedMessages: [
+        {
+          id: "user-queued-1",
+          threadId: "thread",
+          text: "Своё сообщение пользователя",
+          createdAt: 200,
+          status: "queued",
+        },
+      ],
+    });
+
+    renderThread();
+
+    await waitFor(() => {
+      const queue = screen.getByRole("region", { name: "Очередь сообщений" });
+      expect(
+        Array.from(queue.querySelectorAll("[data-message-id]")).map((node) =>
+          node.getAttribute("data-message-id"),
+        ),
+      ).toEqual(["kanban:fu-early:resume", "user-queued-1"]);
+    });
+
+    const queue = screen.getByRole("region", { name: "Очередь сообщений" });
+    const workerCard = queue.querySelector('[data-message-id="kanban:fu-early:resume"]')!;
+    const userCard = queue.querySelector('[data-message-id="user-queued-1"]')!;
+    expect(workerCard.querySelector(".queued-message-actions")).toBeNull();
+    expect(userCard.querySelector(".queued-message-actions")).not.toBeNull();
+    expect(screen.getAllByRole("button", { name: "Изменить сообщение в очереди" })).toHaveLength(1);
+    expect(screen.getAllByRole("button", { name: "Удалить сообщение из очереди" })).toHaveLength(1);
+    expect(screen.getAllByRole("button", { name: "Отправить сейчас" })).toHaveLength(1);
+
+    const composer = screen.getByRole("textbox", { name: "Направить текущую задачу" });
+    fireEvent.keyDown(composer, { key: "Enter", ctrlKey: true });
+    await waitFor(() => expect(api.sendQueuedNow).toHaveBeenCalledWith("thread", "user-queued-1"));
+  });
+
+  it("displays materialized steer and queue follow-up messages in the timeline", () => {
+    const api = {
+      ...threadApi(),
+      workerProcesses: vi.fn().mockResolvedValue(makeChildProcess()),
+    };
+    mockThreadConnection(api, childSummary, {
+      turns: [
+        {
+          id: "turn-1",
+          status: "inProgress",
+          startedAt: 120,
+          completedAt: null,
+          durationMs: null,
+          progress: progress(),
+          items: [
+            {
+              type: "userMessage",
+              id: "kanban:steer-1:resume",
+              status: "completed",
+              text:
+                "Дополнение от «Тимлид»\nПроверь также светлую тему\n\n" +
+                "Учти это в текущей задаче и включи в общий итог через worker_finish.",
+              images: [],
+              timestamp: 150,
+              phase: null,
+            },
+            {
+              type: "userMessage",
+              id: "kanban:queue-1:resume",
+              status: "completed",
+              text:
+                "Продолжение от «Тимлид»\nДобавь проверку шортката\n\n" +
+                "Передай итог отправителю через worker_finish.",
+              images: [],
+              timestamp: 180,
+              phase: null,
+            },
+          ],
+        },
+      ],
+    });
+
+    const view = renderThread();
+    const steerCard = view.container.querySelector('[data-message-id="kanban:steer-1:resume"]');
+    const queueCard = view.container.querySelector('[data-message-id="kanban:queue-1:resume"]');
+    expect(steerCard).not.toBeNull();
+    expect(steerCard).toHaveTextContent("Дополнение от «Тимлид»");
+    expect(steerCard).toHaveTextContent("Проверь также светлую тему");
+    expect(queueCard).not.toBeNull();
+    expect(queueCard).toHaveTextContent("Продолжение от «Тимлид»");
+    expect(queueCard).toHaveTextContent("Добавь проверку шортката");
+  });
+});
