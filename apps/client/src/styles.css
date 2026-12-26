@@ -2299,6 +2299,10 @@
   justify-content: flex-end;
 }
 
+.telegram-confirm-actions button:not(.danger) {
+  color: var(--color-ink);
+}
+
 .telegram-feedback-region {
   min-width: 0;
 }

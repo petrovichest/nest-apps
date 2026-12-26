@@ -342,15 +342,18 @@ describe("TelegramSettingsCard", () => {
     const chatInput = screen.getByLabelText("Chat ID пользователя");
     fireEvent.change(chatInput, { target: { value: "-100555666" } });
 
-    // First click opens inline confirmation without sending PATCH.
+    // First click opens inline confirmation without sending PATCH and focuses the safe Cancel button.
     fireEvent.click(screen.getByRole("button", { name: "Удалить токен" }));
     expect(api.updateTelegramSettings).not.toHaveBeenCalled();
     expect(screen.getByText("Токен будет удалён, а бот остановлен.")).toBeInTheDocument();
+    const cancelButton = screen.getByRole("button", { name: "Отмена" });
+    expect(cancelButton).toHaveFocus();
 
-    // Cancel closes confirmation without deleting or losing the draft.
-    fireEvent.click(screen.getByRole("button", { name: "Отмена" }));
+    // Cancel closes confirmation, restores focus to Remove token, and keeps the draft.
+    fireEvent.click(cancelButton);
     expect(screen.queryByText("Токен будет удалён, а бот остановлен.")).not.toBeInTheDocument();
     expect(api.updateTelegramSettings).not.toHaveBeenCalled();
+    expect(screen.getByRole("button", { name: "Удалить токен" })).toHaveFocus();
     expect(chatInput).toHaveValue("-100555666");
 
     // Confirming sends PATCH and preserves the unsaved chatId draft.

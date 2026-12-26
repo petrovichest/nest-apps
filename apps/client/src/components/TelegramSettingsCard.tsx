@@ -43,6 +43,9 @@ export function TelegramSettingsCard({ active = true }: { active?: boolean }) {
   const mountedRef = useRef(true);
   const prevApiRef = useRef(api);
   const loadedApiRef = useRef<typeof api | null>(null);
+  const clearButtonRef = useRef<HTMLButtonElement>(null);
+  const cancelClearButtonRef = useRef<HTMLButtonElement>(null);
+  const restoreClearFocusRef = useRef(false);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -50,6 +53,15 @@ export function TelegramSettingsCard({ active = true }: { active?: boolean }) {
       mountedRef.current = false;
     };
   }, []);
+
+  useEffect(() => {
+    if (confirmClear) {
+      cancelClearButtonRef.current?.focus();
+    } else if (restoreClearFocusRef.current) {
+      restoreClearFocusRef.current = false;
+      clearButtonRef.current?.focus();
+    }
+  }, [confirmClear]);
 
   useEffect(() => {
     const apiChanged = prevApiRef.current !== api;
@@ -61,6 +73,7 @@ export function TelegramSettingsCard({ active = true }: { active?: boolean }) {
       setBotToken("");
       setChatId("");
       setBusy(null);
+      restoreClearFocusRef.current = false;
       setConfirmClear(false);
       setChatIdInvalid(false);
       setFeedback(null);
@@ -425,6 +438,7 @@ export function TelegramSettingsCard({ active = true }: { active?: boolean }) {
           <button
             className="danger"
             disabled={controlsDisabled}
+            ref={clearButtonRef}
             type="button"
             onClick={() => {
               setConfirmClear(true);
@@ -459,8 +473,12 @@ export function TelegramSettingsCard({ active = true }: { active?: boolean }) {
             </button>
             <button
               disabled={controlsDisabled}
+              ref={cancelClearButtonRef}
               type="button"
-              onClick={() => setConfirmClear(false)}
+              onClick={() => {
+                restoreClearFocusRef.current = true;
+                setConfirmClear(false);
+              }}
             >
               {t("Отмена")}
             </button>
