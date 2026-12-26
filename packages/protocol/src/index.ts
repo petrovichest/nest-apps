@@ -2486,3 +2486,4 @@ export * from "./claude-proxy.js";
 export * from "./kanban.js";
 export * from "./workers.js";
 export * from "./schedules.js";
+export * from "./telegram.js";
