@@ -102,7 +102,7 @@ describe("Claude local voice", () => {
     });
   });
 
-  it.each(["audio/webm;codecs=opus", "audio/mp4"])(
+  it.each(["audio/webm;codecs=opus", "audio/mp4", "audio/ogg;codecs=opus"])(
     "posts %s multipart audio to the existing local endpoint",
     async (contentType) => {
       let body: FormData | undefined;
@@ -129,7 +129,11 @@ describe("Claude local voice", () => {
       const file = body?.get("file") as File;
       expect(Buffer.from(await file.arrayBuffer()).toString()).toBe("audio");
       expect(file.name).toBe(
-        contentType.startsWith("audio/webm") ? "recording.webm" : "recording.mp4",
+        contentType.startsWith("audio/webm")
+          ? "recording.webm"
+          : contentType.startsWith("audio/ogg")
+            ? "recording.ogg"
+            : "recording.mp4",
       );
       expect(new Request(url!, { method: "POST", body }).headers.get("content-type")).toMatch(
         /^multipart\/form-data; boundary=/,
@@ -428,7 +432,7 @@ describe("Claude local voice", () => {
       voice.transcribe(Buffer.allocUnsafe(MAX_TRANSCRIPTION_BYTES + 1), "audio/webm"),
     ).rejects.toThrow("24 MiB");
     await expect(voice.transcribe(Buffer.from("audio"), "audio/wav")).rejects.toThrow(
-      "WebM or MP4",
+      "WebM, MP4, or OGG",
     );
     await expect(
       voice.transcribe(Buffer.from("audio"), "audio/mp4", undefined, { audioDurationMs: 300_001 }),

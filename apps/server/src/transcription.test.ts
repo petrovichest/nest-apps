@@ -200,6 +200,27 @@ describe("TranscriptionService", () => {
     expect(onRefinementError).toHaveBeenCalledWith(expect.any(Error));
   });
 
+  it("supports audio/ogg voice notes for Telegram STT", async () => {
+    let uploadedName = "";
+    const fetch = vi.fn(async (_input, init) => {
+      const form = init?.body as UndiciFormData;
+      const file = form.get("file") as File;
+      uploadedName = file.name;
+      return jsonResponse({ text: "голосовое из телеграма" });
+    });
+    const service = createService({
+      provider: "local",
+      localUrl: "http://127.0.0.1:8178/inference",
+      refineLocal: false,
+      fetch,
+    });
+
+    await expect(
+      service.transcribe(Buffer.from("OggS-bytes"), "audio/ogg; codecs=opus"),
+    ).resolves.toBe("голосовое из телеграма");
+    expect(uploadedName).toBe("recording.ogg");
+  });
+
   it("atomically persists server-wide settings while preserving unrelated environment entries", async () => {
     const directory = await mkdtemp(join(tmpdir(), "codexnest-stt-settings-test-"));
     directories.push(directory);

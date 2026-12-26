@@ -417,4 +417,39 @@ describe("GeminiNest realtime transcription stream and inputMode", () => {
     });
     expect(overflow.statusCode).toBe(400);
   });
+
+  it("supports audio/ogg STT and exposes /api/v1/settings/telegram", async () => {
+    let uploadedName = "";
+    const voice = new GeminiVoiceService({
+      settings: { refineLocal: false },
+      fetch: async (_input, init) => {
+        const form = init?.body as FormData;
+        uploadedName = (form.get("file") as File).name;
+        return Response.json({ text: "ogg gemini" });
+      },
+    });
+    await expect(voice.transcribe(Buffer.from("ogg"), "audio/ogg; codecs=opus")).resolves.toBe(
+      "ogg gemini",
+    );
+    expect(uploadedName).toBe("recording.ogg");
+
+    const { app, headers } = await createGeminiApp();
+    const initial = await app.inject({ url: "/api/v1/settings/telegram", headers });
+    expect(initial.statusCode).toBe(200);
+    expect(initial.json()).toMatchObject({
+      enabled: false,
+      tokenConfigured: false,
+      chatId: null,
+      status: "disabled",
+    });
+    const saved = await app.inject({
+      method: "PATCH",
+      url: "/api/v1/settings/telegram",
+      headers,
+      payload: { enabled: false, botToken: "123:GEMINI_SECRET", chatId: "-100555" },
+    });
+    expect(saved.statusCode).toBe(200);
+    expect(saved.body).not.toContain("GEMINI_SECRET");
+    expect(saved.json()).toMatchObject({ tokenConfigured: true, chatId: "-100555" });
+  });
 });

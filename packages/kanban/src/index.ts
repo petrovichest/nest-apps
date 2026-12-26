@@ -10,3 +10,7 @@ export * from "./schedules-cron.js";
 export * from "./schedules-store.js";
 export * from "./schedules-service.js";
 export * from "./schedule-routes.js";
+export * from "./telegram-store.js";
+export * from "./telegram-api.js";
+export * from "./telegram-service.js";
+export * from "./telegram-routes.js";

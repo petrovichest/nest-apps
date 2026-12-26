@@ -257,9 +257,15 @@ export class GeminiVoiceService {
     const settings = await this.readSettings();
     const mediaType = contentType.split(";", 1)[0]?.trim().toLowerCase();
     const extension =
-      mediaType === "audio/webm" ? "webm" : mediaType === "audio/mp4" ? "mp4" : undefined;
+      mediaType === "audio/webm"
+        ? "webm"
+        : mediaType === "audio/mp4"
+          ? "mp4"
+          : mediaType === "audio/ogg"
+            ? "ogg"
+            : undefined;
     if (!extension)
-      throw new VoiceServiceError("validation", "Recording must be WebM or MP4 audio");
+      throw new VoiceServiceError("validation", "Recording must be WebM, MP4, or OGG audio");
     if (!audio.length) throw new VoiceServiceError("validation", "Audio recording is empty");
     if (audio.length > MAX_TRANSCRIPTION_BYTES)
       throw new VoiceServiceError("validation", "Recording exceeds the 24 MiB limit");

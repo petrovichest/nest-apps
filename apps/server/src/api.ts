@@ -24,10 +24,13 @@ import {
   KanbanError,
   KanbanService,
   lastReply,
+  lastTurnReply,
   registerKanbanRoutes,
   registerScheduleRoutes,
   registerSessionMessaging,
+  registerTelegramRoutes,
   ScheduledTaskService,
+  TelegramBotService,
   SESSION_MCP_PATH,
   SESSION_MESSAGE_ID_PREFIX,
   WORKER_MEMORY_GUIDANCE,
@@ -4837,12 +4840,111 @@ export function registerApi(app: FastifyInstance, services: ApiServices): void {
     if (!project) throw new ProjectNotFoundError("Project not found");
     return project.path;
   };
+  const telegram = new TelegramBotService({
+    statePath: join(dirname(store.path), "telegram.json"),
+    kanban,
+    adapter: {
+      appName: "CodexNest",
+      projects: () => store.view().projects,
+      listSessions: () =>
+        projection
+          .snapshot()
+          .threads.filter(
+            (thread) =>
+              thread.relation.kind === "session" &&
+              !store.view().threadMeta[thread.id]?.managedParent,
+          ),
+      threadSummary: (threadId) => projection.summary(threadId),
+      async createSession(projectId) {
+        return getOrCreateProjectThread(projectId, randomUUID());
+      },
+      async sendMessage(threadId, text, clientMessageId) {
+        const summary = projection.summary(threadId);
+        if (!summary) throw new ProjectNotFoundError("Session not found");
+        assertWritableThread(summary);
+        await queue.enqueue(threadId, text, [], clientMessageId);
+        void queue.drain(threadId).catch((error: unknown) => {
+          app.log.warn({ err: safeError(error), threadId }, "Telegram message delivery failed");
+        });
+      },
+      async interrupt(threadId) {
+        const turnId = projection.summary(threadId)?.currentTurnId;
+        if (!turnId) return;
+        await withKeyLock(turnStartLocks, threadId, () =>
+          interruptTurnIfRunning(bridge, threadId, turnId),
+        );
+        await projection.markInterrupted(threadId, [turnId]);
+        projection.publishThreadState(threadId);
+      },
+      async readLastReply(threadId) {
+        if (!projection.summary(threadId)) return null;
+        return lastTurnReply((await projection.readThread(threadId)).turns);
+      },
+      listAttention: () => projection.snapshot().attention,
+      async respondAttention(attentionId, response) {
+        const active = attention.get(attentionId);
+        if (!active) {
+          throw new Error("Attention request has already been resolved or expired");
+        }
+        if (
+          active.kind === "userInput" &&
+          response.kind === "userInput" &&
+          active.threadId &&
+          active.turnId &&
+          active.itemId
+        ) {
+          const clientMessageId =
+            active.clientMessageId ??
+            `user-input:${createHash("sha256")
+              .update(JSON.stringify([active.threadId, active.turnId, active.itemId]))
+              .digest("hex")}`;
+          const input = active.questions
+            .map((question) => {
+              const answers = [...(response.answers[question.id] ?? [])];
+              const other = response.otherAnswers?.[question.id]?.trim();
+              if (other) answers.push(other);
+              return `${question.question}\n${answers.join("\n")}`;
+            })
+            .join("\n\n");
+          await queue.enqueue(active.threadId, input, [], clientMessageId, {
+            replyToUserInput: {
+              turnId: active.turnId,
+              itemId: active.itemId,
+              answers: response.answers,
+            },
+          });
+          void queue.drain(active.threadId).catch((error: unknown) => {
+            app.log.warn(
+              { err: safeError(error), threadId: active.threadId },
+              "Telegram user-input reply failed",
+            );
+          });
+          return;
+        }
+        const resolved = attention.resolve(attentionId, response);
+        if (!resolved) {
+          throw new Error("Attention request has already been resolved or expired");
+        }
+        await projection.recordAttentionResponse(resolved, response);
+      },
+      ...(services.transcription
+        ? {
+            transcribe: (audio: Buffer, contentType: string) =>
+              services.transcription!.transcribe(audio, contentType),
+          }
+        : {}),
+    },
+    onError: (error) => {
+      app.log.warn({ err: safeError(error) }, "CodexNest Telegram bot error");
+    },
+  });
   registerKanbanRoutes(app, kanban, resolveProjectPath, "codex");
   registerScheduleRoutes(app, schedules, {
     provider: "codex",
     projectPath: resolveProjectPath,
     projects: () => store.view().projects,
   });
+  registerTelegramRoutes(app, telegram);
   const kanbanThreadEvent = (_sequence: number, event: ServerEvent) => {
     if (event.type === "thread.upserted") {
       if (pendingKanbanArchives.has(event.thread.id) && !event.thread.currentTurnId) {
@@ -4860,6 +4962,17 @@ export function registerApi(app: FastifyInstance, services: ApiServices): void {
         .catch((error: unknown) => {
           app.log.warn({ err: safeError(error) }, "Scheduled run state could not be saved");
         });
+      void telegram.notifyThread(event.thread).catch((error: unknown) => {
+        app.log.warn({ err: safeError(error) }, "Telegram thread notification failed");
+      });
+    } else if (event.type === "attention.upserted") {
+      void telegram.notifyAttentionUpserted(event.attention).catch((error: unknown) => {
+        app.log.warn({ err: safeError(error) }, "Telegram attention notification failed");
+      });
+    } else if (event.type === "attention.removed") {
+      void telegram.notifyAttentionRemoved(event.attentionId).catch((error: unknown) => {
+        app.log.warn({ err: safeError(error) }, "Telegram attention cleanup failed");
+      });
     } else if (event.type === "resync.required") {
       void kanban.refreshWorkerSignals().catch((error: unknown) => {
         app.log.warn({ err: safeError(error) }, "Kanban session signals could not be refreshed");
@@ -4884,11 +4997,13 @@ export function registerApi(app: FastifyInstance, services: ApiServices): void {
   app.addHook("onReady", async () => {
     await kanban.initialize();
     await schedules.initialize();
+    await telegram.initialize();
   });
   app.addHook("onClose", async () => {
     projection.off("event", kanbanThreadEvent);
     bridge.off("notification", kanbanClassifierEvent);
     bridge.off("state", wakeKanban);
+    await telegram.close();
     await schedules.close();
     await kanban.close();
     kanbanClassifiers.clear();

@@ -486,4 +486,46 @@ describe("CodexNest realtime transcription stream and inputMode", () => {
     });
     expect(tooLarge.statusCode).toBe(400);
   });
+
+  it("exposes /api/v1/settings/telegram with masked token and validation", async () => {
+    const { app, headers } = await createStreamApp();
+    const initial = await app.inject({
+      method: "GET",
+      url: "/api/v1/settings/telegram",
+      headers,
+    });
+    expect(initial.statusCode).toBe(200);
+    expect(initial.headers["cache-control"]).toBe("no-store");
+    expect(initial.json()).toEqual({
+      enabled: false,
+      tokenConfigured: false,
+      chatId: null,
+      botUsername: null,
+      status: "disabled",
+      lastError: null,
+    });
+
+    const bad = await app.inject({
+      method: "PATCH",
+      url: "/api/v1/settings/telegram",
+      headers,
+      payload: { chatId: "bad-chat-id" },
+    });
+    expect(bad.statusCode).toBe(400);
+
+    const saved = await app.inject({
+      method: "PATCH",
+      url: "/api/v1/settings/telegram",
+      headers,
+      payload: { enabled: false, botToken: "123:CODEX_SECRET", chatId: "555777" },
+    });
+    expect(saved.statusCode).toBe(200);
+    expect(saved.body).not.toContain("CODEX_SECRET");
+    expect(saved.json()).toMatchObject({
+      enabled: false,
+      tokenConfigured: true,
+      chatId: "555777",
+      status: "disabled",
+    });
+  });
 });

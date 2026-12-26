@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import type { FastifyInstance } from "fastify";
 import type { ServerFrame, ThreadSummary } from "@codexnest/protocol";
@@ -5,10 +6,13 @@ import {
   firstRequest,
   KanbanService,
   lastReply,
+  lastTurnReply,
   readArchitectSkill,
   registerKanbanRoutes,
   registerScheduleRoutes,
+  registerTelegramRoutes,
   ScheduledTaskService,
+  TelegramBotService,
   kanbanResumeMessageId,
 } from "@nest-apps/kanban";
 import type { Engine } from "./engine";
@@ -178,12 +182,54 @@ export async function registerGeminiKanban(
     (id, turn) => service.notifyWorkerCompletion(id, turn),
     (id, cwd) => service.workerTurnMemory(id, cwd),
   );
+  const telegram = new TelegramBotService({
+    statePath: join(engine.config.stateDir, "telegram.json"),
+    kanban: service,
+    adapter: {
+      appName: "GeminiNest",
+      projects: () => engine.data.projects,
+      listSessions: () =>
+        Object.keys(engine.data.threads)
+          .map((id) => engine.summary(id))
+          .filter((thread) => thread.relation.kind === "session"),
+      threadSummary: (id) => (engine.data.threads[id] ? engine.summary(id) : undefined),
+      async createSession(projectId) {
+        const { thread } = await engine.createThread(projectId, randomUUID());
+        return thread;
+      },
+      async sendMessage(threadId, text, clientMessageId) {
+        await engine.send(threadId, { input: text, clientMessageId });
+      },
+      async interrupt(threadId) {
+        if (engine.data.threads[threadId]) await engine.cancel(threadId);
+      },
+      async readLastReply(threadId) {
+        return engine.data.threads[threadId] ? lastTurnReply(engine.detail(threadId).turns) : null;
+      },
+      listAttention: () => engine.snapshot().attention,
+      async respondAttention(id, response) {
+        engine.respond(id, response);
+      },
+      ...(voice
+        ? {
+            transcribe: (audio: Buffer, contentType: string, durationMs?: number) =>
+              voice.transcribe(audio, contentType, undefined, {
+                ...(durationMs !== undefined ? { audioDurationMs: durationMs } : {}),
+              }),
+          }
+        : {}),
+    },
+    onError: (error) => {
+      app.log.warn({ err: error }, "GeminiNest Telegram bot error");
+    },
+  });
   registerKanbanRoutes(app, service, (id) => engine.project(id).path, "gemini");
   registerScheduleRoutes(app, schedules, {
     provider: "gemini",
     projectPath: (id) => engine.project(id).path,
     projects: () => engine.data.projects,
   });
+  registerTelegramRoutes(app, telegram);
   const observe = (frame: ServerFrame) => {
     if (frame.type !== "event") return;
     if (frame.event.type === "thread.upserted") {
@@ -191,6 +237,11 @@ export async function registerGeminiKanban(
       const state = boardThreadState(thread);
       void service.notifyThread(thread.id, state, thread).catch(() => undefined);
       void schedules.notifyThread(thread.id, state, thread).catch(() => undefined);
+      void telegram.notifyThread(thread).catch(() => undefined);
+    } else if (frame.event.type === "attention.upserted") {
+      void telegram.notifyAttentionUpserted(frame.event.attention).catch(() => undefined);
+    } else if (frame.event.type === "attention.removed") {
+      void telegram.notifyAttentionRemoved(frame.event.attentionId).catch(() => undefined);
     } else if (frame.event.type === "connection.changed") {
       service.wake();
       schedules.wake();
@@ -200,9 +251,11 @@ export async function registerGeminiKanban(
   app.addHook("onReady", async () => {
     await service.initialize();
     await schedules.initialize();
+    await telegram.initialize();
   });
   app.addHook("onClose", async () => {
     engine.off("frame", observe);
+    await telegram.close();
     await schedules.close();
     await service.close();
   });

@@ -2301,4 +2301,39 @@ process.stdin.on("end", () => {
     ).toBe(true);
     expect(manager.accepting).toBe(true);
   });
+
+  it("exposes /api/v1/settings/telegram with masked token and validation", async () => {
+    const { app, headers } = await fixture();
+
+    const initial = await app.inject({
+      method: "GET",
+      url: "/api/v1/settings/telegram",
+      headers,
+    });
+    expect(initial.statusCode).toBe(200);
+    expect(initial.headers["cache-control"]).toBe("no-store");
+    expect(initial.json()).toEqual({
+      enabled: false,
+      tokenConfigured: false,
+      chatId: null,
+      botUsername: null,
+      status: "disabled",
+      lastError: null,
+    });
+
+    const patched = await app.inject({
+      method: "PATCH",
+      url: "/api/v1/settings/telegram",
+      headers,
+      payload: { enabled: false, botToken: "123:CLAUDE_SECRET", chatId: "424242" },
+    });
+    expect(patched.statusCode).toBe(200);
+    expect(patched.body).not.toContain("CLAUDE_SECRET");
+    expect(patched.json()).toMatchObject({
+      enabled: false,
+      tokenConfigured: true,
+      chatId: "424242",
+      status: "disabled",
+    });
+  });
 });

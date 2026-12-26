@@ -400,4 +400,39 @@ describe("OpenNest realtime transcription stream and inputMode", () => {
     });
     expect(overflow.statusCode).toBe(400);
   });
+
+  it("supports audio/ogg STT and exposes /api/v1/settings/telegram", async () => {
+    let uploadedName = "";
+    const voice = new OpenVoiceService({
+      settings: { refineLocal: false },
+      fetch: async (_input, init) => {
+        const form = init?.body as FormData;
+        uploadedName = (form.get("file") as File).name;
+        return Response.json({ text: "ogg open" });
+      },
+    });
+    await expect(voice.transcribe(Buffer.from("ogg"), "audio/ogg; codecs=opus")).resolves.toBe(
+      "ogg open",
+    );
+    expect(uploadedName).toBe("recording.ogg");
+
+    const { app, headers } = await createOpenApp();
+    const initial = await app.inject({ url: "/api/v1/settings/telegram", headers });
+    expect(initial.statusCode).toBe(200);
+    expect(initial.json()).toMatchObject({
+      enabled: false,
+      tokenConfigured: false,
+      chatId: null,
+      status: "disabled",
+    });
+    const saved = await app.inject({
+      method: "PATCH",
+      url: "/api/v1/settings/telegram",
+      headers,
+      payload: { enabled: false, botToken: "123:OPEN_SECRET", chatId: "789012" },
+    });
+    expect(saved.statusCode).toBe(200);
+    expect(saved.body).not.toContain("OPEN_SECRET");
+    expect(saved.json()).toMatchObject({ tokenConfigured: true, chatId: "789012" });
+  });
 });

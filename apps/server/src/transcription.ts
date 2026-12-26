@@ -51,6 +51,7 @@ const OPENAI_TRANSCRIPTION_PROMPT =
 const AUDIO_TYPES = new Map([
   ["audio/webm", "webm"],
   ["audio/mp4", "mp4"],
+  ["audio/ogg", "ogg"],
 ]);
 
 type FetchOptions = UndiciRequestInit;
