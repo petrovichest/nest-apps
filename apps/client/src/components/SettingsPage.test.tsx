@@ -189,10 +189,12 @@ describe("SettingsPage", () => {
       overridden: false,
       message: null,
     });
+    const readTelegramSettings = vi.fn().mockResolvedValue(telegramConfig);
     connection.mockReturnValue({
       api: {
         readPermissionSettings,
         updatePermissionSettings: vi.fn(),
+        readTelegramSettings,
       },
     });
 
@@ -218,7 +220,11 @@ describe("SettingsPage", () => {
     ]);
     expect(panelHeadings(view.container, "codex")).toEqual(["Новые задачи", "Разрешения Codex"]);
     expect(panelHeadings(view.container, "skills")).toEqual(["Скиллы"]);
-    expect(panelHeadings(view.container, "connection")).toEqual(["Прокси", "Сервер"]);
+    expect(panelHeadings(view.container, "connection")).toEqual([
+      "Прокси",
+      "Telegram-бот",
+      "Сервер",
+    ]);
     expect(panelHeadings(view.container, "maintenance")).toEqual([
       "Обновление CodexNest",
       "Codex CLI",
@@ -230,10 +236,12 @@ describe("SettingsPage", () => {
     expect(screen.getByTestId("settings-location")).toHaveTextContent(
       "/settings?section=connection",
     );
+    expect(screen.getByRole("heading", { name: "Telegram-бот" })).toBeVisible();
     expect(screen.getByRole("heading", { name: "Сервер" })).toBeVisible();
     expect(view.container.querySelector("#settings-section-panel-application")).toBeInTheDocument();
     expect(screen.getByTestId("settings-navigation-type")).toHaveTextContent("REPLACE");
     expect(readPermissionSettings).toHaveBeenCalledOnce();
+    expect(readTelegramSettings).toHaveBeenCalledOnce();
   });
 
   it("canonicalizes an invalid section to application", async () => {
@@ -683,6 +691,7 @@ describe("SettingsPage", () => {
           message: null,
         }),
         updatePermissionSettings: vi.fn(),
+        readTelegramSettings: vi.fn().mockResolvedValue(telegramConfig),
       },
     });
     const onSwitchServer = vi.fn();
@@ -1299,6 +1308,15 @@ function renderLocalizedPage() {
     </I18nProvider>,
   );
 }
+
+const telegramConfig = {
+  enabled: false,
+  tokenConfigured: false,
+  chatId: null,
+  botUsername: null,
+  status: "disabled" as const,
+  lastError: null,
+};
 
 const transcriptionConfig: TranscriptionConfigResponse = {
   providers: ["local", "openai"],

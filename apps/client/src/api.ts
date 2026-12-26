@@ -73,6 +73,10 @@ import type {
   UpdateThreadRequest,
   UpdateUiLanguageRequest,
   TaskDefaults,
+  TelegramBotConfigResponse,
+  TelegramBotTestRequest,
+  TelegramBotTestResponse,
+  UpdateTelegramBotConfigRequest,
   VoiceTranscriptionJob,
   VoiceTranscriptionMode,
   KanbanBoard,
@@ -654,6 +658,27 @@ export class ApiClient {
 
   updateUiLanguage(body: UpdateUiLanguageRequest): Promise<UiLanguageSettings> {
     return this.request("/api/v1/settings/ui-language", { method: "PUT", body });
+  }
+
+  readTelegramSettings(): Promise<TelegramBotConfigResponse> {
+    return this.request("/api/v1/settings/telegram");
+  }
+
+  updateTelegramSettings(
+    input: UpdateTelegramBotConfigRequest,
+  ): Promise<TelegramBotConfigResponse> {
+    return this.request("/api/v1/settings/telegram", {
+      method: "PATCH",
+      body: input,
+    });
+  }
+
+  testTelegramSettings(input?: TelegramBotTestRequest): Promise<TelegramBotTestResponse> {
+    return this.request("/api/v1/settings/telegram/test", {
+      method: "POST",
+      body: input ?? {},
+      timeoutMs: 30_000,
+    });
   }
 
   listDirectories(path?: string): Promise<DirectoryListing> {

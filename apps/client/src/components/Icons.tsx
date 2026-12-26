@@ -392,3 +392,10 @@ export const AlertIcon = (props: IconProps) => (
     <circle cx="12" cy="16.5" r="0.9" fill="currentColor" stroke="none" />
   </Icon>
 );
+
+export const TelegramIcon = (props: IconProps) => (
+  <Icon {...props}>
+    <path d="M20.5 3.5 3.5 10.5l7 3 3 7 7-17Z" />
+    <path d="M20.5 3.5 10.5 13.5" />
+  </Icon>
+);

@@ -59,6 +59,7 @@ import { SettingsGroup, SettingsRow } from "./SettingsPresentation";
 import { useOpenRouterRoutes } from "./SettingsPicker";
 import { SkillsSettingsCard } from "./SkillsSettingsCard";
 import { TaskModelPicker } from "./TaskModelPicker";
+import { TelegramSettingsCard } from "./TelegramSettingsCard";
 import { TypographySettings } from "./TypographySettings";
 
 export type SidebarSide = "left" | "right";
@@ -987,6 +988,7 @@ export function SettingsPage({
             role="tabpanel"
           >
             {application.capabilities.codexManagement && <ProxySettingsCard />}
+            <TelegramSettingsCard active={activeSection === "connection"} />
 
             <SettingsGroup
               description={t("Подключение к CodexNest на этом устройстве.")}

@@ -23,6 +23,39 @@ const LEGACY_INSTALLATION_KEYS = [
 ];
 
 const ENGLISH: Record<string, string> = {
+  "Telegram-бот": "Telegram bot",
+  "Удалённое управление сессиями, проектами и работниками {{app}} через личного Telegram-бота. У каждого приложения Nest свой бот.":
+    "Remotely manage {{app}} sessions, projects, and workers through your own Telegram bot. Each Nest app uses its own bot.",
+  "Загружаем настройки Telegram-бота…": "Loading Telegram bot settings…",
+  Отключён: "Disabled",
+  "Подключается…": "Connecting…",
+  Подключён: "Connected",
+  "Подключён ({{bot}})": "Connected ({{bot}})",
+  "Включить Telegram-бота": "Enable Telegram bot",
+  "Запускает приём команд и уведомлений от бота на этом сервере.":
+    "Starts receiving bot commands and sending notifications on this server.",
+  "Токен бота": "Bot token",
+  "Токен сохранён ({{bot}}). Оставьте поле пустым, чтобы не менять его.":
+    "Token saved ({{bot}}). Leave blank to keep the current token.",
+  "Токен сохранён на сервере. Оставьте поле пустым, чтобы не менять его.":
+    "Token saved on the server. Leave blank to keep the current token.",
+  "Создайте бота у @BotFather в Telegram и вставьте выданный токен.":
+    "Create a bot with @BotFather in Telegram and paste the issued token.",
+  "Chat ID пользователя": "User Chat ID",
+  "Доступ к боту открыт только этому чату. Остальные сообщения игнорируются.":
+    "Only this chat can access the bot. Messages from other chats are ignored.",
+  Проверить: "Test",
+  "Удалить токен": "Remove token",
+  "Настройки Telegram-бота сохранены.": "Telegram bot settings saved.",
+  "Токен бота удалён.": "Bot token removed.",
+  "Подключение к {{bot}} проверено.": "Connection to {{bot}} verified.",
+  "Подключение к Telegram проверено.": "Telegram connection verified.",
+  "Chat ID должен быть целым числом, например 123456789.":
+    "Chat ID must be an integer, for example 123456789.",
+  "Не удалось загрузить настройки Telegram-бота.": "Could not load Telegram bot settings.",
+  "Не удалось сохранить настройки Telegram-бота.": "Could not save Telegram bot settings.",
+  "Не удалось проверить подключение к Telegram.": "Could not verify Telegram connection.",
+  "Не удалось удалить токен бота.": "Could not remove bot token.",
   "Сворачивать ход мыслей": "Collapse agent thoughts",
   "Объединяет промежуточные рассуждения агента в один компактный блок, заменяя шаг на месте и сворачивая его после ответа.":
     "Groups intermediate agent thoughts into one compact block, replacing each step in place and collapsing it after the reply.",
