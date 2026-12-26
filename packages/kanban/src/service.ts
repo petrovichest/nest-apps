@@ -1608,11 +1608,7 @@ export class KanbanService {
       throw new KanbanError("invalid_request", "Wait must be a boolean", 400);
     const projectPath = requireWorkerProject(sender.projectPath);
     if (request.command === "worker_follow_up") {
-      if (
-        input.delivery !== undefined &&
-        input.delivery !== "queue" &&
-        input.delivery !== "steer"
-      )
+      if (input.delivery !== undefined && input.delivery !== "queue" && input.delivery !== "steer")
         throw new KanbanError("invalid_request", 'Delivery must be "queue" or "steer"', 400);
       const delivery = input.delivery ?? "queue";
       const sessionId = text(input.sessionId, "Worker session", 120);

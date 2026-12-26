@@ -864,9 +864,9 @@ describe("project boards", () => {
         ok: true,
         result: { id: childId, status: "steered", delivery: "steer" },
       });
-      expect(
-        bridge.request.mock.calls.filter(([method]) => method === "turn/steer"),
-      ).toHaveLength(1);
+      expect(bridge.request.mock.calls.filter(([method]) => method === "turn/steer")).toHaveLength(
+        1,
+      );
       const detail = await app.inject({ url: "/api/v1/threads/child-thread", headers });
       expect(detail.statusCode).toBe(200);
       expect(
@@ -915,9 +915,9 @@ describe("project boards", () => {
         ok: true,
         result: { id: childId, status: "queued", delivery: "queue" },
       });
-      expect(
-        bridge.request.mock.calls.filter(([method]) => method === "turn/steer"),
-      ).toHaveLength(steersBeforeIdle);
+      expect(bridge.request.mock.calls.filter(([method]) => method === "turn/steer")).toHaveLength(
+        steersBeforeIdle,
+      );
     } finally {
       await app.close();
     }

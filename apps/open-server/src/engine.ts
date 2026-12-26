@@ -1616,119 +1616,112 @@ export class Engine extends EventEmitter {
     queued = false,
   ): Promise<QueuedMessage> {
     this.requireReady();
-      const thread = this.thread(id);
-      const value = text(input.input);
-      if (
-        !validPastedText(input, value) ||
-        (!value.trim() &&
-          !input.pasteBlocks?.length &&
-          !input.images?.length &&
-          !input.files?.length)
+    const thread = this.thread(id);
+    const value = text(input.input);
+    if (
+      !validPastedText(input, value) ||
+      (!value.trim() && !input.pasteBlocks?.length && !input.images?.length && !input.files?.length)
+    )
+      throw new AppError("validation_failed", "Enter a message");
+    if ((input.goal || input.planImplementationMode) && !this.workflowHooks.validateSend)
+      throw new AppError("validation_failed", "Workflow controller is unavailable");
+    const clientId = text(input.clientMessageId, "clientMessageId", 200);
+    if (!clientId)
+      throw new AppError("validation_failed", "A stable message identifier is required");
+    const hash = fingerprint({
+      input: value,
+      ...pastedText(input),
+      images: input.images ?? [],
+      files: input.files ?? [],
+      goal: input.goal === true,
+      planImplementationMode: input.planImplementationMode ?? null,
+    });
+    const prior = thread.receipts[clientId];
+    if (prior) {
+      if (prior.fingerprint !== hash)
+        throw new AppError("conflict", "Message identifier was reused with different content", 409);
+      return prior.message;
+    }
+    await this.workflowHooks.validateSend?.(id, input);
+    const files = await this.attachments.validate(id, input.files ?? []);
+    const images = input.images ?? [];
+    if (
+      !Array.isArray(images) ||
+      images.length > 12 ||
+      images.some(
+        (image) =>
+          typeof image !== "string" ||
+          !/^data:image\/(png|jpeg|webp|gif);base64,[A-Za-z0-9+/=]+$/.test(image) ||
+          image.length > 8 * 1024 * 1024,
       )
-        throw new AppError("validation_failed", "Enter a message");
-      if ((input.goal || input.planImplementationMode) && !this.workflowHooks.validateSend)
-        throw new AppError("validation_failed", "Workflow controller is unavailable");
-      const clientId = text(input.clientMessageId, "clientMessageId", 200);
-      if (!clientId)
-        throw new AppError("validation_failed", "A stable message identifier is required");
-      const hash = fingerprint({
-        input: value,
-        ...pastedText(input),
-        images: input.images ?? [],
-        files: input.files ?? [],
-        goal: input.goal === true,
-        planImplementationMode: input.planImplementationMode ?? null,
-      });
-      const prior = thread.receipts[clientId];
-      if (prior) {
-        if (prior.fingerprint !== hash)
-          throw new AppError(
-            "conflict",
-            "Message identifier was reused with different content",
-            409,
-          );
-        return prior.message;
-      }
-      await this.workflowHooks.validateSend?.(id, input);
-      const files = await this.attachments.validate(id, input.files ?? []);
-      const images = input.images ?? [];
-      if (
-        !Array.isArray(images) ||
-        images.length > 12 ||
-        images.some(
-          (image) =>
-            typeof image !== "string" ||
-            !/^data:image\/(png|jpeg|webp|gif);base64,[A-Za-z0-9+/=]+$/.test(image) ||
-            image.length > 8 * 1024 * 1024,
-        )
-      )
-        throw new AppError("validation_failed", "Invalid image attachment");
-      if (
-        files.some((file) => file.mediaType.startsWith("image/") && file.size > 5 * 1024 * 1024) ||
-        images.some((image) => {
-          const encoded = image.slice(image.indexOf(",") + 1);
-          return (
-            Math.floor((encoded.length * 3) / 4) -
-              (encoded.endsWith("==") ? 2 : encoded.endsWith("=") ? 1 : 0) >
-            5 * 1024 * 1024
-          );
-        })
-      )
-        throw new AppError("payload_too_large", "Images must be at most 5 MiB each", 413);
-      const selectedModel =
-        thread.summary.settings.model ||
-        this.models.find((model) => model.isDefault)?.id ||
-        this.models[0]?.id;
-      if (
-        (images.length || files.some((file) => file.mediaType.startsWith("image/"))) &&
-        !this.nativeModelCapabilities.get(selectedModel ?? "")?.images
-      )
-        throw new AppError(
-          "validation_failed",
-          "The selected model does not support image input. Choose an image-capable model or remove the images.",
+    )
+      throw new AppError("validation_failed", "Invalid image attachment");
+    if (
+      files.some((file) => file.mediaType.startsWith("image/") && file.size > 5 * 1024 * 1024) ||
+      images.some((image) => {
+        const encoded = image.slice(image.indexOf(",") + 1);
+        return (
+          Math.floor((encoded.length * 3) / 4) -
+            (encoded.endsWith("==") ? 2 : encoded.endsWith("=") ? 1 : 0) >
+          5 * 1024 * 1024
         );
-      if (!queued && this.nativeDispatch.has(id))
-        throw new AppError("conflict", "Another message is being dispatched", 409);
-      const message: QueuedMessage = {
-        id: clientId,
-        threadId: id,
-        text: value,
-        ...(images.length ? { images } : {}),
-        ...(files.length ? { files } : {}),
-        ...(input.goal ? { goal: true } : {}),
-        ...(input.planImplementationMode
-          ? { planImplementationMode: input.planImplementationMode }
-          : {}),
-        ...pastedText(input),
-        createdAt: Date.now(),
-        status: "queued",
-      };
-      thread.receipts[clientId] = {
-        fingerprint: hash,
-        nativeMessageId: nativeMessageId(),
-        status: "prepared",
-        message,
-      };
-      thread.queue.push(message);
-      if (
-        thread.draft &&
-        ((input.draftUpdatedAt !== undefined && input.draftUpdatedAt === thread.draft.updatedAt) ||
-          !draftHasContent(thread.draft))
-      )
-        thread.draft = null;
-      if (
-        input.projectDraft &&
-        input.projectDraft.projectId === thread.summary.projectId &&
-        this.data.projectDrafts[input.projectDraft.projectId]?.updatedAt ===
-          input.projectDraft.updatedAt
-      )
-        this.data.projectDrafts[input.projectDraft.projectId] = blankDraft();
-      await this.save();
-      this.publish({ type: "queue.changed", threadId: id, messages: thread.queue });
-      this.changed(id);
-      if (!queued) await this.dispatch(id, message.id, { dismissQuestions: true });
-      else this.queuePump(id);
-      return message;
+      })
+    )
+      throw new AppError("payload_too_large", "Images must be at most 5 MiB each", 413);
+    const selectedModel =
+      thread.summary.settings.model ||
+      this.models.find((model) => model.isDefault)?.id ||
+      this.models[0]?.id;
+    if (
+      (images.length || files.some((file) => file.mediaType.startsWith("image/"))) &&
+      !this.nativeModelCapabilities.get(selectedModel ?? "")?.images
+    )
+      throw new AppError(
+        "validation_failed",
+        "The selected model does not support image input. Choose an image-capable model or remove the images.",
+      );
+    if (!queued && this.nativeDispatch.has(id))
+      throw new AppError("conflict", "Another message is being dispatched", 409);
+    const message: QueuedMessage = {
+      id: clientId,
+      threadId: id,
+      text: value,
+      ...(images.length ? { images } : {}),
+      ...(files.length ? { files } : {}),
+      ...(input.goal ? { goal: true } : {}),
+      ...(input.planImplementationMode
+        ? { planImplementationMode: input.planImplementationMode }
+        : {}),
+      ...pastedText(input),
+      createdAt: Date.now(),
+      status: "queued",
+    };
+    thread.receipts[clientId] = {
+      fingerprint: hash,
+      nativeMessageId: nativeMessageId(),
+      status: "prepared",
+      message,
+    };
+    thread.queue.push(message);
+    if (
+      thread.draft &&
+      ((input.draftUpdatedAt !== undefined && input.draftUpdatedAt === thread.draft.updatedAt) ||
+        !draftHasContent(thread.draft))
+    )
+      thread.draft = null;
+    if (
+      input.projectDraft &&
+      input.projectDraft.projectId === thread.summary.projectId &&
+      this.data.projectDrafts[input.projectDraft.projectId]?.updatedAt ===
+        input.projectDraft.updatedAt
+    )
+      this.data.projectDrafts[input.projectDraft.projectId] = blankDraft();
+    await this.save();
+    this.publish({ type: "queue.changed", threadId: id, messages: thread.queue });
+    this.changed(id);
+    if (!queued) await this.dispatch(id, message.id, { dismissQuestions: true });
+    else this.queuePump(id);
+    return message;
   }
   private async dispatch(id: string, messageId: string, options?: { dismissQuestions?: boolean }) {
     const thread = this.thread(id);

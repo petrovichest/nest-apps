@@ -2230,7 +2230,10 @@ process.stdin.on("end", () => {
     expect(ui.thread(id).queue).toHaveLength(0);
 
     // 2. Owner in idle state: still returns false and does not start a new turn.
-    const baseOwner = (state: RunnerSnapshot["state"], pendingRequests: RunnerSnapshot["pendingRequests"] = []): RunnerSnapshot => ({
+    const baseOwner = (
+      state: RunnerSnapshot["state"],
+      pendingRequests: RunnerSnapshot["pendingRequests"] = [],
+    ): RunnerSnapshot => ({
       sessionId: id,
       runnerInstanceId: "runner-1",
       state,
@@ -2293,9 +2296,9 @@ process.stdin.on("end", () => {
       clientMessageId: "kanban:steer-active:resume",
       draftUpdatedAt: null,
     });
-    expect(ui.thread(id).queue.some((m) => m.deliveryMode === "steer" && m.text === "Focus on tests")).toBe(
-      true,
-    );
+    expect(
+      ui.thread(id).queue.some((m) => m.deliveryMode === "steer" && m.text === "Focus on tests"),
+    ).toBe(true);
     expect(manager.accepting).toBe(true);
   });
 });

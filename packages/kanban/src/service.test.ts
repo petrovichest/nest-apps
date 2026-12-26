@@ -5126,7 +5126,15 @@ describe("Architect direct and child worker management", () => {
         return steerResult;
       },
     );
-    const f = await fixture(undefined, undefined, () => false, undefined, undefined, undefined, steerMock);
+    const f = await fixture(
+      undefined,
+      undefined,
+      () => false,
+      undefined,
+      undefined,
+      undefined,
+      steerMock,
+    );
     const service = f.services.codex;
     const projectKey = await service.workers.projectKey(f.project);
     const lead = await service.workers.create(
