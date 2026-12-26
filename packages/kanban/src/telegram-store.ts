@@ -23,11 +23,14 @@ export function isValidTelegramChatId(value: string): boolean {
 }
 
 export function isValidTelegramBotToken(value: string): boolean {
-  return (
-    value.length > 0 &&
-    value.length <= MAX_TELEGRAM_TOKEN_LENGTH &&
-    !/[\s\u0000-\u001f\u007f]/.test(value)
-  );
+  if (value.length === 0 || value.length > MAX_TELEGRAM_TOKEN_LENGTH || /\s/.test(value)) {
+    return false;
+  }
+  for (let index = 0; index < value.length; index++) {
+    const code = value.charCodeAt(index);
+    if (code <= 0x1f || code === 0x7f) return false;
+  }
+  return true;
 }
 
 function defaultState(): TelegramBotState {

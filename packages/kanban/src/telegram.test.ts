@@ -732,7 +732,9 @@ describe("TelegramBotService /new lazy creation & voice messages", () => {
   });
 
   it("downloads Telegram voice (.ogg), transcribes it, echoes transcript, and routes to active session", async () => {
-    const transcribe = vi.fn(async (_audio: Buffer, _ct: string, _dur?: number) => "Запусти тесты");
+    const transcribe = vi.fn<
+      (audio: Buffer, contentType: string, durationMs?: number) => Promise<string>
+    >(async () => "Запусти тесты");
     const h = await createHarness({
       threads: [makeThread({ id: "t-voice", title: "Voice Session" })],
       transcribe,

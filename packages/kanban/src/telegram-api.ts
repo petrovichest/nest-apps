@@ -249,7 +249,7 @@ export class TelegramApiClient {
       );
     }
 
-    let payload: TelegramApiResponse<T> | null = null;
+    let payload: TelegramApiResponse<T>;
     try {
       const bytes = await readBoundedBytes(response, TELEGRAM_MAX_API_JSON_BYTES);
       payload = JSON.parse(bytes.toString("utf8")) as TelegramApiResponse<T>;
