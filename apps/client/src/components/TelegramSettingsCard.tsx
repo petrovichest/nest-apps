@@ -18,12 +18,15 @@ type BusyAction = "save" | "test" | "clear" | null;
 type Feedback = { kind: "success" | "error"; message: string } | null;
 
 const CHAT_ID_PATTERN = /^-?\d+$/;
+const STARTING_POLL_MS = 1_500;
 
 export function TelegramSettingsCard({ active = true }: { active?: boolean }) {
   const { api } = useConnection();
   const { language, t } = useI18n();
   const localizationRef = useRef({ language, t });
   localizationRef.current = { language, t };
+  const apiRef = useRef(api);
+  apiRef.current = api;
 
   const [config, setConfig] = useState<TelegramBotConfigResponse | null>(null);
   const [enabled, setEnabled] = useState(false);
@@ -31,9 +34,14 @@ export function TelegramSettingsCard({ active = true }: { active?: boolean }) {
   const [chatId, setChatId] = useState("");
   const [loading, setLoading] = useState(active);
   const [busy, setBusy] = useState<BusyAction>(null);
+  const [confirmClear, setConfirmClear] = useState(false);
+  const [chatIdInvalid, setChatIdInvalid] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<Feedback>(null);
+  const [loadRevision, setLoadRevision] = useState(0);
 
   const mountedRef = useRef(true);
+  const prevApiRef = useRef(api);
   const loadedApiRef = useRef<typeof api | null>(null);
 
   useEffect(() => {
@@ -44,9 +52,30 @@ export function TelegramSettingsCard({ active = true }: { active?: boolean }) {
   }, []);
 
   useEffect(() => {
-    if (!active || loadedApiRef.current === api) return;
+    const apiChanged = prevApiRef.current !== api;
+    if (apiChanged) {
+      prevApiRef.current = api;
+      loadedApiRef.current = null;
+      setConfig(null);
+      setEnabled(false);
+      setBotToken("");
+      setChatId("");
+      setBusy(null);
+      setConfirmClear(false);
+      setChatIdInvalid(false);
+      setFeedback(null);
+      setLoadError(null);
+    }
+
+    if (!active) {
+      if (apiChanged) setLoading(false);
+      return;
+    }
+    if (loadedApiRef.current === api) return;
+
     let cancelled = false;
     setLoading(true);
+    setLoadError(null);
     setFeedback(null);
     void api
       .readTelegramSettings()
@@ -58,18 +87,20 @@ export function TelegramSettingsCard({ active = true }: { active?: boolean }) {
           setEnabled(next.enabled);
           setChatId(next.chatId ?? "");
           setBotToken("");
+          setChatIdInvalid(false);
+          setConfirmClear(false);
+          setLoadError(null);
         },
         (caught) => {
           if (cancelled) return;
           const localization = localizationRef.current;
-          setFeedback({
-            kind: "error",
-            message: errorMessage(
+          setLoadError(
+            errorMessage(
               caught,
               localization.t("Не удалось загрузить настройки Telegram-бота."),
               localization.language,
             ),
-          });
+          );
         },
       )
       .finally(() => {
@@ -78,38 +109,57 @@ export function TelegramSettingsCard({ active = true }: { active?: boolean }) {
     return () => {
       cancelled = true;
     };
-  }, [active, api]);
+  }, [active, api, loadRevision]);
+
+  const isStarting = config?.status === "starting";
 
   useEffect(() => {
-    if (!active || busy !== null || config?.status !== "starting") return;
+    if (!active || busy !== null || !isStarting) return;
     let cancelled = false;
-    const timer = window.setTimeout(() => {
-      void api
-        .readTelegramSettings()
-        .then((next) => {
-          if (!cancelled) setConfig(next);
-        })
-        .catch(() => undefined);
-    }, 1_500);
+    let timer: number | null = null;
+
+    const schedulePoll = () => {
+      timer = window.setTimeout(() => {
+        void api.readTelegramSettings().then(
+          (next) => {
+            if (cancelled) return;
+            setConfig(next);
+            if (next.status === "starting") {
+              schedulePoll();
+            }
+          },
+          () => {
+            if (!cancelled) {
+              schedulePoll();
+            }
+          },
+        );
+      }, STARTING_POLL_MS);
+    };
+
+    schedulePoll();
     return () => {
       cancelled = true;
-      window.clearTimeout(timer);
+      if (timer !== null) window.clearTimeout(timer);
     };
-  }, [active, api, busy, config]);
+  }, [active, api, busy, isStarting]);
 
   const trimmedToken = botToken.trim();
   const trimmedChatId = chatId.trim();
   const tokenConfigured = config?.tokenConfigured ?? false;
   const savedChatId = config?.chatId ?? "";
-  const controlsDisabled = loading || busy !== null;
+  const controlsDisabled = loading || busy !== null || config === null;
   const dirty =
-    config !== null
-      ? enabled !== config.enabled || trimmedChatId !== savedChatId || Boolean(trimmedToken)
-      : enabled || Boolean(trimmedToken) || Boolean(trimmedChatId);
+    config !== null &&
+    (enabled !== config.enabled || trimmedChatId !== savedChatId || Boolean(trimmedToken));
   const canTest = !controlsDisabled && (tokenConfigured || Boolean(trimmedToken));
 
   function validateChatId(value: string): boolean {
-    if (!value || CHAT_ID_PATTERN.test(value)) return true;
+    if (!value || CHAT_ID_PATTERN.test(value)) {
+      setChatIdInvalid(false);
+      return true;
+    }
+    setChatIdInvalid(true);
     setFeedback({
       kind: "error",
       message: t("Chat ID должен быть целым числом, например 123456789."),
@@ -117,11 +167,20 @@ export function TelegramSettingsCard({ active = true }: { active?: boolean }) {
     return false;
   }
 
+  function retryLoad() {
+    if (loading) return;
+    setLoadError(null);
+    setFeedback(null);
+    setLoadRevision((current) => current + 1);
+  }
+
   async function save(event: FormEvent) {
     event.preventDefault();
-    if (controlsDisabled) return;
+    if (controlsDisabled || config === null) return;
+    setConfirmClear(false);
     if (!validateChatId(trimmedChatId)) return;
 
+    const requestApi = api;
     setBusy("save");
     setFeedback(null);
     try {
@@ -130,40 +189,43 @@ export function TelegramSettingsCard({ active = true }: { active?: boolean }) {
         chatId: trimmedChatId || null,
         ...(trimmedToken ? { botToken: trimmedToken } : {}),
       };
-      const updated = await api.updateTelegramSettings(payload);
-      if (!mountedRef.current) return;
-      loadedApiRef.current = api;
+      const updated = await requestApi.updateTelegramSettings(payload);
+      if (!mountedRef.current || apiRef.current !== requestApi) return;
+      loadedApiRef.current = requestApi;
       setConfig(updated);
       setEnabled(updated.enabled);
       setChatId(updated.chatId ?? "");
       setBotToken("");
+      setChatIdInvalid(false);
       setFeedback({
         kind: "success",
         message: t("Настройки Telegram-бота сохранены."),
       });
     } catch (caught) {
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || apiRef.current !== requestApi) return;
       setFeedback({
         kind: "error",
         message: errorMessage(caught, t("Не удалось сохранить настройки Telegram-бота."), language),
       });
     } finally {
-      if (mountedRef.current) setBusy(null);
+      if (mountedRef.current && apiRef.current === requestApi) setBusy(null);
     }
   }
 
   async function testConnection() {
     if (!canTest) return;
+    setConfirmClear(false);
     if (trimmedChatId && trimmedChatId !== savedChatId && !validateChatId(trimmedChatId)) return;
 
+    const requestApi = api;
     setBusy("test");
     setFeedback(null);
     try {
       const payload: TelegramBotTestRequest = {};
       if (trimmedToken) payload.botToken = trimmedToken;
       if (trimmedChatId && trimmedChatId !== savedChatId) payload.chatId = trimmedChatId;
-      const result = await api.testTelegramSettings(payload);
-      if (!mountedRef.current) return;
+      const result = await requestApi.testTelegramSettings(payload);
+      if (!mountedRef.current || apiRef.current !== requestApi) return;
       if (result.ok) {
         if (!trimmedToken && result.botUsername) {
           setConfig((current) =>
@@ -188,40 +250,45 @@ export function TelegramSettingsCard({ active = true }: { active?: boolean }) {
         });
       }
     } catch (caught) {
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || apiRef.current !== requestApi) return;
       setFeedback({
         kind: "error",
         message: errorMessage(caught, t("Не удалось проверить подключение к Telegram."), language),
       });
     } finally {
-      if (mountedRef.current) setBusy(null);
+      if (mountedRef.current && apiRef.current === requestApi) setBusy(null);
     }
   }
 
   async function clearToken() {
     if (controlsDisabled || !tokenConfigured) return;
+    const requestApi = api;
+    const previousSavedChatId = config?.chatId ?? "";
     setBusy("clear");
     setFeedback(null);
     try {
-      const updated = await api.updateTelegramSettings({ botToken: null, enabled: false });
-      if (!mountedRef.current) return;
-      loadedApiRef.current = api;
+      const updated = await requestApi.updateTelegramSettings({ botToken: null, enabled: false });
+      if (!mountedRef.current || apiRef.current !== requestApi) return;
+      loadedApiRef.current = requestApi;
       setConfig(updated);
       setEnabled(updated.enabled);
-      setChatId(updated.chatId ?? "");
+      setChatId((current) =>
+        current.trim() === previousSavedChatId ? (updated.chatId ?? "") : current,
+      );
       setBotToken("");
+      setConfirmClear(false);
       setFeedback({
         kind: "success",
         message: t("Токен бота удалён."),
       });
     } catch (caught) {
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || apiRef.current !== requestApi) return;
       setFeedback({
         kind: "error",
         message: errorMessage(caught, t("Не удалось удалить токен бота."), language),
       });
     } finally {
-      if (mountedRef.current) setBusy(null);
+      if (mountedRef.current && apiRef.current === requestApi) setBusy(null);
     }
   }
 
@@ -239,25 +306,34 @@ export function TelegramSettingsCard({ active = true }: { active?: boolean }) {
       : t("Токен сохранён на сервере. Оставьте поле пустым, чтобы не менять его.")
     : t("Создайте бота у @BotFather в Telegram и вставьте выданный токен.");
 
+  const activeNotice: Feedback = loadError ? { kind: "error", message: loadError } : feedback;
+  const chatIdDescribedBy =
+    chatIdInvalid && activeNotice?.kind === "error"
+      ? "settings-telegram-chat-id-desc settings-telegram-chat-id-error"
+      : "settings-telegram-chat-id-desc";
+
   return (
     <SettingsGroup
       as="form"
       className="telegram-settings-card"
-      description={t(
-        "Удалённое управление сессиями, проектами и работниками {{app}} через личного Telegram-бота. У каждого приложения Nest свой бот.",
-        { app: application.name },
-      )}
+      description={
+        <>
+          {t(
+            "Удалённое управление сессиями, проектами и работниками {{app}} через личного Telegram-бота. У каждого приложения Nest свой бот.",
+            { app: application.name },
+          )}
+          {loading && (
+            <span className="sr-only" role="status">
+              {t("Загружаем настройки Telegram-бота…")}
+            </span>
+          )}
+        </>
+      }
       icon={<TelegramIcon />}
       loading={loading}
       title={t("Telegram-бот")}
       onSubmit={save}
     >
-      {loading && (
-        <span className="sr-only" role="status">
-          {t("Загружаем настройки Telegram-бота…")}
-        </span>
-      )}
-
       <SettingsRow
         description={
           localizedLastError ? (
@@ -273,12 +349,17 @@ export function TelegramSettingsCard({ active = true }: { active?: boolean }) {
       </SettingsRow>
 
       <SettingsRow
-        description={t("Запускает приём команд и уведомлений от бота на этом сервере.")}
+        description={
+          <span id="settings-telegram-enabled-desc">
+            {t("Запускает приём команд и уведомлений от бота на этом сервере.")}
+          </span>
+        }
         label={t("Включить Telegram-бота")}
         labelFor="settings-telegram-enabled"
       >
         <span className="skill-switch">
           <input
+            aria-describedby="settings-telegram-enabled-desc"
             checked={enabled}
             disabled={controlsDisabled}
             id="settings-telegram-enabled"
@@ -291,11 +372,12 @@ export function TelegramSettingsCard({ active = true }: { active?: boolean }) {
       </SettingsRow>
 
       <SettingsRow
-        description={tokenDescription}
+        description={<span id="settings-telegram-token-desc">{tokenDescription}</span>}
         label={t("Токен бота")}
         labelFor="settings-telegram-token"
       >
         <input
+          aria-describedby="settings-telegram-token-desc"
           autoComplete="new-password"
           disabled={controlsDisabled}
           id="settings-telegram-token"
@@ -308,32 +390,29 @@ export function TelegramSettingsCard({ active = true }: { active?: boolean }) {
       </SettingsRow>
 
       <SettingsRow
-        description={t("Доступ к боту открыт только этому чату. Остальные сообщения игнорируются.")}
+        description={
+          <span id="settings-telegram-chat-id-desc">
+            {t("Доступ к боту открыт только этому чату. Остальные сообщения игнорируются.")}
+          </span>
+        }
         label={t("Chat ID пользователя")}
         labelFor="settings-telegram-chat-id"
       >
         <input
+          aria-describedby={chatIdDescribedBy}
+          aria-invalid={chatIdInvalid || undefined}
           disabled={controlsDisabled}
           id="settings-telegram-chat-id"
-          inputMode="numeric"
           placeholder="123456789"
           spellCheck={false}
           type="text"
           value={chatId}
-          onChange={(event) => setChatId(event.target.value)}
+          onChange={(event) => {
+            setChatId(event.target.value);
+            if (chatIdInvalid) setChatIdInvalid(false);
+          }}
         />
       </SettingsRow>
-
-      <div aria-atomic="true" aria-live="polite" className="telegram-feedback-region">
-        {feedback && (
-          <div
-            className={`settings-notice ${feedback.kind === "error" ? "danger" : "success"}`}
-            role={feedback.kind === "error" ? "alert" : "status"}
-          >
-            {feedback.message}
-          </div>
-        )}
-      </div>
 
       <div className="settings-actions">
         <button className="primary" disabled={controlsDisabled || !dirty} type="submit">
@@ -342,19 +421,62 @@ export function TelegramSettingsCard({ active = true }: { active?: boolean }) {
         <button disabled={!canTest} type="button" onClick={() => void testConnection()}>
           <ActionLabel idle={t("Проверить")} busy={t("Проверяем…")} pending={busy === "test"} />
         </button>
-        {tokenConfigured && (
+        {tokenConfigured && !confirmClear && (
           <button
             className="danger"
             disabled={controlsDisabled}
             type="button"
-            onClick={() => void clearToken()}
+            onClick={() => {
+              setConfirmClear(true);
+              setFeedback(null);
+            }}
           >
-            <ActionLabel
-              idle={t("Удалить токен")}
-              busy={t("Удаляем…")}
-              pending={busy === "clear"}
-            />
+            {t("Удалить токен")}
           </button>
+        )}
+        {!loading && config === null && loadError !== null && (
+          <button type="button" onClick={retryLoad}>
+            {t("Повторить")}
+          </button>
+        )}
+      </div>
+
+      {confirmClear && tokenConfigured && (
+        <div
+          aria-labelledby="settings-telegram-clear-warning"
+          className="settings-notice danger telegram-confirm-clear"
+          role="group"
+        >
+          <p id="settings-telegram-clear-warning">{t("Токен будет удалён, а бот остановлен.")}</p>
+          <div className="telegram-confirm-actions">
+            <button
+              className="danger"
+              disabled={controlsDisabled}
+              type="button"
+              onClick={() => void clearToken()}
+            >
+              <ActionLabel idle={t("Удалить")} busy={t("Удаляем…")} pending={busy === "clear"} />
+            </button>
+            <button
+              disabled={controlsDisabled}
+              type="button"
+              onClick={() => setConfirmClear(false)}
+            >
+              {t("Отмена")}
+            </button>
+          </div>
+        </div>
+      )}
+
+      <div className="telegram-feedback-region">
+        {activeNotice && (
+          <div
+            className={`settings-notice ${activeNotice.kind === "error" ? "danger" : "success"}`}
+            id={chatIdInvalid ? "settings-telegram-chat-id-error" : "settings-telegram-feedback"}
+            role={activeNotice.kind === "error" ? "alert" : "status"}
+          >
+            {activeNotice.message}
+          </div>
         )}
       </div>
     </SettingsGroup>

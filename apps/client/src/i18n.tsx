@@ -46,6 +46,7 @@ const ENGLISH: Record<string, string> = {
     "Only this chat can access the bot. Messages from other chats are ignored.",
   Проверить: "Test",
   "Удалить токен": "Remove token",
+  "Токен будет удалён, а бот остановлен.": "The token will be removed and the bot will be stopped.",
   "Настройки Telegram-бота сохранены.": "Telegram bot settings saved.",
   "Токен бота удалён.": "Bot token removed.",
   "Подключение к {{bot}} проверено.": "Connection to {{bot}} verified.",

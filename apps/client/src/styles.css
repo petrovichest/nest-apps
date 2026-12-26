@@ -2258,8 +2258,8 @@
 }
 
 .telegram-status-dot {
-  width: 8px;
-  height: 8px;
+  width: 7px;
+  height: 7px;
   border-radius: 50%;
   flex: 0 0 auto;
   background: var(--status-idle);
@@ -2280,6 +2280,23 @@
 .telegram-status-error {
   color: var(--color-danger);
   overflow-wrap: anywhere;
+}
+
+.telegram-confirm-clear {
+  display: grid;
+  gap: var(--space-3);
+}
+
+.telegram-confirm-clear p {
+  margin: 0;
+  font-weight: var(--weight-regular);
+}
+
+.telegram-confirm-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  justify-content: flex-end;
 }
 
 .telegram-feedback-region {
@@ -7753,6 +7770,10 @@ button.composer-card-filter:active {
 
   .telegram-status-indicator {
     text-align: left;
+  }
+
+  .telegram-confirm-actions {
+    justify-content: flex-start;
   }
 
   .artifact-viewer-backdrop {

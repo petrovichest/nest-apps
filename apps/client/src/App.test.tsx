@@ -7328,6 +7328,27 @@ function mockConnection(
     checkAppUpdate: vi.fn().mockResolvedValue(appUpdateStatus()),
     updateApp: vi.fn().mockResolvedValue(appUpdateStatus()),
     readCodexAccounts: vi.fn().mockResolvedValue({ currentAccountId: null, accounts: [] }),
+    readTelegramSettings: vi.fn().mockResolvedValue({
+      enabled: false,
+      tokenConfigured: false,
+      chatId: null,
+      botUsername: null,
+      status: "disabled",
+      lastError: null,
+    }),
+    updateTelegramSettings: vi.fn().mockResolvedValue({
+      enabled: false,
+      tokenConfigured: false,
+      chatId: null,
+      botUsername: null,
+      status: "disabled",
+      lastError: null,
+    }),
+    testTelegramSettings: vi.fn().mockResolvedValue({
+      ok: true,
+      botUsername: null,
+      message: "ok",
+    }),
     readCodexSettings: vi.fn().mockResolvedValue({
       supported: true,
       unavailableReason: null,

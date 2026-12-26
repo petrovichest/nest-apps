@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { TelegramBotConfigResponse } from "@codexnest/protocol";
@@ -7,14 +7,16 @@ import { ApiClientError } from "../api";
 import { I18nProvider } from "../i18n";
 import { TelegramSettingsCard } from "./TelegramSettingsCard";
 
-const api = vi.hoisted(() => ({
-  readTelegramSettings: vi.fn(),
-  updateTelegramSettings: vi.fn(),
-  testTelegramSettings: vi.fn(),
-}));
+type MockApi = {
+  readTelegramSettings: ReturnType<typeof vi.fn>;
+  updateTelegramSettings: ReturnType<typeof vi.fn>;
+  testTelegramSettings: ReturnType<typeof vi.fn>;
+};
+
+const connection = vi.hoisted(() => ({ current: null as MockApi | null }));
 
 vi.mock("../connection", () => ({
-  useConnection: () => ({ api }),
+  useConnection: () => ({ api: connection.current! }),
 }));
 
 const baseConfig: TelegramBotConfigResponse = {
@@ -26,50 +28,85 @@ const baseConfig: TelegramBotConfigResponse = {
   lastError: null,
 };
 
-function renderCard(language: "ru" | "en" = "ru") {
+function createApi(): MockApi {
+  return {
+    readTelegramSettings: vi.fn().mockResolvedValue(baseConfig),
+    updateTelegramSettings: vi.fn().mockResolvedValue(baseConfig),
+    testTelegramSettings: vi.fn().mockResolvedValue({
+      ok: true,
+      botUsername: "nest_bot",
+      message: "ok",
+    }),
+  };
+}
+
+let api: MockApi;
+
+function renderCard(language: "ru" | "en" = "ru", active = true) {
   localStorage.setItem("codexnest.uiLanguage", language);
   return render(
     <I18nProvider>
-      <TelegramSettingsCard />
+      <TelegramSettingsCard active={active} />
     </I18nProvider>,
   );
 }
 
 beforeEach(() => {
+  vi.useRealTimers();
   vi.resetAllMocks();
   localStorage.clear();
-  api.readTelegramSettings.mockResolvedValue(baseConfig);
-  api.updateTelegramSettings.mockResolvedValue(baseConfig);
-  api.testTelegramSettings.mockResolvedValue({
-    ok: true,
-    botUsername: "nest_bot",
-    message: "ok",
-  });
+  api = createApi();
+  connection.current = api;
 });
 
 afterEach(() => {
+  vi.useRealTimers();
   cleanup();
 });
 
 describe("TelegramSettingsCard", () => {
-  it("loads initial settings and shows BotFather guidance when unconfigured", async () => {
+  it("loads initial settings, exposes loading status outside inert, and wires field descriptions", async () => {
+    let resolveLoad!: (value: TelegramBotConfigResponse) => void;
+    api.readTelegramSettings.mockImplementation(
+      () =>
+        new Promise<TelegramBotConfigResponse>((resolve) => {
+          resolveLoad = resolve;
+        }),
+    );
+
     renderCard();
+
+    const loadingStatus = screen.getByRole("status");
+    expect(loadingStatus).toHaveTextContent("Загружаем настройки Telegram-бота…");
+    expect(loadingStatus.closest("[inert]")).toBeNull();
+
+    await act(async () => {
+      resolveLoad(baseConfig);
+    });
 
     await waitFor(() => expect(api.readTelegramSettings).toHaveBeenCalledOnce());
     expect(await screen.findByText("Отключён")).toBeInTheDocument();
     expect(screen.getByText(/Создайте бота у @BotFather/)).toBeInTheDocument();
-    expect(screen.getByRole("switch", { name: "Включить Telegram-бота" })).not.toBeChecked();
+
+    const toggle = screen.getByRole("switch", { name: "Включить Telegram-бота" });
+    expect(toggle).not.toBeChecked();
+    expect(toggle).toHaveAttribute("aria-describedby", "settings-telegram-enabled-desc");
+    expect(document.getElementById("settings-telegram-enabled-desc")).toBeInTheDocument();
 
     const tokenInput = screen.getByLabelText("Токен бота");
     expect(tokenInput).toHaveAttribute("type", "password");
     expect(tokenInput).toHaveAttribute("autocomplete", "new-password");
     expect(tokenInput).toHaveAttribute("placeholder", "123456789:AA…");
+    expect(tokenInput).toHaveAttribute("aria-describedby", "settings-telegram-token-desc");
+    expect(document.getElementById("settings-telegram-token-desc")).toBeInTheDocument();
     expect(tokenInput).toHaveValue("");
 
     const chatInput = screen.getByLabelText("Chat ID пользователя");
     expect(chatInput).toHaveAttribute("type", "text");
-    expect(chatInput).toHaveAttribute("inputmode", "numeric");
+    expect(chatInput).not.toHaveAttribute("inputmode");
     expect(chatInput).toHaveAttribute("placeholder", "123456789");
+    expect(chatInput).toHaveAttribute("aria-describedby", "settings-telegram-chat-id-desc");
+    expect(document.getElementById("settings-telegram-chat-id-desc")).toBeInTheDocument();
     expect(chatInput).toHaveValue("");
 
     expect(screen.getByRole("button", { name: "Сохранить" })).toBeDisabled();
@@ -118,6 +155,94 @@ describe("TelegramSettingsCard", () => {
     expect(screen.getByText("401: Unauthorized")).toBeInTheDocument();
   });
 
+  it("polls recursively while starting, retries after transient errors, and stops on cleanup", async () => {
+    vi.useFakeTimers();
+    const startingConfig: TelegramBotConfigResponse = {
+      enabled: true,
+      tokenConfigured: true,
+      chatId: "123456789",
+      botUsername: null,
+      status: "starting",
+      lastError: null,
+    };
+    const connectedConfig: TelegramBotConfigResponse = {
+      ...startingConfig,
+      status: "connected",
+      botUsername: "ready_bot",
+    };
+
+    api.readTelegramSettings
+      .mockResolvedValueOnce(startingConfig)
+      .mockRejectedValueOnce(new Error("Temporary network glitch"))
+      .mockResolvedValueOnce(startingConfig)
+      .mockResolvedValueOnce(connectedConfig);
+
+    renderCard();
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(screen.getByText("Подключается…")).toBeInTheDocument();
+    expect(api.readTelegramSettings).toHaveBeenCalledTimes(1);
+
+    // First poll rejects transiently -> polling must continue.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1_500);
+    });
+    expect(api.readTelegramSettings).toHaveBeenCalledTimes(2);
+    expect(screen.getByText("Подключается…")).toBeInTheDocument();
+
+    // Second poll still starting -> schedules next poll.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1_500);
+    });
+    expect(api.readTelegramSettings).toHaveBeenCalledTimes(3);
+
+    // Third poll transitions to connected -> updates UI and stops polling.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1_500);
+    });
+    expect(api.readTelegramSettings).toHaveBeenCalledTimes(4);
+    expect(screen.getByText("Подключён (@ready_bot)")).toBeInTheDocument();
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(4_500);
+    });
+    expect(api.readTelegramSettings).toHaveBeenCalledTimes(4);
+
+    // Cleanup on inactive tab and unmount cancels pending poll timer.
+    cleanup();
+    api = createApi();
+    connection.current = api;
+    api.readTelegramSettings.mockResolvedValue(startingConfig);
+
+    const view = renderCard("ru", true);
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(api.readTelegramSettings).toHaveBeenCalledTimes(1);
+
+    view.rerender(
+      <I18nProvider>
+        <TelegramSettingsCard active={false} />
+      </I18nProvider>,
+    );
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3_000);
+    });
+    expect(api.readTelegramSettings).toHaveBeenCalledTimes(1);
+
+    view.rerender(
+      <I18nProvider>
+        <TelegramSettingsCard active={true} />
+      </I18nProvider>,
+    );
+    view.unmount();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3_000);
+    });
+    expect(api.readTelegramSettings).toHaveBeenCalledTimes(1);
+  });
+
   it("saves a new token and chat ID, then clears the token input without storing it locally", async () => {
     api.updateTelegramSettings.mockResolvedValue({
       enabled: true,
@@ -147,9 +272,9 @@ describe("TelegramSettingsCard", () => {
       }),
     );
 
-    expect(await screen.findByRole("status")).toHaveTextContent(
-      "Настройки Telegram-бота сохранены.",
-    );
+    const status = await screen.findByRole("status");
+    expect(status).toHaveTextContent("Настройки Telegram-бота сохранены.");
+    expect(status.parentElement).not.toHaveAttribute("aria-live");
     expect(screen.getByText("Подключён (@codex_bot)")).toBeInTheDocument();
     expect(tokenInput).toHaveValue("");
     expect(JSON.stringify(localStorage)).not.toContain("AA-secret-token");
@@ -193,7 +318,7 @@ describe("TelegramSettingsCard", () => {
     expect(await screen.findByText("Отключён")).toBeInTheDocument();
   });
 
-  it("removes the stored token and disables the bot", async () => {
+  it("requires confirmation before removing the token and preserves an unsaved chatId draft", async () => {
     api.readTelegramSettings.mockResolvedValue({
       enabled: true,
       tokenConfigured: true,
@@ -214,7 +339,23 @@ describe("TelegramSettingsCard", () => {
     renderCard();
     await screen.findByText("Подключён (@codex_bot)");
 
+    const chatInput = screen.getByLabelText("Chat ID пользователя");
+    fireEvent.change(chatInput, { target: { value: "-100555666" } });
+
+    // First click opens inline confirmation without sending PATCH.
     fireEvent.click(screen.getByRole("button", { name: "Удалить токен" }));
+    expect(api.updateTelegramSettings).not.toHaveBeenCalled();
+    expect(screen.getByText("Токен будет удалён, а бот остановлен.")).toBeInTheDocument();
+
+    // Cancel closes confirmation without deleting or losing the draft.
+    fireEvent.click(screen.getByRole("button", { name: "Отмена" }));
+    expect(screen.queryByText("Токен будет удалён, а бот остановлен.")).not.toBeInTheDocument();
+    expect(api.updateTelegramSettings).not.toHaveBeenCalled();
+    expect(chatInput).toHaveValue("-100555666");
+
+    // Confirming sends PATCH and preserves the unsaved chatId draft.
+    fireEvent.click(screen.getByRole("button", { name: "Удалить токен" }));
+    fireEvent.click(screen.getByRole("button", { name: "Удалить" }));
 
     await waitFor(() =>
       expect(api.updateTelegramSettings).toHaveBeenCalledWith({
@@ -224,6 +365,7 @@ describe("TelegramSettingsCard", () => {
     );
     expect(await screen.findByRole("status")).toHaveTextContent("Токен бота удалён.");
     expect(screen.getByRole("switch", { name: "Включить Telegram-бота" })).not.toBeChecked();
+    expect(chatInput).toHaveValue("-100555666");
     expect(screen.queryByRole("button", { name: "Удалить токен" })).not.toBeInTheDocument();
   });
 
@@ -273,10 +415,12 @@ describe("TelegramSettingsCard", () => {
         chatId: "-100999888",
       }),
     );
-    expect(await screen.findByRole("alert")).toHaveTextContent("Telegram rejected the bot token");
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("Telegram rejected the bot token");
+    expect(alert.parentElement).not.toHaveAttribute("aria-live");
   });
 
-  it("validates chat ID format and preserves unsaved input on API failure", async () => {
+  it("validates chat ID format with aria-invalid/aria-describedby and preserves input on API failure", async () => {
     api.updateTelegramSettings.mockRejectedValue(
       new ApiClientError("validation_failed", "Invalid bot token format", 400),
     );
@@ -290,12 +434,20 @@ describe("TelegramSettingsCard", () => {
     fireEvent.change(chatInput, { target: { value: "@username" } });
     fireEvent.click(screen.getByRole("button", { name: "Сохранить" }));
 
-    expect(await screen.findByRole("alert")).toHaveTextContent(
+    const validationAlert = await screen.findByRole("alert");
+    expect(validationAlert).toHaveTextContent(
       "Chat ID должен быть целым числом, например 123456789.",
+    );
+    expect(validationAlert).toHaveAttribute("id", "settings-telegram-chat-id-error");
+    expect(chatInput).toHaveAttribute("aria-invalid", "true");
+    expect(chatInput).toHaveAttribute(
+      "aria-describedby",
+      "settings-telegram-chat-id-desc settings-telegram-chat-id-error",
     );
     expect(api.updateTelegramSettings).not.toHaveBeenCalled();
 
     fireEvent.change(chatInput, { target: { value: "-100123456" } });
+    expect(chatInput).not.toHaveAttribute("aria-invalid");
     fireEvent.click(screen.getByRole("button", { name: "Сохранить" }));
 
     expect(await screen.findByRole("alert")).toHaveTextContent("Invalid bot token format");
@@ -303,12 +455,59 @@ describe("TelegramSettingsCard", () => {
     expect(chatInput).toHaveValue("-100123456");
   });
 
-  it("shows an error alert when initial load or test request rejects", async () => {
-    api.readTelegramSettings.mockRejectedValueOnce(new Error("Server unavailable"));
-    const first = renderCard();
-    expect(await screen.findByRole("alert")).toHaveTextContent("Server unavailable");
-    first.unmount();
+  it("blocks PATCH and offers Retry on initial load failure, and resets state when api changes", async () => {
+    api.readTelegramSettings
+      .mockRejectedValueOnce(new Error("Server unavailable"))
+      .mockResolvedValueOnce({
+        enabled: true,
+        tokenConfigured: true,
+        chatId: "111222",
+        botUsername: "server_one_bot",
+        status: "connected",
+        lastError: null,
+      });
 
+    const view = renderCard();
+    expect(await screen.findByRole("alert")).toHaveTextContent("Server unavailable");
+    expect(screen.getByRole("button", { name: "Сохранить" })).toBeDisabled();
+    expect(screen.getByLabelText("Chat ID пользователя")).toBeDisabled();
+
+    // Retry reloads settings from the server.
+    fireEvent.click(screen.getByRole("button", { name: "Повторить" }));
+    expect(await screen.findByText("Подключён (@server_one_bot)")).toBeInTheDocument();
+    expect(screen.getByLabelText("Chat ID пользователя")).toHaveValue("111222");
+    expect(screen.queryByRole("button", { name: "Повторить" })).not.toBeInTheDocument();
+
+    // Enter unsaved draft on server 1, then switch to server 2.
+    fireEvent.change(screen.getByLabelText("Токен бота"), { target: { value: "server1:draft" } });
+    fireEvent.click(screen.getByRole("button", { name: "Удалить токен" }));
+    expect(screen.getByText("Токен будет удалён, а бот остановлен.")).toBeInTheDocument();
+
+    const serverTwoApi = createApi();
+    serverTwoApi.readTelegramSettings.mockResolvedValue({
+      enabled: false,
+      tokenConfigured: false,
+      chatId: "999888",
+      botUsername: null,
+      status: "disabled",
+      lastError: null,
+    });
+    connection.current = serverTwoApi;
+
+    view.rerender(
+      <I18nProvider>
+        <TelegramSettingsCard />
+      </I18nProvider>,
+    );
+
+    await waitFor(() => expect(serverTwoApi.readTelegramSettings).toHaveBeenCalledOnce());
+    expect(await screen.findByText("Отключён")).toBeInTheDocument();
+    expect(screen.getByLabelText("Токен бота")).toHaveValue("");
+    expect(screen.getByLabelText("Chat ID пользователя")).toHaveValue("999888");
+    expect(screen.queryByText("Токен будет удалён, а бот остановлен.")).not.toBeInTheDocument();
+  });
+
+  it("shows an error alert when test request rejects", async () => {
     api.readTelegramSettings.mockResolvedValueOnce({
       enabled: true,
       tokenConfigured: true,
@@ -345,5 +544,12 @@ describe("TelegramSettingsCard", () => {
     expect(screen.getByRole("button", { name: "Save" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Test" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Remove token" })).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Remove token" }));
+    expect(
+      screen.getByText("The token will be removed and the bot will be stopped."),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Delete" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Cancel" })).toBeInTheDocument();
   });
 });
