@@ -123,9 +123,12 @@ that made the request. It uses the worker's last reply when there is no
 arrives after any active turn. With `wait: false`, the result is still queued
 and the requesting session can continue before it arrives. To clarify an answer
 or request rework, the lead can use `worker_follow_up`
-with a child session ID from `worker_results`. Follow-ups run in order in that
-session and keep its conversation history. Only the session that started the
-child can send them. Each recipient uses its own profile, memory, and settings for the
+with a child session ID from `worker_results`. By default (`delivery: "queue"`),
+follow-ups wait in order in that session's queue and keep its conversation
+history; to send an urgent addition or correction into an active turn without
+waiting for it to finish, pass `delivery: "steer"` (if the turn is no longer
+running or cannot be steered, Nest safely falls back to the queue). Only the
+session that started the child can send them. Each recipient uses its own profile, memory, and settings for the
 application where the work started. The sidebar groups related sessions under
 their team lead. Open the lead's row to go to its conversation, or use the
 arrow to show the related sessions.

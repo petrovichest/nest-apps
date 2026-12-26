@@ -4843,6 +4843,45 @@ export class Engine extends EventEmitter {
     );
   }
 
+  steerActive(id: string, input: QueueMessageRequest): Promise<boolean> {
+    if (
+      this.storageFailure ||
+      !this.accepting ||
+      this.closing ||
+      this.changingConnection ||
+      this.settingThreads.has(id) ||
+      !this.data.threads[id]
+    ) {
+      return Promise.resolve(false);
+    }
+    return this.admission(id, async () => {
+      if (!this.accepting || this.closing || !this.data.threads[id]) return false;
+      const thread = this.thread(id);
+      if (
+        !this.active.has(id) ||
+        thread.commandWait ||
+        this.commandWaitPrompts.has(id) ||
+        !thread.detail.summary.currentTurnId ||
+        this.summary(id).state !== "running"
+      ) {
+        return false;
+      }
+      if (
+        [...this.requests.values()].some(
+          (request) =>
+            request.attention.threadId === id && request.attention.kind === "commandApproval",
+        )
+      ) {
+        return false;
+      }
+      const activeAccountId = this.activeAccount.get(id) ?? thread.accountId;
+      const warmEntry = activeAccountId ? this.clients.get(activeAccountId) : undefined;
+      if (!warmEntry?.loaded.has(id)) return false;
+      await this.admit(id, input, false, { forcedAccountId: activeAccountId });
+      return true;
+    });
+  }
+
   private admission<T>(id: string, action: () => Promise<T>): Promise<T> {
     if (this.storageFailure) return Promise.reject(this.storageFailure);
     if (this.changingConnection || this.settingThreads.has(id) || this.closing)

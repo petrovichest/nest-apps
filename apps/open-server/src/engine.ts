@@ -1586,8 +1586,36 @@ export class Engine extends EventEmitter {
     this.queuePump(id);
   }
   async send(id: string, input: QueueMessageRequest, queued = false): Promise<QueuedMessage> {
+    return this.serial(() => this.sendUnlocked(id, input, queued));
+  }
+  async steerActive(id: string, input: QueueMessageRequest): Promise<boolean> {
     return this.serial(async () => {
-      this.requireReady();
+      if (!this.canAcceptWork()) return false;
+      const thread = this.data.threads[id];
+      if (!thread || !this.busy.has(id) || this.nativeDispatch.has(id)) return false;
+      if (this.summary(id).state !== "running") return false;
+      const clientId = text(input.clientMessageId, "clientMessageId", 200);
+      if (!clientId) return false;
+      const hadPrior = Boolean(thread.receipts[clientId]);
+      await this.sendUnlocked(id, input, false);
+      const receipt = thread.receipts[clientId];
+      if (receipt?.status === "accepted") return true;
+      if (!hadPrior && receipt?.status === "prepared") {
+        thread.queue = thread.queue.filter((m) => m.id !== clientId);
+        delete thread.receipts[clientId];
+        await this.save();
+        this.publish({ type: "queue.changed", threadId: id, messages: thread.queue });
+        this.changed(id);
+      }
+      return false;
+    });
+  }
+  private async sendUnlocked(
+    id: string,
+    input: QueueMessageRequest,
+    queued = false,
+  ): Promise<QueuedMessage> {
+    this.requireReady();
       const thread = this.thread(id);
       const value = text(input.input);
       if (
@@ -1701,7 +1729,6 @@ export class Engine extends EventEmitter {
       if (!queued) await this.dispatch(id, message.id, { dismissQuestions: true });
       else this.queuePump(id);
       return message;
-    });
   }
   private async dispatch(id: string, messageId: string, options?: { dismissQuestions?: boolean }) {
     const thread = this.thread(id);

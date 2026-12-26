@@ -1,4 +1,5 @@
 import { buildApp } from "./app";
+import { registerGeminiKanban } from "./kanban";
 import {
   AUTO_FINISH_INACTIVITY_MS,
   AUTO_FINISH_INTERVAL_MS,
@@ -4209,5 +4210,101 @@ describe("planChecklist projection, live turn progress explanation, and readable
     });
     expect(unwrappedItem.title).toBe("cd /repo && npm run lint");
     expect(unwrappedItem.detail).toContain(wrappedCmd);
+  });
+
+  it("steers an active GeminiNest turn non-blockingly and returns false on idle, commandApproval, or commandWait", async () => {
+    const Fastify = (await import("fastify")).default;
+    const { engine, fake, thread } = await setup();
+    const kanbanApp = Fastify();
+    const kanban = await registerGeminiKanban(kanbanApp, engine);
+    cleanups.push(() => kanbanApp.close());
+
+    // 1. Idle thread: returns false and sends no session/prompt.
+    expect(
+      await kanban.adapter.steer!({
+        id: "gem-steer-idle",
+        threadId: thread.id,
+        prompt: "Idle steer",
+        clientMessageId: "kanban:gem-steer-idle:resume",
+      }),
+    ).toBe(false);
+    expect(fake.calls.filter((c) => c.method === "session/prompt")).toHaveLength(0);
+
+    // 2. Start an active turn (ACP session/prompt remains pending / unresolved).
+    await engine.send(thread.id, { input: "Start work", clientMessageId: "gem-turn-1" });
+    expect(engine.summary(thread.id).state).toBe("running");
+    expect(fake.pending).toHaveLength(1);
+
+    // 3. Steer while turn is running: returns true IMMEDIATELY without waiting for ACP turn end,
+    //    adds the user message to the active turn timeline, and sends session/prompt to ACP.
+    const steered = await kanban.adapter.steer!({
+      id: "gem-steer-active",
+      threadId: thread.id,
+      prompt: "Also cover edge cases",
+      clientMessageId: "kanban:gem-steer-active:resume",
+    });
+    expect(steered).toBe(true);
+    expect(fake.pending).toHaveLength(2);
+    expect(
+      engine
+        .detail(thread.id)
+        .turns.at(-1)!
+        .items.some(
+          (item) => item.type === "userMessage" && item.text.includes("Also cover edge cases"),
+        ),
+    ).toBe(true);
+
+    // 4. Pending commandApproval: returns false and does not send another session/prompt.
+    const promptCountBeforeApproval = fake.pending.length;
+    void fake.onRequest(
+      "session/request_permission",
+      {
+        sessionId: "native-session",
+        toolCall: { toolCallId: "bash-approval", title: "Run dangerous cmd" },
+        options: [
+          { optionId: "allow", kind: "allow_once" },
+          { optionId: "deny", kind: "reject_once" },
+        ],
+      },
+      10,
+    );
+    expect(engine.summary(thread.id).state).toBe("needsAttention");
+    expect(
+      await kanban.adapter.steer!({
+        id: "gem-steer-approval",
+        threadId: thread.id,
+        prompt: "Blocked by approval",
+        clientMessageId: "kanban:gem-steer-approval:resume",
+      }),
+    ).toBe(false);
+    expect(fake.pending).toHaveLength(promptCountBeforeApproval);
+
+    // Resolve approval and finish turn, then test commandWait.
+    await engine.respond(engine.snapshot().attention[0]!.id, {
+      kind: "approval",
+      decision: "decline",
+    });
+    expect(engine.summary(thread.id).state).toBe("running");
+
+    // 5. Pending commandWait: returns false even while summary.state is "running".
+    engine.thread(thread.id).commandWait = {
+      turnId: engine.summary(thread.id).currentTurnId!,
+      exitFile: "/tmp/nonexistent-exit",
+      registeredAt: Date.now(),
+    };
+    expect(
+      await kanban.adapter.steer!({
+        id: "gem-steer-cmdwait",
+        threadId: thread.id,
+        prompt: "Blocked by commandWait",
+        clientMessageId: "kanban:gem-steer-cmdwait:resume",
+      }),
+    ).toBe(false);
+    expect(fake.pending).toHaveLength(promptCountBeforeApproval);
+    delete engine.thread(thread.id).commandWait;
+
+    // Cleanly settle pending prompts so engine closes cleanly.
+    while (fake.pending.length) fake.pending.shift()!.resolve({ stopReason: "end_turn" });
+    await vi.waitFor(() => expect(engine.summary(thread.id).state).toBe("completed"));
   });
 });

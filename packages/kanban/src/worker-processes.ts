@@ -3,9 +3,12 @@ import { join } from "node:path";
 import type { ThreadSummary, WorkerProcess, WorkerProcessSession } from "@codexnest/protocol";
 import { atomicJson, KanbanError, KanbanStore } from "./store.js";
 
-type WorkerFollowUp = { id: string; message: string; wait: boolean };
+type WorkerFollowUp = { id: string; message: string; wait: boolean; createdAt?: number };
 
-export type WorkerSession = Omit<WorkerProcessSession, "waitingFor" | "signal"> & {
+export type WorkerSession = Omit<
+  WorkerProcessSession,
+  "waitingFor" | "signal" | "queuedFollowUps"
+> & {
   processId: string;
   projectKey: string | null;
   projectPath: string | null;
@@ -35,6 +38,8 @@ export type WorkerSession = Omit<WorkerProcessSession, "waitingFor" | "signal"> 
   followUps?: WorkerFollowUp[];
   /** Keep the request ID for result delivery. Text is needed until the engine admits the turn. */
   followUp?: { id: string; message?: string };
+  /** Recent request IDs delivered via steer, for idempotency across replays. */
+  steeredFollowUpIds?: string[];
 };
 
 type Sessions = Record<string, WorkerSession>;
@@ -127,25 +132,37 @@ export class WorkerProcessStore {
         id,
         projectKey: root.projectKey,
         projectName: root.projectName,
-        sessions: group.map((session) => ({
-          id: session.id,
-          parentId: session.parentId,
-          workerId: session.workerId,
-          workerName: session.workerName,
-          provider: session.provider,
-          threadId: session.threadId,
-          title: session.title,
-          kind: session.kind,
-          description: session.description,
-          expectedResult: session.expectedResult,
-          status: session.status,
-          waitingFor: waiting.get(session.id) ?? [],
-          signal: sessionSignal(session),
-          result: session.result,
-          error: session.error,
-          createdAt: session.createdAt,
-          updatedAt: session.updatedAt,
-        })),
+        sessions: group.map((session) => {
+          const senderName = (session.parentId && sessions[session.parentId]?.workerName) || "";
+          const queuedFollowUps = session.followUps?.length
+            ? session.followUps.map((item) => ({
+                id: item.id,
+                senderName,
+                message: item.message,
+                createdAt: item.createdAt ?? session.updatedAt,
+              }))
+            : undefined;
+          return {
+            id: session.id,
+            parentId: session.parentId,
+            workerId: session.workerId,
+            workerName: session.workerName,
+            provider: session.provider,
+            threadId: session.threadId,
+            title: session.title,
+            kind: session.kind,
+            description: session.description,
+            expectedResult: session.expectedResult,
+            status: session.status,
+            waitingFor: waiting.get(session.id) ?? [],
+            signal: sessionSignal(session),
+            ...(queuedFollowUps ? { queuedFollowUps } : {}),
+            result: session.result,
+            error: session.error,
+            createdAt: session.createdAt,
+            updatedAt: session.updatedAt,
+          };
+        }),
       });
     }
     if (processId && processes.length === 0)

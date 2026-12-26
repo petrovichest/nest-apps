@@ -65,6 +65,10 @@ async function fixture(
     earlyStates?: ReadonlyMap<string, ObservedThread["state"]>;
   },
   customModels?: (provider: "codex" | "claude") => ModelOption[],
+  steerHandler?: (
+    provider: "codex" | "claude",
+    input: Parameters<NonNullable<KanbanProviderAdapter["steer"]>>[0],
+  ) => Promise<boolean>,
 ) {
   const directory = await mkdtemp(join(tmpdir(), "kanban-service-"));
   cleanups.push(() => rm(directory, { recursive: true, force: true }));
@@ -156,6 +160,7 @@ async function fixture(
           };
         },
         resume: (input) => resume(provider, input),
+        ...(steerHandler ? { steer: (input) => steerHandler(provider, input) } : {}),
         archive: async (threadId) => {
           archived[provider].push(threadId);
         },
@@ -5107,5 +5112,297 @@ describe("Architect direct and child worker management", () => {
         name: "Blocked",
       }),
     ).toMatchObject({ ok: false, code: "forbidden" });
+  });
+
+  it("supports delivery queue/steer in worker_follow_up, exposes queuedFollowUps, and falls back safely", async () => {
+    let steerResult = true;
+    const steeredInputs: Parameters<NonNullable<KanbanProviderAdapter["steer"]>>[0][] = [];
+    const steerMock = vi.fn(
+      async (
+        _provider: "codex" | "claude",
+        input: Parameters<NonNullable<KanbanProviderAdapter["steer"]>>[0],
+      ) => {
+        steeredInputs.push(input);
+        return steerResult;
+      },
+    );
+    const f = await fixture(undefined, undefined, () => false, undefined, undefined, undefined, steerMock);
+    const service = f.services.codex;
+    const projectKey = await service.workers.projectKey(f.project);
+    const lead = await service.workers.create(
+      { name: "Lead", role: "Coordinate", instructions: "", settings: {} },
+      projectKey,
+    );
+    const worker = await service.workers.create(
+      { name: "Backend", role: "Implement", instructions: "", settings: {} },
+      projectKey,
+    );
+
+    const source = randomUUID();
+    await service.startWorker(lead.id, f.project, source);
+    const leadLaunch = f.inputs.codex.find(({ id }) => id === source);
+    expect(leadLaunch?.workerContext).toContain('"delivery":"queue"');
+    expect(leadLaunch?.workerContext).toContain('"delivery":"steer"');
+
+    // Ask with wait: false so we can also verify steer with wait !== false promotes child.wait = true.
+    const asked = await f.workerTool("codex", source, "worker_ask", {
+      workerId: worker.id,
+      title: "Build API",
+      description: "Implement endpoint",
+      expectedResult: "Commit SHA",
+      wait: false,
+    });
+    expect(asked?.ok).toBe(true);
+    const childId = asked!.result!.id!;
+    const childSession = await until(
+      async () =>
+        (await service.processes.list(source))[0]?.sessions.find(({ id }) => id === childId),
+      (session) => Boolean(session?.threadId),
+    );
+    const childThreadId = childSession!.threadId!;
+    // Empty queue omits queuedFollowUps.
+    expect(childSession).not.toHaveProperty("queuedFollowUps");
+
+    // Validation: invalid delivery fails with 400 invalid_request.
+    expect(
+      await f.workerTool("codex", source, "worker_follow_up", {
+        sessionId: childId,
+        message: "Bad delivery",
+        delivery: "urgent",
+      }),
+    ).toMatchObject({
+      ok: false,
+      code: "invalid_request",
+      error: 'Delivery must be "queue" or "steer"',
+    });
+
+    // Fallback when child has not started yet (!child.started): does not call adapter.steer.
+    const preStartId = randomUUID();
+    expect(
+      await f.workerTool(
+        "codex",
+        source,
+        "worker_follow_up",
+        { sessionId: childId, message: "Wait until started", delivery: "steer" },
+        preStartId,
+      ),
+    ).toMatchObject({
+      ok: true,
+      result: {
+        id: childId,
+        status: "queued",
+        delivery: "queue",
+        processUrl: `/workers/processes/${source}?session=${childId}`,
+      },
+    });
+    expect(steerMock).not.toHaveBeenCalled();
+
+    // queuedFollowUps reflects senderName, message, and createdAt (and falls back to updatedAt for legacy entries).
+    const listedQueued = (await service.processes.list(source))[0]?.sessions.find(
+      ({ id }) => id === childId,
+    );
+    expect(listedQueued?.queuedFollowUps).toHaveLength(1);
+    expect(listedQueued?.queuedFollowUps?.[0]).toMatchObject({
+      id: preStartId,
+      senderName: "Lead",
+      message: "Wait until started",
+    });
+    expect(typeof listedQueued?.queuedFollowUps?.[0]?.createdAt).toBe("number");
+
+    // Legacy entry without createdAt falls back to session.updatedAt.
+    await service.processes.update((sessions) => {
+      delete sessions[childId]!.followUps![0]!.createdAt;
+      sessions[childId]!.updatedAt = 123456;
+    });
+    expect(
+      (await service.processes.list(source))[0]?.sessions.find(({ id }) => id === childId)
+        ?.queuedFollowUps?.[0]?.createdAt,
+    ).toBe(123456);
+
+    // Replaying an already queued request.id is idempotent and does not call steer.
+    expect(
+      await f.workerTool(
+        "codex",
+        source,
+        "worker_follow_up",
+        { sessionId: childId, message: "Wait until started", delivery: "steer" },
+        preStartId,
+      ),
+    ).toMatchObject({
+      ok: true,
+      result: { id: childId, status: "queued", delivery: "queue" },
+    });
+    expect(steerMock).not.toHaveBeenCalled();
+
+    // Move child into active running turn (started = true).
+    await service.notifyThread(childThreadId, "running");
+
+    // Happy path: delivery: "steer" calls adapter.steer with exact prompt and clientMessageId.
+    const steerId = randomUUID();
+    expect(
+      await f.workerTool(
+        "codex",
+        source,
+        "worker_follow_up",
+        { sessionId: childId, message: "Also support OpenNest", delivery: "steer" },
+        steerId,
+      ),
+    ).toMatchObject({
+      ok: true,
+      result: {
+        id: childId,
+        status: "steered",
+        delivery: "steer",
+        processUrl: `/workers/processes/${source}?session=${childId}`,
+      },
+    });
+    expect(steerMock).toHaveBeenCalledTimes(1);
+    expect(steeredInputs[0]).toEqual({
+      id: steerId,
+      threadId: childThreadId,
+      prompt:
+        "Дополнение от «Lead»\nAlso support OpenNest\n\nУчти это в текущей задаче и включи в общий итог через worker_finish.",
+      clientMessageId: kanbanResumeMessageId(steerId),
+    });
+    const afterSteer = (await service.processes.read())[childId]!;
+    expect(afterSteer.wait).toBe(true);
+    expect(afterSteer.steeredFollowUpIds).toContain(steerId);
+    // Steered message is NOT added to followUps queue.
+    expect(afterSteer.followUps?.map(({ id }) => id)).toEqual([preStartId]);
+
+    // Idempotency: replaying the same steered request.id returns steered without calling adapter.steer again.
+    expect(
+      await f.workerTool(
+        "codex",
+        source,
+        "worker_follow_up",
+        { sessionId: childId, message: "Also support OpenNest", delivery: "steer" },
+        steerId,
+      ),
+    ).toMatchObject({
+      ok: true,
+      result: { id: childId, status: "steered", delivery: "steer" },
+    });
+    expect(steerMock).toHaveBeenCalledTimes(1);
+
+    // Default delivery (omitted) queues without calling adapter.steer.
+    const defaultQueueId = randomUUID();
+    expect(
+      await f.workerTool(
+        "codex",
+        source,
+        "worker_follow_up",
+        { sessionId: childId, message: "Queue by default" },
+        defaultQueueId,
+      ),
+    ).toMatchObject({
+      ok: true,
+      result: { id: childId, status: "queued", delivery: "queue" },
+    });
+    expect(steerMock).toHaveBeenCalledTimes(1);
+
+    // Fallback when adapter.steer returns false: safely falls back to queue.
+    steerResult = false;
+    const rejectedSteerId = randomUUID();
+    expect(
+      await f.workerTool(
+        "codex",
+        source,
+        "worker_follow_up",
+        { sessionId: childId, message: "Turn just ended", delivery: "steer" },
+        rejectedSteerId,
+      ),
+    ).toMatchObject({
+      ok: true,
+      result: { id: childId, status: "queued", delivery: "queue" },
+    });
+    expect(steerMock).toHaveBeenCalledTimes(2);
+    expect(
+      (await service.processes.list(source))[0]?.sessions
+        .find(({ id }) => id === childId)
+        ?.queuedFollowUps?.map(({ id }) => id),
+    ).toEqual([preStartId, defaultQueueId, rejectedSteerId]);
+
+    // Fallback when child already called worker_finish (child.reported is set): MUST NOT call adapter.steer.
+    steerResult = true;
+    expect(
+      await f.workerTool("codex", childId, "worker_finish", { result: "Done with API" }),
+    ).toMatchObject({ ok: true });
+    const afterReportId = randomUUID();
+    expect(
+      await f.workerTool(
+        "codex",
+        source,
+        "worker_follow_up",
+        { sessionId: childId, message: "After worker_finish", delivery: "steer" },
+        afterReportId,
+      ),
+    ).toMatchObject({
+      ok: true,
+      result: { id: childId, status: "queued", delivery: "queue" },
+    });
+    expect(steerMock).toHaveBeenCalledTimes(2);
+
+    // Fallback when child is completed: MUST NOT call adapter.steer.
+    await service.processes.update((sessions) => {
+      sessions[childId]!.status = "completed";
+      delete sessions[childId]!.reported;
+    });
+    const afterCompletedId = randomUUID();
+    expect(
+      await f.workerTool(
+        "codex",
+        source,
+        "worker_follow_up",
+        { sessionId: childId, message: "After completion", delivery: "steer" },
+        afterCompletedId,
+      ),
+    ).toMatchObject({
+      ok: true,
+      result: { id: childId, status: "queued", delivery: "queue" },
+    });
+    expect(steerMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("falls back to queue for delivery steer when adapter does not implement steer", async () => {
+    const f = await fixture(undefined, undefined, () => false);
+    const service = f.services.codex;
+    const projectKey = await service.workers.projectKey(f.project);
+    const lead = await service.workers.create(
+      { name: "Lead", role: "Coordinate", instructions: "", settings: {} },
+      projectKey,
+    );
+    const worker = await service.workers.create(
+      { name: "Helper", role: "Help", instructions: "", settings: {} },
+      projectKey,
+    );
+    const source = randomUUID();
+    await service.startWorker(lead.id, f.project, source);
+    const asked = await f.workerTool("codex", source, "worker_ask", {
+      workerId: worker.id,
+      title: "Check",
+      description: "Desc",
+      expectedResult: "Res",
+    });
+    const childId = asked!.result!.id!;
+    const child = await until(
+      async () =>
+        (await service.processes.list(source))[0]?.sessions.find(({ id }) => id === childId),
+      (session) => Boolean(session?.threadId),
+    );
+    await service.notifyThread(child!.threadId!, "running");
+    const followId = randomUUID();
+    expect(
+      await f.workerTool(
+        "codex",
+        source,
+        "worker_follow_up",
+        { sessionId: childId, message: "No steer adapter", delivery: "steer" },
+        followId,
+      ),
+    ).toMatchObject({
+      ok: true,
+      result: { id: childId, status: "queued", delivery: "queue" },
+    });
   });
 });

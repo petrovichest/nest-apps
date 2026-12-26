@@ -2200,6 +2200,20 @@ export class UiService extends EventEmitter {
       /* The first message stays as the title. */
     }
   }
+  canSteerActiveTurn(id: string): boolean {
+    if (this.closed || !this.manager.accepting) return false;
+    const thread = this.store.data.threads[id];
+    if (!thread) return false;
+    const owner = this.owners.get(id);
+    if (!owner || owner.state !== "running" || owner.pendingRequests.length > 0) return false;
+    if (!owner.capabilities?.steer) return false;
+    const worker = this.workerTurnMemory && this.workerSummaryProvider?.(id).workerSession;
+    const needsWorkerContext = Boolean(worker || thread.initialWorkerContext);
+    if (needsWorkerContext && !owner.capabilities.workerTurnMemory) return false;
+    if (thread.quotaRecovery && ["pending", "resuming"].includes(thread.quotaRecovery.state))
+      return false;
+    return this.summary(id).state === "running";
+  }
   steer(id: string, body: QueueMessageRequest): Promise<QueuedMessage> {
     return this.enqueue(id, { ...body, deliveryMode: "steer" });
   }

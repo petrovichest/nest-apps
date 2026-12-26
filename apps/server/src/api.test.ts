@@ -724,6 +724,205 @@ describe("project boards", () => {
     }
   });
 
+  it("steers an active worker turn via turn/steer and falls back cleanly to queue on idle or RPC rejection", async () => {
+    const projectPath = await createApiTestRepository();
+    const { app, bridge, headers, projection, store } = await createTeamHarness({ projectPath });
+    let rejectNextSteer = false;
+    const original = bridge.request.getMockImplementation()!;
+    bridge.request.mockImplementation(async (method, params = {}) => {
+      if (method === "turn/steer") {
+        if (rejectNextSteer) {
+          rejectNextSteer = false;
+          throw new RpcError(-32602, "No active turn to steer", { delivery: "rejected" });
+        }
+        return {
+          turnId: (params as { expectedTurnId: string }).expectedTurnId,
+          deliveryReceipt: {
+            version: 1,
+            clientId: (params as { clientUserMessageId: string }).clientUserMessageId,
+            threadId: (params as { threadId: string }).threadId,
+            turnId: (params as { expectedTurnId: string }).expectedTurnId,
+          },
+        };
+      }
+      return original(method, params);
+    });
+    try {
+      const kanbanDir = join(dirname(store.path), "kanban");
+      const workersDir = join(kanbanDir, "workers");
+      const workers = new WorkerStore(workersDir);
+      const projectKey = await workers.projectKey(projectPath);
+      const lead = await workers.create(
+        {
+          name: "Lead",
+          role: "Coordinate",
+          instructions: "",
+          settings: { codex: { collaborationMode: "default", model: "gpt-a" } },
+        },
+        projectKey,
+      );
+      const childWorker = await workers.create(
+        {
+          name: "Backend",
+          role: "Build",
+          instructions: "",
+          settings: { codex: { collaborationMode: "default", model: "gpt-a" } },
+        },
+        projectKey,
+      );
+      const parentId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+      const childId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+      const capToken = "tok-steer-test";
+      await mkdir(join(kanbanDir, "capabilities"), { recursive: true });
+      await mkdir(join(kanbanDir, "inbox"), { recursive: true });
+      await writeFile(
+        join(kanbanDir, "capabilities", `worker-codex-${parentId}.json`),
+        JSON.stringify({
+          directory: kanbanDir,
+          boardId: "worker",
+          runId: parentId,
+          token: capToken,
+          workerId: lead.id,
+          projectKey,
+          projectPath,
+        }),
+      );
+      await writeFile(
+        join(workersDir, "processes.json"),
+        JSON.stringify({
+          [parentId]: {
+            id: parentId,
+            processId: parentId,
+            parentId: null,
+            workerId: lead.id,
+            workerName: lead.name,
+            provider: "codex",
+            projectPath,
+            projectKey,
+            projectName: "Project",
+            threadId: "thread",
+            title: "Lead",
+            kind: "session",
+            status: "running",
+            started: true,
+            createdAt: 1,
+            updatedAt: 1,
+          },
+          [childId]: {
+            id: childId,
+            processId: parentId,
+            parentId,
+            workerId: childWorker.id,
+            workerName: childWorker.name,
+            provider: "codex",
+            projectPath,
+            projectKey,
+            projectName: "Project",
+            threadId: "child-thread",
+            title: "Child task",
+            kind: "question",
+            status: "running",
+            started: true,
+            wait: true,
+            createdAt: 2,
+            updatedAt: 2,
+          },
+        }),
+      );
+      projection.upsertThread({
+        ...testThread("child-thread"),
+        cwd: projectPath,
+        status: { type: "active", activeFlags: [] },
+        turns: [testTurn("turn-1", "inProgress")],
+      });
+      await app.ready();
+
+      const invokeFollowUp = async (id: string, message: string, delivery?: "queue" | "steer") => {
+        await writeFile(
+          join(kanbanDir, "inbox", `${id}.json`),
+          JSON.stringify({
+            id,
+            boardId: "worker",
+            runId: parentId,
+            token: capToken,
+            command: "worker_follow_up",
+            payload: { sessionId: childId, message, ...(delivery ? { delivery } : {}) },
+          }),
+        );
+        let result: { ok: boolean; result?: Record<string, unknown> } | undefined;
+        await vi.waitFor(async () => {
+          const raw = await readFile(join(kanbanDir, "results", `${id}.json`), "utf8");
+          result = JSON.parse(raw);
+        });
+        return result!;
+      };
+
+      // 1. Active running turn: steers via turn/steer and records message in chat projection.
+      const steerReqId = "11111111-1111-4111-8111-111111111111";
+      const steered = await invokeFollowUp(steerReqId, "Urgent correction", "steer");
+      expect(steered).toMatchObject({
+        ok: true,
+        result: { id: childId, status: "steered", delivery: "steer" },
+      });
+      expect(
+        bridge.request.mock.calls.filter(([method]) => method === "turn/steer"),
+      ).toHaveLength(1);
+      const detail = await app.inject({ url: "/api/v1/threads/child-thread", headers });
+      expect(detail.statusCode).toBe(200);
+      expect(
+        detail
+          .json<{ turns: Array<{ items: Array<{ type: string; text?: string }> }> }>()
+          .turns.flatMap((t) => t.items)
+          .some((item) => item.type === "userMessage" && item.text?.includes("Urgent correction")),
+      ).toBe(true);
+
+      // 2. When turn/steer rejects with RpcError, cleans up rejected receipt and falls back to queue.
+      rejectNextSteer = true;
+      const rejectedReqId = "22222222-2222-4222-8222-222222222222";
+      const fellBack = await invokeFollowUp(rejectedReqId, "Late steer", "steer");
+      expect(fellBack).toMatchObject({
+        ok: true,
+        result: { id: childId, status: "queued", delivery: "queue" },
+      });
+      expect(store.view().messageReceipts?.[`kanban:${rejectedReqId}:resume`]).toBeUndefined();
+
+      // 3. Process endpoint exposes queuedFollowUps for the child session.
+      const procRes = await app.inject({
+        url: `/api/v1/workers/processes?processId=${parentId}`,
+        headers,
+      });
+      expect(procRes.statusCode).toBe(200);
+      const childProc = procRes
+        .json<WorkerProcess[]>()[0]
+        ?.sessions.find(({ id }) => id === childId);
+      expect(childProc?.queuedFollowUps).toMatchObject([
+        { id: rejectedReqId, senderName: "Lead", message: "Late steer" },
+      ]);
+
+      // 4. When thread is no longer running (completed/idle), steer does not call turn/steer and queues instead.
+      const steersBeforeIdle = bridge.request.mock.calls.filter(
+        ([method]) => method === "turn/steer",
+      ).length;
+      projection.upsertThread({
+        ...testThread("child-thread"),
+        cwd: projectPath,
+        status: { type: "idle" },
+        turns: [testTurn("turn-1", "completed")],
+      });
+      const idleReqId = "33333333-3333-4333-8333-333333333333";
+      const idleRes = await invokeFollowUp(idleReqId, "On idle", "steer");
+      expect(idleRes).toMatchObject({
+        ok: true,
+        result: { id: childId, status: "queued", delivery: "queue" },
+      });
+      expect(
+        bridge.request.mock.calls.filter(([method]) => method === "turn/steer"),
+      ).toHaveLength(steersBeforeIdle);
+    } finally {
+      await app.close();
+    }
+  });
+
   it("starts cleanly and serves health and Kanban routes when fs.watch fails with EMFILE", async () => {
     const directory = await mkdtemp(join(tmpdir(), "codexnest-kanban-emfile-"));
     directories.push(directory);

@@ -129,6 +129,13 @@ export async function registerGeminiKanban(
           ),
         );
       },
+      async steer(job) {
+        if (!engine.data.threads[job.threadId]) return false;
+        return engine.steerActive(job.threadId, {
+          input: job.prompt,
+          clientMessageId: job.clientMessageId ?? kanbanResumeMessageId(job.id),
+        });
+      },
       threadSummary: (id) => (engine.data.threads[id] ? engine.summary(id) : undefined),
       async threadState(id) {
         return engine.data.threads[id] ? boardThreadState(engine.summary(id)) : null;

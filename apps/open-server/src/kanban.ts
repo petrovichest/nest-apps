@@ -110,6 +110,13 @@ export async function registerOpenKanban(
           Boolean(job.workerResult || job.automatic),
         );
       },
+      async steer(job) {
+        if (!engine.data.threads[job.threadId]) return false;
+        return engine.steerActive(job.threadId, {
+          input: job.prompt,
+          clientMessageId: job.clientMessageId ?? kanbanResumeMessageId(job.id),
+        });
+      },
       workerResultInputId: (id, clientId) =>
         engine.data.threads[id]?.receipts[clientId]?.nativeMessageId,
       threadSummary: (id) => (engine.data.threads[id] ? engine.summary(id) : undefined),

@@ -231,7 +231,11 @@ import type {
   TeamToolOperationState,
 } from "./state/store";
 import type { ThreadTitleGenerator } from "./thread-title";
-import { isMissingThreadError, isThreadResumeRequiredError } from "./thread-state";
+import {
+  isMissingThreadError,
+  isThreadNotLoadedError,
+  isThreadResumeRequiredError,
+} from "./thread-state";
 import {
   computeTeamWorkspaceDelta,
   createTeamWorkspace,
@@ -4689,6 +4693,47 @@ export function registerApi(app: FastifyInstance, services: ApiServices): void {
             automatic: Boolean(job.workerResult || job.automatic),
           },
         );
+      },
+      async steer(job) {
+        if (bridge.state !== "ready" || (lifecycle && !lifecycle.acceptsMutations)) return false;
+        if (codexManager?.maintenanceActive || lifecycle?.updatePending) return false;
+        const summary = projection.summary(job.threadId);
+        if (
+          !summary ||
+          summary.state !== "running" ||
+          !summary.currentTurnId ||
+          summary.canAcceptDirectInput === false
+        )
+          return false;
+        const clientMessageId = job.clientMessageId ?? kanbanResumeMessageId(job.id);
+        try {
+          await steerTurn(job.threadId, summary.currentTurnId, job.prompt, [], [], clientMessageId);
+          return true;
+        } catch (error) {
+          if (
+            error instanceof CodexManagementError ||
+            error instanceof BridgeUnavailableError ||
+            error instanceof MessageQueueNotFoundError ||
+            error instanceof MessageQueueInputUnavailableError ||
+            error instanceof MessageQueueConflictError ||
+            error instanceof ProjectConflictError ||
+            error instanceof RpcError
+          ) {
+            if (
+              error instanceof RpcError &&
+              ([-32600, -32601, -32602].includes(error.code) || isThreadNotLoadedError(error))
+            ) {
+              await store.update((state) => {
+                const receipt = state.messageReceipts?.[clientMessageId];
+                if (receipt && (receipt.status === "rejected" || receipt.status === "prepared")) {
+                  delete state.messageReceipts![clientMessageId];
+                }
+              });
+            }
+            return false;
+          }
+          throw error;
+        }
       },
       threadSummary(threadId) {
         const summary = projection.summary(threadId);

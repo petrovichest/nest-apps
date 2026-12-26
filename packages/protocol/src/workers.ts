@@ -439,6 +439,13 @@ export type WorkerSessionSummary = {
   sessionId?: string;
 };
 
+export type WorkerQueuedFollowUp = {
+  id: string;
+  senderName: string;
+  message: string;
+  createdAt: number;
+};
+
 export type WorkerProcessSession = {
   id: string;
   parentId: string | null;
@@ -454,6 +461,7 @@ export type WorkerProcessSession = {
   status: "queued" | "running" | "waiting" | "completed" | "failed";
   waitingFor: string[];
   signal?: "actionRequired" | "unseenCompletion";
+  queuedFollowUps?: WorkerQueuedFollowUp[];
   result?: string;
   error?: string;
   createdAt: number;

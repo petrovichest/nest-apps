@@ -12,6 +12,7 @@ import {
   kanbanResumeMessageId,
 } from "@nest-apps/kanban";
 import { listClaudeSkills } from "./skills";
+import { AppError } from "./types";
 import { commandId, type UiService } from "./ui-service";
 import type { ClaudeVoiceService } from "./voice";
 
@@ -130,6 +131,21 @@ export async function registerClaudeKanban(
           clientMessageId: job.clientMessageId ?? kanbanResumeMessageId(job.id),
           ...(job.workerResult || job.automatic ? { draftUpdatedAt: null } : {}),
         });
+      },
+      async steer(job) {
+        if (!ui.canSteerActiveTurn(job.threadId)) return false;
+        try {
+          await ui.steer(job.threadId, {
+            input: job.prompt,
+            clientMessageId: job.clientMessageId ?? kanbanResumeMessageId(job.id),
+            draftUpdatedAt: null,
+          });
+          return true;
+        } catch (error) {
+          if (error instanceof AppError && ["not_found", "unavailable"].includes(error.code))
+            return false;
+          throw error;
+        }
       },
       workerResultInputId: (_id, clientId) => commandId(clientId),
       threadSummary: (id) => (ui.store.data.threads[id] ? ui.summary(id) : undefined),

@@ -17,6 +17,7 @@ import type {
 import { afterEach, describe, expect, it, vi } from "vitest";
 import WebSocket from "ws";
 import { buildApp } from "./app";
+import { registerClaudeKanban } from "./kanban";
 import { artifactSessionKey, grantArtifactCall } from "./artifact-tool";
 import type { Config } from "./config";
 import type { SessionManager } from "./manager";
@@ -2197,5 +2198,104 @@ process.stdin.on("end", () => {
       images: [{ id: "img-1", name: "pic.png", url: imgUrl }],
       updatedAt: expect.any(Number),
     });
+  });
+
+  it("steers only active running turns in registerClaudeKanban without blocking or starting idle turns", async () => {
+    const Fastify = (await import("fastify")).default;
+    const steeredCalls: Array<{ id: string; requestId: string; prompt: string }> = [];
+    const { ui, manager, reserve } = await fixture(async (mgr) => {
+      (mgr as { accepting: boolean }).accepting = true;
+      (mgr as unknown as { steer: (...args: unknown[]) => Promise<CommandReceipt> }).steer = vi.fn(
+        async (id: string, requestId: string, prompt: string) => {
+          steeredCalls.push({ id, requestId, prompt });
+          return { requestId, status: "accepted" };
+        },
+      );
+    });
+    const { id } = await reserve();
+    const kanbanApp = Fastify();
+    const kanban = await registerClaudeKanban(kanbanApp, ui);
+    cleanup.push(() => kanbanApp.close());
+    const owners = (ui as unknown as { owners: Map<string, RunnerSnapshot> }).owners;
+
+    // 1. Idle thread (no owner): steer returns false and does not enqueue or start a new turn.
+    expect(
+      await kanban.adapter.steer!({
+        id: "steer-idle",
+        threadId: id,
+        prompt: "Do not start on idle",
+        clientMessageId: "kanban:steer-idle:resume",
+      }),
+    ).toBe(false);
+    expect(ui.thread(id).queue).toHaveLength(0);
+
+    // 2. Owner in idle state: still returns false and does not start a new turn.
+    const baseOwner = (state: RunnerSnapshot["state"], pendingRequests: RunnerSnapshot["pendingRequests"] = []): RunnerSnapshot => ({
+      sessionId: id,
+      runnerInstanceId: "runner-1",
+      state,
+      awaitingResult: false,
+      interrupted: false,
+      sequence: 1,
+      pendingRequests,
+      currentEvents: [],
+      commands: [],
+      capabilities: { steer: true, workerTurnMemory: true },
+      supportedModels: [],
+      permissionMode: "manual",
+    });
+    owners.set(id, baseOwner("idle"));
+    expect(
+      await kanban.adapter.steer!({
+        id: "steer-idle-owner",
+        threadId: id,
+        prompt: "Still idle",
+        clientMessageId: "kanban:steer-idle-owner:resume",
+      }),
+    ).toBe(false);
+    expect(ui.thread(id).queue).toHaveLength(0);
+
+    // 3. Owner waiting on pending toolApproval (needsAttention): returns false.
+    owners.set(
+      id,
+      baseOwner("running", [
+        {
+          id: "perm-1",
+          kind: "toolApproval",
+          title: "Run command",
+          detail: "rm -rf",
+          createdAt: Date.now(),
+        },
+      ]),
+    );
+    expect(
+      await kanban.adapter.steer!({
+        id: "steer-approval",
+        threadId: id,
+        prompt: "Blocked by approval",
+        clientMessageId: "kanban:steer-approval:resume",
+      }),
+    ).toBe(false);
+    expect(ui.thread(id).queue).toHaveLength(0);
+
+    // 4. Owner actively running without pending requests: steers non-blockingly and returns true.
+    owners.set(id, baseOwner("running"));
+    const steerSpy = vi.spyOn(ui, "steer");
+    const result = await kanban.adapter.steer!({
+      id: "steer-active",
+      threadId: id,
+      prompt: "Focus on tests",
+      clientMessageId: "kanban:steer-active:resume",
+    });
+    expect(result).toBe(true);
+    expect(steerSpy).toHaveBeenCalledWith(id, {
+      input: "Focus on tests",
+      clientMessageId: "kanban:steer-active:resume",
+      draftUpdatedAt: null,
+    });
+    expect(ui.thread(id).queue.some((m) => m.deliveryMode === "steer" && m.text === "Focus on tests")).toBe(
+      true,
+    );
+    expect(manager.accepting).toBe(true);
   });
 });

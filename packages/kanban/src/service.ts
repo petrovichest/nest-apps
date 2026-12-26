@@ -159,6 +159,13 @@ export type KanbanProviderAdapter = {
     clientMessageId?: string;
     automatic?: boolean;
   }): Promise<void>;
+  /** Inject guidance directly into an active turn without blocking until turn end. */
+  steer?(input: {
+    threadId: string;
+    prompt: string;
+    id: string;
+    clientMessageId?: string;
+  }): Promise<boolean>;
   /** Map an admitted message to its user input ID in a completed native turn. */
   workerResultInputId?(threadId: string, clientId: string): string | undefined;
   archive?(threadId: string): Promise<void>;
@@ -678,7 +685,7 @@ export class KanbanService {
       "Любую ссылку для пользователя (включая /workers?proposal=..., /workers/processes/... и внешние URL) ВСЕГДА оформляй кликабельной Markdown-ссылкой [текст](url), без обратных кавычек и не голым путём или текстом.",
       "worker_list с {} показывает доступных коллег и карточки этой сессии.",
       'Для вопроса коллеге вызови worker_ask с {"workerId":"ID коллеги","title":"короткая тема","description":"сам вопрос","expectedResult":"что нужно узнать"}.',
-      'Для уточнения в уже открытой дочерней сессии вызови worker_follow_up с {"sessionId":"ID сессии из worker_results","message":"что уточнить или доработать"}. У работника сохранится история разговора.',
+      'Для уточнения в уже открытой дочерней сессии вызови worker_follow_up с {"sessionId":"ID сессии из worker_results","message":"что уточнить или доработать"}. У работника сохранится история разговора. По умолчанию сообщение ставится в очередь ("delivery":"queue"); для срочного дополнения или корректировки текущего идущего хода без ожидания его окончания передай "delivery":"steer".',
       ...(profile.coordinates
         ? [
             'Для поручения коллеге вызови worker_delegate с {"workerId":"ID исполнителя","title":"название поручения","description":"что сделать","expectedResult":"что вернуть"}. В прямом чате поручай работу без cardId, даже если список карточек пуст. При запуске с доски укажи cardId исходной карточки из worker_list.',
@@ -1601,13 +1608,17 @@ export class KanbanService {
       throw new KanbanError("invalid_request", "Wait must be a boolean", 400);
     const projectPath = requireWorkerProject(sender.projectPath);
     if (request.command === "worker_follow_up") {
+      if (
+        input.delivery !== undefined &&
+        input.delivery !== "queue" &&
+        input.delivery !== "steer"
+      )
+        throw new KanbanError("invalid_request", 'Delivery must be "queue" or "steer"', 400);
+      const delivery = input.delivery ?? "queue";
       const sessionId = text(input.sessionId, "Worker session", 120);
-      const followUp = {
-        id: request.id,
-        message: text(input.message, "Worker follow-up", 16_000),
-        wait: input.wait !== false,
-      };
-      return this.processes.update((current) => {
+      const followUpMessage = text(input.message, "Worker follow-up", 16_000);
+      const wait = input.wait !== false;
+      const validateChild = (current: Record<string, WorkerSession>) => {
         const child = current[sessionId];
         if (
           child?.parentId !== sender.id ||
@@ -1618,21 +1629,106 @@ export class KanbanService {
           throw new KanbanError("worker_session_not_found", "Эта дочерняя сессия недоступна", 404);
         if (!child.threadId)
           throw new KanbanError("worker_session_not_ready", "Сессия работника ещё не открыта");
-        const own = current[sender.id]!;
-        if (
-          child.followUp?.id !== request.id &&
-          !child.followUps?.some(({ id }) => id === request.id)
-        ) {
-          if (own.status === "failed" || own.reported)
-            throw new KanbanError("worker_session_finished", "The sending session has ended");
-          (child.followUps ??= []).push(followUp);
-          child.updatedAt = Date.now();
-        }
         return {
-          id: child.id,
-          status: "queued",
+          child,
           processUrl: `/workers/processes/${sender.processId}?session=${child.id}`,
         };
+      };
+      const existingOutcome = (child: WorkerSession, processUrl: string) => {
+        if (child.steeredFollowUpIds?.includes(request.id))
+          return {
+            id: child.id,
+            status: "steered" as const,
+            delivery: "steer" as const,
+            processUrl,
+          };
+        if (
+          child.followUp?.id === request.id ||
+          child.followUps?.some(({ id }) => id === request.id)
+        )
+          return {
+            id: child.id,
+            status: "queued" as const,
+            delivery: "queue" as const,
+            processUrl,
+          };
+        return undefined;
+      };
+      const queueFollowUp = (child: WorkerSession, processUrl: string) => {
+        const now = Date.now();
+        (child.followUps ??= []).push({
+          id: request.id,
+          message: followUpMessage,
+          wait,
+          createdAt: now,
+        });
+        child.updatedAt = now;
+        return {
+          id: child.id,
+          status: "queued" as const,
+          delivery: "queue" as const,
+          processUrl,
+        };
+      };
+      if (delivery === "queue") {
+        return this.processes.update((current) => {
+          const { child, processUrl } = validateChild(current);
+          const existing = existingOutcome(child, processUrl);
+          if (existing) return existing;
+          const own = current[sender.id]!;
+          if (own.status === "failed" || own.reported)
+            throw new KanbanError("worker_session_finished", "The sending session has ended");
+          return queueFollowUp(child, processUrl);
+        });
+      }
+      return this.processes.exclusive(sessionId, async () => {
+        const precheck = await this.processes.update((current) => {
+          const { child, processUrl } = validateChild(current);
+          const existing = existingOutcome(child, processUrl);
+          if (existing) return { done: existing };
+          const own = current[sender.id]!;
+          if (own.status === "failed" || own.reported)
+            throw new KanbanError("worker_session_finished", "The sending session has ended");
+          const canSteer =
+            Boolean(this.options.adapter.steer) &&
+            unfinished(child) &&
+            Boolean(child.started) &&
+            !child.reported &&
+            !child.followUp?.message;
+          if (!canSteer) return { done: queueFollowUp(child, processUrl) };
+          return { threadId: child.threadId!, childId: child.id, processUrl };
+        });
+        if ("done" in precheck) return precheck.done;
+        const prompt =
+          `Дополнение от «${sender.workerName}»\n${followUpMessage}\n\n` +
+          "Учти это в текущей задаче и включи в общий итог через worker_finish.";
+        const steered = Boolean(
+          await this.options.adapter.steer!({
+            id: request.id,
+            threadId: precheck.threadId,
+            prompt,
+            clientMessageId: kanbanResumeMessageId(request.id),
+          }),
+        );
+        return this.processes.update((current) => {
+          const child = current[precheck.childId]!;
+          const existing = existingOutcome(child, precheck.processUrl);
+          if (existing) return existing;
+          if (steered) {
+            const ids = (child.steeredFollowUpIds ??= []);
+            ids.push(request.id);
+            if (ids.length > 50) ids.splice(0, ids.length - 50);
+            if (wait) child.wait = true;
+            child.updatedAt = Date.now();
+            return {
+              id: child.id,
+              status: "steered" as const,
+              delivery: "steer" as const,
+              processUrl: precheck.processUrl,
+            };
+          }
+          return queueFollowUp(child, precheck.processUrl);
+        });
       });
     }
     const target = await this.workers.availableSnapshot(

@@ -26,6 +26,7 @@ import {
 } from "@codexnest/protocol";
 import { buildApp } from "./app";
 import { blankDraft } from "./engine";
+import { registerOpenKanban } from "./kanban";
 import { cleanups, setup } from "./test-fixture";
 
 const image = "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7";
@@ -1524,5 +1525,67 @@ describe("common OpenNest features", () => {
     await vi.waitFor(() => expect(engine.data.voice?.[legacyJobId]?.applied).toBe(true));
     expect(sendSpy).toHaveBeenCalledTimes(1);
     expect(engine.thread(thread.id).draft).toBeNull();
+  });
+
+  it("steers only active running OpenNest turns without blocking and rejects idle or commandApproval sessions", async () => {
+    const Fastify = (await import("fastify")).default;
+    const { engine, native, thread } = await api();
+    const kanbanApp = Fastify();
+    const kanban = await registerOpenKanban(kanbanApp, engine, {
+      transcribe: async () => "transcript",
+    });
+    cleanups.push(() => kanbanApp.close());
+
+    // 1. Idle thread: steer returns false without dispatching prompt_async.
+    const promptsBefore = native.prompts().length;
+    expect(
+      await kanban.adapter.steer!({
+        id: "open-steer-idle",
+        threadId: thread.id,
+        prompt: "Do not start idle turn",
+        clientMessageId: "kanban:open-steer-idle:resume",
+      }),
+    ).toBe(false);
+    expect(native.prompts()).toHaveLength(promptsBefore);
+
+    // 2. Start an active turn (thread becomes running).
+    await engine.send(thread.id, { input: "Initial task", clientMessageId: "open-turn-1" });
+    expect(engine.summary(thread.id).state).toBe("running");
+
+    // 3. Active running turn: steers immediately via prompt_async and returns true.
+    const steered = await kanban.adapter.steer!({
+      id: "open-steer-active",
+      threadId: thread.id,
+      prompt: "Add validation check",
+      clientMessageId: "kanban:open-steer-active:resume",
+    });
+    expect(steered).toBe(true);
+    expect(native.prompts().at(-1)?.body.parts).toEqual([
+      { type: "text", text: "Add validation check" },
+    ]);
+
+    // 4. Pending commandApproval (needsAttention): returns false without calling prompt_async or leaving queued item.
+    const promptsBeforeApproval = native.prompts().length;
+    await engine.onNativeEvent({
+      type: "permission.asked",
+      properties: {
+        id: "perm-open-1",
+        sessionID: thread.id,
+        permission: "bash",
+        patterns: ["rm -rf /tmp/test"],
+        metadata: { command: "rm -rf /tmp/test" },
+      },
+    });
+    expect(engine.summary(thread.id).state).toBe("needsAttention");
+    expect(
+      await kanban.adapter.steer!({
+        id: "open-steer-approval",
+        threadId: thread.id,
+        prompt: "Blocked by commandApproval",
+        clientMessageId: "kanban:open-steer-approval:resume",
+      }),
+    ).toBe(false);
+    expect(native.prompts()).toHaveLength(promptsBeforeApproval);
+    expect(engine.thread(thread.id).queue).toHaveLength(0);
   });
 });
