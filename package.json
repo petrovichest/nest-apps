@@ -15,7 +15,7 @@
   ],
   "overrides": {
     "@capacitor/cli": {
-      "tar": "8.0.5"
+      "tar": "8.2.3"
     },
     "cross-spawn": "7.1.2",
     "parse5": "8.1.1",
