@@ -570,7 +570,7 @@ it("delegates from an existing project worker session without a board", async ()
   expect(launch?.workerContext).toContain("кликабельной Markdown-ссылкой [текст](url)");
   expect(launch?.workerContext).toContain("без обратных кавычек");
   expect(launch?.workerContext).toContain("/workers?proposal=...");
-  expect(launch?.workerContext).toContain("/workers/processes/...");
+  expect(launch?.workerContext).not.toContain("/workers/processes");
   expect(launch?.workerContext).not.toContain("worker_delegate");
   expect(launch?.prompt).toBe("");
   expect(launch?.title).toBeUndefined();
@@ -619,11 +619,10 @@ it("delegates from an existing project worker session without a board", async ()
   ).toMatchObject({ ok: false, code: "worker_cycle" });
 
   const childId = randomUUID();
-  const processUrl = `/workers/processes/${source}?session=${childId}`;
   await service.notifyThread(threadId, "running");
   expect(await f.workerTool("codex", source, "worker_delegate", request, childId)).toEqual({
     ok: true,
-    result: { id: childId, status: "queued", processUrl },
+    result: { id: childId, status: "queued" },
   });
   const child = await until(
     async () => (await service.processes.read())[childId],
@@ -1364,7 +1363,7 @@ it("lets direct Architect create workers immediately, groups its tasks and share
   expect(architectContext).toContain("worker_get");
   expect(architectContext).toContain("[Работники](/workers)");
   expect(architectContext).toContain(
-    "Любую ссылку для пользователя (включая /workers?proposal=..., /workers/processes/... и внешние URL) ВСЕГДА оформляй кликабельной Markdown-ссылкой [текст](url), без обратных кавычек",
+    "Любую ссылку для пользователя (включая /workers?proposal=... и внешние URL) ВСЕГДА оформляй кликабельной Markdown-ссылкой [текст](url), без обратных кавычек",
   );
   expect(f.inputs.codex[0]?.settings).toBeUndefined();
   const projectKey = await f.services.codex.workers.projectKey(f.project);
@@ -5194,13 +5193,12 @@ describe("Architect direct and child worker management", () => {
         { sessionId: childId, message: "Wait until started", delivery: "steer" },
         preStartId,
       ),
-    ).toMatchObject({
+    ).toEqual({
       ok: true,
       result: {
         id: childId,
         status: "queued",
         delivery: "queue",
-        processUrl: `/workers/processes/${source}?session=${childId}`,
       },
     });
     expect(steerMock).not.toHaveBeenCalled();
@@ -5255,13 +5253,12 @@ describe("Architect direct and child worker management", () => {
         { sessionId: childId, message: "Also support OpenNest", delivery: "steer" },
         steerId,
       ),
-    ).toMatchObject({
+    ).toEqual({
       ok: true,
       result: {
         id: childId,
         status: "steered",
         delivery: "steer",
-        processUrl: `/workers/processes/${source}?session=${childId}`,
       },
     });
     expect(steerMock).toHaveBeenCalledTimes(1);

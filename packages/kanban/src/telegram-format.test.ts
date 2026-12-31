@@ -72,7 +72,7 @@ describe("markdownToTelegramHtml", () => {
       "Файл: [telegram-service.ts](file:///home/hon/git/nest-apps/packages/kanban/src/telegram-service.ts#L10-L20)",
       "Файл в бэктиках: [`notes.md`](file:///tmp/notes.md)",
       "Предложение: [Открыть предложение](/workers?proposal=abc-123)",
-      "Путь процесса: [/workers/processes/proc-1](/workers/processes/proc-1)",
+      "Путь треда: [/threads/thread-1](/threads/thread-1)",
     ].join("\n");
 
     const html = markdownToTelegramHtml(input);
@@ -88,7 +88,7 @@ describe("markdownToTelegramHtml", () => {
     expect(html).not.toContain("<code><code>");
     expect(html).toContain("Предложение: Открыть предложение");
     expect(html).not.toContain("(/workers?proposal=abc-123)");
-    expect(html).toContain("Путь процесса: <code>/workers/processes/proc-1</code>");
+    expect(html).toContain("Путь треда: <code>/threads/thread-1</code>");
   });
 });
 

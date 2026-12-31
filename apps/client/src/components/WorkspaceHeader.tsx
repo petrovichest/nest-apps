@@ -9,7 +9,6 @@ export function WorkspaceHeader({
   subtitle,
   titleAccessory,
   leadingIcon,
-  navigation,
   onOpenNavigation,
   onToggleInspector,
   actions,
@@ -19,7 +18,6 @@ export function WorkspaceHeader({
   subtitle?: ReactNode;
   titleAccessory?: ReactNode;
   leadingIcon?: ReactNode;
-  navigation?: ReactNode;
   onOpenNavigation(): void;
   onToggleInspector?(): void;
   actions?: ReactNode;
@@ -47,15 +45,10 @@ export function WorkspaceHeader({
           </span>
         )}
         <div>
-          <h1
-            ref={titleRef}
-            tabIndex={focusTitle ? -1 : undefined}
-            className={navigation ? "sr-only" : undefined}
-          >
+          <h1 ref={titleRef} tabIndex={focusTitle ? -1 : undefined}>
             {title}
           </h1>
           {subtitle && <p>{subtitle}</p>}
-          {navigation}
         </div>
       </div>
       {titleAccessory}

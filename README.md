@@ -99,17 +99,16 @@ repository checkout.
 [![One Linux host runs CodexNest, ClaudeNest, GeminiNest, and OpenNest with a shared Kanban and Workers bus for the three subscription apps, serving any number of desktop and mobile clients over a private VPN or trusted LAN](./docs/assets/how-it-works.png)](./docs/assets/how-it-works.png)
 
 CodexNest (`:4310`), ClaudeNest (`:4311`), GeminiNest (`:4312`), and OpenNest (`:4313`) share one
-local [Kanban board, Workers, Architect, and Processes bus](./docs/kanban.md) under
+local [Kanban board, Workers, and Architect bus](./docs/kanban.md) under
 `~/.local/share/nest-apps/kanban`, so a project can mix sessions across providers and jump straight
 to the owning app.
 
 ## Ecosystem capabilities
 
-- **Kanban, Workers, Architect, Processes & Memory:** Create tasks by text, voice, or images; let
+- **Kanban, Workers, Architect & Memory:** Create tasks by text, voice, or images; let
   the classifier title, categorize, and split multi-part tasks. Design project-scoped Workers with
-  the **Architect**, delegate and follow up across colleagues, monitor cross-app execution trees in
-  **Processes**, curate persistent worker memory, and message other sessions via `nest_sessions` MCP
-  across all four apps.
+  the **Architect**, delegate and follow up across colleagues, curate persistent worker memory, and
+  message other sessions via `nest_sessions` MCP across all four apps.
 - **Multi-account pools, auto-switch & proxies:** Manage multiple ChatGPT, Claude, or Google AI
   Ultra accounts with per-account HTTP/HTTPS/SOCKS5 proxies, quota tracking, automatic switching
   (`autoSwitch`), and quota warm-up (`warmLimits`). GeminiNest additionally routes working sessions
@@ -140,11 +139,9 @@ Select any image to view it at full size.
 
 [![Light desktop view of a shared project Kanban board with stages, cards, and task details](./docs/assets/desktop-kanban.png)](./docs/assets/desktop-kanban.png)
 
-### Workers, Architect, Processes, and multi-account management
+### Workers, Architect, and multi-account management
 
-[![Desktop Workers catalog with project Worker cards and the built-in Architect (Workers → Workers)](./docs/assets/desktop-workers.png)](./docs/assets/desktop-workers.png)
-
-[![Desktop Processes overview tracing cross-app delegations and worker sessions (Workers → Processes)](./docs/assets/desktop-processes.png)](./docs/assets/desktop-processes.png)
+[![Desktop Workers catalog with project Worker cards and the built-in Architect](./docs/assets/desktop-workers.png)](./docs/assets/desktop-workers.png)
 
 [![Desktop settings showing multi-account pool, quotas, auto-switch, and per-account proxies](./docs/assets/desktop-accounts.png)](./docs/assets/desktop-accounts.png)
 
@@ -194,7 +191,7 @@ The repository is an npm workspace built on Node.js 24 LTS:
 - `apps/open-server` — OpenNest API server (default Claude Code + OpenRouter; legacy OpenCode).
 - `apps/client` — Shared React/Vite web/PWA UI (built per app) and Capacitor Android project.
 - `apps/extension` — Chrome browser-control extension packaged separately for all four apps.
-- `packages/kanban` — [Shared project boards, Workers, Architect, Processes, and memory](./docs/kanban.md).
+- `packages/kanban` — [Shared project boards, Workers, Architect, and memory](./docs/kanban.md).
 - `packages/protocol` — Shared TypeScript DTO and event contract across servers and clients.
 - `deploy` — Installers, systemd units, proxy configs, local STT server, update recovery, and probes.
 

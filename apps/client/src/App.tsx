@@ -82,7 +82,6 @@ import {
 } from "./components/SettingsPage";
 import { WorkspaceHeader } from "./components/WorkspaceHeader";
 import { WorkersPage } from "./components/WorkersPage";
-import { WorkerProcessesPage } from "./components/WorkerProcessesPage";
 import { SchedulesPage } from "./components/SchedulesPage";
 import { useConnection } from "./connection";
 import { localizeKnownServerText, useI18n, type Translate } from "./i18n";
@@ -573,7 +572,7 @@ export function App({
             />
             <Route
               path="/workers/processes/:processId?"
-              element={<WorkerProcessesPage onOpenNavigation={openNavigation} />}
+              element={<Navigate to="/workers" replace />}
             />
             <Route
               path="/schedules"

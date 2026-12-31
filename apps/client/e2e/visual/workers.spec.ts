@@ -349,7 +349,20 @@ for (const viewport of catalogueViewports) {
           "font-weight",
           "400",
         );
-        await expect(page.locator(".workers-tabs a").first()).toHaveCSS("font-weight", "400");
+        const heading = page.getByRole("heading", {
+          level: 1,
+          name: en ? "Workers" : "Работники",
+          exact: true,
+        });
+        await expect(heading).toBeVisible();
+        await expect(heading).toHaveCSS("font-weight", "400");
+        await expect(heading).toHaveCSS("font-family", /Onest/);
+        await expect(page.getByRole("link", { name: en ? "Processes" : "Процессы" })).toHaveCount(
+          0,
+        );
+        await expect(
+          page.getByRole("navigation", { name: en ? "Workers section" : "Раздел работников" }),
+        ).toHaveCount(0);
         await waitForVisualReady(page);
 
         async function assertLayout(minColumns: number) {

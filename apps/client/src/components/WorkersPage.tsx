@@ -16,10 +16,18 @@ import { useConnection } from "../connection";
 import { localizeKnownServerText, useI18n } from "../i18n";
 import { ActionLabel } from "./ActionLabel";
 import { Dialog } from "./Dialog";
-import { CheckIcon, ChevronRightIcon, FolderIcon, SearchIcon, SlidersIcon, XIcon } from "./Icons";
+import {
+  CheckIcon,
+  ChevronRightIcon,
+  FolderIcon,
+  SearchIcon,
+  SlidersIcon,
+  TeamIcon,
+  XIcon,
+} from "./Icons";
 import { WorkerAvatar } from "./WorkerAvatar";
 import { useWorkerGridDrag } from "./useWorkerGridDrag";
-import { WorkersHeader } from "./WorkersHeader";
+import { WorkspaceHeader } from "./WorkspaceHeader";
 import "./workers.css";
 
 type Selection = { worker: WorkerProfile; projectId?: string };
@@ -270,7 +278,11 @@ export function WorkersPage({
   return (
     <div className="thread-workspace kanban-workspace workers-workspace">
       <section className="conversation-pane kanban-pane">
-        <WorkersHeader onOpenNavigation={onOpenNavigation} />
+        <WorkspaceHeader
+          title={t("Работники")}
+          leadingIcon={<TeamIcon />}
+          onOpenNavigation={onOpenNavigation}
+        />
         <div
           className="workers-content worker-catalogue"
           onPointerDownCapture={drag.resetClick}

@@ -144,17 +144,16 @@ Open **Task board** from a project's menu or header icon:
   cross-app session links using ports `4310–4313`, or `KANBAN_CODEX_URL`, `KANBAN_CLAUDE_URL`,
   `KANBAN_GEMINI_URL`, and `KANBAN_OPEN_URL`). See [docs/kanban.md](./kanban.md) for all details.
 
-### 5. Create your first project Worker and check Processes
+### 5. Create your first project Worker
 
 - Open **Workers** in the sidebar, launch the **Architect**, select a project, describe the role you
   need (for example a backend or QA specialist), and approve the proposed profile.
 - Assign the Worker to Kanban cards or open a direct project chat with it.
 - Grant coordination rights via the Architect if you want a lead Worker to delegate tasks and send
-  follow-ups to colleague Workers.
-- Open the **Processes** tab under **Workers** to trace active and completed delegations across your
-  local Nest apps and jump straight to any session. Workers automatically curate persistent notes
-  and preferences in their memory, and any root session can also reach sibling sessions through the
-  `nest_sessions` MCP server.
+  follow-ups to colleague Workers. Active delegations and their results appear inline in the lead
+  session and grouped in the sidebar. Workers automatically curate persistent notes and preferences
+  in their memory, and any root session can also reach sibling sessions through the `nest_sessions`
+  MCP server.
 
 ### 6. Add the Chrome extension and voice input (optional)
 

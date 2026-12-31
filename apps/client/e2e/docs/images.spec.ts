@@ -114,17 +114,6 @@ test("capture the documentation gallery", async ({ browser }) => {
     },
   });
 
-  await capture("desktop-processes", "light", false, "/workers/processes", {
-    prepare: async (page) => {
-      await expect(page.getByRole("heading", { name: "Processes", exact: true })).toBeVisible();
-      const overview = page.locator(".process-overview");
-      await expect(overview.locator(".process-card")).toHaveCount(5);
-      await expect(overview.getByText("Stream search results in mobile drawer")).toBeVisible();
-      await expect(overview.getByText("Ship instant project search")).toBeVisible();
-      await expect(overview.getByText("Write the getting started guide")).toBeVisible();
-    },
-  });
-
   await capture("desktop-accounts", "light", false, "/settings?section=codex", {
     viewport: { width: 1440, height: 1080 },
     prepare: async (page) => {

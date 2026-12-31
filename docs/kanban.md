@@ -147,12 +147,10 @@ turns. Workers can read the latest entries with `memory_read` before starting
 another task in an open session.
 The write and consolidation behavior follows the [Hermes built-in memory tool](https://github.com/NousResearch/hermes-agent/blob/c84e8d7f81a8a12860dd802c24910c74115e36b6/website/docs/user-guide/features/memory.md).
 
-The **Processes** tab under **Workers** shows the work across local Nest
-applications, grouped by project. Open a process to see which workers it
-started, their sessions and results, and the highlighted path to a pending
-reply. Open the session from its details to see the conversation in the
-application that owns it. Two processes can use the same worker in separate
-sessions while using the same project directory.
+Delegations and results appear inline in the lead worker's conversation, and the
+sidebar groups related sessions under their lead so you can jump straight to each
+child session. Two processes can use the same worker in separate sessions while
+using the same project directory.
 
 The card follows the session:
 

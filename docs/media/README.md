@@ -18,11 +18,8 @@ The submitted-answer scene shows the current question-and-answer card, including
 both questions and the selected responses.
 The Kanban scene captures the shared Launchpad board across `To do`,
 `In progress`, `Awaiting an answer`, `Ready` and collapsed `Published`.
-The Workers scenes capture both the `Workers` catalog (built-in Architect and
-Launchpad project workers with roles and delegation permissions) and the
-`Workers → Processes` overview with floating process cards, status filter pills
-and live signals across Launchpad and Field Notes (`CodexNest`, `ClaudeNest`,
-`GeminiNest`, `OpenNest`).
+The Workers scene captures the `Workers` catalog (built-in Architect and
+Launchpad project workers with roles and delegation permissions).
 The Accounts scene captures `Settings → Codex` (Codex CLI `0.172.0`) with
 multi-account quotas, auto-switch, limit warm-up and per-account proxy
 configuration.
@@ -35,8 +32,8 @@ npm run docs:images -w @codexnest/client -- images.spec.ts
 ```
 
 The command starts a fresh client from this checkout on `127.0.0.1:4173`, mocks
-HTTP and WebSocket data, and captures 12 UI screenshots plus 5 branded layouts
-(17 PNGs total) in `docs/assets`. The port must be free: the suite always starts
+HTTP and WebSocket data, and captures 11 UI screenshots plus 5 branded layouts
+(16 PNGs total) in `docs/assets`. The port must be free: the suite always starts
 its own server to capture the current source.
 It uses fixed time, loaded fonts, reduced motion and a fresh browser context for
 every screen. It does not start any API server or invoke an AI CLI. Unmatched
@@ -55,12 +52,11 @@ UI screenshots unchanged:
 npm run docs:images -w @codexnest/client -- images.spec.ts -g 'render the architecture'
 ```
 
-## UI gallery (12 PNGs)
+## UI gallery (11 PNGs)
 
 - `docs/assets/desktop-session.png` — 1440 × 900, dark theme, sidebar (`Workers`, `Task board`, `Projects`, grouped sessions), plan, progress and compact composer.
 - `docs/assets/desktop-kanban.png` — 1440 × 900, light theme, shared Launchpad Kanban board (`To do`, `In progress`, `Awaiting an answer`, `Ready`, collapsed `Published`).
 - `docs/assets/desktop-workers.png` — 1440 × 900, light theme, `Workers` catalog with the built-in Architect and Launchpad project workers (roles, portraits and delegation permissions).
-- `docs/assets/desktop-processes.png` — 1440 × 900, light theme, `Workers → Processes` overview with floating process cards, status filter pills and live signals across Launchpad and Field Notes.
 - `docs/assets/desktop-accounts.png` — 1440 × 1080, light theme, `Settings → Codex` multi-account quotas, auto-switch, warm-up and both complete account cards with proxy settings.
 - `docs/assets/desktop-activity.png` — 1440 × 900, dark theme, expanded command output and file diff.
 - `docs/assets/desktop-queue.png` — 1440 × 900, light theme, clarification question and queued follow-up.

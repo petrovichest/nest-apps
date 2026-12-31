@@ -1,6 +1,6 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { MemoryRouter } from "react-router";
+import { MemoryRouter, useLocation } from "react-router";
 import type * as CapacitorCore from "@capacitor/core";
 
 import type {
@@ -7037,6 +7037,46 @@ describe("App routing and navigation", () => {
     expect(screen.getByRole("button", { name: /Ход мыслей/ })).toBeInTheDocument();
     collapsedView.unmount();
   });
+
+  it.each([
+    "/workers/processes",
+    "/workers/processes/proc-1",
+    "/workers/processes/proc-1?session=s1",
+  ])(
+    "redirects %s to /workers and renders the workers catalogue without a Processes tab",
+    async (initialPath) => {
+      mockConnection(snapshot([baseThread]));
+      let currentLocation = "";
+
+      function LocationProbe() {
+        const location = useLocation();
+        currentLocation = `${location.pathname}${location.search}`;
+        return null;
+      }
+
+      render(
+        <I18nProvider>
+          <MemoryRouter initialEntries={[initialPath]} useTransitions={false}>
+            <LocationProbe />
+            <ThemedApp
+              settings={{ baseUrl: "https://pi.local", token: "secret" }}
+              onDisconnected={() => undefined}
+            />
+          </MemoryRouter>
+        </I18nProvider>,
+      );
+
+      await waitFor(() => {
+        expect(currentLocation).toBe("/workers");
+      });
+      const heading = await screen.findByRole("heading", { level: 1, name: "Работники" });
+      expect(heading).not.toHaveClass("sr-only");
+      expect(screen.queryByRole("link", { name: "Процессы" })).not.toBeInTheDocument();
+      expect(
+        screen.queryByRole("navigation", { name: "Раздел работников" }),
+      ).not.toBeInTheDocument();
+    },
+  );
 });
 
 function ThemedApp(props: Omit<React.ComponentProps<typeof App>, "theme" | "onThemeChange">) {
