@@ -80,7 +80,7 @@ export function registerWorkerRoutes(
       return workers.move(workerId, await workers.projectKey(projectPath(projectId)), targetIndex);
     }),
   );
-  app.post<{ Body: { projectIds: string[] } }>(
+  app.post<{ Body: { projectIds: string[]; summary?: boolean } }>(
     `${root}/catalog`,
     {
       schema: {
@@ -94,6 +94,7 @@ export function registerWorkerRoutes(
               uniqueItems: true,
               items: { type: "string", minLength: 1, maxLength: 300 },
             },
+            summary: { type: "boolean" },
           },
         },
       },
@@ -101,11 +102,15 @@ export function registerWorkerRoutes(
     (request, reply) =>
       handle(reply, async () => {
         const ids = request.body.projectIds;
-        const keys = await Promise.all(ids.map((id) => workers.projectKey(projectPath(id))));
+        const summary = request.body.summary === true;
+        const keys = ids.length
+          ? await Promise.all(ids.map((id) => workers.projectKey(projectPath(id))))
+          : [];
         const grouped = new Map<string | null, WorkerProfile[]>();
         for (const profile of await workers.listForProjects(keys)) {
+          const entry = summary ? { ...profile, instructions: "" } : profile;
           const group = grouped.get(profile.projectKey) ?? [];
-          group.push(profile);
+          group.push(entry);
           grouped.set(profile.projectKey, group);
         }
         return {

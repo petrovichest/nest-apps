@@ -831,4 +831,26 @@ describe("ApiClient", () => {
     await rejection;
     expect(fetchMock).toHaveBeenCalledOnce();
   });
+
+  it("requests lightweight summary mode in workerCatalogue", async () => {
+    const catalogue = { common: [], projects: [] };
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify(catalogue), {
+        headers: { "Content-Type": "application/json" },
+        status: 200,
+      }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    const api = new ApiClient({ baseUrl: "https://codexnest.example", token: "token" });
+
+    await expect(api.workerCatalogue(["project-a", "project-b"])).resolves.toEqual(catalogue);
+
+    expect(fetchMock).toHaveBeenCalledWith(
+      new URL("https://codexnest.example/api/v1/workers/catalog"),
+      expect.objectContaining({
+        method: "POST",
+        body: JSON.stringify({ projectIds: ["project-a", "project-b"], summary: true }),
+      }),
+    );
+  });
 });

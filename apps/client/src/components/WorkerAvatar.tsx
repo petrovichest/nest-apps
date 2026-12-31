@@ -1,3 +1,5 @@
+import { memo } from "react";
+
 const shells = [
   "M8 11h28l4 5v13l-6 8H10l-6-8V16Z",
   "M14 9h16c8 0 12 7 12 15 0 9-7 14-15 14H17C9 38 2 33 2 24 2 16 6 9 14 9Z",
@@ -91,7 +93,28 @@ function serialPaths(id: string, words: number[]): string[] {
   return paths;
 }
 
-export function WorkerAvatar({ id, projectKey }: { id: string; projectKey?: string | null }) {
+type WorkerAvatarGeometry = {
+  antenna: string;
+  mount: string;
+  shell: string;
+  visor: string;
+  eyeShape: (typeof eyes)[number];
+  edge: string;
+  enamel: string;
+  bevel: string;
+  light: string;
+  panelColor: string;
+  panel: string[];
+};
+
+const MAX_AVATAR_CACHE_ENTRIES = 512;
+const avatarCache = new Map<string, WorkerAvatarGeometry>();
+
+function resolveAvatarGeometry(id: string, projectKey?: string | null): WorkerAvatarGeometry {
+  const key = `${id}:${projectKey ?? ""}`;
+  const cached = avatarCache.get(key);
+  if (cached) return cached;
+
   const structure = mixId(id, 0x811c9dc5);
   const expression = mixId(id, 0x9e3779b9);
   const trim = mixId(id, 0x27d4eb2f);
@@ -109,6 +132,37 @@ export function WorkerAvatar({ id, projectKey }: { id: string; projectKey?: stri
   const panelColor = sharedDetail === 2 ? palettes[sharedStyle & 7]![0] : edge;
   const panel = serialPaths(id, [structure, expression, trim, color]);
 
+  const geometry: WorkerAvatarGeometry = {
+    antenna,
+    mount,
+    shell,
+    visor,
+    eyeShape,
+    edge,
+    enamel,
+    bevel,
+    light,
+    panelColor,
+    panel,
+  };
+  if (avatarCache.size >= MAX_AVATAR_CACHE_ENTRIES) {
+    const oldest = avatarCache.keys().next().value;
+    if (oldest !== undefined) avatarCache.delete(oldest);
+  }
+  avatarCache.set(key, geometry);
+  return geometry;
+}
+
+export const WorkerAvatar = memo(function WorkerAvatar({
+  id,
+  projectKey,
+}: {
+  id: string;
+  projectKey?: string | null;
+}) {
+  const { antenna, mount, shell, visor, eyeShape, edge, enamel, bevel, light, panelColor, panel } =
+    resolveAvatarGeometry(id, projectKey);
+
   return (
     <svg className="worker-avatar" aria-hidden="true" width={44} height={44} viewBox="0 0 44 44">
       <path d={antenna} fill={edge} />
@@ -123,4 +177,4 @@ export function WorkerAvatar({ id, projectKey }: { id: string; projectKey?: stri
       ))}
     </svg>
   );
-}
+});

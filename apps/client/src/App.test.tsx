@@ -178,6 +178,7 @@ beforeEach(() => {
     value: vi.fn(() => false),
   });
   localStorage.clear();
+  sessionStorage.clear();
 });
 
 afterEach(() => {
@@ -7077,6 +7078,41 @@ describe("App routing and navigation", () => {
       ).not.toBeInTheDocument();
     },
   );
+
+  it("prefetches the workers catalogue on hover/focus and during idle without breaking mocks lacking workerCatalogue", async () => {
+    vi.useFakeTimers();
+    const api = mockConnection(snapshot([baseThread]));
+    const view = renderApp("/threads/newer");
+
+    const workersLink = screen.getByRole("link", { name: "Работники" });
+    expect(api.workerCatalogue).not.toHaveBeenCalled();
+
+    fireEvent.pointerEnter(workersLink);
+    fireEvent.focus(workersLink);
+    expect(api.workerCatalogue).toHaveBeenCalledTimes(1);
+    expect(api.workerCatalogue).toHaveBeenCalledWith(["project"]);
+
+    await vi.advanceTimersByTimeAsync(200);
+    expect(api.workerCatalogue).toHaveBeenCalledTimes(1);
+    view.unmount();
+
+    const idleApi = mockConnection(snapshot([baseThread]));
+    const idleView = renderApp("/threads/newer");
+    expect(idleApi.workerCatalogue).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(150);
+    expect(idleApi.workerCatalogue).toHaveBeenCalledTimes(1);
+    expect(idleApi.workerCatalogue).toHaveBeenCalledWith(["project"]);
+    idleView.unmount();
+
+    const partialApi = mockConnection(snapshot([baseThread]));
+    Reflect.deleteProperty(partialApi, "workerCatalogue");
+    const partialView = renderApp("/threads/newer");
+    fireEvent.pointerEnter(screen.getByRole("link", { name: "Работники" }));
+    fireEvent.focus(screen.getByRole("link", { name: "Работники" }));
+    await vi.advanceTimersByTimeAsync(200);
+    partialView.unmount();
+    vi.useRealTimers();
+  });
 });
 
 function ThemedApp(props: Omit<React.ComponentProps<typeof App>, "theme" | "onThemeChange">) {

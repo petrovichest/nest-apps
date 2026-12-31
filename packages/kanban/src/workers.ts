@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { readFile } from "node:fs/promises";
+import type { Stats } from "node:fs";
+import { lstat, open, readFile, stat, type FileHandle } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import {
@@ -90,10 +91,29 @@ function requireProposalProject(proposal: Omit<WorkerProposal, "id">): void {
     throw new KanbanError("worker_project_required", "Choose a project to create the worker", 400);
 }
 
+type FileStatKey = { ino: number; size: number; mtimeMs: number; ctimeMs: number };
+type ProjectKeyCacheEntry = { id: string; dev: number; ino: number };
+
+const PROJECT_KEY_CACHE_LIMIT = 512;
+
+function statKeyFrom(info: Pick<Stats, "ino" | "size" | "mtimeMs" | "ctimeMs">): FileStatKey {
+  return { ino: info.ino, size: info.size, mtimeMs: info.mtimeMs, ctimeMs: info.ctimeMs };
+}
+
+function sameStatKey(a: FileStatKey, b: FileStatKey): boolean {
+  return a.ino === b.ino && a.size === b.size && a.mtimeMs === b.mtimeMs && a.ctimeMs === b.ctimeMs;
+}
+
 /** Profiles and memory are shared by Nest apps running as the same user. */
 export class WorkerStore {
   private readonly lock: KanbanStore;
   private readonly path: string;
+  private cache: { key: FileStatKey; data: Record<string, WorkerDocument> } | null = null;
+  private pendingRead: {
+    key: FileStatKey;
+    promise: Promise<Record<string, WorkerDocument>>;
+  } | null = null;
+  private readonly projectKeys = new Map<string, ProjectKeyCacheEntry>();
 
   constructor(
     directory = process.env.NEST_WORKERS_DATA_DIR ||
@@ -108,7 +128,37 @@ export class WorkerStore {
   }
 
   async projectKey(projectPath: string): Promise<string> {
-    return (await this.lock.identity(projectPath)).id;
+    const cached = this.projectKeys.get(projectPath);
+    let info: Stats;
+    try {
+      info = await lstat(projectPath);
+    } catch {
+      this.projectKeys.delete(projectPath);
+      return (await this.lock.identity(projectPath)).id;
+    }
+    const realDirectory = info.isDirectory() && !info.isSymbolicLink();
+    if (cached && realDirectory && cached.dev === info.dev && cached.ino === info.ino) {
+      return cached.id;
+    }
+    try {
+      const { id } = await this.lock.identity(projectPath);
+      if (realDirectory) {
+        if (
+          !this.projectKeys.has(projectPath) &&
+          this.projectKeys.size >= PROJECT_KEY_CACHE_LIMIT
+        ) {
+          const oldest = this.projectKeys.keys().next().value;
+          if (oldest !== undefined) this.projectKeys.delete(oldest);
+        }
+        this.projectKeys.set(projectPath, { id, dev: info.dev, ino: info.ino });
+      } else {
+        this.projectKeys.delete(projectPath);
+      }
+      return id;
+    } catch (error) {
+      this.projectKeys.delete(projectPath);
+      throw error;
+    }
   }
 
   async propose(fields: Omit<WorkerProposal, "id">): Promise<WorkerProposal> {
@@ -229,12 +279,55 @@ export class WorkerStore {
     });
   }
 
-  private async read(): Promise<Record<string, WorkerDocument>> {
+  private async readFresh(): Promise<Record<string, WorkerDocument>> {
     try {
       return JSON.parse(await readFile(this.path, "utf8")) as Record<string, WorkerDocument>;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return {};
       throw error;
+    }
+  }
+
+  private async read(): Promise<Record<string, WorkerDocument>> {
+    let info: FileStatKey;
+    try {
+      info = statKeyFrom(await stat(this.path));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+        this.cache = null;
+        return {};
+      }
+      throw error;
+    }
+    if (this.cache && sameStatKey(this.cache.key, info)) return this.cache.data;
+    if (this.pendingRead && sameStatKey(this.pendingRead.key, info)) {
+      return this.pendingRead.promise;
+    }
+    const promise = (async (): Promise<Record<string, WorkerDocument>> => {
+      let handle: FileHandle | undefined;
+      try {
+        handle = await open(this.path, "r");
+        const openedInfo = statKeyFrom(await handle.stat());
+        if (this.cache && sameStatKey(this.cache.key, openedInfo)) return this.cache.data;
+        const data = JSON.parse(await handle.readFile("utf8")) as Record<string, WorkerDocument>;
+        this.cache = { key: openedInfo, data };
+        return data;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+          this.cache = null;
+          return {};
+        }
+        throw error;
+      } finally {
+        await handle?.close();
+      }
+    })();
+    const entry = { key: info, promise };
+    this.pendingRead = entry;
+    try {
+      return await promise;
+    } finally {
+      if (this.pendingRead === entry) this.pendingRead = null;
     }
   }
 
@@ -244,9 +337,19 @@ export class WorkerStore {
   ): Promise<T> {
     await this.lock.initialize();
     return this.lock.withLock("workers", async () => {
-      const data = await this.read();
+      const data = await this.readFresh();
       const result = mutate(data);
-      if (persist?.(result) ?? true) await atomicJson(this.path, data);
+      if (persist?.(result) ?? true) {
+        await atomicJson(this.path, data);
+        try {
+          this.cache = {
+            key: statKeyFrom(await stat(this.path)),
+            data: JSON.parse(JSON.stringify(data)) as Record<string, WorkerDocument>,
+          };
+        } catch {
+          this.cache = null;
+        }
+      }
       return result;
     });
   }

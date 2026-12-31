@@ -1,11 +1,12 @@
 import { randomUUID } from "node:crypto";
-import { mkdir, mkdtemp, readFile, rm, symlink } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { WORKER_ARCHITECT_ID } from "@codexnest/protocol";
-import { atomicJson } from "./store.js";
+import { atomicJson, KanbanStore } from "./store.js";
 import { curateMemory, memoryLimits, workerMemoryPrompt } from "./worker-memory.js";
+import { WorkerProcessStore, type WorkerSession } from "./worker-processes.js";
 import { WorkerStore } from "./workers.js";
 
 it("shares profiles across app owners and confines memory to the canonical project", async () => {
@@ -506,4 +507,216 @@ it("supports idempotent create by ID, atomic patch, and extended approveProposal
   await expect(store.patch(workerId, "proj-a", () => ({ name: "Edited" }))).rejects.toMatchObject({
     code: "worker_not_found",
   });
+});
+
+it("caches WorkerStore reads by stat metadata, refreshes on external overwrites, and keeps cached objects immutable across updates", async ({
+  onTestFinished,
+}) => {
+  const directory = await mkdtemp(join(tmpdir(), "nest-worker-cache-"));
+  onTestFinished(() => rm(directory, { recursive: true, force: true }));
+  const first = new WorkerStore(directory);
+  const second = new WorkerStore(directory);
+  const projectKey = "proj-cache";
+  const created = await first.create(
+    { name: "Backend", role: "API", instructions: "Initial instructions", settings: {} },
+    projectKey,
+  );
+
+  // Warm read cache from update() and verify repeated read-only calls do not re-parse JSON.
+  const parseSpy = vi.spyOn(JSON, "parse");
+  onTestFinished(() => parseSpy.mockRestore());
+
+  const snap1 = await first.snapshot(created.id, projectKey);
+  const list1 = await first.list(projectKey);
+  const retired1 = await first.retiredIds();
+  expect(parseSpy).not.toHaveBeenCalled();
+  expect(snap1.profile.name).toBe("Backend");
+  expect(list1.map(({ id }) => id)).toEqual([WORKER_ARCHITECT_ID, created.id]);
+  expect(retired1.size).toBe(0);
+
+  // Own update() reads fresh from disk, does not mutate the previously cached profile, and refreshes cache.
+  await first.edit(created.id, projectKey, created.revision, {
+    name: "Backend v2",
+    role: "API",
+    instructions: "Updated instructions",
+    settings: {},
+  });
+  expect(snap1.profile.name).toBe("Backend");
+  parseSpy.mockClear();
+  const snap2 = await first.snapshot(created.id, projectKey);
+  expect(snap2.profile.name).toBe("Backend v2");
+  expect(parseSpy).not.toHaveBeenCalled();
+
+  // External update from another WorkerStore instance immediately invalidates the stat cache.
+  await second.edit(created.id, projectKey, snap2.profile.revision, {
+    name: "Backend v3",
+    role: "API",
+    instructions: "From second store",
+    settings: {},
+  });
+  parseSpy.mockClear();
+  const snap3 = await first.snapshot(created.id, projectKey);
+  expect(snap3.profile.name).toBe("Backend v3");
+  expect(snap3.profile.instructions).toBe("From second store");
+  expect(parseSpy).toHaveBeenCalledTimes(1);
+
+  // Direct external atomicJson rewrite is also observed immediately.
+  const registry = join(directory, "workers.json");
+  const raw = JSON.parse(await readFile(registry, "utf8")) as Record<
+    string,
+    { profile: { name: string } }
+  >;
+  raw[created.id]!.profile.name = "Backend v4";
+  await atomicJson(registry, raw);
+  parseSpy.mockClear();
+  expect((await first.snapshot(created.id, projectKey)).profile.name).toBe("Backend v4");
+  expect(parseSpy).toHaveBeenCalledTimes(1);
+
+  // Deleting workers.json clears the cache instead of serving stale entries.
+  await rm(registry);
+  expect((await first.list(projectKey)).map(({ id }) => id)).toEqual([WORKER_ARCHITECT_ID]);
+});
+
+it("caches real-directory projectKey lookups and tracks directory replacement, deletion, and symlinks", async ({
+  onTestFinished,
+}) => {
+  const directory = await mkdtemp(join(tmpdir(), "nest-project-key-cache-"));
+  onTestFinished(() => rm(directory, { recursive: true, force: true }));
+  const workers = new WorkerStore(join(directory, "workers"));
+  const projectDir = join(directory, "project");
+  const otherDir = join(directory, "other");
+  const linkPath = join(directory, "alias");
+  await Promise.all([mkdir(projectDir), mkdir(otherDir)]);
+  await symlink(projectDir, linkPath);
+
+  const identitySpy = vi.spyOn(KanbanStore.prototype, "identity");
+  onTestFinished(() => identitySpy.mockRestore());
+
+  // Real directory hits cache on second call without calling identity() again.
+  const key1 = await workers.projectKey(projectDir);
+  const key2 = await workers.projectKey(projectDir);
+  expect(key2).toBe(key1);
+  expect(identitySpy).toHaveBeenCalledTimes(1);
+
+  // Symlinks are never cached so repointing a symlink is always observed accurately.
+  identitySpy.mockClear();
+  expect(await workers.projectKey(linkPath)).toBe(key1);
+  expect(await workers.projectKey(linkPath)).toBe(key1);
+  expect(identitySpy).toHaveBeenCalledTimes(2);
+
+  const otherKey = await workers.projectKey(otherDir);
+  await rm(linkPath);
+  await symlink(otherDir, linkPath);
+  expect(await workers.projectKey(linkPath)).toBe(otherKey);
+
+  // Replacing a cached real directory with a symlink returns the new target's key.
+  await rm(projectDir, { recursive: true, force: true });
+  await symlink(otherDir, projectDir);
+  expect(await workers.projectKey(projectDir)).toBe(otherKey);
+
+  // Replacing back with a real directory caches the new inode.
+  await rm(projectDir);
+  await mkdir(projectDir);
+  identitySpy.mockClear();
+  expect(await workers.projectKey(projectDir)).toBe(key1);
+  expect(await workers.projectKey(projectDir)).toBe(key1);
+  expect(identitySpy).toHaveBeenCalledTimes(1);
+
+  // Replacing with a regular file preserves the invalid_project error 1-to-1.
+  await rm(projectDir, { recursive: true, force: true });
+  await writeFile(projectDir, "not a directory");
+  await expect(workers.projectKey(projectDir)).rejects.toMatchObject({
+    code: "invalid_project",
+    status: 400,
+  });
+
+  // Removing the path preserves the ENOENT error 1-to-1.
+  await rm(projectDir);
+  await expect(workers.projectKey(projectDir)).rejects.toMatchObject({ code: "ENOENT" });
+});
+
+it("caches WorkerProcessStore reads by stat metadata and refreshes on own updates and external writes", async ({
+  onTestFinished,
+}) => {
+  const directory = await mkdtemp(join(tmpdir(), "nest-process-cache-"));
+  onTestFinished(() => rm(directory, { recursive: true, force: true }));
+  const first = new WorkerProcessStore(directory);
+  const second = new WorkerProcessStore(directory);
+  await first.initialize();
+
+  expect(await first.read()).toEqual({});
+
+  const sessionId = randomUUID();
+  const baseSession: WorkerSession = {
+    id: sessionId,
+    processId: sessionId,
+    parentId: null,
+    workerId: "worker-1",
+    workerName: "Backend",
+    provider: "codex",
+    threadId: "thread-1",
+    projectKey: "proj-1",
+    projectPath: "/tmp/proj-1",
+    projectName: "proj-1",
+    title: "Speed up workers",
+    kind: "session",
+    description: "Cache stores",
+    expectedResult: "Fast tab",
+    status: "running",
+    createdAt: 100,
+    updatedAt: 100,
+  };
+  await first.update((sessions) => {
+    sessions[sessionId] = structuredClone(baseSession);
+  });
+
+  const parseSpy = vi.spyOn(JSON, "parse");
+  onTestFinished(() => parseSpy.mockRestore());
+
+  // First read populates cache; subsequent read() and list() reuse it without re-parsing.
+  const firstRead = await first.read();
+  expect(parseSpy).toHaveBeenCalledTimes(1);
+  parseSpy.mockClear();
+
+  const secondRead = await first.read();
+  const listed = await first.list();
+  const listedById = await first.list(sessionId);
+  expect(secondRead).toBe(firstRead);
+  expect(listed).toHaveLength(1);
+  expect(listedById).toHaveLength(1);
+  expect(parseSpy).not.toHaveBeenCalled();
+
+  // Own update() reads fresh from disk without mutating cached session objects and invalidates cache.
+  const cachedSession = firstRead[sessionId]!;
+  await first.update((sessions) => {
+    sessions[sessionId]!.title = "Updated title";
+    sessions[sessionId]!.updatedAt = 200;
+  });
+  expect(cachedSession.title).toBe("Speed up workers");
+  parseSpy.mockClear();
+  const afterOwnUpdate = await first.read();
+  expect(afterOwnUpdate[sessionId]?.title).toBe("Updated title");
+  expect(parseSpy).toHaveBeenCalledTimes(1);
+
+  // External update via another WorkerProcessStore instance invalidates cache immediately.
+  await second.update((sessions) => {
+    sessions[sessionId]!.title = "From second process";
+    sessions[sessionId]!.updatedAt = 300;
+  });
+  parseSpy.mockClear();
+  expect((await first.read())[sessionId]?.title).toBe("From second process");
+  expect(parseSpy).toHaveBeenCalledTimes(1);
+
+  // Direct external atomicJson rewrite invalidates cache immediately.
+  const processesFile = join(directory, "processes.json");
+  await atomicJson(processesFile, {
+    [sessionId]: { ...baseSession, title: "External atomic write", updatedAt: 400 },
+  });
+  parseSpy.mockClear();
+  expect((await first.list(sessionId))[0]?.sessions[0]?.title).toBe("External atomic write");
+  expect(parseSpy).toHaveBeenCalledTimes(1);
+
+  // Deleting processes.json clears the cache.
+  await rm(processesFile);
+  expect(await first.read()).toEqual({});
 });

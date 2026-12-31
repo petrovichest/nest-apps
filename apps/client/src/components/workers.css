@@ -224,6 +224,10 @@
   text-overflow: ellipsis;
 }
 
+.worker-project-option strong {
+  font-weight: var(--weight-regular);
+}
+
 .worker-project-option small {
   color: var(--color-muted-strong);
   font-size: var(--text-small);
@@ -245,6 +249,11 @@
   gap: var(--space-3);
   min-width: 0;
   overflow-wrap: anywhere;
+}
+
+.worker-settings-dialog h2,
+.worker-settings-dialog h3 {
+  font-weight: var(--weight-regular);
 }
 
 .worker-proposal-identity .dialog-heading h2 {

@@ -1,4 +1,5 @@
-import { readFile } from "node:fs/promises";
+import type { Stats } from "node:fs";
+import { open, readFile, stat, type FileHandle } from "node:fs/promises";
 import { join } from "node:path";
 import type { ThreadSummary, WorkerProcess, WorkerProcessSession } from "@codexnest/protocol";
 import { atomicJson, KanbanError, KanbanStore } from "./store.js";
@@ -65,10 +66,22 @@ export function waitingFor(sessions: Sessions, id: string): WorkerSession[] {
   return Object.values(sessions).filter((child) => child.parentId === id && awaitsResult(child));
 }
 
+type FileStatKey = { ino: number; size: number; mtimeMs: number; ctimeMs: number };
+
+function statKeyFrom(info: Pick<Stats, "ino" | "size" | "mtimeMs" | "ctimeMs">): FileStatKey {
+  return { ino: info.ino, size: info.size, mtimeMs: info.mtimeMs, ctimeMs: info.ctimeMs };
+}
+
+function sameStatKey(a: FileStatKey, b: FileStatKey): boolean {
+  return a.ino === b.ino && a.size === b.size && a.mtimeMs === b.mtimeMs && a.ctimeMs === b.ctimeMs;
+}
+
 /** Work is shared with the registry of profiles, even for applications with their own boards. */
 export class WorkerProcessStore {
   private readonly state: KanbanStore;
   private readonly path: string;
+  private cache: { key: FileStatKey; data: Sessions } | null = null;
+  private pendingRead: { key: FileStatKey; promise: Promise<Sessions> } | null = null;
 
   constructor(readonly directory: string) {
     this.state = new KanbanStore(directory);
@@ -79,7 +92,7 @@ export class WorkerProcessStore {
     return this.state.initialize();
   }
 
-  async read(): Promise<Sessions> {
+  private async readFresh(): Promise<Sessions> {
     try {
       return JSON.parse(await readFile(this.path, "utf8")) as Sessions;
     } catch (error) {
@@ -88,12 +101,58 @@ export class WorkerProcessStore {
     }
   }
 
+  async read(): Promise<Sessions> {
+    let info: FileStatKey;
+    try {
+      info = statKeyFrom(await stat(this.path));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+        this.cache = null;
+        return {};
+      }
+      throw error;
+    }
+    if (this.cache && sameStatKey(this.cache.key, info)) return this.cache.data;
+    if (this.pendingRead && sameStatKey(this.pendingRead.key, info)) {
+      return this.pendingRead.promise;
+    }
+    const promise = (async (): Promise<Sessions> => {
+      let handle: FileHandle | undefined;
+      try {
+        handle = await open(this.path, "r");
+        const openedInfo = statKeyFrom(await handle.stat());
+        if (this.cache && sameStatKey(this.cache.key, openedInfo)) return this.cache.data;
+        const data = JSON.parse(await handle.readFile("utf8")) as Sessions;
+        this.cache = { key: openedInfo, data };
+        return data;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+          this.cache = null;
+          return {};
+        }
+        throw error;
+      } finally {
+        await handle?.close();
+      }
+    })();
+    const entry = { key: info, promise };
+    this.pendingRead = entry;
+    try {
+      return await promise;
+    } finally {
+      if (this.pendingRead === entry) this.pendingRead = null;
+    }
+  }
+
   async update<T>(change: (sessions: Sessions) => T): Promise<T> {
     return this.state.withLock("processes", async () => {
-      const sessions = await this.read();
+      const sessions = await this.readFresh();
       const before = JSON.stringify(sessions);
       const result = change(sessions);
-      if (JSON.stringify(sessions) !== before) await atomicJson(this.path, sessions);
+      if (JSON.stringify(sessions) !== before) {
+        await atomicJson(this.path, sessions);
+        this.cache = null;
+      }
       return result;
     });
   }

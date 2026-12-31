@@ -9,11 +9,17 @@ import {
   type WorkerProfile,
   type WorkerProposal,
 } from "@codexnest/protocol";
-import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router";
 import { application } from "../application";
 import { useConnection } from "../connection";
 import { localizeKnownServerText, useI18n } from "../i18n";
+import {
+  fetchWorkerCatalogue,
+  readCachedWorkerCatalogue,
+  sameWorkerCatalogue,
+  writeCachedWorkerCatalogue,
+} from "../worker-catalogue-cache";
 import { ActionLabel } from "./ActionLabel";
 import { Dialog } from "./Dialog";
 import {
@@ -55,7 +61,17 @@ export function WorkersPage({
   const navigate = useNavigate();
   const [search, setSearch] = useSearchParams();
   const proposalId = search.get("proposal");
-  const [catalogue, setCatalogue] = useState<WorkerCatalogue>();
+  const projectIdsKey = JSON.stringify(projects.map(({ id }) => id));
+  const parsedProjectIds = useMemo(() => JSON.parse(projectIdsKey) as string[], [projectIdsKey]);
+  const projectNames = useMemo(
+    () => new Map(projects.map(({ id, displayName }) => [id, displayName])),
+    [projects],
+  );
+  const [catalogue, setCatalogue] = useState<WorkerCatalogue | undefined>(() =>
+    readCachedWorkerCatalogue(api, parsedProjectIds),
+  );
+  const catalogueRef = useRef(catalogue);
+  catalogueRef.current = catalogue;
   const [selection, setSelection] = useState<Selection>();
   const [launch, setLaunch] = useState<WorkerProfile>();
   const mounted = useRef(false);
@@ -68,25 +84,29 @@ export function WorkersPage({
   const drag = useWorkerGridDrag();
   const orderPending = useRef(false);
   const moveFocus = useRef<HTMLButtonElement>(null);
-  const projectIds = JSON.stringify(projects.map(({ id }) => id));
 
   useEffect(() => {
     let active = true;
-    void api.workerCatalogue(JSON.parse(projectIds) as string[]).then(
+    const cached = readCachedWorkerCatalogue(api, parsedProjectIds);
+    if (cached) {
+      setCatalogue((prev) => (sameWorkerCatalogue(prev, cached) ? prev : cached));
+      setError(undefined);
+    }
+    void fetchWorkerCatalogue(api, parsedProjectIds, { force: refresh > 0 }).then(
       (data) => {
-        if (active) {
-          setCatalogue(data);
-          setError(undefined);
-        }
+        if (!active) return;
+        setCatalogue((prev) => (sameWorkerCatalogue(prev, data) ? prev : data));
+        setError(undefined);
       },
       (cause: unknown) => {
-        if (active) setError(cause instanceof Error ? cause.message : String(cause));
+        if (!active || catalogueRef.current !== undefined) return;
+        setError(cause instanceof Error ? cause.message : String(cause));
       },
     );
     return () => {
       active = false;
     };
-  }, [api, projectIds, refresh]);
+  }, [api, parsedProjectIds, refresh]);
 
   useEffect(() => {
     mounted.current = true;
@@ -116,15 +136,18 @@ export function WorkersPage({
       const workers = await api.moveWorker(projectId, workerId, targetIndex);
       if (!mounted.current) return;
       if (document.activeElement === button) moveFocus.current = button;
-      setCatalogue(
-        (current) =>
-          current && {
-            ...current,
-            projects: current.projects.map((group) =>
-              group.projectId === projectId ? { projectId, workers } : group,
-            ),
-          },
-      );
+      const current = catalogueRef.current;
+      if (current) {
+        const next: WorkerCatalogue = {
+          ...current,
+          projects: current.projects.map((group) =>
+            group.projectId === projectId ? { projectId, workers } : group,
+          ),
+        };
+        catalogueRef.current = next;
+        writeCachedWorkerCatalogue(api, parsedProjectIds, next);
+        setCatalogue(next);
+      }
       setOrderStatus({ projectId, status: "saved" });
     } catch {
       if (mounted.current) {
@@ -288,7 +311,7 @@ export function WorkersPage({
           onPointerDownCapture={drag.resetClick}
           onClickCapture={drag.captureClick}
         >
-          {error && (
+          {!catalogue && error && (
             <div role="alert">
               <p>{localizeKnownServerText(language, error)}</p>
               <button onClick={() => setRefresh((value) => value + 1)}>{t("Обновить")}</button>
@@ -305,7 +328,7 @@ export function WorkersPage({
               catalogue.common.filter(({ id }) => id === WORKER_ARCHITECT_ID),
             )}
           {catalogue?.projects.map(({ projectId, workers }) => {
-            const name = projects.find(({ id }) => id === projectId)?.displayName;
+            const name = projectNames.get(projectId);
             return name ? group(name, workers, projectId) : null;
           })}
           <span className="sr-only" role="status">

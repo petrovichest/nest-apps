@@ -98,6 +98,124 @@ describe("shared board HTTP routes", () => {
     expect(service.read).not.toHaveBeenCalled();
   });
 
+  it("omits instructions when summary is true in POST /api/v1/workers/catalog while keeping full profiles by default", async ({
+    onTestFinished,
+  }) => {
+    const directory = await mkdtemp(join(tmpdir(), "kanban-worker-catalog-summary-"));
+    onTestFinished(() => rm(directory, { recursive: true, force: true }));
+    const projectDir = join(directory, "project");
+    const workers = new WorkerStore(join(directory, "workers"));
+    await mkdir(projectDir);
+    const projectKey = await workers.projectKey(projectDir);
+    await workers.edit(WORKER_ARCHITECT_ID, null, 0, {
+      name: "Архитектор работников",
+      role: "Создаёт работников вместе с пользователем",
+      instructions: "Long architect instructions",
+      settings: { codex: { collaborationMode: "default", model: "gpt-5" } },
+    });
+    const lead = await workers.create(
+      {
+        name: "Lead",
+        role: "Plan work",
+        instructions: "Very long worker instructions",
+        coordinates: true,
+        settings: { codex: { collaborationMode: "default", model: "gpt-5" } },
+      },
+      projectKey,
+    );
+
+    const app = Fastify();
+    apps.push(app);
+    registerWorkerRoutes(
+      app,
+      workers,
+      (id) => {
+        if (id === "project") return projectDir;
+        throw new KanbanError("not_found", "Project not found", 404);
+      },
+      "codex",
+      vi.fn(),
+    );
+
+    const summaryResponse = await app.inject({
+      method: "POST",
+      url: "/api/v1/workers/catalog",
+      payload: { projectIds: ["project"], summary: true },
+    });
+    expect(summaryResponse.statusCode).toBe(200);
+    expect(summaryResponse.json<WorkerCatalogue>()).toStrictEqual({
+      common: [
+        {
+          id: WORKER_ARCHITECT_ID,
+          projectKey: null,
+          name: "Архитектор работников",
+          role: "Создаёт работников вместе с пользователем",
+          instructions: "",
+          settings: { codex: { collaborationMode: "default", model: "gpt-5" } },
+          revision: 1,
+        },
+      ],
+      projects: [
+        {
+          projectId: "project",
+          workers: [{ ...lead, instructions: "" }],
+        },
+      ],
+    });
+
+    // Default (without summary) and summary: false still return full instructions (and cache wasn't mutated).
+    for (const payload of [
+      { projectIds: ["project"] },
+      { projectIds: ["project"], summary: false },
+    ]) {
+      const fullResponse = await app.inject({
+        method: "POST",
+        url: "/api/v1/workers/catalog",
+        payload,
+      });
+      expect(fullResponse.statusCode).toBe(200);
+      expect(fullResponse.json<WorkerCatalogue>()).toStrictEqual({
+        common: [
+          {
+            id: WORKER_ARCHITECT_ID,
+            projectKey: null,
+            name: "Архитектор работников",
+            role: "Создаёт работников вместе с пользователем",
+            instructions: "Long architect instructions",
+            settings: { codex: { collaborationMode: "default", model: "gpt-5" } },
+            revision: 1,
+          },
+        ],
+        projects: [{ projectId: "project", workers: [lead] }],
+      });
+    }
+
+    // Empty projectIds skips projectKey calls and still returns common workers.
+    const keySpy = vi.spyOn(workers, "projectKey");
+    onTestFinished(() => keySpy.mockRestore());
+    const emptyResponse = await app.inject({
+      method: "POST",
+      url: "/api/v1/workers/catalog",
+      payload: { projectIds: [], summary: true },
+    });
+    expect(emptyResponse.statusCode).toBe(200);
+    expect(emptyResponse.json<WorkerCatalogue>()).toStrictEqual({
+      common: [
+        {
+          id: WORKER_ARCHITECT_ID,
+          projectKey: null,
+          name: "Архитектор работников",
+          role: "Создаёт работников вместе с пользователем",
+          instructions: "",
+          settings: { codex: { collaborationMode: "default", model: "gpt-5" } },
+          revision: 1,
+        },
+      ],
+      projects: [],
+    });
+    expect(keySpy).not.toHaveBeenCalled();
+  });
+
   it("moves legacy project workers by final index and keeps the order after reopening", async ({
     onTestFinished,
   }) => {

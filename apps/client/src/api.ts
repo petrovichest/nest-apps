@@ -721,7 +721,10 @@ export class ApiClient {
   }
 
   workerCatalogue(projectIds: string[]): Promise<WorkerCatalogue> {
-    return this.request("/api/v1/workers/catalog", { method: "POST", body: { projectIds } });
+    return this.request("/api/v1/workers/catalog", {
+      method: "POST",
+      body: { projectIds, summary: true },
+    });
   }
 
   moveWorker(projectId: string, workerId: string, targetIndex: number): Promise<WorkerProfile[]> {

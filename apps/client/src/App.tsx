@@ -92,6 +92,7 @@ import { clearConnectionSettings } from "./storage";
 import { threadStatusClasses } from "./thread-status";
 import { useDrawerNavigation } from "./useDrawerNavigation";
 import type { ThemeMode } from "./useTheme";
+import { prefetchWorkerCatalogue } from "./worker-catalogue-cache";
 
 const SIDEBAR_SIDE_KEY = `${application.storagePrefix}.sidebarSide`;
 const SIDEBAR_WIDTH_KEY = `${application.storagePrefix}.sidebarWidth`;
@@ -342,6 +343,28 @@ export function App({
     const serverLanguage = state.snapshot?.uiLanguage;
     if (serverLanguage === "en" || serverLanguage === "ru") setLanguage(serverLanguage);
   }, [setLanguage, state.snapshot?.uiLanguage]);
+
+  const workerProjectIdsKey = state.snapshot
+    ? JSON.stringify(state.snapshot.projects.map(({ id }) => id))
+    : null;
+
+  useEffect(() => {
+    if (state.network !== "connected" || workerProjectIdsKey === null) return;
+    const projectIds = JSON.parse(workerProjectIdsKey) as string[];
+    const run = () => {
+      prefetchWorkerCatalogue(api, projectIds);
+    };
+    if (typeof window.requestIdleCallback === "function") {
+      const idleId = window.requestIdleCallback(run);
+      return () => {
+        window.cancelIdleCallback?.(idleId);
+      };
+    }
+    const timerId = window.setTimeout(run, 150);
+    return () => {
+      window.clearTimeout(timerId);
+    };
+  }, [api, state.network, workerProjectIdsKey]);
 
   useEffect(() => {
     if (
@@ -1068,6 +1091,13 @@ function Sidebar({
   const releaseLeavingThread = useCallback((threadId: string) => {
     if (leavingThreadsRef.current.delete(threadId)) refreshLeavingThreads();
   }, []);
+  const prefetchWorkers = useCallback(() => {
+    if (state.network !== "connected" || !state.snapshot) return;
+    prefetchWorkerCatalogue(
+      api,
+      state.snapshot.projects.map(({ id }) => id),
+    );
+  }, [api, state.network, state.snapshot]);
   const [legacyRateLimits, setLegacyRateLimits] = useState<CodexRateLimitsResponse | null>(null);
   const [legacyRateLimitsUpdatedAt, setLegacyRateLimitsUpdatedAt] = useState<number | null>(null);
   const [manualRateLimitsLoading, setManualRateLimitsLoading] = useState(false);
@@ -2046,6 +2076,8 @@ function Sidebar({
         <NavLink
           to="/workers"
           className="sidebar-control-action"
+          onPointerEnter={prefetchWorkers}
+          onFocus={prefetchWorkers}
           onClick={() => {
             onManualNavigationIntent();
             onClose();
