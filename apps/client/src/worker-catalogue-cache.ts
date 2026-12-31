@@ -223,6 +223,7 @@ export function writeCachedWorkerCatalogue(
   if (!api || typeof api !== "object") return;
   const key = projectIdsKey(projectIds);
   bumpGeneration(api, key);
+  inFlightRequests.get(api)?.delete(key);
   getOrCreateMap(memoryCache, api).set(key, catalogue);
   writeSessionStorageCatalogue(api, key, catalogue);
 }
@@ -247,8 +248,9 @@ export function fetchWorkerCatalogue(
     if (currentGeneration(api, key) === generation) {
       getOrCreateMap(memoryCache, api).set(key, catalogue);
       writeSessionStorageCatalogue(api, key, catalogue);
+      return catalogue;
     }
-    return catalogue;
+    return memoryCache.get(api)?.get(key) ?? catalogue;
   });
 
   inFlight.set(key, request);

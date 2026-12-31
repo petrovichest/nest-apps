@@ -175,8 +175,41 @@ describe("worker-catalogue-cache", () => {
 
     const staleCatalogue = makeCatalogue({ leadName: "Старый Тимлид", revision: 1 });
     first.resolve(staleCatalogue);
-    await expect(p1).resolves.toEqual(staleCatalogue);
+    await expect(p1).resolves.toEqual(freshCatalogue);
     expect(readCachedWorkerCatalogue(api, ["project-nest"])).toEqual(freshCatalogue);
+  });
+
+  it("drops stale in-flight promise on writeCachedWorkerCatalogue and returns fresh cached data", async () => {
+    const staleRequest = deferred<WorkerCatalogue>();
+    const nextRequest = deferred<WorkerCatalogue>();
+    const workerCatalogue = vi
+      .fn<(projectIds: string[]) => Promise<WorkerCatalogue>>()
+      .mockReturnValueOnce(staleRequest.promise)
+      .mockReturnValueOnce(nextRequest.promise);
+    const api: WorkerCatalogueApi = {
+      settings: { baseUrl: "https://write-invalidates-inflight.example" },
+      workerCatalogue,
+    };
+
+    const pStale = fetchWorkerCatalogue(api, ["project-nest"]);
+    expect(workerCatalogue).toHaveBeenCalledTimes(1);
+
+    const locallyMutated = makeCatalogue({ leadName: "Локальный порядок", revision: 2 });
+    writeCachedWorkerCatalogue(api, ["project-nest"], locallyMutated);
+
+    const pNext = fetchWorkerCatalogue(api, ["project-nest"]);
+    expect(pNext).not.toBe(pStale);
+    expect(workerCatalogue).toHaveBeenCalledTimes(2);
+
+    const staleResponse = makeCatalogue({ leadName: "Устаревший ответ", revision: 1 });
+    staleRequest.resolve(staleResponse);
+    await expect(pStale).resolves.toEqual(locallyMutated);
+    expect(readCachedWorkerCatalogue(api, ["project-nest"])).toEqual(locallyMutated);
+
+    const serverLatest = makeCatalogue({ leadName: "Актуальный ответ", revision: 3 });
+    nextRequest.resolve(serverLatest);
+    await expect(pNext).resolves.toEqual(serverLatest);
+    expect(readCachedWorkerCatalogue(api, ["project-nest"])).toEqual(serverLatest);
   });
 
   it("handles prefetchWorkerCatalogue safely for missing method, rejections, and warm cache", async () => {

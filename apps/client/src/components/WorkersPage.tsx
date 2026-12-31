@@ -72,6 +72,7 @@ export function WorkersPage({
   );
   const catalogueRef = useRef(catalogue);
   catalogueRef.current = catalogue;
+  const catalogueVersionRef = useRef(0);
   const [selection, setSelection] = useState<Selection>();
   const [launch, setLaunch] = useState<WorkerProfile>();
   const mounted = useRef(false);
@@ -87,6 +88,7 @@ export function WorkersPage({
 
   useEffect(() => {
     let active = true;
+    const version = ++catalogueVersionRef.current;
     const cached = readCachedWorkerCatalogue(api, parsedProjectIds);
     if (cached) {
       setCatalogue((prev) => (sameWorkerCatalogue(prev, cached) ? prev : cached));
@@ -94,12 +96,18 @@ export function WorkersPage({
     }
     void fetchWorkerCatalogue(api, parsedProjectIds, { force: refresh > 0 }).then(
       (data) => {
-        if (!active) return;
+        if (!active || catalogueVersionRef.current !== version) return;
         setCatalogue((prev) => (sameWorkerCatalogue(prev, data) ? prev : data));
         setError(undefined);
       },
       (cause: unknown) => {
-        if (!active || catalogueRef.current !== undefined) return;
+        if (
+          !active ||
+          catalogueVersionRef.current !== version ||
+          catalogueRef.current !== undefined
+        ) {
+          return;
+        }
         setError(cause instanceof Error ? cause.message : String(cause));
       },
     );
@@ -144,6 +152,7 @@ export function WorkersPage({
             group.projectId === projectId ? { projectId, workers } : group,
           ),
         };
+        catalogueVersionRef.current += 1;
         catalogueRef.current = next;
         writeCachedWorkerCatalogue(api, parsedProjectIds, next);
         setCatalogue(next);
